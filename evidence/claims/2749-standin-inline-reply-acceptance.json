@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-INLINE-REPLY-ACCEPTANCE-2749",
+      "area": "stand-in",
+      "claim": "Acceptance tests of the Stand-in reading pane's inline response card and reply (issue #2749), on the page's own scripts with synthetic messages and every API request stubbed, each at a desktop width and at 390 px, where the reading pane takes the list's place (app.css's container query) and focus must land only on what shows. They cover: the response card's badges (Posted, Held, Practice, Failed, Dry run) with their explanations, and Why, Sources and the confidence checks folded, an unfolded one staying open across messages and a refresh; a long question clamped until expanded, and View reply moving focus to the response; Answer\u2026 showing where the reply goes, and a send to a place that changed since the reply started asking first, Cancel sending nothing and confirming sending it once; Edit\u2026 on a held reply saving the edit as its draft, then Send posting it as edited; each message keeping its own reply across picking, Previous and Next, and a refresh while the model drafts one; Hide, Escape and Resume; Cancel and Discard dropping an unchanged reply at once and asking before dropping a changed one or a held draft, cancelled and confirmed; a refresh that adds, removes or reorders messages never changing which message a reply goes to; and the next waiting message showing after Done and after a send.",
+      "tests": [
+        "ui::the_standin_response_card_says_what_became_of_each_reply_and_folds_its_details",
+        "ui::the_standin_reading_pane_expands_a_long_question_and_view_reply_focuses_the_response",
+        "ui::the_standin_inline_reply_asks_before_sending_to_a_place_that_changed",
+        "ui::the_standin_inline_edit_of_a_held_reply_saves_then_sends_it_as_edited",
+        "ui::the_standin_inline_replies_stay_with_their_messages_across_moves_and_a_refresh",
+        "ui::the_standin_inline_reply_hides_and_resumes_through_a_refresh",
+        "ui::the_standin_inline_reply_asks_before_discarding_only_what_would_be_lost",
+        "ui::a_refresh_never_changes_which_message_a_standin_inline_reply_goes_to",
+        "ui::the_standin_reading_pane_moves_to_the_next_waiting_message_after_done_and_a_send"
+      ]
+    }
+  ]
+}

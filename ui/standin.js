@@ -1,8 +1,12 @@
 // Proofkin web UI: the Stand-in card (docs/stand-in.md). It shows whether the stand-in is on,
-// when you count as away and whether you are now, and the label its replies carry; the
-// questions it took a message for, which wait for you until you answer them (sending your
-// answer to the asker, saving it to a topic as an FAQ entry, or both) or mark them done, with
-// their count by the card's title; and its log, newest first, by the kind of decision. Its dialog
+// when you count as away and whether you are now, and the label its replies carry; and, in
+// Messages (#2749), the questions it took a message for, which wait for you until you answer
+// them (sending your answer to the asker, saving it to a topic as an FAQ entry, or both) or mark
+// them done, with their count by the card's title, and its log, newest first, each question once,
+// in two views with a search, a filter by decision, and a reading pane beside the list, where
+// Answer… and Edit… open a reply under the stand-in's response, kept per message in memory
+// only, hidden and resumed as the owner reads other messages, never sent by picking a row.
+// Its dialog
 // changes every setting `proofkin standin` changes, through /api/standin, with each error
 // next to the field the server names (picking the model and the stand-in agent from what
 // /api/standin/choices lists), your name and your away message among them; sets where it
@@ -45,10 +49,15 @@
 const standinState = {
   info: null, tab: "general", editing: null, opener: "standin-open",
   // The queue and the log as /api/standin/queue and /api/standin/log last answered, and how
-  // many of the log's entries (of the kind picked) show; the digest as /api/standin/digest
-  // last answered; and which confidence scores are unfolded, by where they show and the
-  // question's ID, so showing the lists again keeps them so.
+  // many rows of Messages (of the view, decision and search picked) show; the digest as
+  // /api/standin/digest last answered; and which confidence scores are unfolded, by where they
+  // show and the question's ID, so showing the lists again keeps them so.
   queue: null, log: null, logShown: 20, digest: null, scoresOpen: new Set(),
+  // Messages (#2749): the view ("waiting" or "all"; null until the queue is read, which picks
+  // Waiting for you when something waits), the ID of the message the reading pane shows, its
+  // folds the owner unfolded (by kind and ID: reasons, sources, diagnostics), and where the list
+  // was scrolled when a narrow card swapped it for the reading pane.
+  view: null, selected: null, foldsOpen: new Set(), listScroll: 0,
   // The reactions the stand-in suggested for questions that mention you, which wait under
   // Waiting for you until you dismiss them, as /api/standin/queue last answered.
   reactions: null,
@@ -3178,8 +3187,8 @@ const STANDIN_LOG_PAGE = 20;
 // The buttons of a question in the queue, which keep focus when the queue shows again.
 const STANDIN_QUEUE_BUTTONS = [".standin-answer", ".standin-done", ".standin-draft-send", ".standin-draft-edit", ".standin-draft-discard", ".standin-grade"];
 
-/// Reads the queue, the digest and the log, and shows them where they changed. A Done button
-/// (or the filter) that had focus keeps it.
+/// Reads the queue, the digest and the log, and shows them where they changed. Messages keeps
+/// the message picked, and a button in it or a row of its list that had focus keeps it.
 async function loadStandinLog() {
   const read = async (path, error, what) => {
     try {
@@ -3192,18 +3201,18 @@ async function loadStandinLog() {
     }
   };
   const [queue, digest, log] = await Promise.all([
-    read("/api/standin/queue", "#standin-queue-error", "queue"),
+    read("/api/standin/queue", "#standin-messages-error", "queue"),
     read("/api/standin/digest", "#standin-digest-error", "digest"),
     read("/api/standin/log", "#standin-log-error", "log"),
   ]);
-  if (queue && JSON.stringify(queue.queue) !== JSON.stringify(standinState.queue)) {
-    const active = document.activeElement;
-    const focused = active?.closest?.("#standin-queue li")?.dataset.id;
-    const which = STANDIN_QUEUE_BUTTONS.find((sel) => active?.matches?.(sel)) ?? ".standin-done";
-    standinState.queue = queue.queue;
-    renderStandinQueue();
-    if (focused) document.querySelector(`#standin-queue li[data-id="${CSS.escape(focused)}"] ${which}`)?.focus();
-  }
+  // A queue read again replaces what an action on it refused.
+  if (queue) $("#standin-queue-error").textContent = "";
+  const queueChanged = queue && JSON.stringify(queue.queue) !== JSON.stringify(standinState.queue);
+  const logChanged = log && JSON.stringify(log) !== JSON.stringify(standinState.log);
+  if (queueChanged) standinState.queue = queue.queue;
+  if (logChanged) standinState.log = log;
+  if (queueChanged) renderStandinQueue();
+  else if (logChanged) renderStandinMessages();
   if (queue && JSON.stringify(queue.reactions ?? []) !== JSON.stringify(standinState.reactions)) {
     const focused = document.activeElement?.closest?.("#standin-reactions li")?.dataset.id;
     standinState.reactions = queue.reactions ?? [];
@@ -3213,10 +3222,6 @@ async function loadStandinLog() {
   if (digest && JSON.stringify(digest) !== JSON.stringify(standinState.digest)) {
     standinState.digest = digest;
     renderStandinDigest();
-  }
-  if (log && JSON.stringify(log) !== JSON.stringify(standinState.log)) {
-    standinState.log = log;
-    renderStandinLog();
   }
 }
 
@@ -3339,14 +3344,25 @@ function standinQuestionShown(entry, where) {
   const blocks = standinQuestionBlocks(text);
   const id = `standin-question-${where}-${String(entry.id).replace(/[^\w-]/g, "_")}`;
   const body = el("blockquote", { class: "standin-quote standin-question-text", id }, ...standinQuestionNodes(blocks));
-  const box = el("div", { class: "standin-question" }, el("p", { class: "muted small", text: "Question:" }), body);
+  const box = el("div", { class: "standin-question" }, el("p", { class: "muted small", id: `${id}-label`, text: "Question:" }), body);
   if (standinQuestionLines(blocks) <= STANDIN_QUESTION_LINES && text.length <= STANDIN_QUESTION_CHARS) return box;
   const key = `${where} ${entry.id}`;
   const more = el("button", {
     type: "button", class: "btn small link standin-question-more", "aria-controls": id, "data-question": key,
   });
+  // Clamped, the question scrolls in its box, which the keyboard reaches, named by its label.
+  const clamp = (on) => {
+    body.classList.toggle("clamped", on);
+    if (on) {
+      body.setAttribute("tabindex", "0");
+      body.setAttribute("aria-labelledby", `${id}-label`);
+    } else {
+      body.removeAttribute("tabindex");
+      body.removeAttribute("aria-labelledby");
+    }
+  };
   const show = (open) => {
-    body.classList.toggle("clamped", !open);
+    clamp(!open);
     more.setAttribute("aria-expanded", String(open));
     more.textContent = open ? "Show less" : "Show the whole question";
     if (open) standinQuestionsOpen.add(key);
@@ -3355,12 +3371,14 @@ function standinQuestionShown(entry, where) {
   show(standinQuestionsOpen.has(key));
   more.addEventListener("click", () => show(more.getAttribute("aria-expanded") !== "true"));
   // Keyboard focus never stays on something clipped out of sight, such as a table.
-  body.addEventListener("focusin", () => show(true));
+  body.addEventListener("focusin", (event) => {
+    if (event.target !== body) show(true);
+  });
   // Once laid out, a question that fits after all shows whole, with no button.
   if (!standinQuestionsOpen.has(key) && typeof requestAnimationFrame === "function") {
     requestAnimationFrame(() => {
       if (!body.isConnected || !body.clientHeight || body.scrollHeight > body.clientHeight + 1) return;
-      body.classList.toggle("clamped", false);
+      clamp(false);
       if (document.activeElement !== more) more.remove();
     });
   }
@@ -3390,35 +3408,532 @@ function renderStandinCount() {
   else count.removeAttribute("title");
 }
 
+/// Shows the count by the card's title, and Messages as the queue is now.
 function renderStandinQueue() {
-  const queue = standinState.queue ?? [];
-  const items = queue.map((entry) => {
-    const asked = stamp(entry.at_ms);
-    const who = entry.asker.name || entry.asker.id;
-    const held = standinHeld(entry);
-    const practice = standinToGrade(entry);
-    const actions = practice ? standinPracticeActions(entry, who, asked)
-      : held ? standinDraftActions(entry, who, asked) : standinQueueActions(entry, who, asked);
-    const goes = practice ? null : held ? standinDraftSendTo(entry) : standinSendTo(entry);
-    return el("li", { class: "standin-entry", "data-id": entry.id },
-      el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
-      el("p", { class: "muted small", text: `Asked ${asked} in ${standinPlace(entry)}` }),
-      standinQuestionShown(entry, "queue"),
-      practice ? standinPractice(entry) : null,
-      held ? standinDraft(entry) : null,
-      held && entry.confidence ? standinScoreDetails(`queue ${entry.id}`, entry.confidence, entry.thresholds) : null,
-      goes ? el("p", { class: "muted small standin-send-to", text: goes }) : null,
-      entry.posting?.result === "failed"
-        ? el("p", { class: "muted small", text: `The stand-in's reply wasn't posted, and isn't retried: ${entry.posting.error}` })
-        : null,
-      standinAnswers(entry),
-      el("div", { class: "standin-entry-actions" }, ...actions));
-  });
-  standinKeepQuestionFocus($("#standin-queue"), () => $("#standin-queue").replaceChildren(...(items.length ? items : [el("li", {
-    class: "empty muted small",
-    text: "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, a reply fails to post, or it would have answered where it practices, the question shows here until you deal with it.",
-  })])));
+  renderStandinMessages();
   renderStandinCount();
+}
+
+// ---------- the reading pane: one message, its response and its actions (#2749) ----------
+
+/// `id` as a part of an element's ID.
+function standinDomId(id) {
+  return String(id).replace(/[^\w-]/g, "_");
+}
+
+/// What the stand-in decided for `entry`, in words, and its badge.
+function standinDecided(entry) {
+  if (entry.practice) return ["Would have answered", "badge neutral"];
+  return STANDIN_LOGGED[entry.decision] ?? [entry.decision, "badge neutral"];
+}
+
+/// What became of the stand-in's response to `entry`, for its card's badge: its word (held,
+/// practice, dry run, posted, failed...), the badge's class, and a short explanation.
+function standinPosting(entry) {
+  const draft = entry.draft;
+  const posting = entry.posting;
+  const at = (secs) => stamp(secs * 1000);
+  if (draft?.sent?.result === "failed") return ["Failed", "badge danger", `Sending its draft failed ${at(draft.sent.at)}: ${draft.sent.error}`];
+  if (standinHeld(entry)) return ["Held", "badge warn", "Held for you as a draft: nothing of it is posted until you send it."];
+  if (draft?.sent?.result === "posted") return ["Posted", "badge ok", `You sent its draft ${at(draft.sent.at)}.`];
+  if (draft?.discarded) return ["Discarded", "badge neutral", "You discarded its draft: the message stays taken."];
+  if (entry.practice || posting?.result === "practice") {
+    return ["Practice", "badge neutral", "Nothing was posted where it practices."];
+  }
+  if (posting?.result === "dry-run") return ["Dry run", "badge neutral", "It would reply, but this is a dry run: nothing was posted."];
+  if (posting?.result === "posted") return ["Posted", "badge ok", `Reply posted ${at(posting.at)}.`];
+  if (posting?.result === "failed") {
+    return ["Failed", "badge danger", `Posting the reply failed ${at(posting.at)}: ${posting.error}. It isn't retried.`];
+  }
+  if (entry.reply) return ["Replied", "badge ok", "Its reply went to the asker."];
+  return ["No reply", "badge neutral", "The asker saw nothing from the stand-in."];
+}
+
+/// A part of the reading pane folded under `summary` (`kind`: reasons, sources...), which a
+/// redraw keeps unfolded while the owner has it so.
+function standinFold(kind, id, summary, ...children) {
+  const key = `${kind} ${id}`;
+  const details = el("details", { class: `standin-fold standin-${kind}`, open: standinState.foldsOpen.has(key) },
+    el("summary", { text: summary }), ...children);
+  details.addEventListener("toggle", () => {
+    if (details.open) standinState.foldsOpen.add(key);
+    else standinState.foldsOpen.delete(key);
+  });
+  return details;
+}
+
+/// The Stand-in (AI) response to `entry`, as a card of its own under the question: its badge
+/// (what became of it) and a short explanation; what it would have answered where it
+/// practices, the draft it holds, or the reply the asker got; why, its sources and its checks
+/// (the confidence score), each folded; and Right and Wrong for an answer it gave.
+function standinResponse(entry) {
+  const [word, badge, why] = standinPosting(entry);
+  const id = `standin-response-${standinDomId(entry.id)}`;
+  const reasons = (entry.reasons?.length > 1 ? entry.reasons : [entry.reason]).filter(Boolean);
+  const sources = entry.sources ?? [];
+  const reply = entry.reply && !entry.practice;
+  const label = entry.draft ? "Meanwhile the asker got:" : "Reply:";
+  return el("section", { class: "standin-response", id, "aria-labelledby": `${id}-h`, tabindex: "-1" },
+    el("div", { class: "standin-response-head" },
+      el("h5", { id: `${id}-h`, text: "Stand-in (AI) response" }),
+      el("span", { class: badge, text: word })),
+    el("p", { class: "muted small standin-response-note" }, ...wholeWords(why)),
+    entry.practice ? standinPractice(entry) : null,
+    standinDraft(entry),
+    reply && entry.writing?.parts?.length
+      ? el("div", {}, el("p", { class: "muted small", text: label }), standinReplyShown(entry))
+      : reply ? el("p", { class: "standin-reply" }, el("span", { class: "muted", text: `${label} ` }), entry.reply) : null,
+    reasons.length ? standinFold("reasons", entry.id, reasons.length > 1 ? `Why (${reasons.length} reasons)` : "Why",
+      el("ol", { class: "plain-list small" }, ...reasons.map((reason) => el("li", { text: reason })))) : null,
+    sources.length ? standinFold("sources", entry.id, `Sources (${sources.length})`,
+      el("ul", { class: "plain-list small" }, ...sources.map(standinSource))) : null,
+    entry.confidence ? standinScoreDetails(`reader ${entry.id}`, entry.confidence, entry.thresholds) : null,
+    standinMarkable(entry) ? standinMarkActions("log", entry, entry.mark) : null);
+}
+
+/// Where `entry` stands, apart from the reply: what waits for you, or when it was marked done,
+/// graded, or left the queue. Nothing for a question that never waited.
+function standinMessageStatus(entry, waiting, data) {
+  let status = null;
+  const left = data?.queue_days ? `Left the queue after ${data.queue_days} days` : "Left the queue";
+  if (waiting) {
+    if (standinToGrade(entry)) status = "Waits for you to grade it";
+    else if (standinHeld(entry)) status = "Waits for you to send, edit or discard its draft";
+    else if (entry.posting?.result === "failed") status = "Waits for you: its reply wasn't posted, and isn't retried";
+    else status = "Waits for you";
+  } else if (entry.practice?.graded) {
+    status = standinGradedWords(entry.practice.graded);
+  } else if (entry.done_ms) {
+    status = `Marked done ${stamp(entry.done_ms)}`;
+  } else if (entry.practice) {
+    status = `${left}, not graded`;
+  } else if (entry.decision === "take-message" || entry.posting?.result === "failed") {
+    status = left;
+  }
+  if (!status) return null;
+  return el("p", { class: "small standin-message-status" }, el("span", { class: "muted", text: "Status: " }), status);
+}
+
+/// What the owner may check of how the stand-in got there, folded: the asker's ID where the
+/// card shows their name, the rule that decided, the topic, how the reply was written, and the
+/// reply's posting in the server's words.
+function standinDiagnostics(entry) {
+  const { id: askerId, name } = entry.asker ?? {};
+  const posting = entry.posting;
+  const posted = !posting ? null : {
+    "dry-run": "dry run, nothing was posted",
+    practice: "practice, nothing was posted where it practices",
+    posted: `posted ${stamp((posting.at ?? 0) * 1000)}`,
+    failed: `failed ${stamp((posting.at ?? 0) * 1000)}: ${posting.error}`,
+  }[posting.result];
+  const facts = [
+    name && askerId && askerId !== name ? `Asker's ID: ${askerId}` : null,
+    entry.rule ? `Rule: ${entry.rule}` : null,
+    entry.topic ? `Topic: ${entry.topic}` : null,
+    posted ? `The reply's posting: ${posted}` : null,
+  ].filter(Boolean);
+  const written = entry.reply ? standinWriting(entry.writing) : null;
+  if (!facts.length && !written) return null;
+  return standinFold("diagnostics", entry.id, "Diagnostics",
+    facts.length ? el("ul", { class: "plain-list small" }, ...facts.map((fact) => el("li", { text: fact }))) : null,
+    written);
+}
+
+/// The message `entry` in the reading pane (`waiting`: it waits for you, `logged`: the log has
+/// it): who asked, what it decided, when and where, and where your answer would go; the
+/// question, once; the stand-in's response right under it; the reply you are writing to it,
+/// if any; the status apart from it; your answers and the reaction; the diagnostics, folded;
+/// then a bar that stays in view with who asked and where, View reply and the buttons the
+/// message offers.
+function standinMessageCard(entry, waiting, logged, data) {
+  const asked = stamp(entry.at_ms);
+  const who = entry.asker?.name || entry.asker?.id || "Someone";
+  const practice = waiting && standinToGrade(entry);
+  const held = waiting && standinHeld(entry);
+  const actions = !waiting ? []
+    : practice ? standinPracticeActions(entry, who, asked)
+      : held ? standinDraftActions(entry, who, asked) : standinQueueActions(entry, who, asked);
+  const goes = !waiting || practice ? null : held ? standinDraftSendTo(entry) : standinSendTo(entry);
+  const [word, cls] = standinDecided(entry);
+  const response = standinResponse(entry);
+  const view = el("button", {
+    type: "button", class: "btn small link standin-view-reply", "aria-controls": response.id, text: "View reply",
+  });
+  view.addEventListener("click", () => {
+    response.scrollIntoView?.({ block: "start" });
+    response.focus();
+  });
+  // Who asked and where; for one you can answer, where your answer goes.
+  const to = waiting && !practice && standinSendable(entry)
+    ? `Your answer goes to ${who}, in ${entry.send_to.shown}` : `${who}, in ${standinPlace(entry)}`;
+  const classes = ["standin-entry", "standin-message", waiting ? "standin-waiting" : "", logged ? "standin-logged" : ""];
+  // Who asked by name, never beside their raw ID, which Diagnostics gives.
+  return el("article", { class: classes.filter(Boolean).join(" "), "data-id": entry.id },
+    el("header", { class: "standin-message-head" },
+      el("div", { class: "standin-entry-head" }, el("span", { class: cls, text: word }), who),
+      el("p", { class: "muted small", text: `Asked ${asked} in ${standinPlace(entry)}` }),
+      goes ? el("p", { class: "muted small standin-send-to", text: goes }) : null),
+    standinQuestionShown(entry, "reader"),
+    response,
+    standinComposePart(entry, waiting),
+    standinMessageStatus(entry, waiting, data),
+    standinAnswers(entry),
+    entry.reaction ? el("p", { class: "muted small standin-reaction", text: `Reaction: ${standinReactionWords(entry.reaction)}` }) : null,
+    standinDiagnostics(entry),
+    el("div", { class: "standin-message-bar" },
+      el("p", { class: "muted small standin-message-to", text: to }),
+      view,
+      actions.length ? el("div", { class: "standin-entry-actions" }, ...actions) : null));
+}
+
+// ---------- Messages: the queue and the log in one workspace (#2749) ----------
+
+// What each view lists, by its button.
+const STANDIN_VIEWS = { waiting: "Waiting for you", all: "All messages" };
+
+// What Waiting for you says when nothing waits.
+const STANDIN_NOTHING_WAITS = "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, a reply fails to post, or it would have answered where it practices, the question shows here until you deal with it.";
+
+// A row's preview of its question: this many characters at most.
+const STANDIN_PREVIEW_CHARS = 200;
+
+/// The messages `view` lists, before the filter and the search: Waiting for you, the queue in
+/// its order; All messages, every message the log keeps, newest first, with a waiting question
+/// the log doesn't hold among them, and a message that left both with a reply to it still
+/// being written, so the reply can be read and discarded; each once.
+function standinViewEntries(view) {
+  const queue = standinState.queue ?? [];
+  if (view === "waiting") return queue;
+  const log = standinState.log?.log ?? [];
+  const logged = new Set(log.map((entry) => entry.id));
+  const extra = queue.filter((entry) => !logged.has(entry.id));
+  for (const entry of queue) logged.add(entry.id);
+  for (const [id, state] of standinComposers) if (!logged.has(id)) extra.push(state.entry);
+  return extra.length ? [...log, ...extra].sort((a, b) => (b.at_ms ?? 0) - (a.at_ms ?? 0)) : log;
+}
+
+/// The decision picked, and the words searched for, lower-cased.
+function standinMessagesFilter() {
+  const words = $("#standin-messages-search").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return { kind: $("#standin-log-kind").value, words };
+}
+
+/// Whether `entry` has each of `words` in who asked (name or ID), where (the place's name or
+/// ID) or its question.
+function standinMatches(entry, words) {
+  if (!words.length) return true;
+  const text = [entry.asker?.name, entry.asker?.id, entry.chat_name, entry.where, standinQuestion(entry)]
+    .filter(Boolean).join("\n").toLowerCase();
+  return words.every((word) => text.includes(word));
+}
+
+/// The messages `view` lists with the decision picked and the search, in order.
+function standinMessagesMatched(view = standinState.view) {
+  const { kind, words } = standinMessagesFilter();
+  return standinViewEntries(view).filter((entry) => (!kind || entry.decision === kind) && standinMatches(entry, words));
+}
+
+/// Whether the question `id` waits for you.
+function standinWaits(id) {
+  return (standinState.queue ?? []).some((entry) => entry.id === id);
+}
+
+/// A row's status: what waits for you, or what the stand-in decided; and its badge.
+function standinRowStatus(entry, waiting) {
+  if (waiting) {
+    if (standinToGrade(entry)) return ["To grade", "badge warn"];
+    if (standinHeld(entry)) return ["Draft to send", "badge warn"];
+    if (entry.posting?.result === "failed") return ["Reply not posted", "badge danger"];
+    return ["Waits for you", "badge warn"];
+  }
+  return standinDecided(entry);
+}
+
+/// The start of `entry`'s question, on one line, for its row.
+function standinPreview(entry) {
+  const text = String(standinQuestion(entry) ?? "").replace(/\s+/g, " ").trim();
+  return text.length > STANDIN_PREVIEW_CHARS ? `${text.slice(0, STANDIN_PREVIEW_CHARS - 1).trimEnd()}…` : text;
+}
+
+/// `entry`'s row: who asked (by name, not with their ID), its status, whether a reply to it is
+/// being written, where and when, and the start of the question. Pressing it shows the message
+/// in the reading pane.
+function standinRow(entry) {
+  const [word, badge] = standinRowStatus(entry, standinWaits(entry.id));
+  const open = el("button", {
+    type: "button", class: "standin-row-open", "data-id": entry.id, "aria-controls": "standin-reader", tabindex: "-1",
+  },
+  el("span", { class: "standin-row-top" },
+    el("span", { class: "standin-row-name", text: entry.asker?.name || entry.asker?.id || "Someone" }),
+    el("span", { class: badge, text: word }),
+    standinComposers.has(entry.id) ? el("span", { class: "badge neutral standin-row-unsent", text: "Unsent reply" }) : null),
+  el("span", { class: "standin-row-meta", text: `${standinPlace(entry)} · ${stamp(entry.at_ms)}` }),
+  el("span", { class: "standin-row-preview", text: standinPreview(entry) }));
+  open.addEventListener("click", () => standinSelect(entry.id, true));
+  return el("li", { class: "standin-row", "data-id": entry.id }, open);
+}
+
+/// The rows' buttons, as the list shows now.
+function standinRowButtons() {
+  return [...document.querySelectorAll("#standin-messages .standin-row-open")];
+}
+
+/// Marks the row of the message picked, and makes one row (that one, else the first) the
+/// list's Tab stop: the arrow keys move between the others.
+function standinMarkRows() {
+  const buttons = standinRowButtons();
+  const stop = buttons.find((b) => b.dataset.id === standinState.selected) ?? buttons[0];
+  for (const b of buttons) {
+    if (b.dataset.id === standinState.selected) b.setAttribute("aria-current", "true");
+    else b.removeAttribute("aria-current");
+    b.setAttribute("tabindex", b === stop ? "0" : "-1");
+  }
+}
+
+/// What Messages says it lists: how many, of how many, and how many of those show.
+function standinMessagesStatus(view, total, matched, shown, filtered) {
+  const noun = (n) => `${n} ${n === 1 ? "message" : "messages"}`;
+  if (filtered) {
+    if (!matched) return `None of ${noun(total)} matches.`;
+    const part = `${matched} of ${noun(total)} ${matched === 1 ? "matches" : "match"}`;
+    return shown < matched ? `${part}; showing the first ${shown}.` : `${part}.`;
+  }
+  if (!total) return "";
+  const listed = view === "waiting" ? `${total} ${total === 1 ? "message waits" : "messages wait"} for you` : noun(total);
+  return shown < total ? `${listed}; showing the ${view === "waiting" ? "first" : "newest"} ${shown}.` : `${listed}.`;
+}
+
+/// Shows Messages as the queue, the log, the view, the decision and the search are: the views'
+/// buttons with their counts, the rows (at most `logShown`, with Show N more), what the list
+/// holds, and the message picked in the reading pane. A row that had focus keeps it; unless
+/// the list starts again from its first rows (`keep` false), the rows of the message picked and
+/// of the one focused stay in it when newer messages come first.
+function renderStandinMessages(keep = true) {
+  const { queue } = standinState;
+  const data = standinState.log;
+  if (!standinState.view && queue) standinState.view = queue.length ? "waiting" : "all";
+  const view = standinState.view ?? "all";
+  const counts = { waiting: queue?.length, all: queue || data ? standinViewEntries("all").length : undefined };
+  for (const [name, label] of Object.entries(STANDIN_VIEWS)) {
+    const button = $(`#standin-view-${name}`);
+    button.setAttribute("aria-pressed", String(view === name));
+    button.textContent = counts[name] === undefined ? label : `${label} (${counts[name]})`;
+  }
+  const list = $("#standin-messages");
+  const focused = list.contains(document.activeElement) ? document.activeElement?.dataset?.id : undefined;
+  const { kind, words } = standinMessagesFilter();
+  const filtered = Boolean(kind || words.length);
+  $("#standin-messages-reset").hidden = !filtered;
+  const more = $("#standin-messages-more");
+  if (view === "waiting" ? !queue : !data) {
+    list.replaceChildren(el("li", { class: "empty muted small", text: "Loading…" }));
+    $("#standin-messages-status").textContent = "";
+    more.hidden = true;
+    renderStandinReader();
+    return;
+  }
+  const total = standinViewEntries(view).length;
+  const matched = standinMessagesMatched(view);
+  if (keep) {
+    const had = new Set(standinRowButtons().map((b) => b.dataset.id));
+    for (const id of [standinState.selected, focused]) {
+      const index = id && had.has(id) ? matched.findIndex((entry) => entry.id === id) : -1;
+      if (index >= standinState.logShown) standinState.logShown = (Math.floor(index / STANDIN_LOG_PAGE) + 1) * STANDIN_LOG_PAGE;
+    }
+  }
+  const shown = matched.slice(0, standinState.logShown);
+  let none = view === "waiting" ? STANDIN_NOTHING_WAITS : STANDIN_LOG_NONE[""];
+  if (words.length) none = `No message ${view === "waiting" ? "that waits for you " : ""}matches “${words.join(" ")}”${kind ? " with the decision picked" : ""}.`;
+  else if (kind) none = view === "waiting" ? "No message that waits for you has the decision picked." : STANDIN_LOG_NONE[kind] ?? STANDIN_LOG_NONE[""];
+  list.replaceChildren(...(shown.length ? shown.map(standinRow) : [el("li", { class: "empty muted small", text: none })]));
+  standinMarkRows();
+  if (focused) standinRowButtons().find((b) => b.dataset.id === focused)?.focus();
+  $("#standin-messages-status").textContent = standinMessagesStatus(view, total, matched.length, shown.length, filtered);
+  const left = matched.length - shown.length;
+  more.hidden = left <= 0;
+  more.textContent = `Show ${Math.min(left, STANDIN_LOG_PAGE)} more`;
+  renderStandinReader();
+}
+
+/// Kept for the callers that show the log as it changed: Messages shows it.
+function renderStandinLog() {
+  renderStandinMessages();
+}
+
+/// Whether the card is narrow enough that the reading pane takes the list's place.
+function standinNarrow() {
+  const pane = $("#standin-messages-pane");
+  return typeof getComputedStyle === "function" && getComputedStyle(pane).display === "none";
+}
+
+/// Shows the message `id` in the reading pane, marking its row. In a narrow card the pane
+/// takes the list's place, and (`focus`) takes focus; Back gives the list back.
+function standinSelect(id, focus = false) {
+  const workspace = $("#standin-workspace");
+  if (!workspace.hasAttribute("data-reading")) standinState.listScroll = $("#standin-messages-pane").scrollTop ?? 0;
+  workspace.setAttribute("data-reading", "");
+  if (standinState.selected !== id) {
+    standinState.selected = id;
+    standinMarkRows();
+    renderStandinReader();
+    $("#standin-reader").scrollTop = 0;
+  }
+  if (focus && standinNarrow()) $("#standin-reader").focus();
+}
+
+/// Back to messages: the list again, scrolled where it was, the search and the filter as they
+/// were, and focus on the row of the message that was shown.
+function standinBack() {
+  $("#standin-workspace").removeAttribute("data-reading");
+  $("#standin-messages-pane").scrollTop = standinState.listScroll;
+  const row = standinRowButtons().find((b) => b.dataset.id === standinState.selected);
+  (row ?? $("#standin-messages")).focus();
+}
+
+/// Previous message (`step` -1) or Next message (1): the one before or after the message
+/// picked in the list, showing more of the list when it is past the rows shown.
+function standinStep(step) {
+  const matched = standinMessagesMatched();
+  const at = matched.findIndex((entry) => entry.id === standinState.selected);
+  const next = matched[at + step];
+  if (at < 0 || !next) return;
+  if (at + step >= standinState.logShown) {
+    standinState.logShown += STANDIN_LOG_PAGE;
+    renderStandinMessages();
+  }
+  standinSelect(next.id);
+  const pressed = $(step < 0 ? "#standin-reader-prev" : "#standin-reader-next");
+  if (pressed.disabled && document.activeElement === pressed) $("#standin-reader").focus();
+}
+
+/// The arrow keys, Home and End move between the list's rows; Enter or Space shows one.
+function standinRowsKey(e) {
+  const buttons = standinRowButtons();
+  const at = buttons.indexOf(document.activeElement);
+  if (at < 0) return;
+  const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: buttons.length - 1 }[e.key];
+  if (to === undefined) return;
+  e.preventDefault();
+  const button = buttons[Math.max(0, Math.min(to, buttons.length - 1))];
+  for (const b of buttons) b.setAttribute("tabindex", b === button ? "0" : "-1");
+  button.focus();
+}
+
+/// The reading pane: which message it is of the list, Previous and Next, and the message
+/// picked, as one card (see [`standinMessageCard`]). A redraw keeps the button or fold that had
+/// focus, the field of a reply being written that had it (with its caret), and the pane's
+/// scroll while it shows the same message.
+function renderStandinReader() {
+  const { queue } = standinState;
+  const data = standinState.log;
+  let id = standinState.selected;
+  const waiting = id ? (queue ?? []).find((entry) => entry.id === id) : null;
+  const logged = id ? (data?.log ?? []).find((entry) => entry.id === id) : null;
+  // A message that left the log with a reply to it still being written shows as the reply
+  // last knew it, nothing of it sendable, until the reply is discarded.
+  const orphan = id && !waiting && !logged && queue && data ? standinComposers.get(id)?.entry ?? null : null;
+  if (id && !waiting && !logged && !orphan && queue && data) {
+    // The message left the log: nothing is picked.
+    standinState.selected = null;
+    id = null;
+    standinMarkRows();
+  }
+  const matched = id ? standinMessagesMatched() : [];
+  const at = matched.findIndex((entry) => entry.id === id);
+  $("#standin-reader-h").textContent = !id ? "No message picked"
+    : at < 0 ? "A message the list doesn't show" : `Message ${at + 1} of ${matched.length}`;
+  $("#standin-reader-prev").disabled = at <= 0;
+  $("#standin-reader-next").disabled = at < 0 || at >= matched.length - 1;
+  const body = $("#standin-reader-body");
+  const reader = $("#standin-reader");
+  const active = document.activeElement;
+  const kept = body.contains(active) ? STANDIN_READER_FOCUS.find((sel) => active.matches(sel)) : undefined;
+  const scroll = body.dataset.id === (id ?? "") ? reader.scrollTop : 0;
+  // A reply's form moves into the card drawn now: moved, a field loses its focus and caret,
+  // and Your answer its scroll.
+  const composing = body.contains(active) && active.closest?.(".standin-compose") ? active : null;
+  const caret = composing ? standinCaret(composing) : null;
+  const typed = body.querySelector(".standin-compose textarea");
+  const typedScroll = typed?.scrollTop ?? 0;
+  // The queue's entry is the log's with what waiting adds (where an answer goes, the draft).
+  const entry = waiting ?? logged ?? orphan;
+  const parts = entry ? [standinMessageCard(entry, Boolean(waiting), Boolean(logged), data)]
+    : [el("p", { class: "muted small", text: id ? "Loading…" : "Pick a message in the list to read it here." })];
+  standinKeepQuestionFocus(body, () => body.replaceChildren(...parts));
+  body.dataset.id = id ?? "";
+  if (typed?.isConnected) typed.scrollTop = typedScroll;
+  if (composing?.isConnected) {
+    composing.focus({ preventScroll: true });
+    if (caret) {
+      try {
+        composing.setSelectionRange(...caret);
+      } catch {
+        // A control without a caret.
+      }
+    }
+  } else if (kept) {
+    body.querySelector(kept)?.focus();
+  }
+  reader.scrollTop = scroll;
+}
+
+// What keeps focus in the reading pane when it shows again: its buttons and its folds.
+const STANDIN_READER_FOCUS = [...STANDIN_QUEUE_BUTTONS, ".standin-mark-right", ".standin-mark-wrong", ".standin-view-reply",
+  ".standin-response", ".standin-reasons summary", ".standin-sources summary", ".standin-confidence summary",
+  ".standin-diagnostics summary", ".standin-compose-resume", ".standin-compose-drop"];
+
+/// Where the caret of `control` is ([start, end, direction]), or null for one without a caret.
+function standinCaret(control) {
+  try {
+    return typeof control.selectionStart === "number"
+      ? [control.selectionStart, control.selectionEnd, control.selectionDirection ?? "none"] : null;
+  } catch {
+    return null;
+  }
+}
+
+/// The question `id`'s `.button` in the reading pane, as it shows now.
+function standinQueueButton(id, button) {
+  return document.querySelector(`#standin-reader .standin-waiting[data-id="${CSS.escape(id)}"] ${button}`);
+}
+
+/// The IDs of the messages Messages lists now (of the view, decision and search picked), in
+/// order: what an action reads before it changes the queue, for [`standinQueueNext`].
+function standinListedIds() {
+  return standinMessagesMatched().map((entry) => entry.id);
+}
+
+/// Where focus goes once an action on the message `id` is done, `before` the IDs the list had
+/// then. While it still waits, it stays, focus on its `prefer` button. Once it no longer waits,
+/// the next message that waits shows: the first after it in the list as it was, else the
+/// nearest before it, focus on its `prefer` button, else the first it offers. When none waits,
+/// or the list didn't show it, it stays, focus on the reading pane, or on Waiting for you's
+/// list once it is empty.
+function standinQueueNext(before, id, prefer) {
+  const card = () => $("#standin-reader .standin-waiting");
+  const button = () => {
+    const offered = card() ? [...card().querySelectorAll(".standin-message-bar .standin-entry-actions button")] : [];
+    return (prefer ? card()?.querySelector(prefer) : null) ?? offered.find((b) => !b.disabled) ?? $("#standin-reader");
+  };
+  if (standinWaits(id) && standinState.selected === id) return button();
+  const at = before.indexOf(id);
+  const listed = standinListedIds();
+  const waits = (other) => other !== id && standinWaits(other) && listed.includes(other);
+  const next = at < 0 ? undefined
+    : before.slice(at + 1).find(waits) ?? before.slice(0, at).reverse().find(waits) ?? listed.find(waits);
+  if (!next) {
+    if (standinState.view !== "waiting" || standinRowButtons().length) return $("#standin-reader");
+    // Nothing waits any more: the (empty) list again, in a narrow card too.
+    $("#standin-workspace").removeAttribute("data-reading");
+    return $("#standin-messages");
+  }
+  const index = listed.indexOf(next);
+  if (index >= standinState.logShown) {
+    standinState.logShown = (Math.floor(index / STANDIN_LOG_PAGE) + 1) * STANDIN_LOG_PAGE;
+    renderStandinMessages();
+  }
+  standinSelect(next);
+  return button();
 }
 
 /// A taken message's Answer… and Done.
@@ -3426,9 +3941,10 @@ function standinQueueActions(entry, who, asked) {
   const answer = el("button", {
     type: "button", class: "btn small standin-answer",
     "aria-label": `Answer ${who}'s question, asked ${asked}`,
+    "aria-expanded": standinComposeOpen(entry.id, "answer"),
     text: "Answer…",
   });
-  answer.addEventListener("click", () => openStandinAnswer(entry, answer));
+  answer.addEventListener("click", () => standinCompose(entry, "answer"));
   const done = el("button", {
     type: "button", class: "btn small standin-done",
     "aria-label": `Done: ${who}'s question, asked ${asked}`,
@@ -3553,7 +4069,7 @@ async function standinGrade() {
   if (grade === "small-edits") body.text = $("#standin-grade-text").value;
   if (grade === "wrong") body.note = $("#standin-grade-note").value;
   else if ($("#standin-grade-save").checked) body.topic = $("#standin-grade-topic").value;
-  const at = standinQueueAt(entry.id);
+  const before = standinListedIds();
   let answer;
   try {
     answer = await standinBusy($("#standin-grade-submit"), "Saving…", () =>
@@ -3565,8 +4081,7 @@ async function standinGrade() {
   standinState.queue = answer.queue;
   standinLogReplace(answer.graded);
   renderStandinQueue();
-  renderStandinLog();
-  standinGrading.after = standinQueueNext(at);
+  standinGrading.after = standinQueueNext(before, entry.id);
   $("#standin-grade-dialog").close();
   const saved = body.topic ? ` and saved it to the topic ${body.topic}` : "";
   toast(`Graded the answer to ${entry.asker.name || entry.asker.id}'s question ${STANDIN_GRADES[grade]}${saved}`);
@@ -3607,6 +4122,9 @@ function renderStandinReactions() {
   const list = $("#standin-reactions");
   $("#standin-reactions-h").hidden = !suggested.length;
   list.hidden = !suggested.length;
+  const jump = $("#standin-jump-reactions");
+  jump.hidden = !suggested.length;
+  jump.textContent = `Suggested reactions (${suggested.length})`;
   standinKeepQuestionFocus(list, () => list.replaceChildren(...suggested.map((entry) => {
     const asked = stamp(entry.at_ms);
     const who = entry.asker.name || entry.asker.id;
@@ -3628,8 +4146,8 @@ function renderStandinReactions() {
   })));
 }
 
-/// Dismisses the reaction suggested for `entry`: it leaves Waiting for you and stays in the
-/// log. Focus goes to the next suggestion's Dismiss, or to the queue once none is left.
+/// Dismisses the reaction suggested for `entry`: it leaves the suggestions and stays in the
+/// log. Focus goes to the next suggestion's Dismiss, or to Messages' list once none is left.
 async function standinDismissReaction(entry, button) {
   $("#standin-reactions-error").textContent = "";
   const at = [...document.querySelectorAll("#standin-reactions .standin-reaction-dismiss")].indexOf(button);
@@ -3645,9 +4163,9 @@ async function standinDismissReaction(entry, button) {
   standinState.reactions = answer.reactions;
   standinLogReplace(answer.dismissed);
   renderStandinReactions();
-  renderStandinLog();
+  renderStandinMessages();
   const left = [...document.querySelectorAll("#standin-reactions .standin-reaction-dismiss")];
-  (left[Math.min(at, left.length - 1)] ?? $("#standin-queue")).focus();
+  (left[Math.min(at, left.length - 1)] ?? $("#standin-messages")).focus();
   toast(`Dismissed the reaction suggested for ${entry.asker.name || entry.asker.id}'s question`);
 }
 
@@ -3738,26 +4256,28 @@ function standinDraftSendTo(entry) {
   return `Send posts it in ${entry.send_to.shown}, with the stand-in's label and a note that you reviewed it.`;
 }
 
-/// A held draft's Send (disabled where it can't be sent), Edit… and Discard.
+/// A held draft's Send (disabled where it can't be sent, and while a reply to it is being
+/// written, even hidden, which sends with its own button), Edit… and Discard.
 function standinDraftActions(entry, who, asked) {
   const about = `the stand-in's answer to ${who}'s question, asked ${asked}`;
   const send = el("button", {
     type: "button", class: "btn small standin-draft-send", "data-icon": "send",
-    "aria-label": `Send ${about}`, disabled: !standinSendable(entry), text: "Send",
+    "aria-label": `Send ${about}`, disabled: !standinSendable(entry) || standinComposers.has(entry.id), text: "Send",
   });
   send.addEventListener("click", () => standinDraftSend(entry, send));
   const edit = el("button", {
     type: "button", class: "btn small standin-draft-edit", "data-icon": "edit",
-    "aria-label": `Edit ${about}`, text: "Edit…",
+    "aria-label": `Edit ${about}`, "aria-expanded": standinComposeOpen(entry.id, "edit"), text: "Edit…",
   });
-  edit.addEventListener("click", () => openStandinDraft(entry, edit));
-  // Answer… opens the answer dialog with the held draft in it, to redraft it with the model.
+  edit.addEventListener("click", () => standinCompose(entry, "edit"));
+  // Answer… opens a reply with the held draft in it, to redraft it with the model.
   const answer = el("button", {
     type: "button", class: "btn small standin-answer",
     "aria-label": `Answer ${who}'s question, asked ${asked}`,
+    "aria-expanded": standinComposeOpen(entry.id, "answer"),
     text: "Answer…",
   });
-  answer.addEventListener("click", () => openStandinAnswer(entry, answer));
+  answer.addEventListener("click", () => standinCompose(entry, "answer"));
   const discard = el("button", {
     type: "button", class: "btn small danger standin-draft-discard", "data-icon": "trash",
     "aria-label": `Discard ${about}`, text: "Discard",
@@ -3965,55 +4485,6 @@ function standinSource(source) {
     source.section && source.section !== title ? el("span", { class: "muted", text: ` · ${source.section}` }) : null);
 }
 
-/// What became of a taken message, or of a reply: whether it waits (a taken message, or a
-/// reply that failed to post), when it was marked done, and whether the reply was posted.
-function standinStatus(entry, data) {
-  const notes = [];
-  if (entry.decision === "take-message" || entry.posting?.result === "failed") {
-    if (entry.done_ms) notes.push(`Marked done ${stamp(entry.done_ms)}`);
-    else if (entry.waits) notes.push("Waits for you");
-    else notes.push(`Left the queue after ${data.queue_days} days`);
-  }
-  if (entry.posting?.result === "dry-run") notes.push("Dry run: the stand-in would reply, but nothing was posted");
-  if (entry.posting?.result === "practice") notes.push("Practice: the stand-in would reply, but posted nothing where it practices");
-  if (entry.practice?.graded) notes.push(standinGradedWords(entry.practice.graded));
-  else if (entry.practice) notes.push(entry.waits ? "Waits for you to grade it" : `Left the queue after ${data.queue_days} days, not graded`);
-  if (entry.posting?.result === "posted") notes.push(`Reply posted ${stamp(entry.posting.at * 1000)}`);
-  if (entry.posting?.result === "failed") notes.push(`Posting the reply failed ${stamp(entry.posting.at * 1000)}: ${entry.posting.error}`);
-  return notes.length ? el("p", { class: "muted small", text: notes.join(". ") }) : null;
-}
-
-function standinLogItem(entry, data) {
-  const [word, cls] = entry.practice ? ["Would have answered", "badge neutral"]
-    : STANDIN_LOGGED[entry.decision] ?? [entry.decision, "badge neutral"];
-  const sources = entry.sources ?? [];
-  const reasons = entry.reasons?.length > 1 ? entry.reasons : [entry.reason];
-  const meta = [`Asked ${stamp(entry.at_ms)} in ${standinPlace(entry)}`, `rule ${entry.rule}`];
-  if (entry.topic) meta.push(`topic ${entry.topic}`);
-  return el("li", { class: "standin-entry", "data-id": entry.id },
-    el("div", { class: "standin-entry-head" }, el("span", { class: cls, text: word }), standinAsker(entry)),
-    el("p", { class: "muted small", text: meta.join(" · ") }),
-    standinQuestionShown(entry, "log"),
-    entry.reply && entry.writing?.parts?.length
-      ? el("div", {}, el("p", { class: "muted small", text: "Reply:" }), standinReplyShown(entry))
-      : entry.reply
-        ? el("p", { class: "standin-reply" }, el("span", { class: "muted", text: "Reply: " }), entry.reply)
-        : el("p", { class: "muted small", text: "No reply: the asker saw nothing from the stand-in." }),
-    entry.reply ? standinWriting(entry.writing) : null,
-    entry.reaction ? el("p", { class: "muted small standin-reaction", text: `Reaction: ${standinReactionWords(entry.reaction)}` }) : null,
-    sources.length ? el("p", { class: "muted small", text: "Sources:" }) : null,
-    sources.length ? el("ul", { class: "plain-list small" }, ...sources.map(standinSource)) : null,
-    standinDraft(entry),
-    entry.confidence ? standinScoreDetails(`log ${entry.id}`, entry.confidence, entry.thresholds) : null,
-    standinMarkable(entry) ? standinMarkActions("log", entry, entry.mark) : null,
-    reasons.length > 1
-      ? el("div", { class: "small" }, el("p", { class: "muted", text: "Why:" }),
-        el("ol", { class: "plain-list" }, ...reasons.map((reason) => el("li", { text: reason }))))
-      : el("p", { class: "small" }, el("span", { class: "muted", text: "Why: " }), reasons[0]),
-    standinAnswers(entry),
-    standinStatus(entry, data));
-}
-
 /// The answers the owner wrote to `entry` from the queue, oldest first: each as written, when,
 /// whether it was sent to the asker and the topic it was saved to. None when there are none.
 function standinAnswers(entry) {
@@ -4033,46 +4504,38 @@ function standinAnswers(entry) {
     }));
 }
 
-function renderStandinLog() {
-  const data = standinState.log;
-  if (!data) return;
-  const kind = $("#standin-log-kind").value;
-  const all = kind ? data.log.filter((entry) => entry.decision === kind) : data.log;
-  const shown = all.slice(0, standinState.logShown);
-  standinKeepQuestionFocus($("#standin-log"), () => $("#standin-log").replaceChildren(...(shown.length
-    ? shown.map((entry) => standinLogItem(entry, data))
-    : [el("li", { class: "empty muted small", text: STANDIN_LOG_NONE[kind] ?? STANDIN_LOG_NONE[""] })])));
-  const more = $("#standin-log-more");
-  const left = all.length - shown.length;
-  more.hidden = left <= 0;
-  more.textContent = `Show ${Math.min(left, STANDIN_LOG_PAGE)} more`;
-}
-
 /// Marks the taken message `entry` done: it leaves the queue (and the count), and the log
-/// says when. Focus goes to the next question's Done button, or to the queue once it is empty.
+/// says when. In Waiting for you, the next question shows and focus goes to its Done button,
+/// or to the list once nothing waits.
 async function standinDone(entry, button) {
   $("#standin-queue-error").textContent = "";
-  const at = [...document.querySelectorAll("#standin-queue .standin-done")].indexOf(button);
+  const before = standinListedIds();
   let answer;
   try {
     answer = await standinBusy(button, "Marking done…", () =>
       api(`/api/standin/queue/${encodeURIComponent(entry.id)}/done`, { method: "POST" }));
   } catch (err) {
     $("#standin-queue-error").textContent = err.message;
-    button.focus();
+    if (standinState.selected === entry.id) button.focus();
     return;
   }
+  // Another message picked meanwhile keeps the pane and focus.
+  const shown = standinState.selected === entry.id;
   standinState.queue = answer.queue;
   standinLogReplace(answer.done);
   renderStandinQueue();
-  renderStandinLog();
-  const left = [...document.querySelectorAll("#standin-queue .standin-done")];
-  (left[Math.min(at, left.length - 1)] ?? $("#standin-queue")).focus();
-  toast(`Marked done: ${standinAsker(entry)}'s question`);
+  if (shown) standinQueueNext(before, entry.id, ".standin-done").focus();
+  toast(`Marked done: ${entry.asker.name || entry.asker.id}'s question`);
 }
 
-/// Puts `changed` in the log in place of the entry with its ID.
+/// Puts `changed` in the log, and in the queue if it still waits, in place of the entry with
+/// its ID. The server leaves out what an entry no longer has (a mark taken off...), so the
+/// queue's entry keeps only what the queue adds to it: why the model gives it no draft.
 function standinLogReplace(changed) {
+  if (standinState.queue?.some((e) => e.id === changed.id)) {
+    standinState.queue = standinState.queue.map((e) => (e.id !== changed.id ? e
+      : "no_draft" in changed ? changed : { ...changed, no_draft: e.no_draft }));
+  }
   if (!standinState.log) return;
   const log = standinState.log.log.map((e) => (e.id === changed.id ? changed : e));
   standinState.log = { ...standinState.log, log };
@@ -4134,29 +4597,14 @@ async function standinMark(where, entry, mark, value, button, error) {
     };
   }
   renderStandinDigest();
-  renderStandinLog();
-  document.querySelector(`#standin-${where} li[data-id="${CSS.escape(entry.id)}"] .standin-mark-${value}`)?.focus();
+  renderStandinMessages();
+  const shown = where === "log" ? "#standin-reader .standin-logged" : "#standin-digest li";
+  document.querySelector(`${shown}[data-id="${CSS.escape(entry.id)}"] .standin-mark-${value}`)?.focus();
   const who = entry.asker?.name || entry.asker?.id || "the asker";
   toast(mark ? `Marked ${who}'s answer ${mark}` : `Took the mark off ${who}'s answer`);
 }
 
-// ---------- answering a question from the queue ----------
-
-// The control each field the server names in an answer's or a draft's error belongs to.
-const STANDIN_ANSWER_FIELDS = {
-  text: "standin-answer-text",
-  send: "standin-answer-send",
-  topic: "standin-answer-topic",
-  note: "standin-answer-note",
-};
-
-// The question the answer dialog answers, the button that opened it, and where focus goes
-// once the dialog closes after answering; whether Your answer is the stand-in's model's
-// draft (`drafted`, sent with its AI label), the sources the draft says it used, the
-// Microsoft 365 search it ran (`searched`), what Undo brings back (`before`: the text,
-// `drafted`, sources and search before the last draft), and the draft the model is working
-// on (`busy`: its button, the button's label and the buttons it disabled), if any.
-const standinAnswering = { entry: null, opener: null, after: null, drafted: false, sources: [], leftOut: [], searched: null, before: null, busy: null };
+// ---------- replying inline in the reading pane (#2749) ----------
 
 /// Whether the owner's answer to `entry` can be sent where it was asked: its Teams chat,
 /// quoting it, or its watched channel's thread (the server decides, in `send_to`; this only
@@ -4179,103 +4627,470 @@ function standinSentence(text) {
   return trimmed ? `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}.` : "";
 }
 
-/// Opens the answer dialog for `entry`, from `opener`: the question quoted, Send to asker
-/// ticked when it can be sent, and the topics to save to, the question's own topic first.
-/// A draft held for the owner fills Your answer, with its sources; a question the stand-in's
-/// model gives no draft says why in place of Draft and Redraft.
-function openStandinAnswer(entry, opener) {
-  standinAnswering.entry = entry;
-  standinAnswering.opener = opener;
-  standinAnswering.after = null;
-  const held = entry.held_draft ?? null;
-  standinAnswering.drafted = Boolean(held);
-  standinAnswering.sources = held?.sources ?? [];
-  standinAnswering.leftOut = [];
-  standinAnswering.searched = null;
-  standinAnswering.before = null;
-  const form = $("#standin-answer-form");
-  standinClearErrors(form);
-  $("#standin-answer-error").textContent = "";
-  $("#standin-answer-h").textContent = `Answer ${entry.asker.name || entry.asker.id}`;
-  $("#standin-answer-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${standinPlace(entry)}:`;
-  $("#standin-answer-question").textContent = standinQuestion(entry);
-  $("#standin-answer-question").scrollTop = 0;
-  $("#standin-answer-text").value = held?.text ?? "";
-  $("#standin-answer-note").value = "";
-  const never = entry.no_draft ?? null;
-  $("#standin-answer-drafting").hidden = Boolean(never);
-  $("#standin-answer-never").hidden = !never;
-  $("#standin-answer-never").textContent = never ? `No draft: ${standinSentence(never)}` : "";
-  const send = $("#standin-answer-send");
-  const sendable = standinSendable(entry);
-  send.checked = sendable;
-  send.disabled = !sendable;
-  const topics = (standinState.info?.topics ?? []).map((t) => t.name);
-  const save = $("#standin-answer-save");
-  save.checked = false;
-  save.disabled = !topics.length;
-  const own = held?.topic ?? entry.topic;
-  const first = topics.includes(own) ? own : topics[0];
-  $("#standin-answer-topic").replaceChildren(...topics.map((name) => el("option", { value: name, text: name })));
-  if (first) $("#standin-answer-topic").value = first;
-  standinAnswerDrafted();
-  standinAnswerShow();
-  // A new question's send is a new send, not a retry of the last one's (busyButton's key).
-  $("#standin-answer-submit").removeAttribute("data-idempotency-key");
-  $("#standin-answer-dialog").showModal();
-  $("#standin-answer-text").focus();
+// The part of a reply's form that each field the server names in an error belongs to, by the
+// reply's kind: the owner's own answer (Answer…), or an edit of the stand-in's draft (Edit…).
+const STANDIN_COMPOSE_FIELDS = {
+  answer: { text: "text", send: "send", topic: "topic", note: "note" },
+  edit: { text: "text" },
+};
+
+// A reply's start, as its hidden form shows it: this many characters at most.
+const STANDIN_COMPOSE_PREVIEW = 120;
+
+// The replies being written, by the ID of the message each answers. Each has its form, built
+// once and moved into the message's card whenever the reading pane shows it, so what was
+// typed, a draft the model is working on and a send's idempotency key outlive the pane's
+// redraws and the owner reading other messages; whether it is hidden; whether Your answer is
+// the model's draft (`drafted`, sent with its AI label), the draft's sources, what it was
+// drafted without and the Microsoft 365 search it ran; what Undo brings back (`before`); the
+// draft the model is working on (`busy`: its button, the button's label and what it holds);
+// whether the message no longer takes it (`gone`); where it went when the reply started
+// (`shownTo`); and what the form held then (`initial`). In memory only: nothing of a reply is
+// saved or sent until the owner sends or saves it, and reloading the page drops it.
+const standinComposers = new Map();
+
+/// The values of the reply `state`'s fields, to tell whether it changed since it started.
+function standinComposeValues(state) {
+  const { parts } = state;
+  return {
+    text: parts.text.value,
+    note: parts.note?.value ?? "",
+    send: parts.send?.checked ?? false,
+    save: parts.save?.checked ?? false,
+    topic: parts.save?.checked ? parts.topic.value : "",
+  };
 }
 
-/// Shows what the dialog knows of the draft in Your answer: its sources, the Microsoft 365
-/// search it ran and what it was drafted without, Undo when there is something to bring back,
-/// and hints that say whether sending or saving it adds the stand-in's AI label.
-function standinAnswerDrafted() {
-  const { entry, drafted, sources, leftOut, searched, before } = standinAnswering;
-  const list = $("#standin-answer-sources");
+/// Whether the reply `state` changed since it started: discarding it would lose something.
+function standinComposeChanged(state) {
+  const now = standinComposeValues(state);
+  return Object.entries(state.initial).some(([key, value]) => now[key] !== value);
+}
+
+/// Whether the reply `state` shows, its form in the reading pane.
+function standinComposeShown(state) {
+  return !state.hidden && state.form.isConnected;
+}
+
+/// Where the reply `state` would go now, or null when it can't be sent.
+function standinComposeGoes(state) {
+  return standinSendable(state.entry) ? state.entry.send_to.shown : null;
+}
+
+/// Whether where the reply `state` goes changed since it started, to somewhere it can still go.
+function standinComposeMoved(state) {
+  const now = standinComposeGoes(state);
+  return Boolean(state.shownTo && now && now !== state.shownTo);
+}
+
+/// A new reply to `entry` (see [`standinComposers`]). In `mode` "answer", the owner's own
+/// answer (Answer…), as the answer dialog was: a draft held for the owner in Your answer, with
+/// its sources; Send to asker ticked where it can be sent; the topics to save to, the
+/// question's own first; and for a question the stand-in's model gives no draft, why, in place
+/// of Draft and Redraft. In `mode` "edit", the stand-in's held draft (Edit…), its answer to
+/// change, to send or to save for later. Each control's ID starts with the reply's own
+/// (standin-compose-ID), so replies to two messages never share one.
+function standinComposeNew(entry, mode) {
+  const p = `standin-compose-${standinDomId(entry.id)}`;
+  const edit = mode === "edit";
+  const who = entry.asker?.name || entry.asker?.id || "Someone";
+  const parts = {};
+  const part = (name, tag, attrs = {}, ...children) => {
+    parts[name] = el(tag, { ...attrs, id: `${p}-${name}` }, ...children);
+    return parts[name];
+  };
+  const ids = (...names) => names.map((name) => `${p}-${name}`).join(" ");
+  const error = (name) => part(`${name}-error`, "p", { class: "form-error field-error", role: "alert" });
+  const state = {
+    id: entry.id, entry, mode, who, prefix: p, parts, form: null, hidden: false, gone: false, busy: null,
+    drafted: false, sources: [], leftOut: [], searched: null, before: null,
+    shownTo: standinSendable(entry) ? entry.send_to.shown : null, initial: null,
+  };
+  const held = edit ? null : entry.held_draft ?? null;
+  const text = part("text", "textarea", { rows: edit ? "6" : "8", maxlength: "4000", "aria-describedby": ids("text-hint", "text-error") });
+  text.value = edit ? entry.draft.answer : held?.text ?? "";
+  const fields = [];
+  if (edit) {
+    fields.push(el("div", { class: "field" },
+      el("label", { for: text.id, text: "Answer" }),
+      text,
+      part("text-hint", "span", {
+        class: "muted small",
+        text: `The stand-in's answer from the topic ${entry.draft.topic}, at most 4000 characters. Its sources stay as they are.`,
+      }),
+      error("text")));
+  } else {
+    state.drafted = Boolean(held);
+    state.sources = held?.sources ?? [];
+    const never = entry.no_draft ?? null;
+    const note = part("note", "input", { type: "text", maxlength: "500", "aria-describedby": ids("note-hint", "note-error") });
+    const sendable = standinSendable(entry);
+    const send = part("send", "input", { type: "checkbox", "aria-describedby": ids("send-hint", "send-error") });
+    send.checked = sendable;
+    send.disabled = !sendable;
+    const topics = (standinState.info?.topics ?? []).map((t) => t.name);
+    const save = part("save", "input", { type: "checkbox", "aria-describedby": ids("save-hint") });
+    save.disabled = !topics.length;
+    const topic = part("topic", "select", { "aria-describedby": ids("topic-error") },
+      ...topics.map((name) => el("option", { value: name, text: name })));
+    const own = held?.topic ?? entry.topic;
+    const first = topics.includes(own) ? own : topics[0];
+    if (first) topic.value = first;
+    fields.push(
+      el("div", { class: "field" },
+        el("label", { for: text.id, text: "Your answer" }),
+        text,
+        part("text-hint", "span", {
+          class: "muted small",
+          text: "In your own words, at most 4000 characters. You can change a draft as you like before you send it.",
+        }),
+        error("text")),
+      part("drafting", "div", { class: "standin-compose-drafting", hidden: Boolean(never) },
+        el("div", { class: "standin-compose-row" },
+          part("draft", "button", { type: "button", class: "btn", "data-icon": "sparkle", "aria-describedby": ids("draft-hint"), text: "Draft" }),
+          part("undo", "button", { type: "button", class: "btn", "data-icon": "reset", hidden: true, text: "Undo" })),
+        part("draft-hint", "span", {
+          class: "muted small",
+          text: "Asks the stand-in's model for an answer in your voice, from the question, the messages before it, the topic's knowledge, your earlier answers and, where the topic has a Microsoft 365 search, what that search finds in your Microsoft 365 now. It replaces Your answer; Undo brings back what was there. Nothing is sent.",
+        }),
+        part("sources", "div", { class: "standin-compose-sources small", hidden: true }),
+        el("div", { class: "field" },
+          el("label", { for: note.id, text: "How should it change?" }),
+          el("div", { class: "standin-compose-row" },
+            note,
+            part("redraft", "button", { type: "button", class: "btn", "data-icon": "refresh", text: "Redraft" })),
+          part("note-hint", "span", {
+            class: "muted small",
+            text: "Like shorter, more formal or in Spanish. Redraft rewrites Your answer as it says, your edits included.",
+          }),
+          error("note")),
+        error("draft")),
+      part("never", "p", { class: "muted small", hidden: !never, text: never ? `No draft: ${standinSentence(never)}` : "" }),
+      el("div", { class: "field" },
+        el("label", { class: "check" }, send, el("span", { text: "Send to asker" })),
+        part("send-hint", "span", { class: "muted small" }),
+        error("send")),
+      el("div", { class: "field" },
+        el("label", { class: "check" }, save, el("span", { text: "Save to topic" })),
+        part("save-hint", "span", { class: "muted small" })),
+      part("topic-field", "div", { class: "field", hidden: true },
+        el("label", { for: topic.id, text: "Topic" }),
+        topic,
+        error("topic")));
+  }
+  const intro = edit
+    ? "Change its answer, then send it, or save your edit to send later. Sending marks the question done."
+    : "Write your answer, then send it to the asker, save it to a topic, or both. Either marks the question done.";
+  state.form = el("form", {
+    class: "tool-form standin-compose", id: p, "data-id": entry.id, "aria-labelledby": `${p}-h`,
+    "aria-describedby": `${p}-intro`, novalidate: true,
+  },
+  part("h", "h5", { text: edit ? `Your edit of the stand-in's answer to ${who}` : `Your answer to ${who}` }),
+  part("intro", "p", {
+    class: "muted small",
+    text: `${intro} It waits here while you read other messages, until you send or discard it. Nothing of it is saved: reloading the page drops it.`,
+  }),
+  part("notice", "p", { class: "standin-compose-notice small", role: "status", hidden: true }),
+  ...fields,
+  el("div", { class: "standin-compose-footer" },
+    part("to", "p", { class: "muted small standin-compose-to" }),
+    part("error", "p", { class: "form-error field-error", role: "alert" }),
+    el("div", { class: "form-actions standin-compose-actions" },
+      part("hide", "button", { type: "button", class: "btn", text: "Hide" }),
+      part("cancel", "button", { type: "button", class: "btn", text: "Cancel" }),
+      edit ? part("save-edit", "button", { type: "button", class: "btn", "data-icon": "save", text: "Save draft" }) : null,
+      part("submit", "button", {
+        type: "submit", class: "btn primary", "data-icon": "send", "aria-describedby": ids("to"),
+        text: edit ? "Send" : "Send to asker",
+      }))));
+  state.form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    return edit ? standinComposeEdit(state, true) : standinComposeAnswer(state);
+  });
+  // Escape hides the reply, as a dialog's would close it, but keeps it.
+  state.form.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.isComposing || e.defaultPrevented) return;
+    e.preventDefault();
+    standinComposeHide(state);
+  });
+  parts.hide.addEventListener("click", () => standinComposeHide(state));
+  parts.cancel.addEventListener("click", () => standinComposeDiscard(state));
+  if (edit) {
+    parts["save-edit"].addEventListener("click", () => standinComposeEdit(state, false));
+  } else {
+    for (const name of ["send", "save", "topic"]) parts[name].addEventListener("change", () => standinComposeShow(state));
+    parts.draft.addEventListener("click", () => standinComposeDraft(state, false));
+    parts.redraft.addEventListener("click", () => standinComposeDraft(state, true));
+    parts.undo.addEventListener("click", () => standinComposeUndo(state));
+    // Your answer emptied is no longer the model's draft: what is typed next is the owner's own.
+    text.addEventListener("input", () => {
+      if (text.value.trim() || !state.drafted) return;
+      state.drafted = false;
+      state.sources = [];
+      state.leftOut = [];
+      state.searched = null;
+      standinComposeDrafted(state);
+    });
+    // Enter in How should it change? redrafts, rather than sending the answer.
+    parts.note.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.isComposing) return;
+      e.preventDefault();
+      standinComposeDraft(state, true);
+    });
+    standinComposeDrafted(state);
+  }
+  state.initial = standinComposeValues(state);
+  standinComposeShow(state);
+  return state;
+}
+
+/// Answer… (`mode` "answer") or Edit… ("edit") on `entry`: opens its reply under the
+/// stand-in's response, or shows it again as it was left, with focus in its text. A reply of
+/// the other kind to the same message goes first, asking before it loses anything.
+async function standinCompose(entry, mode) {
+  let state = standinComposers.get(entry.id);
+  if (state && state.mode !== mode) {
+    if (state.busy || buttonBusy(state.parts.submit) || !(await standinComposeDrop(state))) {
+      if (state.hidden) standinComposeResume(state);
+      return;
+    }
+    state = null;
+  }
+  const created = !state;
+  if (created) {
+    state = standinComposeNew(entry, mode);
+    standinComposers.set(entry.id, state);
+  }
+  state.hidden = false;
+  // A new reply marks its row too.
+  if (created) renderStandinMessages();
+  else renderStandinReader();
+  if (standinComposeShown(state)) state.parts.text.focus();
+}
+
+/// Whether Answer… (`mode` "answer") or Edit… ("edit") on the message `id` has its reply open.
+function standinComposeOpen(id, mode) {
+  const state = standinComposers.get(id);
+  return String(Boolean(state && state.mode === mode && !state.hidden));
+}
+
+/// The reply to `entry` as its card shows it (`waiting`: the message still waits for you),
+/// right under the stand-in's response: its form, or while it is hidden, its start with Resume
+/// and Discard. None while no reply to it is being written.
+function standinComposePart(entry, waiting) {
+  const state = standinComposers.get(entry.id);
+  if (!state) return null;
+  standinComposeSync(state, waiting ? entry : null);
+  return state.hidden ? standinComposeHeld(state) : state.form;
+}
+
+/// Brings the reply `state` up to date with its message as it is now (`entry`, null once it no
+/// longer waits): a message that no longer waits, or whose draft is no longer held for an
+/// edit, keeps what was typed but sends nothing, and says so; where it goes having changed, it
+/// says so, and sending asks first; a message that can no longer be sent where it was asked
+/// has Send to asker cleared.
+function standinComposeSync(state, entry) {
+  if (entry) state.entry = entry;
+  const { parts, mode, who } = state;
+  const edit = mode === "edit";
+  state.gone = !entry || (edit && !standinHeld(entry));
+  const now = standinComposeGoes(state);
+  let notice = "";
+  if (state.gone) {
+    notice = edit
+      ? "The stand-in's draft is no longer held for you: it was sent or discarded, or the question was dealt with. Nothing here can be sent: copy what you need, then discard it."
+      : "This question no longer waits for you: it was answered or marked done. Nothing here can be sent or saved: copy what you need, then discard it.";
+  } else if (state.shownTo && now !== state.shownTo) {
+    notice = now
+      ? `Where this goes changed since you started: it now goes to ${who} in ${now}, not in ${state.shownTo}. Sending asks you first.`
+      : `This can no longer be sent to ${who}: ${standinSendTo(state.entry)}`;
+  }
+  parts.notice.textContent = notice;
+  parts.notice.hidden = !notice;
+  // A button that is busy keeps its focus: it is only held.
+  const able = (button, off) => {
+    if (!button.hasAttribute("data-busy")) button.disabled = off;
+  };
+  able(parts.submit, state.gone || (edit && !now));
+  if (edit) {
+    able(parts["save-edit"], state.gone);
+  } else {
+    if (!now) parts.send.checked = false;
+    parts.send.disabled = state.gone || !now;
+    // The topics as they are now (added or removed in Set up… meanwhile), keeping the one
+    // picked while it is still there.
+    const topics = (standinState.info?.topics ?? []).map((t) => t.name);
+    const listed = [...parts.topic.querySelectorAll("option")].map((o) => o.value);
+    if (topics.join("\n") !== listed.join("\n")) {
+      const picked = listed.length ? parts.topic.value : null;
+      const own = state.entry.held_draft?.topic ?? state.entry.topic;
+      parts.topic.replaceChildren(...topics.map((name) => el("option", { value: name, text: name })));
+      const first = [picked, own].find((name) => topics.includes(name)) ?? topics[0];
+      if (first) parts.topic.value = first;
+    }
+    if (!topics.length) parts.save.checked = false;
+    parts.save.disabled = state.gone || !topics.length;
+    for (const name of ["draft", "redraft", "undo"]) able(parts[name], state.gone);
+    standinComposeDrafted(state);
+  }
+  standinComposeShow(state);
+}
+
+/// The reply `state` hidden: what it starts with, and Resume and Discard.
+function standinComposeHeld(state) {
+  const { who, mode } = state;
+  const edit = mode === "edit";
+  const what = edit ? "your edit of the stand-in's answer" : "your answer";
+  let text = state.parts.text.value.replace(/\s+/g, " ").trim();
+  if (text.length > STANDIN_COMPOSE_PREVIEW) text = `${text.slice(0, STANDIN_COMPOSE_PREVIEW - 1).trimEnd()}…`;
+  const resume = el("button", {
+    type: "button", class: "btn small standin-compose-resume", "aria-label": `Resume ${what} to ${who}`, text: "Resume",
+  });
+  resume.addEventListener("click", () => standinComposeResume(state));
+  const drop = el("button", {
+    type: "button", class: "btn small danger standin-compose-drop", "data-icon": "trash",
+    "aria-label": `Discard ${what} to ${who}`, text: "Discard",
+  });
+  drop.addEventListener("click", () => standinComposeDiscard(state));
+  const said = edit ? "Your edit, not saved or sent" : "Your answer, not sent";
+  return el("div", { class: "standin-compose-held", id: `${state.prefix}-held` },
+    el("p", { class: "small" },
+      el("strong", { text: text ? `${said}:` : `${said} (empty).` }),
+      text ? ` ${text}` : null),
+    state.busy ? el("p", { class: "muted small", text: "The stand-in's model is still drafting it." }) : null,
+    el("div", { class: "standin-compose-held-actions" }, resume, drop));
+}
+
+/// Hide (or Escape): the reply `state` folds to its start, kept, with Resume, which takes focus.
+function standinComposeHide(state) {
+  if (state.hidden) return;
+  state.hidden = true;
+  renderStandinReader();
+  (document.getElementById(`${state.prefix}-held`)?.querySelector(".standin-compose-resume") ?? $("#standin-reader")).focus();
+}
+
+/// Resume: the reply `state` shows again as it was left, with focus in its text.
+function standinComposeResume(state) {
+  state.hidden = false;
+  renderStandinReader();
+  if (standinComposeShown(state)) state.parts.text.focus();
+}
+
+/// Whether the reply `state` may go, and if so it goes: at once while nothing in it changed
+/// since it started, else once the owner says Discard. A draft the model is working on for it
+/// is then dropped as it comes back. Never while it sends.
+async function standinComposeDrop(state) {
+  if (buttonBusy(state.parts.submit) || state.parts["save-edit"]?.hasAttribute("data-busy")) return false;
+  if (standinComposeChanged(state)) {
+    const edit = state.mode === "edit";
+    const yes = await confirmDialog({
+      title: edit ? "Discard your edits to the answer?" : "Discard your answer?",
+      body: "What you wrote here isn't sent or saved, and is lost.",
+      confirm: "Discard",
+      cancel: "Keep editing",
+      danger: true,
+      irreversible: true,
+    });
+    if (!yes) return false;
+  }
+  standinComposeIdle(state);
+  if (standinComposers.get(state.id) === state) standinComposers.delete(state.id);
+  return true;
+}
+
+/// Cancel, or Discard while hidden: the reply `state` goes, asking first when it changed, and
+/// focus goes back to the button that opened it.
+async function standinComposeDiscard(state) {
+  if (!(await standinComposeDrop(state))) return;
+  renderStandinMessages();
+  const opener = state.mode === "edit" ? ".standin-draft-edit" : ".standin-answer";
+  (standinQueueButton(state.id, opener) ?? $("#standin-reader")).focus();
+}
+
+/// Shows the topic picker only while Save to topic is ticked, names the primary button for
+/// what it does, and says next to it where the reply goes before it is sent.
+function standinComposeShow(state) {
+  const { parts, entry, who } = state;
+  if (state.mode === "edit") {
+    parts.to.textContent = state.gone ? "Nothing can be sent from here." : standinDraftSendTo(entry);
+    return;
+  }
+  const send = parts.send.checked;
+  const save = parts.save.checked;
+  const topic = parts.topic.value;
+  parts["topic-field"].hidden = !save;
+  if (!buttonBusy(parts.submit)) parts.submit.textContent = send && save ? "Send and save" : save ? "Save to topic" : "Send to asker";
+  const now = standinComposeGoes(state);
+  parts.to.textContent = state.gone ? "Nothing can be sent or saved from here."
+    : send && now && save ? `Goes to ${who} in ${now}, and to the topic ${topic} as an FAQ entry.`
+      : send && now ? `Goes to ${who} in ${now}.`
+        : save ? `Goes to the topic ${topic} only, as an FAQ entry: nothing is sent to ${who}.`
+          : "Goes nowhere yet: tick Send to asker, Save to topic, or both.";
+}
+
+/// Shows what the reply `state` knows of the draft in Your answer: its sources, the Microsoft
+/// 365 search it ran and what it was drafted without, Undo when there is something to bring
+/// back, and hints that say whether sending or saving it adds the stand-in's AI label.
+function standinComposeDrafted(state) {
+  const { parts, entry, drafted, sources, leftOut, searched, before } = state;
   const shown = sources.map((s) => (s.shown ? el("li", { text: s.shown }) : standinSource(s)));
-  list.hidden = !drafted || (!shown.length && !leftOut.length && !searched);
-  list.replaceChildren(...[
+  parts.sources.hidden = !drafted || (!shown.length && !leftOut.length && !searched);
+  parts.sources.replaceChildren(...[
     shown.length ? el("p", { class: "muted", text: "The draft's sources:" }) : null,
     shown.length ? el("ul", { class: "plain-list" }, ...shown) : null,
     searched ? el("p", { class: "muted", text: `Searched Microsoft 365: ${searched}.` }) : null,
     leftOut.length ? el("p", { class: "muted", text: "Drafted without:" }) : null,
     leftOut.length ? el("ul", { class: "plain-list muted" }, ...leftOut.map((why) => el("li", { text: why }))) : null,
   ].filter(Boolean));
-  $("#standin-answer-undo").hidden = !before;
-  const sendable = standinSendable(entry);
-  $("#standin-answer-send-hint").textContent = !sendable ? standinSendTo(entry)
+  parts.undo.hidden = !before;
+  parts["send-hint"].textContent = !standinSendable(entry) ? standinSendTo(entry)
     : drafted
       ? `Posts your answer as you in ${entry.send_to.shown}, with the stand-in's AI label and a line saying you reviewed it: the stand-in's model drafted it.`
       : `Posts your answer as you in ${entry.send_to.shown}, without the stand-in's AI label.`;
   const topics = standinState.info?.topics ?? [];
-  $("#standin-answer-save-hint").textContent = !topics.length
+  parts["save-hint"].textContent = !topics.length
     ? "The stand-in has no topics yet: add one in Set up…, under Topics, to save answers to it."
     : drafted
       ? "Adds the question and your answer to the topic's knowledge as an FAQ entry, with the AI label and a line saying you reviewed it, so the stand-in answers from it next time."
       : "Adds the question and your answer to the topic's knowledge as an FAQ entry, so the stand-in answers from it next time.";
 }
 
-/// Drafts Your answer with the stand-in's model: a new draft (`redraft` false, as How should
-/// it change? says when it says something), or Your answer rewritten as it says. The draft
-/// replaces Your answer, which Undo brings back; a draft that fails keeps what was typed and
-/// says why, by the field the server names.
-async function standinAnswerDraft(redraft) {
-  const entry = standinAnswering.entry;
-  if (!entry || standinAnswering.busy) return;
-  const form = $("#standin-answer-form");
-  standinClearErrors(form);
-  $("#standin-answer-error").textContent = "";
-  const textarea = $("#standin-answer-text");
-  const note = $("#standin-answer-note").value.trim();
-  const body = redraft ? { note, text: textarea.value } : note ? { note } : {};
-  const button = $(redraft ? "#standin-answer-redraft" : "#standin-answer-draft");
-  const others = ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-undo", "#standin-answer-submit"]
-    .map((id) => $(id)).filter((b) => b !== button && !b.disabled);
+/// Shows `err` in the reply `state` next to the field it names, in the server's words, and
+/// moves focus there while the reply shows; an error that names none of its fields shows in
+/// its `fallback` part.
+function standinComposeError(state, err, fallback = "error") {
+  const name = STANDIN_COMPOSE_FIELDS[state.mode][err.body?.field];
+  const control = name ? state.parts[name] : null;
+  if (!control) {
+    state.parts[fallback].textContent = err.message;
+    return;
+  }
+  state.parts[`${name}-error`].textContent = err.message;
+  control.setAttribute("aria-invalid", "true");
+  if (standinComposeShown(state)) control.focus();
+}
+
+/// Drafts Your answer of the reply `state` with the stand-in's model: a new draft (`redraft`
+/// false, as How should it change? says when it says something), or Your answer rewritten as
+/// it says. The draft replaces Your answer, which Undo brings back; a draft that fails keeps
+/// what was typed and says why, by the field the server names. The owner may read other
+/// messages, or hide the reply, meanwhile: the draft lands in this reply all the same, unless
+/// it was discarded.
+async function standinComposeDraft(state, redraft) {
+  const { parts } = state;
+  if (state.busy || state.gone || buttonBusy(parts.submit)) return;
+  const entry = state.entry;
+  standinClearErrors(state.form);
+  parts.error.textContent = "";
+  const note = parts.note.value.trim();
+  const body = redraft ? { note, text: parts.text.value } : note ? { note } : {};
+  const button = redraft ? parts.redraft : parts.draft;
+  const others = [parts.draft, parts.redraft, parts.undo, parts.submit].filter((b) => b !== button && !b.disabled);
   // Busy as busyButton makes a button (#2670), with the others held, but given back at once
-  // when the dialog closes mid-draft.
+  // when the reply is discarded mid-draft.
   const busy = { button, label: [...button.childNodes], release: standinHoldButtons([button, ...others]) };
-  standinAnswering.busy = busy;
-  textarea.readOnly = true;
+  state.busy = busy;
+  parts.text.readOnly = true;
   button.setAttribute("data-busy", "");
   button.textContent = redraft ? "Redrafting…" : "Drafting…";
   let drafted;
@@ -4285,119 +5100,157 @@ async function standinAnswerDraft(redraft) {
   } catch (err) {
     failed = err;
   }
-  // The dialog was closed, or opened again, while the model drafted: closing gave the buttons
-  // back, and what came back is for a dialog no longer open.
-  if (standinAnswering.busy !== busy) return;
-  standinAnswerIdle();
+  // The reply was discarded while the model drafted: what came back is for no reply.
+  if (standinComposers.get(state.id) !== state || state.busy !== busy) return;
+  standinComposeIdle(state);
   if (failed) {
     if (failed.body?.field === "never") {
-      entry.no_draft = failed.message;
-      $("#standin-answer-drafting").hidden = true;
-      $("#standin-answer-never").hidden = false;
-      $("#standin-answer-never").textContent = `No draft: ${standinSentence(failed.message)}`;
+      state.entry.no_draft = failed.message;
+      parts.drafting.hidden = true;
+      parts.never.hidden = false;
+      parts.never.textContent = `No draft: ${standinSentence(failed.message)}`;
+      if (standinComposeShown(state)) parts.text.focus();
     } else {
-      standinShowError(form, failed, "#standin-answer-draft-error", STANDIN_ANSWER_FIELDS);
+      standinComposeError(state, failed, "draft-error");
     }
+    if (state.hidden) renderStandinReader();
     return;
   }
-  const { drafted: was, sources, leftOut, searched } = standinAnswering;
-  standinAnswering.before = { text: textarea.value, drafted: was, sources, leftOut, searched };
-  textarea.value = drafted.text;
-  standinAnswering.drafted = true;
+  const { drafted: was, sources, leftOut, searched } = state;
+  state.before = { text: parts.text.value, drafted: was, sources, leftOut, searched };
+  parts.text.value = drafted.text;
+  state.drafted = true;
   // A redraft names no sources of its own: the text it rewrote keeps its draft's.
   if (!drafted.redraft || !was) {
-    standinAnswering.sources = drafted.sources ?? [];
-    standinAnswering.leftOut = drafted.left_out ?? [];
-    standinAnswering.searched = drafted.searched ?? null;
+    state.sources = drafted.sources ?? [];
+    state.leftOut = drafted.left_out ?? [];
+    state.searched = drafted.searched ?? null;
   }
-  standinAnswerDrafted();
-  textarea.focus();
+  standinComposeDrafted(state);
+  if (standinComposeShown(state)) parts.text.focus();
+  // Hidden, its start shows the draft.
+  else if (state.hidden) renderStandinReader();
   toast(drafted.redraft ? "Redrafted your answer: read it before you send it" : "Drafted your answer: read it before you send it");
 }
 
 /// Gives back what a draft the model is working on held: Your answer to edit, its button's
-/// label, and the buttons it held. When the dialog closes mid-draft, so the next question
-/// opens it unblocked; the draft, when it comes back, is then dropped.
-function standinAnswerIdle() {
-  const busy = standinAnswering.busy;
+/// label, and the buttons it held.
+function standinComposeIdle(state) {
+  const busy = state.busy;
   if (!busy) return;
-  standinAnswering.busy = null;
-  $("#standin-answer-text").readOnly = false;
+  state.busy = null;
+  state.parts.text.readOnly = false;
   busy.release();
   busy.button.removeAttribute("data-busy");
   busy.button.replaceChildren(...busy.label);
 }
 
 /// Brings back Your answer as it was before the last draft, and whether it was drafted.
-function standinAnswerUndo() {
-  const before = standinAnswering.before;
-  if (!before || standinAnswering.busy) return;
-  $("#standin-answer-text").value = before.text;
-  standinAnswering.drafted = before.drafted;
-  standinAnswering.sources = before.sources;
-  standinAnswering.leftOut = before.leftOut;
-  standinAnswering.searched = before.searched;
-  standinAnswering.before = null;
-  standinAnswerDrafted();
-  $("#standin-answer-text").focus();
+function standinComposeUndo(state) {
+  const before = state.before;
+  if (!before || state.busy) return;
+  state.parts.text.value = before.text;
+  state.drafted = before.drafted;
+  state.sources = before.sources;
+  state.leftOut = before.leftOut;
+  state.searched = before.searched;
+  state.before = null;
+  standinComposeDrafted(state);
+  state.parts.text.focus();
 }
 
-/// Shows the topic picker only while Save to topic is ticked, and names the primary button
-/// for what it does.
-function standinAnswerShow() {
-  const send = $("#standin-answer-send").checked;
-  const save = $("#standin-answer-save").checked;
-  $("#standin-answer-topic-field").hidden = !save;
-  $("#standin-answer-submit").textContent = send && save ? "Send and save" : save ? "Save to topic" : "Send to asker";
+/// Before a reply goes somewhere other than where it would go when it started: asks first.
+async function standinComposeConfirmMove(state) {
+  const now = standinComposeGoes(state);
+  const yes = await confirmDialog({
+    title: `Send your reply to ${state.who} in the new place?`,
+    body: `Where it goes changed since you started it: it now goes in ${now}, not in ${state.shownTo}.`,
+    confirm: "Send to the new place",
+    irreversible: true,
+  });
+  if (yes) state.shownTo = now;
+  return yes;
 }
 
-/// Sends the answer to the asker, saves it to the topic, or both, as ticked. Errors show by
-/// the field the server names, keeping what was typed; a send that failed is in the log too.
-async function standinAnswer() {
-  const entry = standinAnswering.entry;
-  if (!entry || standinAnswering.busy) return;
-  const form = $("#standin-answer-form");
-  standinClearErrors(form);
-  $("#standin-answer-error").textContent = "";
-  const send = $("#standin-answer-send").checked;
-  const save = $("#standin-answer-save").checked;
-  const body = {
-    text: $("#standin-answer-text").value, send, topic: save ? $("#standin-answer-topic").value : null,
-    drafted: standinAnswering.drafted,
-  };
+/// The reply `state` sent, saved, or both, as ticked (Answer…). Errors show by the field the
+/// server names, keeping what was typed; a send that failed is in the log too. Done, the reply
+/// goes, the question leaves Waiting for you, and while it was the message shown, the next
+/// that waits shows, focus on its Answer….
+async function standinComposeAnswer(state) {
+  const { parts, who } = state;
+  if (state.busy || state.gone || buttonBusy(parts.submit)) return;
+  const entry = state.entry;
+  standinClearErrors(state.form);
+  parts.error.textContent = "";
+  const send = parts.send.checked;
+  const save = parts.save.checked;
+  if (send && standinComposeMoved(state) && !(await standinComposeConfirmMove(state))) return;
+  const body = { text: parts.text.value, send, topic: save ? parts.topic.value : null, drafted: state.drafted };
+  const release = standinHoldButtons([parts.draft, parts.redraft, parts.undo, parts.hide, parts.cancel].filter((b) => !b.disabled));
   let answer;
   try {
-    answer = await standinBusy($("#standin-answer-submit"), send ? "Sending…" : "Saving…", (key) =>
+    answer = await standinBusy(parts.submit, send ? "Sending…" : "Saving…", (key) =>
       api(`/api/standin/queue/${encodeURIComponent(entry.id)}/answer`, {
         method: "POST", body: JSON.stringify(body), headers: send ? { "Idempotency-Key": key } : undefined,
       }));
   } catch (err) {
-    standinShowError(form, err, "#standin-answer-error", STANDIN_ANSWER_FIELDS);
+    standinComposeError(state, err);
+    standinComposeShow(state);
     // A send that failed is logged, with the answer, and the question still waits.
     if (err.body?.field === "send") loadStandinLog();
     return;
+  } finally {
+    release();
   }
-  const at = [...document.querySelectorAll("#standin-queue .standin-answer")].indexOf(standinAnswerOpener());
+  const before = standinListedIds();
+  const shown = standinState.selected === state.id;
+  standinComposers.delete(state.id);
   standinState.queue = answer.queue;
   standinLogReplace(answer.answered);
   renderStandinQueue();
-  renderStandinLog();
-  const left = [...document.querySelectorAll("#standin-queue .standin-answer")];
-  standinAnswering.after = left[Math.min(at, left.length - 1)] ?? $("#standin-queue");
-  $("#standin-answer-dialog").close();
-  const who = entry.asker.name || entry.asker.id;
+  if (shown) standinQueueNext(before, state.id, ".standin-answer").focus();
   const topic = body.topic ? `the topic ${body.topic}` : "";
   toast(send && save ? `Sent your answer to ${who} and saved it to ${topic}`
     : send ? `Sent your answer to ${who}` : `Saved your answer to ${topic}`);
 }
 
-/// The Answer… button of the question being answered: the one that opened the dialog, or
-/// the same question's once the queue was shown again.
-function standinAnswerOpener() {
-  const { entry, opener } = standinAnswering;
-  if (opener?.isConnected) return opener;
-  if (!entry) return null;
-  return document.querySelector(`#standin-queue li[data-id="${CSS.escape(entry.id)}"] .standin-answer`);
+/// The edit of the stand-in's draft `state`'s Send (`send`) or Save draft: sends the answer as
+/// edited, or saves the edit to send later. Errors show by the field the server names, keeping
+/// what was typed; a send that failed is in the log too. While it runs, it is busy (#2670) and
+/// the other buttons are held. Done, the reply goes; a send moves on to the next message that
+/// waits, a save gives focus back to Edit….
+async function standinComposeEdit(state, send) {
+  const { parts, who } = state;
+  const [button, other] = send ? [parts.submit, parts["save-edit"]] : [parts["save-edit"], parts.submit];
+  if (state.gone || button.disabled || buttonBusy(button) || buttonBusy(other)) return;
+  const entry = state.entry;
+  standinClearErrors(state.form);
+  parts.error.textContent = "";
+  if (send && standinComposeMoved(state) && !(await standinComposeConfirmMove(state))) return;
+  const text = parts.text.value;
+  const release = standinHoldButtons([other, parts.hide, parts.cancel].filter((b) => !b.disabled));
+  const before = standinListedIds();
+  let answer;
+  try {
+    answer = await standinBusy(button, send ? "Sending…" : "Saving…", (key) =>
+      standinDraftCall(entry, send ? "send" : "edit", { text }, send ? key : undefined));
+  } catch (err) {
+    if (err.body?.field === "send") {
+      // The send that failed is logged, and the question still waits.
+      await loadStandinLog();
+      parts.error.textContent = err.message;
+    } else {
+      standinComposeError(state, err);
+    }
+    return;
+  } finally {
+    release();
+  }
+  const shown = standinState.selected === state.id;
+  standinComposers.delete(state.id);
+  standinDraftChanged(answer);
+  if (shown) (send ? standinQueueNext(before, state.id) : standinQueueButton(state.id, ".standin-draft-edit") ?? $("#standin-reader")).focus();
+  toast(send ? `Sent the stand-in's answer to ${who}, as you edited it` : `Saved your edit of the stand-in's answer to ${who}`);
 }
 
 // ---------- answering a knowledge gap of the digest (#1848) ----------
@@ -4460,7 +5313,6 @@ async function standinGapAnswer() {
   standinState.queue = answer.queue;
   for (const entry of answer.answered) standinLogReplace(entry);
   renderStandinQueue();
-  renderStandinLog();
   // The digest again: the gap's questions no longer wait.
   await loadStandinLog();
   $("#standin-gap-dialog").close();
@@ -4469,43 +5321,17 @@ async function standinGapAnswer() {
 }
 
 /// Where focus goes once Answer and save as FAQ closes: back to its Answer button while it
-/// can be pressed, else that gap's Add a source…, else the queue.
+/// can be pressed, else that gap's Add a source…, else Messages' list.
 function standinGapAfter() {
   const { gap, opener } = standinGapAnswering;
   if (opener?.isConnected && !opener.disabled) return opener;
-  if (!gap) return $("#standin-queue");
+  if (!gap) return $("#standin-messages");
   const answer = standinGapButton(gap.subject, ".standin-gap-answer");
   if (answer && !answer.disabled) return answer;
-  return standinGapButton(gap.subject, ".standin-gap-source") ?? $("#standin-queue");
+  return standinGapButton(gap.subject, ".standin-gap-source") ?? $("#standin-messages");
 }
 
 // ---------- the stand-in's drafts in the queue ----------
-
-// The control each field the server names in an error about a draft belongs to.
-const STANDIN_DRAFT_FIELDS = { text: "standin-draft-text" };
-
-// The question whose draft the Edit dialog edits, the Edit… button that opened it, and where
-// focus goes once the dialog closes after sending or saving.
-const standinDrafting = { entry: null, opener: null, after: null };
-
-/// The question `id`'s `.button` in the queue, as it shows now.
-function standinQueueButton(id, button) {
-  return document.querySelector(`#standin-queue li[data-id="${CSS.escape(id)}"] ${button}`);
-}
-
-/// Where the question `id` is in the queue as it shows now.
-function standinQueueAt(id) {
-  return [...document.querySelectorAll("#standin-queue li.standin-entry")].findIndex((li) => li.dataset.id === id);
-}
-
-/// The first button the `at`th question of the queue offers, or the last question's, or the
-/// queue once it is empty.
-function standinQueueNext(at) {
-  const items = [...document.querySelectorAll("#standin-queue li.standin-entry")];
-  const item = items[Math.min(at, items.length - 1)];
-  const buttons = item ? [...item.querySelectorAll(".standin-entry-actions button")] : [];
-  return buttons.find((b) => !b.disabled) ?? $("#standin-queue");
-}
 
 /// Shows the queue and the log as a change to a draft left them (`answer`: `draft`, the
 /// question's entry as changed, and `queue`, the queue now).
@@ -4513,7 +5339,6 @@ function standinDraftChanged(answer) {
   standinState.queue = answer.queue;
   standinLogReplace(answer.draft);
   renderStandinQueue();
-  renderStandinLog();
 }
 
 /// POSTs `action` (send, edit or discard) on the draft of `entry`, with `body`; a send carries
@@ -4539,18 +5364,20 @@ async function standinSendFailed(error, message) {
 /// log, and the question still waits.
 async function standinDraftSend(entry, button) {
   $("#standin-queue-error").textContent = "";
-  const at = standinQueueAt(entry.id);
+  const before = standinListedIds();
   let answer;
   try {
     answer = await standinBusy(button, "Sending…", (key) => standinDraftCall(entry, "send", {}, key));
   } catch (err) {
     if (err.body?.field === "send") await standinSendFailed("#standin-queue-error", err.message);
     else $("#standin-queue-error").textContent = err.message;
-    (standinQueueButton(entry.id, ".standin-draft-send") ?? $("#standin-queue")).focus();
+    if (standinState.selected === entry.id) (standinQueueButton(entry.id, ".standin-draft-send") ?? $("#standin-reader")).focus();
     return;
   }
+  // Another message picked meanwhile keeps the pane and focus.
+  const shown = standinState.selected === entry.id;
   standinDraftChanged(answer);
-  standinQueueNext(at).focus();
+  if (shown) standinQueueNext(before, entry.id).focus();
   toast(`Sent the stand-in's answer to ${entry.asker.name || entry.asker.id}`);
 }
 
@@ -4575,69 +5402,12 @@ async function standinDraftDiscard(entry, button) {
     answer = await standinBusy(button, "Discarding…", () => standinDraftCall(entry, "discard"));
   } catch (err) {
     $("#standin-queue-error").textContent = err.message;
-    (standinQueueButton(entry.id, ".standin-draft-discard") ?? $("#standin-queue")).focus();
+    (standinQueueButton(entry.id, ".standin-draft-discard") ?? $("#standin-reader")).focus();
     return;
   }
   standinDraftChanged(answer);
-  (standinQueueButton(entry.id, ".standin-answer") ?? $("#standin-queue")).focus();
+  (standinQueueButton(entry.id, ".standin-answer") ?? $("#standin-reader")).focus();
   toast(`Discarded the stand-in's answer: ${who}'s question still waits for you`);
-}
-
-/// Opens the Edit dialog for the draft of `entry`, from `opener`: the question quoted, its
-/// answer to change, and Send, disabled where it can't be sent, saying why.
-function openStandinDraft(entry, opener) {
-  standinDrafting.entry = entry;
-  standinDrafting.opener = opener;
-  standinDrafting.after = null;
-  const form = $("#standin-draft-form");
-  standinClearErrors(form);
-  $("#standin-draft-error").textContent = "";
-  $("#standin-draft-h").textContent = `Edit the answer to ${entry.asker.name || entry.asker.id}`;
-  $("#standin-draft-asked").textContent = `${standinAsker(entry)} asked ${stamp(entry.at_ms)} in ${standinPlace(entry)}:`;
-  $("#standin-draft-question").textContent = standinQuestion(entry);
-  $("#standin-draft-text").value = entry.draft.answer;
-  $("#standin-draft-text-hint").textContent = `The stand-in's answer from the topic ${entry.draft.topic}, at most 4000 characters. Its sources stay as they are.`;
-  $("#standin-draft-send-to").textContent = standinDraftSendTo(entry);
-  $("#standin-draft-submit").disabled = !standinSendable(entry);
-  // A new question's send is a new send, not a retry of the last one's (busyButton's key).
-  $("#standin-draft-submit").removeAttribute("data-idempotency-key");
-  $("#standin-draft-dialog").showModal();
-  $("#standin-draft-text").focus();
-}
-
-/// The Edit dialog's Send (`send`) or Save draft: sends the answer as edited, or saves the
-/// edit to send later. Errors show by the field the server names, keeping what was typed; a
-/// send that failed is in the log too. While it runs, it is busy (#2670) and the other button
-/// is held.
-async function standinDraftSubmit(send) {
-  const entry = standinDrafting.entry;
-  if (!entry) return;
-  const [button, other] = send
-    ? [$("#standin-draft-submit"), $("#standin-draft-save")]
-    : [$("#standin-draft-save"), $("#standin-draft-submit")];
-  if (buttonBusy(button) || buttonBusy(other)) return;
-  const form = $("#standin-draft-form");
-  standinClearErrors(form);
-  $("#standin-draft-error").textContent = "";
-  const text = $("#standin-draft-text").value;
-  const release = standinHoldButtons(other.disabled ? [] : [other]);
-  const at = standinQueueAt(entry.id);
-  let answer;
-  try {
-    answer = await standinBusy(button, send ? "Sending…" : "Saving…", (key) =>
-      standinDraftCall(entry, send ? "send" : "edit", { text }, send ? key : undefined));
-  } catch (err) {
-    if (err.body?.field === "send") await standinSendFailed("#standin-draft-error", err.message);
-    else standinShowError(form, err, "#standin-draft-error", STANDIN_DRAFT_FIELDS);
-    return;
-  } finally {
-    release();
-  }
-  standinDraftChanged(answer);
-  const who = entry.asker.name || entry.asker.id;
-  standinDrafting.after = send ? standinQueueNext(at) : standinQueueButton(entry.id, ".standin-draft-edit");
-  $("#standin-draft-dialog").close();
-  toast(send ? `Sent the stand-in's answer to ${who}, as you edited it` : `Saved your edit of the stand-in's answer to ${who}`);
 }
 
 // ---------- the card's toggle ----------
@@ -4772,46 +5542,42 @@ async function standinToggle() {
   $("#standin-learn-topic").addEventListener("change", (e) => {
     standinState.learnTopic = e.target.value;
   });
-  $("#standin-log-kind").addEventListener("change", () => {
+  // Messages: the views, the search and the filter list from the first rows again; Show N
+  // more gives focus to the first row it adds.
+  const listFrom = () => {
     standinState.logShown = STANDIN_LOG_PAGE;
-    renderStandinLog();
+    renderStandinMessages(false);
+  };
+  for (const view of Object.keys(STANDIN_VIEWS)) {
+    $(`#standin-view-${view}`).addEventListener("click", () => {
+      standinState.view = view;
+      listFrom();
+    });
+  }
+  $("#standin-messages-search").addEventListener("input", listFrom);
+  // Enter searches as typing does.
+  $("#standin-messages-search").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") e.preventDefault();
   });
-  $("#standin-log-more").addEventListener("click", () => {
+  $("#standin-log-kind").addEventListener("change", listFrom);
+  $("#standin-messages-reset").addEventListener("click", () => {
+    $("#standin-messages-search").value = "";
+    $("#standin-log-kind").value = "";
+    listFrom();
+    $("#standin-messages-search").focus();
+  });
+  $("#standin-messages-more").addEventListener("click", () => {
+    const from = standinRowButtons().length;
     standinState.logShown += STANDIN_LOG_PAGE;
-    renderStandinLog();
-    if ($("#standin-log-more").hidden) $("#standin-log").focus();
+    renderStandinMessages();
+    (standinRowButtons()[from] ?? $("#standin-messages")).focus();
   });
-  const answering = $("#standin-answer-dialog");
-  $("#standin-answer-cancel").addEventListener("click", () => $("#standin-answer-dialog").close());
-  $("#standin-answer-send").addEventListener("change", standinAnswerShow);
-  $("#standin-answer-save").addEventListener("change", standinAnswerShow);
-  $("#standin-answer-draft").addEventListener("click", () => standinAnswerDraft(false));
-  $("#standin-answer-redraft").addEventListener("click", () => standinAnswerDraft(true));
-  $("#standin-answer-undo").addEventListener("click", standinAnswerUndo);
-  // Your answer emptied is no longer the model's draft: what is typed next is the owner's own.
-  $("#standin-answer-text").addEventListener("input", (e) => {
-    if (e.target.value.trim() || !standinAnswering.drafted) return;
-    standinAnswering.drafted = false;
-    standinAnswering.sources = [];
-    standinAnswering.leftOut = [];
-    standinAnswering.searched = null;
-    standinAnswerDrafted();
-  });
-  // Enter in How should it change? redrafts, rather than sending the answer.
-  $("#standin-answer-note").addEventListener("keydown", (e) => {
-    if (e.key !== "Enter" || e.isComposing) return;
-    e.preventDefault();
-    standinAnswerDraft(true);
-  });
-  submit("#standin-answer-form", standinAnswer);
-  answering.addEventListener("close", () => {
-    standinAnswerIdle();
-    (standinAnswering.after ?? standinAnswerOpener() ?? $("#standin-queue")).focus();
-    standinAnswering.entry = null;
-    standinAnswering.opener = null;
-    standinAnswering.after = null;
-    standinAnswering.before = null;
-  });
+  $("#standin-messages").addEventListener("keydown", standinRowsKey);
+  $("#standin-reader-back").addEventListener("click", standinBack);
+  $("#standin-reader-prev").addEventListener("click", () => standinStep(-1));
+  $("#standin-reader-next").addEventListener("click", () => standinStep(1));
+  $("#standin-jump-reactions").addEventListener("click", () => $("#standin-reactions").focus());
+  $("#standin-jump-digest").addEventListener("click", () => $("#standin-digest").focus());
   const gapAnswering = $("#standin-gap-dialog");
   $("#standin-gap-cancel").addEventListener("click", () => gapAnswering.close());
   submit("#standin-gap-form", standinGapAnswer);
@@ -4819,18 +5585,6 @@ async function standinToggle() {
     standinGapAfter().focus();
     standinGapAnswering.gap = null;
     standinGapAnswering.opener = null;
-  });
-  const drafting = $("#standin-draft-dialog");
-  $("#standin-draft-cancel").addEventListener("click", () => drafting.close());
-  $("#standin-draft-save").addEventListener("click", () => standinDraftSubmit(false));
-  submit("#standin-draft-form", () => standinDraftSubmit(true));
-  drafting.addEventListener("close", () => {
-    const { entry, opener, after } = standinDrafting;
-    const back = opener?.isConnected ? opener : entry ? standinQueueButton(entry.id, ".standin-draft-edit") : null;
-    (after ?? back ?? $("#standin-queue")).focus();
-    standinDrafting.entry = null;
-    standinDrafting.opener = null;
-    standinDrafting.after = null;
   });
   const grading = $("#standin-grade-dialog");
   $("#standin-grade-cancel").addEventListener("click", () => grading.close());
@@ -4842,7 +5596,7 @@ async function standinToggle() {
   grading.addEventListener("close", () => {
     const { entry, opener, after } = standinGrading;
     const back = opener?.isConnected ? opener : entry ? standinQueueButton(entry.id, ".standin-grade") : null;
-    (after ?? back ?? $("#standin-queue")).focus();
+    (after ?? back ?? $("#standin-reader")).focus();
     standinGrading.entry = null;
     standinGrading.opener = null;
     standinGrading.after = null;

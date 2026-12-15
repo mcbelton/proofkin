@@ -29879,7 +29879,7 @@ async fn standin_page(section: &str, port: u16, token: &str) {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// Waiting for you, the log and the suggested reactions show a question the same way
+/// Messages' rows and reading pane and the suggested reactions show a question the same way
 /// (tests/standin.test.cjs `questions`, #2742): under Question:, in a quote of its own apart
 /// from when it was asked and the reply, with its saved paragraphs and line breaks, numbered
 /// and bulleted items with their markers as written, and tables' rows and cells (by tabs or
@@ -29900,6 +29900,246 @@ fn the_standin_shows_a_question_as_it_was_laid_out_in_the_queue_the_log_and_the_
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Stand-in card's Messages (tests/standin.test.cjs `messages`, #2749) list what waits for
+/// you and the log once each, in two views, Waiting for you (n), first when something waits, and
+/// All messages (n). Search by sender, place or question and the decision filter narrow the rows,
+/// with counts, an empty text that names what found nothing, a reset that puts focus back in the
+/// search, and paging. The list is one Tab stop that the arrow keys, Home and End move through; a
+/// row opens its message in the reading pane beside it, with Previous and Next, and on a narrow
+/// screen the message replaces the list, with Back to the same row. The selection is kept by ID
+/// across refreshes, and the jump buttons reach the suggested reactions and the digest. Runs on
+/// the page's own scripts with the entries given, so no agent is needed.
+#[test]
+fn the_standin_messages_list_the_queue_and_log_once_with_search_filter_reading_pane_and_keyboard() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standin.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .args(["messages", "no-agent", "no-token"])
+        .output()
+        .expect("node must be installed to run the Stand-in card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Stand-in's reading pane (#2749) shows the picked message once: its question, with a
+/// long one folded and its long link whole, then the stand-in's response as a card of its own
+/// with a badge for what became of it (posted, held, practice, failed, dry run, no reply), its
+/// reasons and sources folded, a status line apart from it and the diagnostics folded. Who
+/// asked, where the answer goes and the buttons stay in a bar the pane keeps in view; View
+/// reply takes focus to the response; an unfolded part stays open when the pane shows again.
+/// Picking messages sends nothing, and Done acts on the message shown, then shows the next
+/// message that waits with focus on its first button. Runs on the page's own scripts with
+/// synthetic entries, so no agent is needed.
+#[test]
+fn the_standin_reading_pane_shows_the_response_inline_with_its_status_apart_and_moves_on() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standin.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .args(["reading", "no-agent", "no-token"])
+        .output()
+        .expect("node must be installed to run the Stand-in card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The Stand-in's reading pane (#2749) answers and edits inline: Answer… and Edit… open a reply
+/// right under the stand-in's response, focus in it, saying by its buttons where it goes
+/// before anything is sent, and its row says a reply is unsent. Each message keeps its own
+/// reply, in memory only, as the owner moves between messages, searches, switches views and
+/// goes back, and a refresh of the queue keeps what was typed and the focus. Where it goes
+/// having changed, it says so and sending asks first; a message no longer waiting keeps the
+/// text but sends nothing. Hide and Escape fold it to its start with Resume; Cancel and
+/// Discard ask only when something changed, and Keep editing keeps it. Save draft and Send
+/// work on an edit; after a send the next message that waits shows. A draft lands only in its
+/// own reply while the owner reads another. Reading and moving between replies sends nothing.
+/// Runs on the page's own scripts with synthetic entries, so no agent is needed.
+#[test]
+fn the_standin_reading_pane_replies_and_edits_inline_keeping_each_messages_draft() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standin.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .args(["compose", "no-agent", "no-token"])
+        .output()
+        .expect("node must be installed to run the Stand-in card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs the acceptance case `name` of the Stand-in reading pane's inline response card and
+/// reply (tests/standin_reply.test.cjs, #2749) with `node --test`: the page's own scripts with
+/// synthetic messages, every request answered by a stub of the routes the case expects, at a
+/// desktop width and at 390 px. The case must run, once, and pass.
+fn standin_reply_case(name: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standin_reply.test.cjs");
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap", "--test-name-pattern"])
+        .arg(format!("^{}$", regex::escape(name)))
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Stand-in reply tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{name}: {stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 1"),
+        "{name} must run once: {stdout}"
+    );
+}
+
+/// The reading pane's response card, at both widths: each reply's badge (Posted, Held,
+/// Practice, Failed, Dry run) with its explanation; Why, Sources and the confidence checks
+/// folded; an unfolded one stays so across messages and a refresh, focus on it; reading sends
+/// nothing.
+#[test]
+fn the_standin_response_card_says_what_became_of_each_reply_and_folds_its_details() {
+    standin_reply_case(
+        "The response card says what became of each reply and why, and folds its reasons, \
+         sources and checks",
+    );
+}
+
+/// At both widths, a long question shows clamped, its link whole, until Show the whole
+/// question, and stays whole through a refresh; View reply takes focus to the response.
+#[test]
+fn the_standin_reading_pane_expands_a_long_question_and_view_reply_focuses_the_response() {
+    standin_reply_case(
+        "A long question shows clamped until it is expanded, and View reply takes focus to the \
+         response",
+    );
+}
+
+/// At both widths, Answer… opens a reply under the response saying where it goes; when a
+/// refresh changes where, it says so and sending asks first: Cancel sends nothing and keeps
+/// the text, confirming sends one POST with an Idempotency-Key, and the next message shows.
+#[test]
+fn the_standin_inline_reply_asks_before_sending_to_a_place_that_changed() {
+    standin_reply_case(
+        "Answer… shows where the reply goes, and a send to a place that changed asks first: \
+         Cancel sends nothing, confirming sends it once",
+    );
+}
+
+/// At both widths, Edit… on a held reply shows where Send posts it; Save draft saves the edit
+/// unsent, focus back on Edit…; Send then posts it as edited, once, and the next message shows.
+#[test]
+fn the_standin_inline_edit_of_a_held_reply_saves_then_sends_it_as_edited() {
+    standin_reply_case(
+        "Edit… on a held reply saves the edit as its draft, then Send posts it as edited",
+    );
+}
+
+/// At both widths, each message keeps its own reply across picking rows, Previous and Next, and
+/// a refresh while the model drafts one: the draft lands in its own reply only, and the reply
+/// being typed keeps its text and focus. Only the draft reaches the agent.
+#[test]
+fn the_standin_inline_replies_stay_with_their_messages_across_moves_and_a_refresh() {
+    standin_reply_case(
+        "Each message keeps its own reply across picking, Previous and Next, and a refresh while \
+         a draft is made",
+    );
+}
+
+/// At both widths, Hide and Escape fold a reply to its start with Resume, which keeps focus
+/// through a refresh; Resume and Answer… show it again as it was. Nothing is sent.
+#[test]
+fn the_standin_inline_reply_hides_and_resumes_through_a_refresh() {
+    standin_reply_case(
+        "Hide folds a reply to its start with Resume, and Escape does too, through a refresh",
+    );
+}
+
+/// At both widths, Cancel and Discard drop an unchanged reply at once and ask before dropping a
+/// changed one: Keep editing keeps it, Discard drops it. A held reply's Discard asks too:
+/// cancelled, nothing is sent; confirmed, one POST drops the draft and the message still waits.
+#[test]
+fn the_standin_inline_reply_asks_before_discarding_only_what_would_be_lost() {
+    standin_reply_case(
+        "Discard asks first only when something would be lost: cancelled it keeps the reply, \
+         confirmed it drops it",
+    );
+}
+
+/// At both widths, refreshes that add a message, take one away and reorder the list leave a
+/// reply with the message it was started on, in that card only, and its send posts to that
+/// message, where it was shown to go, without asking.
+#[test]
+fn a_refresh_never_changes_which_message_a_standin_inline_reply_goes_to() {
+    standin_reply_case("A refresh never changes which message a reply goes to");
+}
+
+/// At both widths, after Done, a held reply's Send and an inline answer's send, the next
+/// message that waits shows in the reading pane (the nearest before it after the last), focus
+/// on its first button.
+#[test]
+fn the_standin_reading_pane_moves_to_the_next_waiting_message_after_done_and_a_send() {
+    standin_reply_case(
+        "After Done, and after a send, the next message that waits shows, focus on its first \
+         button",
+    );
+}
+
+/// At both widths, a held reply's own Send in the bar is disabled while an Edit… or Answer…
+/// reply to it is being written, hidden too, so only the reply's Send posts what was typed;
+/// discarded, it sends again.
+#[test]
+fn the_standin_held_replys_send_waits_while_a_reply_to_it_is_written() {
+    standin_reply_case(
+        "A held reply's own Send waits while a reply to it is being written, hidden too",
+    );
+}
+
+/// At both widths, a refresh that lists a newer message first keeps the row picked (the 20th
+/// of All messages) in the list, marked and focused, and Back focuses it; another view lists
+/// from its first rows again.
+#[test]
+fn a_standin_refresh_keeps_the_picked_row_in_the_list() {
+    standin_reply_case(
+        "A refresh that lists newer messages first keeps the row picked, and focused, in the list",
+    );
+}
+
+/// At both widths, a reply to a message that leaves the queue and the log stays picked as the
+/// reply last knew it, nothing of it sendable; All messages lists it with its unsent reply, and
+/// discarded, after asking, it goes. Nothing is sent.
+#[test]
+fn a_standin_reply_to_a_message_that_left_the_log_stays_to_read_and_discard() {
+    standin_reply_case(
+        "A reply to a message that left the queue and the log stays to read and discard, sending \
+         nothing",
+    );
+}
+
+/// At both widths, Done and a held reply's Send that finish after another message was picked
+/// leave that message in the reading pane, focus where it was.
+#[test]
+fn a_standin_action_finished_after_another_message_is_picked_keeps_the_pane() {
+    standin_reply_case(
+        "Done or Send finished after another message is picked leaves the pane and focus on that \
+         one",
+    );
+}
+
+/// At both widths, taking the mark off an answer that still waits (its entry has no mark)
+/// shows Right and Wrong unpressed.
+#[test]
+fn taking_the_mark_off_a_waiting_standin_answer_shows_it_unmarked() {
+    standin_reply_case("Taking the mark off an answer that still waits shows it unmarked");
+}
+
+/// At both widths, a reply started with no topics offers the topics added meanwhile, keeps the
+/// one picked while it is still there, and with none left can't be saved, keeping what was typed.
+#[test]
+fn a_standin_replys_topics_follow_the_topics_as_they_change() {
+    standin_reply_case("A reply's topics follow the topics added and removed while it is written");
 }
 
 /// Runs the case `name` of Set up answering here (tests/standin_setup.test.cjs, #1847) with
@@ -30924,7 +31164,8 @@ async fn the_standin_try_it_box_shows_the_decision_and_the_reply() {
 /// page, the tabs are one stop that the arrow keys, Home and End move between (wrapping),
 /// Escape gives focus back to the button that opened the dialog, Try it's result is
 /// announced, and text (errors and warnings too) meets WCAG AA contrast in the light and
-/// dark themes.
+/// dark themes. The reply Answer… opens in the reading pane does too: Escape hides it, focus
+/// on Resume, and discarding it gives focus back to Answer….
 #[tokio::test]
 async fn the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes() {
     let home = tempfile::tempdir().unwrap();
@@ -32986,24 +33227,27 @@ async fn the_standin_try_it_box_asks_in_a_listed_place_and_shows_its_topic_or_it
     agent.shutdown().await;
 }
 
-/// The Stand-in card answers a question in the queue in a dialog: Answer… opens it with the
-/// question quoted (its height capped, scrolling on its own), its chat named, never by its
-/// raw ID, and focus in the answer; Send to asker is ticked for a question asked in a
+/// The Stand-in card answers a question in the queue inline, in the reading pane: Answer…
+/// opens the reply right under the stand-in's response, sending nothing, its chat named, never
+/// by its raw ID, and focus in the answer; Send to asker is ticked for a question asked in a
 /// Teams chat, and can't be ticked for a peer's (the hint says why); the topic shows once
-/// Save to topic is ticked; the primary button says what it does and that it is busy. Each
+/// Save to topic is ticked; the line by the buttons says where it goes before it is sent; the
+/// primary button says what it does and that it is busy. Each
 /// refusal (an empty answer, neither send nor save, a topic the stand-in no longer has) shows
 /// next to its field in the server's words, keeping what was typed. Draft fills the answer
 /// with the stand-in's model's draft and shows its sources (here an earlier FAQ answer);
 /// Redraft sends the note and the current text; Undo brings back the text from before; a
-/// failed draft keeps what was typed and says why; a question about a never-answer subject
+/// failed draft keeps what was typed and says why; a draft still working when its reply is
+/// discarded shows nowhere; a question about a never-answer subject
 /// says why it gets no draft, with no Draft to press. Only a model's draft says it is sent
 /// with the AI label. Send and save posts the
 /// answer in Megan's chat through Work IQ (the fake Work IQ CLI) and adds the FAQ entry; the
 /// question leaves the queue, the log shows the answer, and focus goes to the next question's
 /// Answer…, whose drafted answer is saved with the AI label and the reviewed line. Escape
-/// closes the dialog and gives focus back.
+/// hides the reply, focus on Resume; an unchanged reply goes without asking, a changed one
+/// asks first, and focus goes back to Answer….
 #[tokio::test]
-async fn the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it() {
+async fn the_standin_card_answers_a_queued_question_inline_sending_and_saving_it() {
     let home = tempfile::tempdir().unwrap();
     let (profile, agent, port, token) =
         standin_ui(home.path(), Arc::new(StandinModel::default())).await;
@@ -33509,15 +33753,16 @@ async fn the_standin_general_tab_turns_the_confidence_label_off_and_on() {
 /// A draft the stand-in held waits in Waiting for you with its question (tests/standin.test.cjs
 /// `drafts`): the stand-in's answer, its score, where Send posts it (its chat named, never by
 /// its raw Teams ID), and Send, Edit…, Answer… and Discard in place of Done; Answer… opens the
-/// answer dialog with the held draft and its sources in it. Edit… opens a dialog with the
-/// answer to change: an
+/// reply under the response with the held draft and its sources in it. Edit… opens the
+/// answer to change there too, with where Send posts it; Escape hides it and Resume shows it
+/// again as it was; an
 /// empty one is refused next to it in the server's words; Save draft keeps the edit unsent;
 /// Send posts it as edited. Send in the queue posts it as the stand-in wrote it, quoting the
 /// question in Megan's Teams chat (through the fake Work IQ CLI), and each sent question
 /// leaves the queue, focus going to the next one. A peer's draft can't be sent, and says why;
 /// Discard asks first and keeps the message taken, with Answer… and Done. A stale Send shows
-/// the server's refusal. Each button says it is busy; the dialog is labelled and keyboard
-/// usable, Escape giving focus back to Edit….
+/// the server's refusal. Each button says it is busy; the reply is labelled and keyboard
+/// usable.
 #[tokio::test]
 async fn the_standin_queue_sends_edits_and_discards_a_draft_the_stand_in_held() {
     let home = tempfile::tempdir().unwrap();

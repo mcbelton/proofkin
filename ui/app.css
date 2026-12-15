@@ -3731,15 +3731,100 @@ details.form-section { display: block; }
 .standin-entry a { color: var(--accent); }
 .standin-entry .btn.small { align-self: flex-start; }
 .standin-entry-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+/* Messages (#2749): Waiting for you or All messages, searched and filtered, in a list beside a
+   reading pane, each scrolling in itself so the reactions and the digest under them are close;
+   in a narrow card, the list, then the message picked in its place, with Back to the list. */
+.standin-messages { container-type: inline-size; }
+.standin-messages-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.standin-views, .standin-jumps { display: flex; flex-wrap: wrap; gap: 6px; }
+.standin-jumps { margin-inline-start: auto; }
+.standin-messages-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.standin-messages-tools .field { flex: 1 1 200px; min-width: 0; max-width: 360px; }
+.standin-messages-tools input[type="search"] { width: 100%; min-height: 28px; }
+.standin-messages-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.standin-messages-status p { margin: 0; overflow-wrap: anywhere; }
+#standin-messages-error:empty, #standin-log-error:empty, #standin-queue-error:empty { display: none; }
+.standin-workspace {
+  display: flex; max-height: min(70vh, 640px); min-height: 160px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.standin-list-pane {
+  flex: 0 0 clamp(200px, 38%, 340px); display: flex; flex-direction: column; gap: 6px; min-width: 0; min-height: 0;
+  padding: 6px; border-inline-end: 1px solid var(--border); overflow-y: auto; overscroll-behavior: contain;
+}
+.standin-list-pane > .btn.small { align-self: center; }
+.standin-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.standin-rows li.empty { padding: 6px 4px; overflow-wrap: anywhere; }
+.standin-row-open {
+  display: flex; flex-direction: column; align-items: stretch; gap: 2px; width: 100%; padding: 6px 8px;
+  border: 1px solid transparent; border-radius: var(--radius-sm); background: none; color: var(--text); font: inherit;
+  text-align: start; cursor: pointer;
+}
+.standin-row-open:hover { background: var(--surface-2); }
+.standin-row-open[aria-current="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.standin-row-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.standin-row-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.standin-row-meta { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+/* The start of the question, which the script cuts with an ellipsis, wrapping whole. */
+.standin-row-preview { font-size: 13px; overflow-wrap: anywhere; }
+.standin-reader {
+  flex: 1 1 0; display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0;
+  padding: 0 10px 10px; overflow-y: auto; overscroll-behavior: contain;
+}
+.standin-reader-nav {
+  position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+  padding: 8px 0; background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.standin-reader-nav h4 { flex: 1 1 auto; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.standin-reader-steps { display: flex; flex-wrap: wrap; gap: 6px; }
+.standin-reader .standin-reader-back { display: none; }
+.standin-reader-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.standin-reader-body > p { margin: 0; }
+.standin-reader .standin-entry {
+  display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+/* The message read (#2749): who asked and where, the question once, the stand-in's response as
+   a card of its own right under it, the status apart, the diagnostics folded, and a bar with who
+   asked, where, View reply and the buttons that stays in view however long the question is. */
+.standin-reader .standin-message { gap: 10px; min-width: 0; padding: 8px 0 0; border: 0; border-radius: 0; }
+.standin-message-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.standin-response {
+  display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0; padding: 8px 10px;
+  border: 1px solid var(--border); border-inline-start: 3px solid var(--accent); border-radius: var(--radius-sm);
+}
+.standin-response:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.standin-response-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.standin-response-head h5 { margin: 0; font-size: 13px; }
+.standin-fold > summary { width: fit-content; max-width: 100%; cursor: pointer; font-size: 13px; padding: 2px 0; }
+.standin-fold > :not(summary) { margin-top: 4px; }
+.standin-message-status { overflow-wrap: anywhere; }
+.standin-message-bar {
+  position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+  margin-top: auto; padding: 8px 0; background: var(--surface); border-top: 1px solid var(--border);
+}
+.standin-message-to { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+.standin-message-bar .btn.small { align-self: center; }
+@container (max-width: 640px) {
+  .standin-workspace { flex-direction: column; max-height: none; }
+  .standin-list-pane { flex: none; max-height: 70vh; border-inline-end: 0; }
+  .standin-workspace[data-reading] .standin-list-pane { display: none; }
+  .standin-workspace:not([data-reading]) .standin-reader { display: none; }
+  .standin-reader { flex: none; overflow: visible; }
+  .standin-reader .standin-reader-back { display: inline-flex; }
+}
 /* A question in the queue, the log and the reactions (#2742): under its label, in a quote of
    its own, its paragraphs, lists and tables as the asker laid them out. A long one is clamped,
-   fading out, until its button shows it whole. */
+   fading out and scrolling in its box (which the keyboard reaches), until its button shows it
+   whole. */
 .standin-question { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
 .standin-question-text { align-self: stretch; display: flex; flex-direction: column; gap: 6px; min-width: 0; line-height: 1.45; }
 .standin-question-text.clamped {
-  max-height: calc(7 * 1.45em + 16px); overflow: hidden;
+  max-height: calc(7 * 1.45em + 16px); overflow-y: auto; overscroll-behavior: contain;
   -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent); mask-image: linear-gradient(to bottom, #000 70%, transparent);
 }
+.standin-question-text.clamped:focus-visible { -webkit-mask-image: none; mask-image: none; }
+.standin-question-more { min-height: 24px; }
 .standin-question-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
 .list .standin-question-list li { display: flex; align-items: baseline; gap: 6px; padding: 0; border-radius: 0; }
 .list .standin-question-list li:hover { background: none; }
@@ -3822,26 +3907,45 @@ details.form-section { display: block; }
 .standin-setup-asked { font-weight: 600; }
 .standin-setup .dialog-actions .standin-setup-skip { margin-right: auto; }
 .standin-setup-progress { flex-basis: 100%; }
-/* The answer dialog quotes the question as the asker wrote it, and the log shows each answer
-   the owner wrote under the question. */
+/* The gap and grade dialogs quote the question as the asker wrote it, and the log shows each
+   answer the owner wrote under the question. */
 .standin-quote {
   margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text);
   background: var(--surface-2); border-left: 3px solid var(--border); border-radius: var(--radius-sm);
 }
 .standin-quote:empty { display: none; }
-/* The answer dialog (#2488, #2489): the question's quote is capped and scrolls on its own
-   (Tab reaches it), so a long question leaves Your answer and the buttons in view, whose
-   footer stays at the dialog's bottom anyway; Draft and Undo sit side by side, and Redraft
-   beside How should it change?, under it when the dialog is narrow. */
-#standin-answer-question { flex: none; max-height: min(10rem, 25vh); overflow: auto; overscroll-behavior: contain; }
-#standin-answer-text { min-height: 8em; resize: vertical; }
-.standin-answer-drafting { display: flex; flex-direction: column; gap: 6px; }
-.standin-answer-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.standin-answer-row input { flex: 1 1 12rem; min-width: 0; }
-.standin-answer-row .btn { flex: none; }
-.standin-answer-sources { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
-.standin-answer-sources p, .standin-answer-sources ul { margin: 0; }
-.standin-answer-drafting .form-error:empty { display: none; }
+/* A reply written in the reading pane (#2749), under the stand-in's response: a box of its own,
+   Draft and Undo side by side, and Redraft beside How should it change?, under it when the pane
+   is narrow; a notice when its message changed; then where it goes, beside the buttons, which
+   wrap under it when there is no room. Hidden, its start with Resume and Discard. */
+.standin-compose {
+  min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-inline-start: 3px solid var(--accent);
+  border-radius: var(--radius-sm); background: var(--surface);
+}
+.standin-compose h5 { margin: 0; font-size: 13px; }
+.standin-compose p { margin: 0; }
+.standin-compose textarea { width: 100%; min-height: 8em; resize: vertical; }
+.standin-compose .form-error:empty { display: none; }
+.standin-compose-drafting { display: flex; flex-direction: column; gap: 6px; }
+.standin-compose-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.standin-compose-row input { flex: 1 1 12rem; min-width: 0; }
+.standin-compose-row .btn { flex: none; }
+.standin-compose-sources { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.standin-compose-sources p, .standin-compose-sources ul { margin: 0; }
+.standin-compose-notice {
+  padding: 6px 8px; color: var(--text); background: var(--warn-soft); border-inline-start: 3px solid var(--warn);
+  border-radius: var(--radius-sm); overflow-wrap: anywhere;
+}
+.standin-compose-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.standin-compose-to { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.standin-compose-footer .form-error { flex-basis: 100%; }
+.standin-compose-actions { margin-inline-start: auto; }
+.standin-compose-held {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; padding: 8px 10px;
+  border: 1px dashed var(--border); border-radius: var(--radius-sm);
+}
+.standin-compose-held p { flex: 1 1 200px; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.standin-compose-held-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .standin-answers { display: flex; flex-direction: column; gap: 4px; }
 /* An answer's confidence score, folded under its summary: how each signal counted, then the
    thresholds that applied; and the stand-in's draft answer, with what became of it. */
