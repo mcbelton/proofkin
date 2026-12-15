@@ -1089,7 +1089,7 @@ function factoryOwnAnswer(name, version) {
   return el("div", { class: "factory-own-answer", "data-own-answer": version },
     el("strong", { class: "small", text: `${asked.title} It waits for you.` }),
     el("details", {}, el("summary", { text: "What you're signing off" }),
-      el("div", { class: "result", tabindex: "0", role: "region", "aria-label": `Sign-off request for release ${version}` }, renderMarkdown(asked.text))),
+      el("div", { class: "result", tabindex: "0", role: "region", "aria-label": `Sign-off request for release ${version}` }, renderMarkdown(asked.text, { untrusted: true }))),
     factoryField(`factory-approval-note-${version}`, `Note for release ${version}`, note, "Required if you reject this release."), error,
     el("div", { class: "factory-actions" },
       el("button", { "data-icon": "approve", type: "button", class: "btn primary small", onclick: (e) => answer(true, e.currentTarget) }, "Approve"),

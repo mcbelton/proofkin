@@ -1085,7 +1085,7 @@ function ideaApprovalBox(f, s, at) {
   const answer = (how) => ideaAnswer(f, at, request.id, how);
   return el("div", { class: "idea-approval", role: "group", "aria-labelledby": `idea-stage-${at}-h` },
     el("details", {}, el("summary", { text: "What you're approving" }),
-      el("div", { class: "result", tabindex: "0" }, renderMarkdown(request.text))),
+      el("div", { class: "result", tabindex: "0" }, renderMarkdown(request.text, { untrusted: true }))),
     el("label", { class: "field", for: noteId }, el("span", { text: "Note" })),
     note,
     el("span", { class: "muted small", id: `${noteId}-hint`, text: "Needed to ask for changes or reject: what to change. Asking for changes does the stage again at once; rejecting stops it until you redo it." }),

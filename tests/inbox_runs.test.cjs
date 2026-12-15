@@ -38,6 +38,7 @@ const sandbox = Object.assign(loadApp({}), {
   toast: (text, kind) => toasts.push({ text, kind }),
   stamp: (ms) => `at ${ms}`,
 });
+vm.runInContext(read("markdown.js"), sandbox, { filename: "markdown.js" });
 vm.runInContext(read("inbox.js"), sandbox, { filename: "inbox.js" });
 vm.runInContext('initInbox(); guardDialog($("#confirm-dialog"));', sandbox);
 const S = vm.runInContext("({ loadInbox, inboxState })", sandbox);
@@ -575,6 +576,16 @@ const kept = (changed, n) => {
   const again = proposalNode({ ...failedApproval, again: 17 }, failedApproval.proposals[0], 1);
   assert.equal(words(again.querySelector("[data-inbox-next]")),
     "Proofkin never tries it again: its handler runs on the request again, and anything it proposes then waits here for you.");
+  // A handler drafts from what other people wrote (#2624): a zero-width or text direction
+  // character in its text shows as a marker, in the text and in the exact change signed off.
+  const sly = "I approve\u202E the change\u200B.";
+  const hiding = proposalNode(run, { ...reply, text: sly, acted: { ...reply.acted, change: { ...reply.acted.change, text: sly } } }, 2);
+  assert.equal(hiding.querySelector("pre.inbox-proposal-text").textContent, "I approve⟨U+202E⟩ the change⟨U+200B⟩.");
+  assert.match(hiding.querySelector(".inbox-proposal-exact pre").textContent, /\nI approve⟨U\+202E⟩ the change⟨U\+200B⟩\.\n/);
+  assert.deepEqual(hiding.querySelectorAll(".md-hidden").map((m) => m.getAttribute("title")), [
+    "Hidden text direction control U+202E", "Hidden invisible character U+200B",
+    "Hidden text direction control U+202E", "Hidden invisible character U+200B",
+  ]);
   agent.runs = [agent.runs[0]];
   answer = listing;
   await S.loadInbox();

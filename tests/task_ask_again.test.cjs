@@ -46,7 +46,7 @@ const sandbox = Object.assign(loadApp({}), {
   showStep: (id) => document.querySelector(`[data-task="${id}"]`)?.focus(),
   chat: { thread: { turns: [] } },
 });
-for (const file of ["plan-family.js", "task-clear.js", "task-ask-again.js"]) {
+for (const file of ["markdown.js", "plan-family.js", "task-clear.js", "task-ask-again.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
 const inPage = vm.runInContext("taskAskAgainOffer", sandbox);

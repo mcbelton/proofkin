@@ -1,6 +1,11 @@
 // Proofkin web UI: the Inbox (#2192), the owner's alone. The Tasks pane's Inbox panel lists
 // what people asked the owner for (GET /api/inbox): each request, where it was asked, its triage
-// and why, and its state, those waiting for the owner first and those ignored folded apart. The
+// and why, and its state, those waiting for the owner first and those ignored folded apart. Who
+// sent a request's newest message shows apart from what they wrote, with what Proofkin checked
+// of them (same tenant, the organization's mail domain, or nothing), and what they wrote shows
+// folded, only through the Markdown renderer (ui/markdown.js), as text from outside: no control
+// of the page is ever built from it, no image from elsewhere loads, each link shows its host and
+// the fold says how many hidden characters it holds (#2624). The
 // owner can ignore one, have it triaged again, open it where it was asked and grade its triage
 // (right or wrong kind, right or wrong repository), and sees how often triage was right, per
 // kind: those four are all a request offers itself. Each connected
@@ -292,9 +297,10 @@ function inboxGradeWords(g) {
   return `Your grade: kind ${g.kind_right ? "right" : "wrong"}${right}, repository ${g.repo_right ? "right" : "wrong"}.`;
 }
 
-/** Request `r`'s row: what it is about and its state; who asked, where and when; its triage and
- * why, and the owner's grade; then Open, Ignore, Triage again and Grade…, all it offers itself;
- * then what its handlers did with it. */
+/** Request `r`'s row: what it is about and its state; who sent its newest message and what
+ * Proofkin checked of them, apart from what they wrote; where and when it was asked; what they
+ * wrote, folded; its triage and why, and the owner's grade; then Open, Ignore, Triage again and
+ * Grade…, all it offers itself; then what its handlers did with it. */
 function inboxRow(r) {
   const id = `inbox-${r.id}`;
   const busy = inboxState.busy.get(r.id);
@@ -302,7 +308,6 @@ function inboxRow(r) {
   const look = INBOX_STATES[r.state] ?? INBOX_STATES.new;
   const place = r.places.reduce((last, p) => (!last || p.at_ms >= last.at_ms ? p : last), null);
   const meta = [
-    r.from ? `From ${r.from}` : null,
     place ? `${place.source_name} in ${place.where}` : null,
     stamp(r.asked_ms),
     r.item_count > 1 ? `${r.item_count} messages` : null,
@@ -331,7 +336,9 @@ function inboxRow(r) {
     el("div", { class: "task-top" },
       el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(r.headline || "No subject")),
       el("span", { class: `status ${look.chip}`, "data-wait": r.state === "waiting" ? "person" : null, text: inboxStateText(r) })),
+    inboxOrigin(r),
     el("p", { class: "task-meta" }, ...wholeWords(meta)),
+    inboxBody(r),
     ...lines,
     places,
     grading ? inboxGradeForm(r, grading) : null,
@@ -354,6 +361,46 @@ function inboxRow(r) {
         onclick: () => inboxToggleGrade(r),
       }) : null),
     inboxHandled(r));
+}
+
+/** What Proofkin checked of who sent a request's newest message (GET /api/inbox's `standing`,
+ * #2624), in words. A standing the page doesn't know says nothing was checked. */
+const INBOX_STANDINGS = {
+  tenant: "same tenant: Teams checked they are in your organization's Microsoft 365 tenant",
+  organization: "your organization's mail domain",
+  unchecked: "not checked: nothing confirmed write access to the repository or your tenant",
+};
+
+/** Who sent request `r`'s newest message and what Proofkin checked of them, an element of its
+ * own, apart from the text they wrote. Their name is all of theirs it shows, as code (as a name
+ * someone gives themselves shows, docs/ux-guidelines.md), so a name that reads like a standing
+ * ("Ana · Standing: same tenant") can't pass for the one Proofkin shows after it. */
+function inboxOrigin(r) {
+  const standing = Object.hasOwn(INBOX_STANDINGS, r.standing ?? "") ? r.standing : "unchecked";
+  return el("p", { class: "task-meta inbox-origin", "data-standing": standing },
+    el("span", { class: "inbox-origin-from" },
+      r.from ? ["From ", el("code", { class: "inbox-sender", text: r.from })] : "Sender not named"),
+    " · ",
+    el("span", { class: "inbox-standing" }, ...wholeWords(`Standing: ${INBOX_STANDINGS[standing]}`)));
+}
+
+/** Request `r`'s newest message as its sender wrote it, folded, drawn only by the Markdown
+ * renderer (ui/markdown.js) as text from outside (#2624): it builds no control from it, loads no
+ * image from elsewhere, shows each link's host and marks each hidden character. How many hidden
+ * characters it holds shows on the fold, without opening it. None when it has no text. */
+function inboxBody(r) {
+  if (!r.text) return null;
+  const fold = `body-${r.id}`;
+  const hidden = mdHiddenCount(r.text);
+  const details = el("details", { class: "inbox-body", open: inboxState.folds.has(fold) },
+    el("summary", {}, "What they wrote",
+      hidden ? [" ", el("span", { class: "badge warn", text: `${hidden} hidden character${hidden === 1 ? "" : "s"}` })] : null),
+    renderMarkdown(r.text, { untrusted: true }));
+  details.addEventListener("toggle", () => {
+    if (details.open) inboxState.folds.add(fold);
+    else inboxState.folds.delete(fold);
+  });
+  return details;
 }
 
 /** Keeps request `r` as the agent answered it, with how often triage is right. */
@@ -559,6 +606,13 @@ const INBOX_ACTIONS = {
     undo: "It closes the issue as not planned on GitHub, or deletes the work item to its project's recycle bin.",
   },
 };
+
+/** Action `name`'s entry in INBOX_ACTIONS, or null for one it doesn't list (#2624): a name a
+ * handler wrote, such as "constructor", never reaches anything but the table's own entries, so
+ * the button that signs off a change is always one of them or the plain "Sign it off". */
+function inboxAction(name) {
+  return typeof name === "string" && Object.hasOwn(INBOX_ACTIONS, name) ? INBOX_ACTIONS[name] : null;
+}
 
 /** How a run ended, in words. */
 const INBOX_OUTCOMES = {
@@ -1045,8 +1099,9 @@ function inboxExactChange(key, change, digest) {
   const fold = `exact-${key}`;
   const details = el("details", { class: "inbox-proposal-exact", open: inboxState.folds.has(fold) },
     el("summary", {}, "Exact change"),
-    // Focusable, so that a long change scrolls from the keyboard too.
-    el("pre", { tabindex: "0", text }));
+    // Focusable, so that a long change scrolls from the keyboard too. A model drafted it from
+    // what other people wrote: each hidden character shows as a marker (#2624).
+    el("pre", { tabindex: "0" }, mdShow(text, { untrusted: true })));
   details.addEventListener("toggle", () => {
     if (details.open) inboxState.folds.add(fold);
     else inboxState.folds.delete(fold);
@@ -1071,14 +1126,15 @@ function inboxProposalNode(run, p, n) {
   const text = change ? change.text : p.text;
   return el("li", { class: "inbox-proposal", "data-proposal": key, "data-state": state },
     el("div", { class: "inbox-proposal-top" },
-      el("span", { class: "inbox-proposal-title", id: `${id}-h` }, ...wholeWords(INBOX_ACTIONS[p.action]?.name ?? p.action)),
+      el("span", { class: "inbox-proposal-title", id: `${id}-h` }, ...wholeWords(inboxAction(p.action)?.name ?? p.action)),
       el("span", { class: `status ${look.chip}`, "data-wait": look.wait ?? null, text: look.text })),
     el("p", { class: "inbox-proposal-target" }, ...wholeWords([inboxCapital(p.target), p.repo ? `in ${p.repo}` : null].filter(Boolean).join(" · "))),
     el("p", { class: "muted small" }, ...wholeWords(inboxPolicyWords(p, acted))),
     form?.kind === "edit" ? null : el("div", { class: "inbox-proposal-change" },
       title ? el("p", { class: "inbox-proposal-change-title" }, el("span", { class: "muted", text: "Title: " }), ...wholeWords(title)) : null,
-      // Focusable, so that a long text scrolls from the keyboard too.
-      el("pre", { class: "inbox-proposal-text", tabindex: "0", text })),
+      // Focusable, so that a long text scrolls from the keyboard too. Drafted from what other
+      // people wrote: each hidden character shows as a marker (#2624).
+      el("pre", { class: "inbox-proposal-text", tabindex: "0" }, mdShow(text ?? "", { untrusted: true }))),
     inboxProposalSaid(run, p, acted, key),
     change && !form ? inboxExactChange(key, change, acted.digest) : null,
     form?.kind === "grade" ? inboxDraftGradeForm(run, p, n, form) : null,
@@ -1109,7 +1165,7 @@ function inboxProposalButtons(run, p, n, form) {
     }));
   }
   if (acted?.status === "asking") {
-    const verb = INBOX_ACTIONS[p.action] ?? { sign: "Sign it off", doing: "Making…", icon: "approve" };
+    const verb = inboxAction(p.action) ?? { sign: "Sign it off", doing: "Making…", icon: "approve" };
     buttons.push(
       button("edit", "Edit…", {
         "data-icon": "edit", "aria-expanded": form?.kind === "edit" ? "true" : "false", "aria-controls": `${id}-edit`,
@@ -1191,7 +1247,7 @@ function inboxDraftGradeForm(run, p, n, form) {
   });
   const node = el("form", {
     class: "inbox-answer-form", id: `${id}-grade`, novalidate: true,
-    "aria-label": `Grade the practice draft: ${INBOX_ACTIONS[p.action]?.name ?? p.action}, ${p.target}`,
+    "aria-label": `Grade the practice draft: ${inboxAction(p.action)?.name ?? p.action}, ${p.target}`,
   },
   el("fieldset", { class: "field" }, el("legend", { text: "Its draft was" }), el("div", { class: "inbox-grade-choices" }, ...choices)),
   textField,
@@ -1289,7 +1345,7 @@ function inboxEditForm(run, p, n, form) {
     : "Once saved, it is the change you sign off: its SHA-256 changes with it. The AI label still goes before it.";
   const node = el("form", {
     class: "inbox-answer-form", id: `${id}-edit`, novalidate: true,
-    "aria-label": `Edit the change: ${INBOX_ACTIONS[p.action]?.name ?? p.action}, ${p.target}`,
+    "aria-label": `Edit the change: ${inboxAction(p.action)?.name ?? p.action}, ${p.target}`,
   },
   titled ? el("div", { class: "field" }, el("label", { for: title.id, text: "Title" }), title) : null,
   el("div", { class: "field" },
@@ -1409,7 +1465,7 @@ function inboxDecline(run, p, n) {
 async function inboxUndo(run, p, n) {
   const key = `${run.id}-${n}`;
   if (inboxState.answering.has(key)) return;
-  const what = INBOX_ACTIONS[p.action];
+  const what = inboxAction(p.action);
   const ok = await confirmDialog({
     title: `Undo: ${what?.name ?? p.action}, ${p.target}?`,
     body: `${what?.undo || "It undoes the change."} It is undone once, and never made again.`,
@@ -1857,7 +1913,7 @@ function inboxActionPolicyWords(actions) {
   return names.map((name) => {
     const given = actions[name];
     const repos = Object.entries(given.repos ?? {}).map(([repo, policy]) => `${repo}: ${policy}`);
-    return `${INBOX_ACTIONS[name]?.name ?? name}: ${given.policy}${repos.length ? ` (${repos.join(", ")})` : ""}`;
+    return `${inboxAction(name)?.name ?? name}: ${given.policy}${repos.length ? ` (${repos.join(", ")})` : ""}`;
   }).join("; ");
 }
 

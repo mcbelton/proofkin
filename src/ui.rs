@@ -3218,16 +3218,19 @@ async fn ui_page(State(s): State<AppState>) -> Response {
     )
 }
 
+/// The web UI's Content-Security-Policy, on its page and every script and style it loads.
+/// `img-src 'self' data:` keeps untrusted text (requests, peers' output) rendered as Markdown
+/// from fetching a remote image, a way to send data out (#2624).
+const UI_CSP: &str = "default-src 'self'; style-src 'self'; script-src 'self'; \
+                      img-src 'self' data:; frame-ancestors 'none'";
+
 fn asset(content_type: &'static str, body: impl IntoResponse) -> Response {
     (
         [
             (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
-            ),
+            (header::CONTENT_SECURITY_POLICY, UI_CSP),
         ],
         body,
     )

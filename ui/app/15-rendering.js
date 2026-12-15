@@ -1962,7 +1962,9 @@ function feedNode(item) {
       el("div", { class: "msg-body" },
         el("div", { class: "meta" }, ...(item.self ? [item.display_name ? `${item.display_name} (you)` : "You"] : [...from, owner]),
           " · ", el("time", { text: stamp(item.ts) })),
-        markdownShown.chat(item.text ?? "", chatRefs())));
+        // A peer's message is text from outside (#2624): each link shows its host and each hidden
+        // character shows, counted. Yours shows as you wrote it.
+        markdownShown.chat(item.text ?? "", item.self ? chatRefs() : { ...chatRefs(), untrusted: true })));
   }
   const sleepWarning = item.action === "keep-awake-on-battery";
   return el("div", { class: "sys", "data-level": item.level ?? "info" },

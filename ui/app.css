@@ -1433,6 +1433,13 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .md table { border-collapse: collapse; font-size: 12.5px; width: 100%; }
 .md th, .md td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; }
 .md th { background: var(--surface-3); }
+/* Text from outside drawn inert (markdown.js, #2624): a hidden character's ⟨U+XXXX⟩ marker, the
+   count of them above the text, a link's destination host, and an image that was never loaded. */
+.md-hidden { font-family: var(--mono); font-size: 12px; color: var(--warn); background: var(--warn-soft); border: 1px solid var(--warn); border-radius: 3px; padding: 0 2px; }
+.md .md-hidden-count { color: var(--warn); background: var(--warn-soft); border: 1px solid var(--warn); border-radius: var(--radius-sm); padding: 4px 8px; }
+.md a.md-link .md-host { font-weight: 400; }
+.md .md-image-blocked { display: inline-block; font-size: 12px; color: var(--muted); border: 1px dashed var(--border); border-radius: var(--radius-sm); padding: 1px 6px; }
+.md img.md-image { max-width: 100%; height: auto; }
 .badge.evidence.verified { background: var(--success-soft); color: var(--success); }
 .badge.evidence.unverified { background: var(--danger-soft); color: var(--danger); }
 .task-top .badge.evidence { margin-left: auto; }
@@ -1456,6 +1463,12 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-panel .task-list:empty { display: none; }
 .inbox-panel .form-error:empty { display: none; }
 .inbox-request p { margin: 4px 0 0; overflow-wrap: anywhere; }
+/* Who sent a request, apart from what they wrote (#2624): their name as code, isolated, so it can't
+   pass for the standing after it nor reorder it; what they wrote folded, its hidden characters
+   counted on the fold. */
+.inbox-origin .inbox-sender { font-family: var(--mono); font-size: 12px; padding: 1px 5px; border-radius: 4px; background: var(--surface-3); color: var(--text); unicode-bidi: isolate; }
+.inbox-body { margin-top: 4px; }
+.inbox-body > summary { min-height: 24px; cursor: pointer; font-size: 13px; }
 .inbox-places { margin-top: 4px; font-size: 12.5px; }
 .inbox-places > summary { min-height: 24px; cursor: pointer; color: var(--muted); }
 .inbox-places ul { margin: 2px 0 0; padding-left: 18px; overflow-wrap: anywhere; }

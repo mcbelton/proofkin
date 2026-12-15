@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ORIGIN-STANDING",
+      "area": "inbox",
+      "claim": "A request's origin is its own element, apart from what the sender wrote (#2624). GET /api/inbox answers each request's newest sender with bidi and invisible characters removed, as it does the places it was asked and its triage's why and what is missing, the standing its source checked of them (tenant for Teams, which counts only users of the owner's tenant; organization for mail from an address in the domain of the owner's Work IQ account or one of its subdomains, checked again as the request shows; unchecked for everything else: GitHub and Azure DevOps notifications, mail from any other domain, and any mail when that domain isn't known), and that message's text. The Inbox panel shows the sender and standing on a line of its own, outside the body, the sender's name in a code box of its own, so a name that reads like a standing stays inside it beside the one standing the panel shows, and a standing it doesn't know as unchecked.",
+      "tests": [
+        "lib::inbox::view::a_requests_origin_says_what_its_source_checked_of_the_sender",
+        "lib::inbox::view::a_requests_places_and_triage_come_without_hidden_characters",
+        "inbox::the_inbox_api_says_what_was_checked_of_each_sender_by_the_owners_domain",
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade"
+      ]
+    },
+    {
+      "id": "UNTRUSTED-TEXT-BUILDS-NO-CONTROL",
+      "area": "web-ui",
+      "claim": "Text a requester or peer wrote is drawn only by the Markdown renderer and builds no control (#2624). A request's text shows folded under What they wrote, where markup, a forged origin line and links stay text and only web links are links. The row's actions and sign-off labels come from the panel's own table, never from the request. A step's failed output shows as a code block fenced longer than any backtick run in it, so a forged button, link, image or fence in it stays text.",
+      "tests": [
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade",
+        "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used"
+      ]
+    },
+    {
+      "id": "UNTRUSTED-TEXT-DRAWN-INERT",
+      "area": "web-ui",
+      "claim": "The page draws text a requester or peer wrote as text from outside (#2624, ui/markdown.js with untrusted): a request's text in the Inbox, a step's result and error, a peer's chat message (not the owner's own, which shows as written) and what a peer asks the owner to approve. In a request's text, a step's result and a peer's message, each link shows the host it goes to and each hidden character shows as a marker; in a request's text and a step's result, their count shows above it and a remote image shows blocked, never loaded. A handler's proposal, which a model drafted from what other people wrote, shows each hidden character as a marker in its text and in the exact change the owner signs off. A request's fold shows how many hidden characters it holds before it is opened: the UX check's own rule 12 check (hiddenMarker in e2e/ux/untrusted.mjs) passes on the test agent's request from outside (UNTRUSTED in e2e/agent/seed.mjs) as the panel draws it, with the fold closed, and fails once the count is only inside the fold; that row holds no element that loads anything and names no host it would load from, its remote image shows as image blocked: tracker.example and its link as github.com/acme/app/pull/12 (login.example).",
+      "tests": [
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade",
+        "ui::resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it_used",
+        "ui::peers_chat_messages_show_as_markdown_in_the_feed",
+        "ui::approval_requests_from_peers_wait_in_approvals_for_approve_or_decline",
+        "ui::the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo"
+      ]
+    }
+  ]
+}

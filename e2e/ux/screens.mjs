@@ -1,7 +1,9 @@
 // The screens and dialogs the UX check opens on the test agent, each with the element its
 // checks run on (`root`), how a person gets there, and any assertions of its own (`measure`,
 // run in the page on its root). A screen may name its own window `sizes` (else the check's), and
-// with `axe: "all"` fails on every issue axe finds, not only the serious ones. With
+// with `axe: "all"` fails on every issue axe finds, not only the serious ones. A screen's `watch`
+// runs before it opens, given the page and the test agent, and returns `failures()`, findings
+// of its own once it is open (rule 12, ux/untrusted.mjs). With
 // `agent: "squads"`, it opens on a test agent of its own whose squads file has New from an idea's
 // long squad (fixtures.mjs). `plans` are the test agent's plan ids (seed.mjs): the running
 // plan and the one-row plan; `conversations` its chat conversations' ids: the Ask an agent one,
@@ -21,6 +23,8 @@ import { NO_LEDGERS, openRunStats, runCard, runDay } from "./run-stats.mjs";
 import { PAGED, servePages } from "./pages.mjs";
 import { IDEA_SIZES, ideaLayout, openIdeaFilled } from "./idea.mjs";
 import { handlerLayout, openHandlerChecked, openHandlerRefused } from "./inbox-handler.mjs";
+import { watchUntrusted } from "./untrusted.mjs";
+import { UNTRUSTED } from "../agent/seed.mjs";
 
 /** Shows one of the page's panes: at narrow widths its tab, else the pane opened if folded. */
 async function showPane(page, tab, pane) {
@@ -646,18 +650,32 @@ export const SCREENS = [
     root: "#inbox-panel",
     open: async (page, { plans }) => {
       // The Inbox's requests (start.mjs writes them, seed.mjs's inboxFiles): two waiting, one
-      // asked in two places, one graded, and the ignored one, unfolded; the first one's grade
-      // form open.
+      // asked in two places, one graded, the one from outside, and the ignored one, unfolded; the
+      // first one's grade form open.
       await openTasks(page, plans);
       const panel = page.locator("#inbox-panel");
       await expect(panel).toBeVisible();
-      await expect(page.locator("#inbox-list > li.inbox-request")).toHaveCount(3);
+      await expect(page.locator("#inbox-list > li.inbox-request")).toHaveCount(4);
       await page.locator("#inbox-ignored-summary").click();
       await expect(page.locator("#inbox-ignored-list > li.inbox-request")).toHaveCount(1);
       await page.locator('#inbox-list [data-request="1a2b3c4d"] [data-inbox-focus="grade"]').click();
       await expect(page.locator("#inbox-1a2b3c4d-grade")).toBeVisible();
       await expect(page.locator("#inbox-tallies > li")).toHaveCount(1);
       await panel.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: "Inbox: a request from outside",
+    root: "#inbox-panel",
+    // Rule 12 (ux/untrusted.mjs): watches what the page sends to other hosts from its load on.
+    watch: watchUntrusted,
+    open: async (page, { plans }) => {
+      // The request whose text is hostile (seed.mjs, UNTRUSTED), its row in view as the Inbox
+      // lists it.
+      await openTasks(page, plans);
+      const row = page.locator(`#inbox-list [data-request="${UNTRUSTED.id}"]`);
+      await expect(row).toBeVisible();
+      await row.scrollIntoViewIfNeeded();
     },
   },
   {

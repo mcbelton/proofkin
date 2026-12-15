@@ -165,12 +165,12 @@ const openRounds = new Set();
 
 /** A pull request step's latest maintenance round, as posted on its pull request: the
  * status line says what the step waits for now. Its words are partly the model's, so
- * nothing in them is linked. */
+ * nothing in them is linked but web links, whose host shows (text from outside, #2624). */
 function lastRoundNode(t) {
   const details = el("details", { class: "task-round", open: openRounds.has(t.id) || undefined },
     el("summary", { text: "Last maintenance round" }),
     el("div", { class: "result", tabindex: "0", role: "region", "aria-label": `Last maintenance round of step ${t.step}` },
-      renderMarkdown(t.last_round)));
+      renderMarkdown(t.last_round, { untrusted: true })));
   details.addEventListener("toggle", () => {
     if (details.open) openRounds.add(t.id); else openRounds.delete(t.id);
   });
@@ -431,7 +431,8 @@ function reviewText(t) {
 }
 
 /** A team run's steps as its lead reports them: each one's status, who runs it and
- * what it is doing; a team step's own team run nested a level further down. */
+ * what it is doing, as text from outside (#2624); a team step's own team run nested a level
+ * further down. */
 function teamStepsNode(steps, label) {
   return el("ol", { class: "team-steps", "aria-label": label },
     ...steps.map((s) => el("li", { class: `team-step ${s.status}` },
@@ -439,7 +440,7 @@ function teamStepsNode(steps, label) {
         statusNode(s.status),
         el("span", { class: "mono", text: s.id }),
         el("span", { class: "muted small", text: `on ${s.target}${s.signed ? " · signed ✓" : ""}` })),
-      s.text ? el("div", { class: "team-step-text" }, renderMarkdown(s.text)) : null,
+      s.text ? el("div", { class: "team-step-text" }, renderMarkdown(s.text, { untrusted: true })) : null,
       s.steps?.length ? teamStepsNode(s.steps, `Team run of step ${s.id}`) : null)));
 }
 
@@ -954,15 +955,27 @@ function taskNode(t, planGoing = false) {
   return node;
 }
 
-/** A task's result as its card and the large view show it. A pull request step's ending is in
- * its own words (its pull request was closed), with the link: shown as written, not as raw text. */
+/** A task's result as its card and the large view show it, drawn only by the Markdown renderer
+ * (ui/markdown.js) as text from outside, as a peer may have written any of it (#2624): no image
+ * from elsewhere loads, each link shows its host and each hidden character shows, counted; an
+ * error as a code block, as written. A pull request step's ending is in its own words (its pull
+ * request was closed), with the link: shown as written, not as raw text. */
 function resultContent(t, label) {
+  const outside = { untrusted: true };
   return t.status === "failed" && !t.pull_request
-    ? el("pre", { text: t.output, tabindex: "0", "aria-label": label })
+    ? el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(fencedMarkdown(t.output), outside))
     : t.workiq_ask ? askAnswerNode(t)
       : t.pull_request
-        ? linkPullRequests(el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(t.output)))
-        : el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(teamResult(t)));
+        ? linkPullRequests(el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(t.output, outside)))
+        : el("div", { class: "result", tabindex: "0", role: "region", "aria-label": label }, renderMarkdown(teamResult(t), outside));
+}
+
+/** `text` as a Markdown code block, fenced with more backticks than any run of them in it, so
+ * no line of it closes the block: the renderer shows it as written. */
+function fencedMarkdown(text) {
+  const longest = [...String(text).matchAll(/`+/g)].reduce((most, m) => Math.max(most, m[0].length), 2);
+  const fence = "`".repeat(longest + 1);
+  return `${fence}\n${text}\n${fence}`;
 }
 
 /** A task's whole result in a large view, to read, copy or save as a file. */

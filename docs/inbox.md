@@ -1349,8 +1349,24 @@ are folded under **Ignored**. Its head counts the requests waiting for you, and 
 that wait for your sign-off and the practice drafts that wait for your grade. Each request
 shows:
 
-- what it is about, who asked, and where and when (a place by its chat's topic or channel's
-  name, never its ID, as [Requests](#requests) says);
+- what it is about, and where and when it was asked (a place by its chat's topic or channel's
+  name, never its ID, as [Requests](#requests) says). These lines, like who sent it and its
+  triage's words below, show with any invisible or text direction character taken out;
+- who sent its newest message, on a line of its own, apart from what they wrote: their name as
+  they give it, in a box of its own (so a name that reads like a standing can't pass for one),
+  and what Proofkin checked of them. **Same tenant** for Teams, which counts only people of
+  your organization's Microsoft 365 tenant; **your organization's mail domain** for mail from an
+  address in the domain of the account Work IQ signs in to, or one of its subdomains, checked
+  again as the request shows; **not checked** for anything else: a host's notification mail, a
+  GitHub notification, an Azure Boards work item or pull request, or mail from elsewhere. No
+  source tells who acted on GitHub, so no request shows write access to the repository;
+- **What they wrote**, folded: the newest message's text, drawn inert, as text from outside
+  ([#2624](https://github.com/mcbelton/proofkin/issues/2624)). Its HTML, such as an `<img>`, a
+  script or a comment, stays text; an image from anywhere but this agent never loads and shows
+  as "image blocked: *host*"; each link shows the host it goes to after its text; and each
+  zero-width, invisible or text direction character shows as a marker such as `⟨U+200B⟩`. How
+  many such characters it holds shows on the fold, before you open it, and above the text. No
+  control is made from it: the buttons below are the panel's own;
 - its triage and why, and what's missing, or why it isn't triaged yet (see [Triage](#triage));
 - your grade of its triage, with the right kind when you named one.
 
@@ -1373,7 +1389,9 @@ Under them, **What your handlers did** with it:
 - **Its runs**, newest first: which handler ran and when, how it ended and why, its model and
   calls, and what it dropped or left out, folded. Then each proposal: its action and where it
   stands, what it acts on, the policy it went by and why, its text, and its **Exact change**,
-  folded, with the SHA-256 a sign-off names:
+  folded, with the SHA-256 a sign-off names. A model drafted both from what other people wrote,
+  so each zero-width or text direction character in them shows as a marker such as
+  `⟨U+202E⟩`:
   - a **practice draft**: **Grade…** grades it good, with small edits to its text, or wrong
     with a note;
   - a change that **waits for your sign-off**: **Edit…** changes its text (and an issue's or a

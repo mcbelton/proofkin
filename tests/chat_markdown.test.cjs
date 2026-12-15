@@ -1,6 +1,7 @@
 // Cases for chat messages shown as Markdown (ui/markdown.js through feedNode in ui/app.js), in
 // six sections that tests/ui.rs runs one by one (or all, with no argument):
-// - feed: peers' messages (and yours, public and private) show as Markdown in their bubble.
+// - feed: peers' messages (and yours, public and private) show as Markdown in their bubble, a
+//   peer's as text from outside (its links show their host, its hidden characters show).
 // - chips: @name of a peer the page knows is a chip in its avatar's hue, other @names are
 //   text; the chips meet WCAG AA in both themes, and messages redraw when names change.
 // - issues: #N is a link to issue N of the linked tracker, and nothing else links.
@@ -222,9 +223,19 @@ function feedCases() {
   assert.equal(p.renderMarkdown("one\ntwo").textContent, "one two", "other Markdown text joins its lines");
   // A message with no text (an old one) is an empty bubble, not an error.
   assert.equal(bubble(p, undefined).textContent, "");
-  // feedNode draws a message's bubble only through markdownShown.chat, with the page's refs;
-  // the page never builds a bubble from a message's text itself.
-  assert.match(take("feedNode"), /markdownShown\.chat\(item\.text \?\? "", chatRefs\(\)\)/);
+  // A peer's message is text from outside (#2624): its links show their host and its hidden
+  // characters show; yours shows as you wrote it.
+  const sly = "See [the docs](https://evil.example/docs)\u200B";
+  const theirs = bubble(p, sly);
+  assert.deepEqual(walk(theirs, (n) => n.tagName === "A").map((a) => a.textContent), ["the docs (evil.example)"]);
+  assert.deepEqual(walk(theirs, (n) => n.className === "md-hidden").map((m) => m.textContent), ["⟨U+200B⟩"]);
+  const mine = bubble(p, sly, { from: "me-agent", from_id: ids.me, self: true });
+  assert.deepEqual(walk(mine, (n) => n.tagName === "A").map((a) => a.textContent), ["the docs"]);
+  assert.deepEqual(walk(mine, (n) => n.className === "md-hidden"), []);
+  // feedNode draws a message's bubble only through markdownShown.chat, with the page's refs (a
+  // peer's as text from outside); the page never builds a bubble from a message's text itself.
+  assert.match(take("feedNode"),
+    /markdownShown\.chat\(item\.text \?\? "", item\.self \? chatRefs\(\) : \{ \.\.\.chatRefs\(\), untrusted: true \}\)/);
   assert.doesNotMatch(app, /class: "bubble"/);
   for (const file of ["markdown.js", "md-preview.js"]) {
     assert.doesNotMatch(read(file), /innerHTML|outerHTML|insertAdjacentHTML|document\.write|DOMParser/, file);

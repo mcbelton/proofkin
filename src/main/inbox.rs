@@ -759,9 +759,10 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                 })
                 .collect();
             if json {
+                let domain = proofkin::inbox::sources::mail::domain(&profile);
                 let listed: Vec<_> = listed
                     .iter()
-                    .map(|request| view::request_json(request, false))
+                    .map(|request| view::request_json(request, false, domain.as_deref()))
                     .collect();
                 let tallies = proofkin::inbox::triage::tallies(&requests);
                 let out = serde_json::json!({ "requests": listed, "tallies": tallies });
@@ -791,7 +792,8 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                 bail!("there is no request {:?} in the Inbox", id.trim());
             };
             if json {
-                let out = view::request_json(request, true);
+                let domain = proofkin::inbox::sources::mail::domain(&profile);
+                let out = view::request_json(request, true, domain.as_deref());
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
                 print!("{}", view::describe(request, &chrono::Local));
