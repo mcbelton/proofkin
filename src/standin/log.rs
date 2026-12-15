@@ -32,6 +32,7 @@ use super::drafts::Draft;
 use super::listening::{Listed, OffSubject};
 use super::practice::{Graded, Practice};
 use super::reactions::{Reacted, Reaction};
+use super::rule_of_two::Held;
 use super::writing::Writing;
 use super::{
     DAY_SECS, Decision, Judgment, Lacking, ModelUse, Posted, Question, Source, StandIn, answers,
@@ -239,6 +240,11 @@ pub struct Entry {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lacking: Option<Lacking>,
+    /// For an answer that would have posted but a rule held as a draft for the owner, what
+    /// held it: the reason, the topic and its MCP tools (see [`super::rule_of_two`]); none for
+    /// any other entry, and in entries logged before the log kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<Held>,
 }
 
 /// The owner's mark on an answer the stand-in gave (see [`mark`]).
@@ -366,6 +372,11 @@ impl Entry {
             practice: None,
             off_subject: judged.off_subject,
             lacking: judged.lacking,
+            held_by: judged
+                .draft
+                .as_ref()
+                .and_then(|draft| draft.held_by.clone())
+                .map(redacted_held),
         }
     }
 
@@ -497,6 +508,9 @@ impl Entry {
         if let Some(draft) = &self.draft {
             rows.push(("draft", draft.describe()));
         }
+        if let Some(held) = &self.held_by {
+            rows.push(("held by", held.describe()));
+        }
         if let Some(practice) = &self.practice {
             rows.push(("practice", practice.describe()));
         }
@@ -551,7 +565,17 @@ fn redacted_draft(draft: Draft) -> Draft {
         sources: draft.sources.iter().map(redacted_source).collect(),
         ask_for_rest: draft.ask_for_rest.as_deref().map(redacted),
         sent: draft.sent.map(Posting::redacted),
+        held_by: draft.held_by.map(redacted_held),
         ..draft
+    }
+}
+
+/// `held` with secrets redacted from its topic and the names of its MCP servers.
+fn redacted_held(held: Held) -> Held {
+    Held {
+        reason: held.reason,
+        topic: redacted(&held.topic),
+        tools: all_redacted(&held.tools),
     }
 }
 

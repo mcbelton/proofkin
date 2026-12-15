@@ -524,7 +524,8 @@ impl StandIn {
     /// [`StandIn::decide_when`], for a question asked in `place` (see
     /// [`super::listening::Place`]): the fixed rules look only at the place's topics (see
     /// [`StandIn::judge_in`]), and the model routes only among them, doing what the place
-    /// says with a question none of them covers (see [`StandIn::respond_in`]).
+    /// says with a question none of them covers (see [`StandIn::respond_in`]). An answer the
+    /// Rule of Two holds where the place is live waits as a draft (see [`super::rule_of_two`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn decide_in(
         &self,
@@ -561,6 +562,8 @@ impl StandIn {
                     .await
             }
         };
+        // Where it would post on its own, the Rule of Two may hold the answer as a draft.
+        let judged = self.held_by_rule_of_two(owner, judged, place);
         self.dated(owner, judged, absence)
     }
 }

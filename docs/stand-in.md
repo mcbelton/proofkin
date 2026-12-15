@@ -1697,6 +1697,15 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
     it will practice there once saved; a channel not looked up yet shows its score once
     `channel add` looks it up. A place a run sent back to Practice says why, with each case
     that failed.
+    Where the place is live (as picked, saved or not), listens, and answers from a topic that
+    answers (not one that only takes messages) and offers MCP tools, its own or its team's, it
+    shows the Rule of Two's three legs as chips under **Rule of Two** (*reads untrusted text*,
+    *reads private data* and *posts or changes state*, each "yes"), as the Inbox's handlers do
+    (see [The Rule of Two](inbox.md#the-rule-of-two)), then the note "Live holds answers from
+    topic *X*: Rule of Two.". It says those answers wait for the owner as drafts while the asker
+    gets the take-a-message reply, and how to drop a leg: remove topic *X*'s MCP tools, or keep
+    the place in Practice. They follow the place's status, mode and topics as they change,
+    before they are saved.
 
   A listed team stands for its channels not listed on their own. **Remove** takes one out.
   See [What it answers from in each place](#what-it-answers-from-in-each-place). Topic names
@@ -2759,6 +2768,17 @@ waits, and one that can't be sent are refused, naming the field (`text`, `id` or
 nothing changes. Each of the API's calls gives the question's entry as changed (`draft`) and
 the queue now.
 
+An answer held by the Rule of Two rather than by its score has `held_by` on its draft and on
+its log entry: its `reason`, `rule_of_two`, its `topic`, and as `tools`, the MCP servers whose
+tools that topic offers (see [Rule of Two](#rule-of-two)). Its card in **Waiting for you** and
+in the log says **Held: Rule of Two**, with the topic and those servers, and that it would have
+posted to someone else's question in a live place; `proofkin standin log` shows it on a
+`held by` row ("the Rule of Two (rule_of_two): the topic payments-release offers the MCP tools
+of tickets, and the place is live"). In Settings › Stand-in, each topic that answers and offers
+MCP tools shows the three legs as chips on its card, each "yes", as it answers live anywhere the
+owner didn't list, and its note names where its answers wait: each live place listed, as saved,
+that answers from it, and anywhere not listed.
+
 ### Marking answers right or wrong
 
 The owner marks an answer the stand-in gave, or a draft they sent, right or wrong, as the
@@ -3225,6 +3245,48 @@ and so many at once), opening the pull request on the repository's own terms (li
 reviewers, moving its state), and replying where the owner was asked. #2193 also describes a
 5-day bound for the follow-through: the built-in's is 7 days, as long as a plan's own step may
 run (`timeout=` is at most 7 days), so that it doesn't give up on a plan still within its time.
+
+## Rule of Two
+
+A live reply comes under the same rule as the Inbox's `auto` (see
+[The Rule of Two](inbox.md#the-rule-of-two)): an answer may go out alone only if it has at most
+two of these three **legs**:
+
+| Leg | Its chip | For a stand-in reply |
+| --- | --- | --- |
+| It reads input someone untrusted wrote | **reads untrusted text** | Always: each question comes from someone else, with up to 10 earlier messages of its chat or thread |
+| It reaches private data or systems | **reads private data** | Only when the question's topic offers MCP tools (`topics[].mcp`), which read systems live while it answers. The topic's saved knowledge doesn't count: the owner put it there for these askers, the place's `labels` limit what it may hold, and the reply keeps only links to cited sources, so it can't carry that knowledge anywhere else. The Microsoft 365 search of `queue draft` doesn't count either: it only drafts an answer for the owner and sends nothing |
+| It changes state or speaks outside Proofkin | **posts or changes state** | The place is **Live**. A place in **Practice** posts nothing. Anywhere the owner didn't list (1:1 chats, other chats, peers and agents) is always live |
+
+When all three hold, **the answer waits for the owner**:
+
+- An answer that would have posted, in a live place, from a topic that offers MCP tools isn't
+  posted. The asker gets the take-a-message reply, and the answer waits as a draft, as an
+  answer scored between draft-at and post-at does (see [A draft for the owner](#a-draft-for-the-owner)).
+  A topic that only takes messages answers nothing, so the rule never holds it.
+- The log entry says why: `held_by`, with the reason `rule_of_two`, the topic and its MCP
+  servers as `tools` (`proofkin standin log` shows it on a `held by` row).
+- The queue's card says "Held: Rule of Two".
+- **Settings › Stand-in** shows the three legs as chips on each topic that answers with MCP
+  tools and on each live place that answers from one, the same component and words as the Inbox
+  handlers' chips. When all three hold, the place's **Live** shows the note "holds answers from
+  topic *X*: Rule of Two", and says how to drop a leg.
+- `proofkin standin show` warns for each topic whose answers the rule holds in a live place
+  where the stand-in listens, and anywhere you didn't list.
+- The Teams watcher checks the rule again, by the settings as they are, when a reply would
+  post: where the owner set the place live while the stand-in decided a question there in
+  practice, an answer from a topic with MCP tools isn't posted. It is logged as not posted,
+  saying why, and waits in **Waiting for you**, as any reply held after it was decided does.
+
+To drop a leg, remove topic *X*'s MCP tools, so its answers post again, or keep the place in
+Practice, where it posts nothing. Anywhere you didn't list, only removing the topic's MCP tools
+drops one.
+
+**Upgrading:** a live place whose topic has MCP tools starts holding those answers. `proofkin
+standin show` says so, and so do the release notes.
+
+Unchanged: practice, the take-a-message reply, the answer check, the AI label, the confidence
+thresholds, the go-live bar and the evals.
 
 ## Rules that can't be turned off
 

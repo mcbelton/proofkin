@@ -3692,6 +3692,13 @@ details.form-section { display: block; }
    questions wrap rather than widen the dialog. */
 .standin-place-practice { margin-top: 4px; overflow-wrap: anywhere; }
 .standin-place-practice p { margin: 2px 0; }
+/* The Rule of Two (#2709): a live place's and a topic's legs, with the Inbox's handler chips
+   (.inbox-handler-legs), and the note that the place's Live holds answers; why a draft was held. */
+.standin-place-rule { display: flex; flex-direction: column; gap: 4px; margin: 2px 0; }
+.standin-place-rule:empty { display: none; }
+.standin-rule-note { margin: 0; overflow-wrap: anywhere; }
+.standin-held-why { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.standin-held-why p { margin: 0; overflow-wrap: anywhere; }
 .standin-eval-cases { overflow-wrap: anywhere; }
 .standin-topic-pick { display: flex; flex-direction: column; gap: 4px; }
 .standin-entry .standin-place-brief { width: 100%; resize: vertical; }

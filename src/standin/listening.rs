@@ -1626,7 +1626,7 @@ fn merged(old: &Map<String, Value>, mut new: Map<String, Value>) -> Map<String, 
 
 /// Whether two topic names are the same: trimmed, whatever their case, as the stand-in finds
 /// its topics.
-fn same_topic(a: &str, b: &str) -> bool {
+pub(super) fn same_topic(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
