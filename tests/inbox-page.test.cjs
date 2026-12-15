@@ -428,12 +428,13 @@ async function fetch(url, options = {}) {
   const answered = typeof value === "function" ? value(sent) : value;
   return response(answered?.status ?? 200, answered?.status ? answered.body : answered);
 }
-/// The requests that change something (not GETs) sent while `work` ran.
+/// The requests that change something (not GETs) sent while `work` ran. The handler dialog's
+/// questions for its Rule of Two's legs (#2668) change nothing, and are left out.
 async function writes(work) {
   const before = requests.length;
   await work();
   await settle();
-  return requests.slice(before).filter((r) => r.method !== "GET");
+  return requests.slice(before).filter((r) => r.method !== "GET" && r.path !== "/api/inbox/actions/rule-of-two");
 }
 
 class EventSource {

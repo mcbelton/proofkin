@@ -456,6 +456,20 @@ pub(super) fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
             return Some(format!("folder '{folder}' on {}: {reason}", peer.name));
         }
     }
+    if step.checks.iter().any(|c| c == crate::spec::HOOKS) {
+        if peer.older_than(crate::spec::HOOKS_SINCE) {
+            return Some(format!(
+                "{} runs v{}: it has no check {} (v{} does)",
+                peer.name,
+                peer.version.as_deref().unwrap_or_default(),
+                crate::spec::HOOKS,
+                crate::spec::HOOKS_SINCE
+            ));
+        }
+        if let Some(reason) = crate::shares::hooks_refusal(share.access) {
+            return Some(format!("folder '{folder}' on {}: {reason}", peer.name));
+        }
+    }
     let missing: Vec<&str> = step
         .checks
         .iter()
@@ -2504,6 +2518,45 @@ ship after build pr #any:app",
             Some(
                 "folder 'app' on worker: check changed runs the folder's tests, so it needs \
                  full access"
+            )
+        );
+    }
+
+    /// Issue #2523: the plan check accepts the built-in `hooks` in `verify=` where the folder
+    /// can run it (a worker on v0.56.19 or later, with full access in it), with no folder
+    /// check of that name, and says why elsewhere.
+    #[test]
+    fn the_plan_check_accepts_the_hooks_check_where_the_folder_can_run_it() {
+        let mut worker = any_peer("worker", vec![Provider::Copilot], &["app"]);
+        worker.shares[0].access = Access::Full;
+        worker.shares[0].checks = vec!["fmt".into()];
+        let step = Plan::parse("fix @worker:app verify=fmt,hooks Fix it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(step.checks, ["fmt", "hooks"]);
+        for version in [None, Some("0.56.19"), Some("0.100.0")] {
+            worker.version = version.map(str::to_owned);
+            assert_eq!(unable(&step, &worker), None, "{version:?}");
+        }
+        worker.version = Some("0.56.18".into());
+        assert_eq!(
+            unable(&step, &worker).as_deref(),
+            Some("worker runs v0.56.18: it has no check hooks (v0.56.19 does)")
+        );
+        worker.version = None;
+        worker.shares[0].checks.clear();
+        let only_hooks = Plan::parse("fix @worker:app verify=hooks Fix it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(unable(&only_hooks, &worker), None);
+        worker.shares[0].access = Access::WorkspaceWrite;
+        assert_eq!(
+            unable(&only_hooks, &worker).as_deref(),
+            Some(
+                "folder 'app' on worker: check hooks runs the repository's own git hooks, so it \
+                 needs full access"
             )
         );
     }

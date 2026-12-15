@@ -55,6 +55,14 @@ impl Inner {
                 crate::spec::CHANGED
             );
         }
+        if task.checks.iter().any(|c| c == crate::spec::HOOKS) {
+            bail!(
+                "{} runs '{}' only in a model's step: it runs the repository's commit hooks on \
+                 the step's change",
+                self.name,
+                crate::spec::HOOKS
+            );
+        }
         if task.patch.is_some()
             || task.fan_in.is_some()
             || task.team.is_some()

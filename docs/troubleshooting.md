@@ -421,6 +421,13 @@ the repository asks for (`engines`, `.nvmrc`, `requires-python`, `.python-versio
 `go.mod`, `global.json`) and the fix. The agent looks tools up on the `PATH` it started
 with: after installing one or changing `PATH`, restart the agent.
 
+**Hooks.** A step whose `verify=` has `hooks` fails, without running the hooks, when the
+member lacks the tool its repository's hook setup needs (`pre-commit`, `lefthook`, or Node for
+husky) or its hook environments. The check's output says what is missing, on which member and
+how to install it, and Doctor's hook lines say it too. Install it on that member and restart
+its agent, or drop `hooks` from `verify:`
+([Git hooks](connect-repository.md#git-hooks)).
+
 **A model's own builds (Windows).** When a model builds or tests Rust code in its shell on a
 Windows worker and stops at `linker 'link.exe' not found` or `failed to find tool "cl.exe"`,
 run `proofkin doctor` on the worker. Its `model linking (Rust)` line says `OK` only when the

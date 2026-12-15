@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "HOOKS-CHECK-FILES-ARE-DATA",
+      "area": "checks",
+      "claim": "The hooks check passes the files a step changed to pre-commit as file names only: a changed file named like an option, such as `--config=evil.yaml`, gets `./` before it, so it can't change which config pre-commit runs (always the base commit's) or add an option.",
+      "tests": [
+        "lib::hooks_check::an_option_like_changed_file_cannot_change_pre_commits_config"
+      ]
+    }
+  ]
+}
