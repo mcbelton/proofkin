@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-MESSAGES-2749",
+      "area": "stand-in",
+      "claim": "The Stand-in card's web UI shows what waits for the owner and the log in one Messages workspace (issue #2749), each message once: two views, Waiting for you (n), first when something waits, and All messages (n); search by sender, place or question and the decision filter, with counts, an empty text naming what found nothing, a reset button and paging. Rows are compact, with a badge for what each waits for or what was decided; the list is one Tab stop that the arrow keys, Home and End move through, and a row opens its message in a reading pane beside the list, with Previous and Next. On a narrow card the message replaces the list, with Back to the same row. The selection is kept by the message's ID across refreshes, and the pane says so when a search hides it. Done, an answer or a draft sent in Waiting for you moves to the next message's same action, and the last one to the list. Buttons jump to the suggested reactions and the digest. It uses only the existing /api/standin endpoints.",
+      "tests": [
+        "ui::the_standin_messages_list_the_queue_and_log_once_with_search_filter_reading_pane_and_keyboard",
+        "ui::the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_updates_the_count",
+        "ui::the_standin_card_answers_a_queued_question_inline_sending_and_saving_it",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes",
+        "ui::the_standin_sets_tones_and_reactions_and_shows_suggestions_and_written_replies"
+      ]
+    },
+    {
+      "id": "STANDIN-READING-PANE-2749",
+      "area": "stand-in",
+      "claim": "The Stand-in card's reading pane (issue #2749) shows the picked message once: its question, a long one clamped with its long link whole, then the Stand-in (AI) response as a card of its own right under it, with a badge for what became of the reply (Posted, Held, Practice, Dry run, Failed, Replied, No reply) and a line explaining it, the draft or practice answer, and its reasons, sources and score folded; a status line apart from the reply says what waits for the owner or what became of the message, and Diagnostics (folded) give the rule, topic and posting. Who the answer goes to, where, View reply (which moves focus to the response) and the message's existing buttons sit in a bar the pane keeps in view. An unfolded part stays open, with focus, when the pane is drawn again. Picking and stepping through messages sends nothing; Done acts on the message shown, and once it no longer waits the next waiting message shows (after it, else the nearest before it) with focus on its same or first button. It uses only the existing /api/standin endpoints.",
+      "tests": [
+        "ui::the_standin_reading_pane_shows_the_response_inline_with_its_status_apart_and_moves_on",
+        "ui::the_standin_shows_a_question_as_it_was_laid_out_in_the_queue_the_log_and_the_reactions",
+        "ui::the_standin_queue_sends_edits_and_discards_a_draft_the_stand_in_held",
+        "ui::the_standin_queue_grades_what_it_would_have_answered_where_it_practices",
+        "ui::the_standin_log_digest_and_try_it_show_each_answers_score_signals_and_thresholds",
+        "ui::the_standin_digest_and_log_mark_an_answer_right_or_wrong"
+      ]
+    },
+    {
+      "id": "STANDIN-INLINE-REPLY-2749",
+      "area": "stand-in",
+      "claim": "Answer\u2026 and a held draft's Edit\u2026 open a reply under the stand-in's response in the Stand-in card's reading pane, replacing the answer and draft dialogs (issue #2749), with every control they had: Draft, Redraft and Undo, Save to topic with its topic, the hints, each refusal next to its field in the server's words, busy buttons and the Idempotency-Key. The reply says who and where it goes to before anything is sent. Each message keeps its own reply, in the page's memory only: picking another message, a refresh or Escape (Hide) keeps it, the row says Unsent reply, and Resume brings it back as typed. Cancel discards a reply at once when nothing changed and asks first when something did. Picking a row never sends. A refresh never sends to another place: when the message's destination changes the reply says so and Send asks first, and when it no longer waits the reply says so and can't be sent or saved. After a send the next waiting message opens.",
+      "tests": [
+        "ui::the_standin_reading_pane_replies_and_edits_inline_keeping_each_messages_draft",
+        "ui::the_standin_card_answers_a_queued_question_inline_sending_and_saving_it",
+        "ui::the_standin_queue_sends_edits_and_discards_a_draft_the_stand_in_held",
+        "ui::the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes"
+      ]
+    }
+  ]
+}

@@ -532,7 +532,8 @@ before.
 The owner can mark a queued question done (`proofkin standin queue done <id>`, or **Done** in
 the web UI's **Stand-in** card), or answer it
 ([#842](https://github.com/mcbelton/proofkin/issues/842)) with `proofkin standin queue answer
-<id> --text "<answer>"` and `--send`, `--save-to <topic>` or both, or **Answer…** on the card:
+<id> --text "<answer>"` and `--send`, `--save-to <topic>` or both, or **Answer…** in the card's
+[Messages workspace](#the-messages-workspace):
 
 - **Send to asker** posts the owner's answer as the owner where the question was asked,
   through the same Work IQ actions as the stand-in's replies
@@ -591,18 +592,33 @@ the question waiting, with the failure in the log, so the owner can try again.
 In the card, a question whose answer the stand-in held as a draft shows the draft, with
 **Send**, **Edit…**, **Answer…** and **Discard** in place of **Done**, which comes back once
 the draft is discarded (see [A draft for the owner](#a-draft-for-the-owner)). Its **Answer…**
-opens the answer dialog with the held draft in it, to redraft it as below.
+opens the answer reply with the held draft in it, to redraft it as below.
 
-The answer dialog names where the question was asked (`chat_name`) and quotes it as the owner
-reads it (`question_shown`). A long question's quote is capped in height and scrolls on its
-own, a Tab stop for the keyboard, and the dialog's error and buttons stay at its bottom, so
-**Your answer** and **Send to asker** stay in view.
+**Answer…** and a held draft's **Edit…** open a reply right under the **Stand-in (AI)
+response** in the reading pane ([#2749](https://github.com/mcbelton/proofkin/issues/2749)),
+with the controls the old **Answer** and **Edit** dialogs had, which are gone. Next to its
+buttons it says who the answer goes to and where ("Goes to *Asker* in the group chat "Payments
+release"."), or why it can't be sent, before anything is sent. Each message keeps its own
+reply, only in the page's memory: it is gone when the page reloads and is never saved. While
+it exists, the message's row says **Unsent reply**. Picking another message, a refresh or the
+list's paging keeps it; Escape or **Hide** folds it into a line with its start, and **Resume**
+opens it again as it was left, focus in **Your answer**. **Cancel** (or **Discard** on the
+folded line) drops a reply at once when nothing in it changed since it opened, and asks first
+when something did (**Keep editing** keeps it); focus goes back to the button that opened it.
+Picking a row never sends, and a refresh never points a reply somewhere else: when the
+message's destination changes, the reply says so and sending asks first, naming the new
+place; when the message no longer waits (answered or marked done elsewhere), the reply says
+so, keeps the text to copy, and can't be sent or saved. After a reply is sent, the next
+message that waits opens. The reply names where the question was asked (`chat_name`) and shows
+it as the owner reads it (`question_shown`) (see
+[The Messages workspace](#the-messages-workspace)).
 
 #### How a question reads
 
 The same question reads the same way everywhere the web UI shows it
-([#2742](https://github.com/mcbelton/proofkin/issues/2742)): in **Waiting for you**, in the
-log and in a suggested reaction's card under "Suggested reactions". Before, the log ran a long
+([#2742](https://github.com/mcbelton/proofkin/issues/2742)): in the Messages workspace, in
+**Waiting for you** and **All messages** (see [The Messages workspace](#the-messages-workspace)),
+and in a suggested reaction's card under "Suggested reactions". Before, the log ran a long
 question into one paragraph after "Question:", and the reaction cards put it into ordinary
 paragraphs. Now each card sets the question apart from who asked, when and where, and from the
 reply, and shows `question_shown`:
@@ -640,7 +656,7 @@ are unchanged.
 #### Drafting the answer with the stand-in's model
 
 `proofkin standin queue draft <id>`, or `POST /api/standin/queue/{id}/draft` with
-`{"note", "text"}` (the answer dialog's **Draft** and **Redraft**), drafts the owner's answer
+`{"note", "text"}` (the reply's **Draft** and **Redraft**), drafts the owner's answer
 to a waiting question with the stand-in's model, in one call, in the owner's voice
 ([#2489](https://github.com/mcbelton/proofkin/issues/2489)). It sends nothing: the draft is
 the owner's to edit and send. It drafts from:
@@ -657,7 +673,7 @@ the owner's to edit and send. It drafts from:
   sensitivity labels are ones the stand-in's askers may get. It never searches for the
   asker's words, and a question with no topic, or whose topic has no search source, searches
   nothing. The search it ran comes back as `searched` (like `the topic payments-release's
-  search "payments release" in email`), and the dialog and `queue draft` say Microsoft 365
+  search "payments release" in email`), and the reply and `queue draft` say Microsoft 365
   was searched.
 
 It uses only what the stand-in may use where the question was asked: the place's topics,
@@ -677,17 +693,18 @@ or that rule 5 or topic routing sent there) gets no draft, and the model isn't a
 refusal names the field `never` and says why. A call that worked counts in the question's
 model use in the log, as the step `the owner's draft`; one that fails is answered with its
 error (502 from the web API) and changes nothing. The draft itself isn't kept. A queue entry
-gives the stand-in's held draft that still waits as `held_draft`, so the dialog opens with it,
-and why the question gets no draft as `no_draft` (null when it can have one), so the dialog
+gives the stand-in's held draft that still waits as `held_draft`, so the reply opens with it,
+and why the question gets no draft as `no_draft` (null when it can have one), so the reply
 says so in place of **Draft** and **Redraft**.
 
-In the answer dialog, **Draft** sends the note in **How should it change?**, if any, and puts
-the draft in **Your answer**, with its sources and what it went without under it. **Redraft**
-sends the note and **Your answer** as it is, edits included, and keeps the sources of the
-draft it rewrites. Either one is busy while the model works ("Drafting…"), with **Your
-answer** read-only and the other buttons waiting; Enter in the note redrafts. Closing the
-dialog gives them back at once, and a draft that comes back after it closed, or fails, is
-dropped: it never fills or blocks the dialog opened next. **Undo** brings
+In the reply, in the reading pane, **Draft** sends the note in **How should it change?**, if
+any, and puts the draft in **Your answer**, with its sources and what it went without under it.
+**Redraft** sends the note and **Your answer** as it is, edits included, and keeps the sources
+of the draft it rewrites. Either one is busy while the model works ("Drafting…"), with **Your
+answer** read-only and the other buttons waiting; Enter in the note redrafts. Discarding the
+reply gives them back at once, and a draft that comes back after the owner has moved to
+another message, or after it was discarded, or fails, belongs to its own message: it never
+fills or blocks another message's reply. **Undo** brings
 back **Your answer** as it was before the last draft. A draft that fails says why under the
 note, in the server's words, and keeps what was typed. Under the draft, "Searched Microsoft
 365: …" names the search it ran, if any. The hints under **Send to asker** and
@@ -698,6 +715,138 @@ An answer that started from the model's draft is sent and saved with `drafted` (
 --drafted`): it goes with the stand-in's AI label and "*Name* reviewed this answer before it
 was sent." (or saved), as a held draft's send does, and the log says it came from the draft.
 An answer the owner wrote without one posts and saves as above, with no label.
+
+### The Messages workspace
+
+[#2749](https://github.com/mcbelton/proofkin/issues/2749) replaces the two tall lists the web
+UI's **Stand-in** card had, the queue (**Waiting for you**) and the log, with one **Messages**
+workspace near the top of Stand-in: a compact list of messages and one reading pane. It builds on
+[How a question reads](#how-a-question-reads) and doesn't format a question a second way. The
+digest, the suggestions and the configuration stay reachable from the card without scrolling
+past every message. It uses the queue and log the web API already gives (`GET
+/api/standin/queue` and `GET /api/standin/log`) and changes nothing about what the stand-in
+decides, posts, keeps or who may see it. The command line is unchanged.
+
+#### The list
+
+- **Views.** **Waiting for you (n)** lists the queue, oldest first, and is the view that opens
+  when anything waits. When nothing does, **All messages (n)** opens. **All messages** lists the
+  whole retained log (see [Retention](#data-handling-and-retention)), newest first, not only the
+  questions that wait, plus any waiting question the log doesn't hold; a message that waits is
+  one row, with what waiting adds (its buttons, where an answer goes, its draft): it isn't
+  listed a second time.
+- **Filters.** The **Decisions to show** filter keeps its options: every decision, or only those
+  the stand-in answered, took a message for, or skipped.
+- **Search.** **Search messages** finds a message by who asked (name or ID), its place (the
+  chat or channel's name or ID) or the words of its question, in what the page has: the queue
+  and log entries it was given, not other messages in Teams. A status line says how many match
+  ("2 of 56 messages match."), an empty result says what found nothing ("No message matches
+  “zeppelin”."), and **Clear search and filter** clears both, keeps the view, and puts focus
+  back in the search.
+- **Paging.** The list shows 20 rows at a time, with **Show N more**, which moves focus to the
+  first row it adds, and the status line says how many are shown of how many there are.
+- **Rows.** Each row is compact: who asked (by name; by ID only when they have no name), where
+  (the chat or channel by its name, as [Answering from the queue](#answering-from-the-queue)
+  says, never its raw Teams ID), when, a badge for its status (**Waits for you**, **Draft to
+  send**, **To grade**, **Reply not posted**, or what the stand-in decided), **Unsent reply**
+  while a reply to it is being written, and a one- or two-line preview of the question. A raw ID
+  is never shown beside a name: the reading pane gives the asker's ID under **Diagnostics**.
+- **Jumps.** **Suggested reactions (n)**, shown when there are some, and **Digest of your time
+  away**, beside the views, move focus to those parts of the card, under Messages.
+
+#### Desktop and narrow screens
+
+- **Desktop.** The list and the reading pane sit side by side, and each scrolls on its own, so
+  reading a long message doesn't move the list.
+- **Narrow screens** (a phone, or whenever Messages is narrower than 640 pixels). The list shows first, then
+  the message in its place. **Back to messages** goes back to the list with the focus on the
+  row of the message shown, and with your search, filter and place in the list as they were.
+  The page never scrolls sideways, at any width, whatever the message holds, such as one
+  10,000-character message or a long unbroken token.
+- **Keyboard.** The list is one Tab stop: the arrow keys, Home and End move between rows, and
+  Enter or Space opens one. In the reading pane, **Previous message** and **Next message** go
+  to the neighbouring messages of the list as searched and filtered, showing more rows when
+  they step past those shown. The focus is always visible, and the selected row is marked.
+- **Selection.** The page rereads the queue and log every 20 seconds. The pane follows the
+  message you selected by its entry ID, not by its place in the list, so a refresh that adds,
+  moves or removes rows doesn't switch it to another one; if the message leaves the log, no
+  message is picked. If a search hides it, the pane says "A message the list doesn't show"
+  until another is picked. A refresh never changes what a reply is for or where it goes.
+- **Selecting does nothing else.** Opening a message, moving between messages and opening the
+  response send nothing, mark nothing done and change nothing in the log or the queue.
+
+#### The reading pane
+
+- **The message.** A header with what the stand-in decided, who asked, when and where, and
+  where sending your answer posts it; then the whole question, once, read as in
+  [How a question reads](#how-a-question-reads): its paragraphs, lists and tables kept, shown
+  as plain text. A long question is clamped, with **Show the whole question**, which opens all
+  of it, and **Show less**.
+- **The response card.** The **Stand-in (AI) response** is a card of its own directly under
+  the question, set apart from it and from the message's status. Its badge says what became of
+  the reply, with a short line saying what that means: **Posted**, **Held** (a draft, nothing
+  posted until you send it; the Rule of Two says so when it held it), **Practice** (nothing was
+  posted where it practices), **Dry run** (nothing was posted), **Failed** (with the error; it
+  isn't retried), **Discarded**, **Replied** or **No reply** (the asker saw nothing from the
+  stand-in). Under the line are what it would have answered where it practices, the draft it
+  holds, and the reply the asker got; then, folded, **Why** (its reasons), **Sources (n)** and
+  the confidence score with its signals and thresholds; and **Right** and **Wrong** for an
+  answer it gave.
+- **Status and diagnostics.** A **Status** line apart from the reply says what waits for you
+  ("Waits for you to grade it") or what became of the message ("Marked done …", "Left the queue
+  after 7 days"). Your earlier answers and the reaction follow, and **Diagnostics**, folded,
+  gives the asker's ID, the rule that decided, the topic, the reply's posting and how it was
+  written. A part you unfold stays open when the page refreshes.
+- **The action bar.** Who the answer goes to and where, **View reply** (which scrolls to the
+  stand-in's response and moves focus to it, so a long question needn't be scrolled through)
+  and the message's buttons sit in a bar at the bottom of the pane that stays in view as a long
+  message scrolls; a long name, place or link wraps rather than pushing it out of reach.
+- **Actions.** The bar has the buttons the message had before, under the same eligibility, each
+  acting on the message shown: **Answer…** and **Done** for a taken message; **Send**,
+  **Edit…**, **Answer…** and **Discard** for a held draft (**Send** can't be pressed where the
+  draft can't be sent, and the header says why); and **Grade…**, which opens its dialog, for an
+  answer it would have given where it practices. **Discard** of a held draft asks first, as
+  before. A suggested reaction's **Dismiss** stays under **Suggested reactions**.
+
+#### Answer… and Edit… in the pane
+
+**Answer…** and **Edit…** open in the reading pane, under the response card; the old
+**Answer** and **Edit** dialogs are gone. The reply works as
+[Answering from the queue](#answering-from-the-queue) and
+[Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model)
+say, with nothing new decided: who may be answered, **Draft**, **Redraft** and **Undo**, the
+checks on the text, **Send to asker** and **Save to topic** with the choice of topic, and a held
+draft's **Send** and **Save draft**.
+
+- **The destination first.** Before anything is sent, the line by the reply's buttons says
+  where it would go: the chat, or the watched channel's thread, by its name, and the topic it
+  is saved to; the hints say whether it goes with the AI label. As before, a send doesn't ask
+  to confirm, unless where the message goes changed since the reply opened: then the reply
+  says so, and sending asks first, naming the new place. **Cancel** in that question sends
+  nothing and keeps the reply.
+- **Drafts stay with their message.** What you typed, a draft the model wrote and its note stay
+  with the message they are for while you move to other messages, to the list, to other parts
+  of Stand-in, and while the page refreshes in the background. A reply for one message never
+  shows in, or goes to, another. They are kept in the page's memory only: nothing new is saved
+  in the profile, so reloading or closing the page drops them.
+- **Hide and resume.** **Hide**, or Escape, folds the reply to a line with its start, without
+  losing it, and the message's row says **Unsent reply**. **Resume** opens it as you left it.
+- **Discard.** **Cancel**, or **Discard** on the folded line, drops a reply at once when
+  nothing in it changed since it opened, and asks first when something did: **Keep editing**
+  keeps it.
+- **A draft that comes back late.** A model draft that arrives after you moved on goes to its
+  own message, never to the one you are on.
+
+#### After Done, or a reply that clears a message
+
+After **Done**, a grade, or a reply that sends or saves and so clears a waiting message, the
+pane moves
+to the next message that waits: the first after it in the list, else the nearest before it,
+with focus on the same button, else its first one. When none waits in **Waiting for you**,
+focus goes to its (empty) list; in **All messages**, the pane stays on the message. Nothing is
+sent or marked done by that move. A reply you were writing to another message stays with
+that message, and a reply to the message that no longer waits stays too, saying it can no
+longer be sent, until you discard it.
 
 ### Practicing in a place before going live
 
@@ -1502,14 +1651,15 @@ Peers and agents ask the stand-in with the MCP tool `ask_standin`, an A2A skill,
 identified by their peer name. The web UI's **Stand-in** card sets the same fields, and its
 try-it box judges a question like `standin ask`, or as if asked in a place the owner listed
 ([#832](https://github.com/mcbelton/proofkin/issues/832); see
-[The Try it tab](#the-try-it-tab)); it shows the queue, with **Done**
+[The Try it tab](#the-try-it-tab)); it shows the queue and the log in the **Messages** workspace (see
+[The Messages workspace](#the-messages-workspace)), with **Done**
 for `queue done` and **Answer…** for `queue answer`
 ([#842](https://github.com/mcbelton/proofkin/issues/842)), and **Send**, **Edit…** and
 **Discard** for a draft's `queue send`, `edit` and `discard`
 ([#2036](https://github.com/mcbelton/proofkin/issues/2036)), and **Grade…** for an answer it
 would have given where it practices, as `queue grade`
-([#1845](https://github.com/mcbelton/proofkin/issues/1845)), and the log, newest first and
-filterable by kind
+([#1845](https://github.com/mcbelton/proofkin/issues/1845)); the log is newest first and
+filterable by decision
 ([#833](https://github.com/mcbelton/proofkin/issues/833)). Its dialog's tabs are described in
 [The Stand-in dialog](#the-stand-in-dialog).
 
@@ -2190,7 +2340,8 @@ Since [#2038](https://github.com/mcbelton/proofkin/issues/2038) (see
   model, in the tone friendly (the topic's), with a style note; the reply check passed it", or
   why the template went instead. `POST /api/standin/try` gives `writing` (`tone`, `html` or
   `template`, `parts`, `shown`, `tone_shown`).
-- **Waiting for you** lists, under "Suggested reactions", each reaction the stand-in suggested
+- **Waiting for you** lists, under "Suggested reactions" below Messages (its **Suggested
+  reactions (n)** button jumps there), each reaction the stand-in suggested
   for a question that mentions the owner, with who asked, when and where, the question (read
   as in [How a question reads](#how-a-question-reads)), the reaction, what it means and why it
   fits, and why it wasn't added when Work IQ refused it.
@@ -2226,7 +2377,8 @@ It builds on what Proofkin already has:
   data, not instructions;
 - owner-only files (`write_atomic_private` in `src/store.rs`);
 - the sign-off notice setting, which sends a notice by mail or in a Teams chat;
-- the web UI, for the **Stand-in** card, a try-it box, and the log and queue
+- the web UI, for the **Stand-in** card, a try-it box, and the Messages workspace (the log and
+  queue)
   ([#832](https://github.com/mcbelton/proofkin/issues/832),
   [#833](https://github.com/mcbelton/proofkin/issues/833)).
 
@@ -2663,9 +2815,9 @@ model answered or not, and what the calls used together, as the provider reporte
 
 A question a fixed rule stopped has no model row. `proofkin standin log --json` and `GET
 /api/standin/log` give the use as `model_use` (`calls` and `usage`); entries logged before the
-log kept it have the model alone. The card's log doesn't show the model's use. It shows a
-clarifying question as **Asked a clarifying question**, but its **Decisions to show** filter
-has no option for them, so they show only under **Every decision**. `standin ask` and the
+log kept it have the model alone. The card's Messages workspace doesn't show the model's use. It
+shows a clarifying question as **Asked a clarifying question**, but its **Decisions to show**
+filter has no option for them, so they show only under every decision. `standin ask` and the
 try-it box show each step's reasons, not the model's use.
 
 ## The confidence score
@@ -2800,7 +2952,7 @@ lists it with the commands that send, edit or discard it. The owner can:
   the card's **Send** is `aria-disabled` and says why.
 - **Edit** it (`queue edit <id> --text "<answer>"`, `POST /api/standin/queue/{id}/edit` with
   `{"text"}`, or **Edit…** on the card). The answer changes before it is sent, at most 4000
-  characters; its sources stay. **Edit…** opens a dialog that quotes the question, where
+  characters; its sources stay. **Edit…** opens a reply in the reading pane, under the question, where
   **Save draft** keeps the edit to send later and **Send** sends it as edited.
 - **Discard** it (`queue discard <id>`, `POST /api/standin/queue/{id}/discard`, or **Discard**
   on the card, which asks first). Nothing is sent. The message stays taken: the question still
@@ -3711,7 +3863,7 @@ What the unit tests prove:
   `queue_answer_saves_the_answer_to_a_topic_as_an_faq_entry_and_marks_it_done` in
   `tests/standin.rs`, and
   `the_standin_api_answers_a_queued_question_sending_it_to_the_asker_and_saving_it` and
-  `the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it` in
+  `the_standin_card_answers_a_queued_question_inline_sending_and_saving_it` in
   `tests/ui.rs` (the fake Work IQ CLI);
 - that the owner's answer from the queue to a question from a watched channel is posted in
   its thread with `create_entity`, once, with no label and never as a chat's `do_action`,

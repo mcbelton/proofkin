@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-MESSAGES-UX-2749",
+      "area": "stand-in",
+      "claim": "Settings › Stand-in's Messages (#2749) passes the UX check (e2e/tests/standin-messages.spec.mjs, the standin-messages-light and standin-messages-dark projects) in a real browser at 1440 × 900 and 390 × 844, in the light and the dark theme, on 56 synthetic messages its own routes answer (e2e/ux/standin-messages.mjs): Waiting for you and All messages with their counts; the search by who asked, where and the question's words, the decision filter, no match in the words searched, and Clear giving the whole list back; Show 20 more until all show; the list as one Tab stop moved through with the arrow keys, Home and End, and Previous and Next past the rows shown, each with its focus shown; the message picked kept by its ID when the lists are read again with a newer message, and nothing picked once it leaves the log; Done, Send, Discard (asked, then cancelled), Grade… and Right and Wrong each posting for the message shown and no other; a question of 10,000 characters on many lines and a 400-character token with no spaces shown without the page or Messages running sideways, held to the check's measurements and axe; and, on a phone, Back giving the list back with its search, filter, scroll and the row of the message shown focused. At both sizes, the Stand-in (AI) response shows as a card right under the question with its badge (Posted, Held, Practice, No reply), and View reply moves focus to it past a question shown whole; Answer… opens a reply under the response, not a dialog, saying where it goes before it is sent, sends it once for that message only, then shows the next message that waits, focus on its Answer…; Edit… on a held draft opens in the pane, Save draft keeps the edit, and Send posts it as edited; each message keeps its own reply across Previous, Next and a refresh that adds a message, while a slow draft lands only in its own reply and the reply being typed keeps its text and focus; Hide and Escape fold a reply that Resume brings back, and Discard asks first, Keep editing keeping it; and a refresh that moves where a reply goes says so, and sending asks first, Cancel sending nothing. Picking a message, reading it and moving between messages send nothing.",
+      "live": [
+        {
+          "check": "e2e/tests/standin-messages.spec.mjs Stand-in Messages*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

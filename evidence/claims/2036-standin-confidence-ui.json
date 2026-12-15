@@ -29,7 +29,7 @@
     {
       "id": "STAND-CONFIDENCE-UI-DRAFTS",
       "area": "stand-in",
-      "claim": "A draft the stand-in held shows in Waiting for you with its question, the stand-in's answer, its score and where Send posts it, with Send, Edit… and Discard (#2036). Send posts it as the answer, quoting the question in the asker's Teams chat; Edit… changes its text in a dialog, saving it unsent or sending it as edited, an empty answer refused next to it; Discard asks first and keeps the message taken, with Answer… and Done. A peer's draft can't be sent and says why; a stale Send shows the server's refusal.",
+      "claim": "A draft the stand-in held shows in Waiting for you with its question, the stand-in's answer, its score and where Send posts it, with Send, Edit… and Discard (#2036). Send posts it as the answer, quoting the question in the asker's Teams chat; Edit… changes its text in a reply under the stand-in's response, saving it unsent or sending it as edited, an empty answer refused next to it; Discard asks first and keeps the message taken, with Answer… and Done. A peer's draft can't be sent and says why; a stale Send shows the server's refusal.",
       "tests": [
         "ui::the_standin_queue_sends_edits_and_discards_a_draft_the_stand_in_held"
       ]

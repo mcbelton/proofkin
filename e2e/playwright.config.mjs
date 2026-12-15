@@ -49,5 +49,9 @@ export default defineConfig({
     // their own, as its tests save assigned-work members the screens' tests would show.
     { name: "inbox-settings-light", testMatch: /inbox-settings\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "inbox-settings-dark", testMatch: /inbox-settings\.spec\.mjs/, use: { colorScheme: "dark" } },
+    // Settings › Stand-in's Messages (#2749): its list and reading pane on 56 synthetic messages
+    // its own routes answer, at a desktop's window and a phone's.
+    { name: "standin-messages-light", testMatch: /standin-messages\.spec\.mjs/, use: { colorScheme: "light" } },
+    { name: "standin-messages-dark", testMatch: /standin-messages\.spec\.mjs/, use: { colorScheme: "dark" } },
   ],
 });

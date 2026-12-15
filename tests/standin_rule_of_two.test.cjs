@@ -17,8 +17,9 @@ const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
-for (const id of ["standin-dialog", "standin-setup-dialog", "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog",
-  "standin-grade-dialog", "confirm-dialog"]) mount(index, "dialog", `id="${id}"`);
+for (const id of ["standin-dialog", "standin-setup-dialog", "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog"]) {
+  mount(index, "dialog", `id="${id}"`);
+}
 
 const sandbox = Object.assign(loadApp({}), {
   document, Node, HTMLElement: Element, console,
@@ -196,12 +197,18 @@ function rule(name) {
     entry("bbbbbbbb", { topic: "release" }),
   ];
   S.renderStandinQueue();
-  const held = $('#standin-queue li[data-id="aaaaaaaa"]').querySelector(".standin-held-why");
+  // Each shows in Messages' reading pane once its row is picked.
+  const card = async (id) => {
+    await fire($(`#standin-messages .standin-row-open[data-id="${id}"]`), "click");
+    return $(`#standin-reader .standin-waiting[data-id="${id}"]`);
+  };
+  const held = (await card("aaaaaaaa")).querySelector(".standin-held-why");
   assert.equal(words(held.querySelector(".badge")), "Held: Rule of Two");
   assert.equal(words(held.querySelector("p")),
     "Its topic release reads systems live through the MCP tools of docs and tickets, and it would have posted to someone else's question in a live place: so it waits for you to send, and the asker got the take-a-message reply.");
-  assert.equal($('#standin-queue li[data-id="bbbbbbbb"]').querySelector(".standin-held-why"), null);
-  assert.ok(!words($('#standin-queue li[data-id="bbbbbbbb"]')).includes("Rule of Two"));
+  const other = await card("bbbbbbbb");
+  assert.equal(other.querySelector(".standin-held-why"), null);
+  assert.ok(!words(other).includes("Rule of Two"));
 
   // ---------- each topic's card, as saved ----------
   // payroll is answered live only in Design review, of the places listed; and with no live place

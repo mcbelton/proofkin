@@ -11837,6 +11837,34 @@ route of the check's own ([e2e/ux/inbox-settings.mjs](e2e/ux/inbox-settings.mjs)
 Settings › Inbox, Assigned work says no handler is made from it and **Add the assigned-work
 handler…** opens Add a handler with it picked; members no peer or squad matches are saved with
 a warning each. They run on agents of their own, as they save assigned-work members.
+The `standin-messages-light` and `standin-messages-dark` projects
+(`e2e/tests/standin-messages.spec.mjs`, #2749) check Settings › Stand-in's Messages at a
+desktop's window (1440 × 900) and a phone's (390 × 844), on 56 synthetic messages that routes of
+the check's own answer ([e2e/ux/standin-messages.mjs](e2e/ux/standin-messages.mjs)), among them
+a held draft, an answer to grade, askers with no name, a question of 10,000 characters on many
+lines and a 400-character token with no spaces. They check:
+- the two views and their counts;
+- the search by who asked, where and the question's words, the decision filter, no match, and
+  Clear;
+- **Show 20 more**;
+- the list's arrow keys, Home and End, and **Previous** and **Next**, each with its focus
+  shown;
+- the message picked kept by its ID when the lists are read again;
+- **Done**, **Send**, **Discard**, **Grade…**, **Right** and **Wrong** each posting for the
+  message shown;
+- on a phone, **Back** giving the list back with its search, filter, scroll and row focused;
+- the **Stand-in (AI) response** card right under the question with its badge, and **View
+  reply** moving focus to it;
+- **Answer…** and **Edit…** opening a reply in the pane, not a dialog, that says where it goes
+  before it is sent and is sent once for its own message, then the next message that waits;
+  a held draft's edit saved, then sent as edited;
+- each message's reply kept across **Previous**, **Next** and a refresh while a slow draft
+  lands only in its own reply; **Hide**, Escape and **Resume**; **Discard** asking first; and
+  a reply whose destination a refresh moved asking before it is sent;
+- that nothing runs sideways, including under the checks above and axe.
+
+Picking and moving between messages must send nothing: no reply is sent and no answer is
+marked or marked done.
 The UX check's own CI workflow,
 [.github/workflows/ux.yml](.github/workflows/ux.yml), runs on Linux for every pull request
 that changes `ui/`, `src/ui*` or the check itself, and fails the pull request on a failing
@@ -11865,6 +11893,7 @@ npx playwright test --project dialogs    # the confirm dialog's contract and clo
 npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
 npx playwright test --project inbox-settings-light --project inbox-settings-dark    # Inbox settings and Assigned work
+npx playwright test --project standin-messages-light --project standin-messages-dark    # the stand-in's Messages
 npx playwright test --project light -g "Plan table"
 npx playwright show-report ux-report/html
 node agent/start.mjs                # the test agent alone, with its link, until Ctrl+C
@@ -13390,49 +13419,87 @@ opens a dialog that changes everything the commands above change, in five tabs:
 A change the stand-in refuses shows its message next to the field that is wrong, keeping
 what you typed, and saves nothing.
 
-Under its settings the card shows what the stand-in did and what waits for you; the count by
-its title says how many questions wait (none shows when none do):
+Under its settings the card shows what the stand-in did and what waits for you: the
+**Messages** workspace, then the digest, which stay reachable without scrolling past every
+message. The count by **Waiting for you** says how many
+questions wait (none shows when none do):
 
-- **Waiting for you**: the queue, as `standin queue` lists it, oldest first: each question
-  the stand-in took a message for, or whose reply failed to post (saying why), with who
-  asked, when, where (the Teams chat, or the peer) and the question (its paragraphs, lists and
-  tables kept, extra blank lines collapsed, a long one clamped with its full text one press
-  away; see [How a question reads](docs/stand-in.md#how-a-question-reads)), and where sending your
-  answer posts it (the chat, or the watched channel's thread), or why it can't be sent.
-  **Done** marks it done,
-  as `queue done` does: it leaves the queue and the count, and stays in the log.
-  **Answer…** opens a dialog, as `queue answer` does, that quotes the question (capped in
-  height, scrolling on its own) and names its chat: write your answer, or press **Draft** to
-  have the stand-in's model draft it in your voice, with its sources under it, as `queue
-  draft` does; say how it should change ("shorter") and press **Redraft** to rewrite it, your
-  edits included, and **Undo** to go back. A question on a subject the stand-in never answers
-  says why it gets no draft. Then
-  tick **Send to asker** (posted as you where they asked: in their Teams chat,
-  quoting the question, or in the watched channel's thread, with no AI label, or with it and a
-  line saying you reviewed it when it started from a draft; it can't be
-  ticked for a question asked by a peer, or from a channel and logged before Proofkin kept its
-  thread, and its hint says why), **Save to topic** (pick the topic: it adds an FAQ entry to the topic's
-  knowledge), or both. The button says what it does (**Send to asker**, **Save to topic** or
-  **Send and save**) and that it is busy. Either marks the question done; focus goes to the
-  next question's **Answer…**. A refusal shows next to the field it is about, in the agent's
-  words, keeping what you typed; a send that failed is in the log too. Escape and **Cancel**
-  close the dialog and give focus back to **Answer…**. The dialog is labelled, keyboard
-  usable and meets WCAG AA contrast in the light and dark themes.
-  A question whose answer the stand-in held as a draft (see **The confidence score** below)
-  shows the draft, with its topic and sources, its score (folded) and where **Send** posts
-  it, and has **Send**, **Edit…**, **Answer…** and **Discard** in place of **Done**:
-  **Send** posts it as the stand-in's answer, quoting the question, as `queue send` does (it
-  can't be pressed for a question asked by a peer, and says why); **Edit…** opens a dialog
-  that quotes the question, where **Save draft** keeps your edit and **Send** sends it as
-  edited; **Answer…** opens the answer dialog with the draft in it, to redraft it;
-  **Discard** asks first, then keeps the message taken, and the question shows
-  **Answer…** and **Done**. Each button says that it is busy, and a refusal shows in the
-  agent's words.
-  An answer the stand-in would have given where it practices shows as **Would have
-  answered**, with the question, the answer, its sources and who it would name for the rest,
-  and **Grade…**, which opens a dialog, as `queue grade` does: **Good**, **Small edits** (edit
-  the answer) or **Wrong** (with an optional note), and for Good or Small edits, **Save to
-  topic**. **Save grade** grades it and marks it done.
+- **Messages**: one compact list of messages and one reading pane, in place of a queue and a
+  log that each stacked full cards (see [The Messages workspace](docs/stand-in.md#the-messages-workspace)).
+  - **Waiting for you** is the queue, as `standin queue` lists it, oldest first: each question
+    the stand-in took a message for, or whose reply failed to post (saying why), and each
+    answer it would have given where it practices. It opens first when anything waits, with the
+    count; else **All messages** does. **All messages** is the log, as `standin log` keeps it
+    but newest first, all it retains, a message that waits listed once. **Decisions to show**
+    picks every decision, or only those it answered, took a message for, or skipped.
+  - **Search** finds a message by who asked, where, or its text, in what the page has, with a
+    count of results, a note when none match, and a way to reset. The list shows a bounded
+    number of rows at a time, with a control to load more.
+  - Each row has who asked (by name, never beside a raw ID), where, when, its status and a
+    preview of one or two lines. On a wide screen the list and the reading pane sit side by
+    side and scroll on their own; on a narrow one the list comes first, then the message, and
+    **Back** returns to the list with the focus on the row, your search and filter and your
+    place as they were. The list works from the keyboard, with a visible focus and the selected
+    row marked, and **Previous** and **Next** in the pane. The pane stays on the message you
+    selected, by its entry ID, when the page refreshes. Selecting a message sends nothing and
+    marks nothing.
+  - The reading pane shows who asked (by name: their ID is under **Diagnostics**), where and
+    when, and the whole question (its paragraphs,
+    lists and tables kept, extra blank lines collapsed, a long one clamped with its full text
+    one press away; see [How a question reads](docs/stand-in.md#how-a-question-reads)), with
+    who asked, where your answer goes, **View reply** (which jumps to the response) and the
+    actions in a bar that stays in view for even a huge message. Directly under the question,
+    the **Stand-in (AI) response** is a card with a badge (**Posted**, **Held**, **Practice**,
+    **Dry run**, **Failed**, **Discarded**, **Replied** or **No reply**, as it applies), a
+    short explanation, and **Why**, **Sources (n)** and the confidence score, folded. A
+    **Status** line apart from it says what waits for you, and **Diagnostics**, folded, gives
+    the rule, the topic and the reply's posting.
+  - **Done** marks a question done, as `queue done` does: it leaves the queue and the count,
+    and stays in the log. After **Done**, or a reply that clears a waiting question, the pane
+    moves to the next appropriate message.
+  - **Answer…** opens in the pane, as `queue answer` does, with the destination shown before you
+    send: write your answer, or press **Draft** to
+    have the stand-in's model draft it in your voice, with its sources under it, as `queue
+    draft` does; say how it should change ("shorter") and press **Redraft** to rewrite it, your
+    edits included, and **Undo** to go back. A question on a subject the stand-in never answers
+    says why it gets no draft. Then
+    tick **Send to asker** (posted as you where they asked: in their Teams chat,
+    quoting the question, or in the watched channel's thread, with no AI label, or with it and a
+    line saying you reviewed it when it started from a draft; it can't be
+    ticked for a question asked by a peer, or from a channel and logged before Proofkin kept its
+    thread, and its hint says why), **Save to topic** (pick the topic: it adds an FAQ entry to the
+    topic's knowledge), or both. The button says what it does (**Send to asker**, **Save to
+    topic** or **Send and save**) and that it is busy; a send asks you first only when where it
+    goes changed since you opened the reply.
+    Either marks the question done. A refusal shows next to the field it is about, in the
+    agent's words, keeping what you typed; a send that failed is in the log too. What you type,
+    and a draft, stay with their message while you move around and while the page refreshes,
+    in the page's memory only (reloading drops them), and the message's row says **Unsent
+    reply**: **Hide** (or Escape) puts a reply away and **Resume** brings it back, and **Cancel**
+    asks first when you changed something. The pane is labelled,
+    keyboard usable and meets WCAG AA contrast in the light and dark themes.
+  - A question whose answer the stand-in held as a draft (see **The confidence score** below)
+    shows the draft, with its topic and sources, its score (folded) and where **Send** posts
+    it, and has **Send**, **Edit…**, **Answer…** and **Discard** in place of **Done**:
+    **Send** posts it as the stand-in's answer, quoting the question, as `queue send` does (it
+    can't be pressed for a question asked by a peer, and says why); **Edit…** opens in the
+    pane, where **Save draft** keeps your edit and **Send** sends it as edited; **Answer…** opens
+    with the draft in it, to redraft it; **Discard** asks first, then keeps the message
+    taken, and the question shows **Answer…** and **Done**. Each button says that it is busy,
+    and a refusal shows in the agent's words.
+  - An answer the stand-in would have given where it practices shows as **Would have
+    answered**, with the question, the answer, its sources and who it would name for the rest,
+    and **Grade…**, which opens a dialog, as `queue grade` does: **Good**, **Small edits** (edit
+    the answer) or **Wrong** (with an optional note), and for Good or Small edits, **Save to
+    topic**. **Save grade** grades it and marks it done.
+  - Each message also shows the reply (or that the asker saw nothing), its sources (a source
+    opens in a new tab, with no referrer, only when its link is an `http` or `https` address),
+    why, whether it waits for you or when you marked it done, and each answer you wrote to it
+    (when, whether it was sent or why not, and the topic it was saved to). An answer also shows
+    its confidence score, folded under "Confidence 92 of 100 (high)", which unfolds to how each
+    signal counted and the thresholds that applied, and your mark ("You marked it right.");
+    a draft it held shows with what became of it. The page refreshes the queue, digest and log
+    every 20 seconds, without losing a reply you haven't sent.
 - **Digest of your time away**: the digest, as `standin digest` prints it (see **Digest**
   below): the counts by decision; **By place**, a section for each chat, team and channel you
   list (and one for everywhere else, when questions came from there) with its status now
@@ -13448,17 +13515,6 @@ its title says how many questions wait (none shows when none do):
   wait done and sends nothing to the askers); the replies whose post failed, the
   times the agent wasn't running and the days the stand-in's Work IQ budget ran out; then
   where it goes and where the last one went. With no time away yet, it says so.
-- **Log**: the decisions, as `standin log` keeps them but newest first, 20 at a time
-  (**Show more** for the rest). **Decisions to show** picks every decision, or only those it
-  answered, took a message for, or skipped. Each shows who asked, when and where, the
-  question, the reply (or that the asker saw nothing), its sources (a source opens in a new
-  tab, with no referrer, only when its link is an `http` or `https` address), why, and
-  whether it waits for you or when you marked it done, and each answer you wrote to it (when,
-  whether it was sent or why not, and the topic it was saved to). An answer also shows its
-  confidence score, folded under "Confidence 92 of 100 (high)", which unfolds to how each
-  signal counted and the thresholds that applied, and your mark ("You marked it right."); a
-  draft it held shows with what became of it. The page refreshes the
-  queue, digest and log every 20 seconds.
 
 The web UI's API for the stand-in, which its Stand-in card uses, does the same, with
 the page's access token: `GET /api/standin` gives what `show` gives (its text, as `shown`,
@@ -14006,7 +14062,7 @@ nothing of the log goes to peers.
   always come first: no score or threshold answers a question they stop.
   Send a draft (`queue send`, or **Send**) and it is posted as the stand-in's answer, quoting
   the question, ending "*Name* reviewed this answer before it was sent."; edit it first
-  (`queue edit`, or **Edit…**), or discard it (`queue discard`, or **Discard**), which keeps
+  (`queue edit`, or **Edit**), or discard it (`queue discard`, or **Discard**), which keeps
   the message taken. Askers see how sure it is only as a word with the number of sources,
   like "High confidence · from 2 sources" (high from 80, medium from 50, low below), never
   the score, on the line before the sources; `confidence-label off`, or unticking **Tell
