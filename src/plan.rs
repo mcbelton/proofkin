@@ -141,7 +141,7 @@ pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
 pub use review_fixes::FIX_ROUNDS;
-pub(crate) use review_fixes::{changes_nothing, findings};
+pub(crate) use review_fixes::{changes_nothing, findings, reports_only};
 pub(crate) use rework::applied_only;
 pub use rework::{Found, Rework};
 pub(crate) use routing::check_resume_members;

@@ -678,6 +678,9 @@ pub enum FixMainEvent {
     Taken,
     Flaky,
     Real,
+    /// Main recovered before a plan: the boss closed the issue, drafting no plan and holding no
+    /// merge.
+    Recovered,
     /// A plan already fixing main takes it into account: no other plan starts.
     Joined,
     Planned,
@@ -708,6 +711,11 @@ impl FixMainRecord {
                 format!("The boss found {issue} flaky: labeled it flaky and removed P0")
             }
             FixMainEvent::Real => format!("The boss found {issue} a real break of main"),
+            FixMainEvent::Recovered => format!(
+                "Main of {} recovered: the boss closed {issue}, drafting no plan and holding no \
+                 merge",
+                self.repo
+            ),
             FixMainEvent::Joined => format!(
                 "The boss started no other plan for {issue}: the plan already fixing main takes \
                  it into account"
