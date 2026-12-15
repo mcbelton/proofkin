@@ -122,8 +122,6 @@ known("Plan table on a phone: the sticky step column covers each row's Show its 
   /^button\.btn\.small "Show its task: step [^"]*" in #graph-dialog-graph$/, at(["Plan table"], PHONE));
 
 // Rule 15: the checks from before #2565 at 390 px.
-known("The message box's Markdown hint breaks [link](https://…) on a phone", 15, "word-break",
-  /^code "\[link\]\(https:\/\/…\)" in #(chat|develop)-input-md-hint$/, at(CONVERSATIONS, PHONE));
 known("An answer's long path spills past its list on a phone", 15, "overflow",
   /^span\.whole-word "[^"]*" in #ask-turn-\d+$/, at(["Next steps in Microsoft 365", "Next steps in Microsoft 365: editing a draft"], PHONE));
 known("Run performance on a phone: the runs table's caption is wider than its column", 15, "overflow",

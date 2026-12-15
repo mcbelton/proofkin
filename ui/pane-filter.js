@@ -114,10 +114,12 @@ function paneFilterRoute(hash) {
 }
 
 /** Whether `hash` is another page's address, which the sections leave alone: Settings
- * (#settings, #settings/<section>), Get started (#start), or a sign-in link (#t=…). */
+ * (#settings, #settings/<section>), Get started (#start), the plan editor (#plan/edit/<view>),
+ * or a sign-in link (#t=…). */
 function paneFilterElsewhere(hash) {
   const h = hash ?? "";
-  return /^#settings(?:\/|$)/.test(h) || h === "#start" || new URLSearchParams(h.slice(1)).has("t");
+  return /^#settings(?:\/|$)/.test(h) || h === "#start" || /^#plan\/edit(?:\/|$)/.test(h)
+    || new URLSearchParams(h.slice(1)).has("t");
 }
 
 /** The address `hash` as pane `pane`'s, to set its parameters in: { pane, params, main }. The

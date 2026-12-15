@@ -403,6 +403,8 @@ async function submitComposer(e) {
     return;
   }
   let refused = false;
+  // The plan it starts, as the agent answered (Run plan in the plan editor shows it in Tasks).
+  let started = null;
   composerBusy = true;
   updateComposer();
   try {
@@ -477,10 +479,13 @@ async function submitComposer(e) {
         ? { step_images: Object.fromEntries(planText.modelSteps(text).map((s) => [s.id, images.map((_, at) => ({ request: at }))])) }
         : {};
       const res = await api("/api/plans", { method: "POST", body: JSON.stringify({ text, ...withImages, ...steps }) });
+      started = res;
       const n = Object.keys(res.steps).length;
       toast(`Plan started: ${n} step${n === 1 ? "" : "s"}`);
       $("#plan-problems").hidden = true;
       state.playbook = null;
+      // Run, the plan editor no longer keeps it as unsaved.
+      planDraftDone(text);
     } else {
       const checks = selectedChecks();
       const task = await api("/api/tasks", {
@@ -518,6 +523,7 @@ async function submitComposer(e) {
     if (refused) imageBox.point();
     else if (!authLost) input.focus();
   }
+  return started;
 }
 
 // ---------- allowlist ----------

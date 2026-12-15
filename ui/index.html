@@ -332,7 +332,7 @@
           <div class="task-opts" id="playbook-opts" hidden>
             <button type="button" class="btn small" id="playbook-pick" aria-haspopup="dialog"
                     title="Ready-made plans for the lifecycle: see what each does, then fill in who and where" data-icon="book">Start from a playbook…</button>
-            <button type="button" class="btn small" id="plan-draft-open" aria-haspopup="dialog"
+            <button type="button" class="btn small" id="plan-draft-open"
                     title="Say what the plan should do, or name an issue or an Azure Boards work item: your profile's model writes the plan, for you to review and run" data-icon="sparkle">Draft with a model…</button>
             <button type="button" class="btn small" id="plan-from-issue" aria-haspopup="dialog" hidden
                     title="Pick an open issue of your tracker: plan it a step per sub-issue, or have your model draft the plan from its text" data-icon="issue">From an issue…</button>
@@ -1486,6 +1486,124 @@
     </section>
   </section>
 
+  <section class="plan-editor-page" id="plan-editor-page" aria-labelledby="plan-editor-h" hidden>
+    <div class="editor-shell">
+      <div class="editor-head">
+        <div class="editor-title">
+          <h1 id="plan-editor-h" tabindex="-1">New plan</h1>
+          <p class="muted small" id="plan-editor-what">The plan in the message box. Run plan starts it and shows it in Tasks; leaving with unsaved changes asks first.</p>
+        </div>
+        <div class="segmented" id="plan-view" role="radiogroup" aria-label="Edit the plan as">
+          <button type="button" role="radio" data-view="builder" aria-checked="true">Builder</button>
+          <button type="button" role="radio" data-view="text" aria-checked="false" tabindex="-1">Text</button>
+          <button type="button" role="radio" data-view="describe" aria-checked="false" tabindex="-1">Describe</button>
+          <button type="button" role="radio" data-view="graph" aria-checked="false" tabindex="-1">Graph</button>
+        </div>
+        <span class="muted small" id="plan-editor-tip">Fill in the cards · the plan is checked as you go · Ctrl+Enter runs it</span>
+        <button type="button" class="btn small" id="plan-editor-close" data-icon="back">Back to the conversation</button>
+      </div>
+      <div class="editor-body" id="plan-editor-body" data-view="builder">
+        <div class="editor-main">
+          <div id="plan-builder" class="plan-builder"></div>
+          <label for="plan-editor-text" class="visually-hidden">Plan</label>
+          <textarea id="plan-editor-text" class="mono" spellcheck="false" autocomplete="off"></textarea>
+          <p class="muted small plan-hint" id="plan-editor-text-hint" hidden>Plans are colored as you type · Ctrl+Space suggests what goes at the caret, with what it means · <code>@</code> and <code>#</code> suggest who runs a step, <code>key=</code> (like <code>verify=</code>) suggests its values</p>
+          <div id="plan-editor-graph" class="pg-view"></div>
+          <div id="plan-editor-check" class="plan-problems" role="status" aria-live="polite" tabindex="0"></div>
+        </div>
+        <aside class="palette" aria-labelledby="palette-h">
+          <h3 id="palette-h" class="visually-hidden">Add to the plan</h3>
+          <p class="muted small palette-hint">A click adds to the step your cursor is on, in its place; on an empty line it starts a new step.</p>
+          <div id="plan-palette"></div>
+        </aside>
+        <form class="plan-describe" id="plan-describe" novalidate aria-labelledby="plan-describe-h">
+          <h3 id="plan-describe-h">Draft the plan with a model</h3>
+          <p class="muted small">Your profile's own model writes the plan from what you say here, knowing the peers, folders, checks, squads and skills you may use. It reads no files and runs nothing: the plan goes into the editor, checked, for you to review and run.</p>
+          <fieldset class="field draft-questions" id="plan-draft-questions" hidden>
+            <legend>The model's questions</legend>
+            <div class="draft-questions-list" id="plan-draft-questions-list"></div>
+            <span class="muted small" id="plan-draft-questions-hint">The draft leaves these open. Answer what you can and press Draft plan: the model gets the plan in the editor and your answers, as your decisions, and writes the whole plan again. A question you leave empty stays open.</span>
+          </fieldset>
+          <div class="field" id="plan-draft-note-field" hidden>
+            <label for="plan-draft-note">What should change?</label>
+            <textarea id="plan-draft-note" rows="3" maxlength="4000" placeholder="e.g. add a review by #qa before the sign-off…" aria-describedby="plan-draft-note-hint"></textarea>
+            <span class="muted small" id="plan-draft-note-hint">The model gets the plan in the editor and this note, and writes the whole plan again.</span>
+          </div>
+          <div class="field">
+            <label for="plan-draft-goal">What should the plan do?</label>
+            <textarea id="plan-draft-goal" rows="5" maxlength="4000" placeholder="e.g. Add CSV export to the reports page, with tests, and let me sign it off…" aria-describedby="plan-draft-goal-hint"></textarea>
+            <span class="muted small" id="plan-draft-goal-hint">In your words, at most 4,000 characters. Secrets in it are removed before the model sees it.</span>
+          </div>
+          <div id="plan-draft-images" hidden></div>
+          <div id="plan-draft-offers" class="draft-offers" role="region" aria-label="Attachments the draft would save as knowledge topics" hidden></div>
+          <label class="field">
+            <span>GitHub issue or Azure Boards work item (optional)</span>
+            <input id="plan-draft-issue" type="text" spellcheck="false" autocomplete="off" placeholder="#42, owner/repo#42 or ado:organization/project#42">
+            <span class="muted small" id="plan-draft-issue-hint">Use #N or owner/repo#N for an issue on GitHub, or ado:organization/project#N for a work item in Azure Boards.</span>
+          </label>
+          <label class="field">
+            <span>Provider</span>
+            <select id="plan-draft-provider" disabled></select>
+          </label>
+          <label class="field">
+            <span>Model</span>
+            <select id="plan-draft-model" aria-describedby="plan-draft-list-error" disabled></select>
+          </label>
+          <label class="field" id="plan-draft-model-name-field" hidden>
+            <span>Model name</span>
+            <input id="plan-draft-model-name" type="text" class="mono" placeholder="e.g. claude-sonnet-5.5" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Reasoning</span>
+            <select id="plan-draft-effort" aria-describedby="plan-draft-list-error" disabled></select>
+          </label>
+          <p class="muted small form-error" id="plan-draft-list-error" role="alert"></p>
+          <p class="muted small">Your profile's own model, read-only in an empty folder with no tools.</p>
+          <p class="muted small" id="plan-draft-status" role="status" aria-live="polite"></p>
+          <p class="form-error" id="plan-draft-error" role="alert"></p>
+          <div class="dialog-actions">
+            <button type="button" class="btn" id="plan-draft-cancel">Cancel</button>
+            <button type="submit" class="btn primary" id="plan-draft-submit" disabled data-icon="sparkle">Draft plan</button>
+          </div>
+        </form>
+      </div>
+      <div class="editor-foot">
+        <div class="plan-track" id="plan-editor-track" hidden></div>
+        <div class="plan-kind small" id="plan-editor-kind-choice" hidden>
+          <label for="plan-editor-kind">Kind
+            <select id="plan-editor-kind" aria-describedby="plan-editor-kind-note"></select>
+          </label>
+          <p class="muted small" id="plan-editor-kind-note" hidden></p>
+        </div>
+        <div class="plan-models small" id="plan-editor-models" hidden>
+          <label for="plan-editor-model">Model
+            <select id="plan-editor-model" aria-describedby="plan-editor-models-note plan-editor-models-mixed"></select>
+          </label>
+          <label for="plan-editor-model-name" hidden>Model name
+            <input id="plan-editor-model-name" type="text" placeholder="e.g. claude-sonnet-5.5" autocomplete="off" spellcheck="false" maxlength="100">
+          </label>
+          <label for="plan-editor-effort">Reasoning
+            <select id="plan-editor-effort" aria-describedby="plan-editor-models-note"></select>
+          </label>
+          <p class="muted small" id="plan-editor-models-mixed" hidden></p>
+          <p class="muted small" id="plan-editor-models-note">Steps with their own <code>model=</code> or <code>effort=</code> keep their choices.</p>
+        </div>
+        <div class="plan-editor-develop" id="plan-editor-develop" hidden>
+          <p class="small">Running this plan approves the lead's request, with your changes: the lead is told what you ran.</p>
+          <p class="form-error" id="plan-editor-develop-error" role="alert"></p>
+        </div>
+        <div class="editor-actions">
+          <p class="form-footer-note" id="plan-editor-unsaved" role="status"></p>
+          <p class="form-error" id="plan-editor-error" role="alert"></p>
+          <div class="editor-buttons">
+            <button type="button" class="btn" id="plan-editor-schedule" data-icon="schedule">Schedule…</button>
+            <button type="button" class="btn primary" id="plan-editor-run" data-icon="run">Run plan</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <dialog id="add-dialog" aria-labelledby="add-h">
     <form method="dialog" id="add-form" novalidate>
       <h2 id="add-h">Add a peer to the allowlist</h2>
@@ -1754,116 +1872,6 @@
         </div>
       </div>
     </form>
-  </dialog>
-
-  <dialog id="plan-editor" class="editor-dialog" aria-labelledby="plan-editor-h">
-    <div class="editor-shell">
-      <div class="editor-head">
-        <h2 id="plan-editor-h">Plan editor</h2>
-        <div class="segmented" id="plan-view" role="radiogroup" aria-label="Edit the plan as">
-          <button type="button" role="radio" data-view="builder" aria-checked="true">Builder</button>
-          <button type="button" role="radio" data-view="text" aria-checked="false" tabindex="-1">Text</button>
-          <button type="button" role="radio" data-view="describe" aria-checked="false" tabindex="-1">Describe</button>
-          <button type="button" role="radio" data-view="graph" aria-checked="false" tabindex="-1">Graph</button>
-        </div>
-        <span class="muted small" id="plan-editor-tip">Fill in the cards · the plan is checked as you go · Ctrl+Enter runs it</span>
-        <button type="button" class="btn small" id="plan-editor-close">Done</button>
-      </div>
-      <div class="editor-body" id="plan-editor-body" data-view="builder">
-        <div class="editor-main">
-          <div id="plan-builder" class="plan-builder"></div>
-          <label for="plan-editor-text" class="visually-hidden">Plan</label>
-          <textarea id="plan-editor-text" class="mono" spellcheck="false" autocomplete="off"></textarea>
-          <p class="muted small plan-hint" id="plan-editor-text-hint" hidden>Plans are colored as you type · Ctrl+Space suggests what goes at the caret, with what it means · <code>@</code> and <code>#</code> suggest who runs a step, <code>key=</code> (like <code>verify=</code>) suggests its values</p>
-          <div id="plan-editor-graph" class="pg-view"></div>
-          <div id="plan-editor-check" class="plan-problems" role="status" aria-live="polite"></div>
-        </div>
-        <aside class="palette" aria-labelledby="palette-h">
-          <h3 id="palette-h" class="visually-hidden">Add to the plan</h3>
-          <p class="muted small palette-hint">A click adds to the step your cursor is on, in its place; on an empty line it starts a new step.</p>
-          <div id="plan-palette"></div>
-        </aside>
-        <form class="plan-describe" id="plan-describe" novalidate aria-labelledby="plan-describe-h">
-          <h3 id="plan-describe-h">Draft the plan with a model</h3>
-          <p class="muted small">Your profile's own model writes the plan from what you say here, knowing the peers, folders, checks, squads and skills you may use. It reads no files and runs nothing: the plan goes into the editor, checked, for you to review and run.</p>
-          <fieldset class="field draft-questions" id="plan-draft-questions" hidden>
-            <legend>The model's questions</legend>
-            <div class="draft-questions-list" id="plan-draft-questions-list"></div>
-            <span class="muted small" id="plan-draft-questions-hint">The draft leaves these open. Answer what you can and press Draft plan: the model gets the plan in the editor and your answers, as your decisions, and writes the whole plan again. A question you leave empty stays open.</span>
-          </fieldset>
-          <div class="field" id="plan-draft-note-field" hidden>
-            <label for="plan-draft-note">What should change?</label>
-            <textarea id="plan-draft-note" rows="3" maxlength="4000" placeholder="e.g. add a review by #qa before the sign-off…" aria-describedby="plan-draft-note-hint"></textarea>
-            <span class="muted small" id="plan-draft-note-hint">The model gets the plan in the editor and this note, and writes the whole plan again.</span>
-          </div>
-          <div class="field">
-            <label for="plan-draft-goal">What should the plan do?</label>
-            <textarea id="plan-draft-goal" rows="5" maxlength="4000" placeholder="e.g. Add CSV export to the reports page, with tests, and let me sign it off…" aria-describedby="plan-draft-goal-hint"></textarea>
-            <span class="muted small" id="plan-draft-goal-hint">In your words, at most 4,000 characters. Secrets in it are removed before the model sees it.</span>
-          </div>
-          <div id="plan-draft-images" hidden></div>
-          <div id="plan-draft-offers" class="draft-offers" role="region" aria-label="Attachments the draft would save as knowledge topics" hidden></div>
-          <label class="field">
-            <span>GitHub issue or Azure Boards work item (optional)</span>
-            <input id="plan-draft-issue" type="text" spellcheck="false" autocomplete="off" placeholder="#42, owner/repo#42 or ado:organization/project#42">
-            <span class="muted small" id="plan-draft-issue-hint">Use #N or owner/repo#N for an issue on GitHub, or ado:organization/project#N for a work item in Azure Boards.</span>
-          </label>
-          <label class="field">
-            <span>Provider</span>
-            <select id="plan-draft-provider" disabled></select>
-          </label>
-          <label class="field">
-            <span>Model</span>
-            <select id="plan-draft-model" aria-describedby="plan-draft-list-error" disabled></select>
-          </label>
-          <label class="field" id="plan-draft-model-name-field" hidden>
-            <span>Model name</span>
-            <input id="plan-draft-model-name" type="text" class="mono" placeholder="e.g. claude-sonnet-5.5" spellcheck="false" autocomplete="off">
-          </label>
-          <label class="field">
-            <span>Reasoning</span>
-            <select id="plan-draft-effort" aria-describedby="plan-draft-list-error" disabled></select>
-          </label>
-          <p class="muted small form-error" id="plan-draft-list-error" role="alert"></p>
-          <p class="muted small">Your profile's own model, read-only in an empty folder with no tools.</p>
-          <p class="muted small" id="plan-draft-status" role="status" aria-live="polite"></p>
-          <p class="form-error" id="plan-draft-error" role="alert"></p>
-          <div class="dialog-actions">
-            <button type="button" class="btn" id="plan-draft-cancel">Cancel</button>
-            <button type="submit" class="btn primary" id="plan-draft-submit" disabled data-icon="sparkle">Draft plan</button>
-          </div>
-        </form>
-      </div>
-      <div class="editor-foot">
-        <div class="plan-track" id="plan-editor-track" hidden></div>
-        <div class="plan-kind small" id="plan-editor-kind-choice" hidden>
-          <label for="plan-editor-kind">Kind
-            <select id="plan-editor-kind" aria-describedby="plan-editor-kind-note"></select>
-          </label>
-          <p class="muted small" id="plan-editor-kind-note" hidden></p>
-        </div>
-        <div class="plan-models small" id="plan-editor-models" hidden>
-          <label for="plan-editor-model">Model
-            <select id="plan-editor-model" aria-describedby="plan-editor-models-note plan-editor-models-mixed"></select>
-          </label>
-          <label for="plan-editor-model-name" hidden>Model name
-            <input id="plan-editor-model-name" type="text" placeholder="e.g. claude-sonnet-5.5" autocomplete="off" spellcheck="false" maxlength="100">
-          </label>
-          <label for="plan-editor-effort">Reasoning
-            <select id="plan-editor-effort" aria-describedby="plan-editor-models-note"></select>
-          </label>
-          <p class="muted small" id="plan-editor-models-mixed" hidden></p>
-          <p class="muted small" id="plan-editor-models-note">Steps with their own <code>model=</code> or <code>effort=</code> keep their choices.</p>
-        </div>
-        <div class="plan-editor-develop" id="plan-editor-develop" hidden>
-          <p class="small">Running this plan approves the lead's request, with your changes: the lead is told what you ran.</p>
-          <p class="form-error" id="plan-editor-develop-error" role="alert"></p>
-        </div>
-        <p class="form-error" id="plan-editor-error" role="alert"></p>
-        <button type="button" class="btn" id="plan-editor-schedule" data-icon="schedule">Schedule…</button>
-        <button type="button" class="btn primary" id="plan-editor-run" data-icon="run">Run plan</button>
-      </div>
-    </div>
   </dialog>
 
   <dialog id="tools-dialog" class="wide tall" aria-labelledby="tools-dialog-h">

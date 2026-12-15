@@ -10505,8 +10505,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   bar's qualifiers match these sections' cards too (`is:incident`, `is:tsg`, `is:plugin`):
   see [Sorting and filtering the Tasks pane's sections](docs/tasks-section-filters.md).
 - **Plan** mode: write a [plan](#squads-and-plans) in the composer (Enter adds a line,
-  Ctrl+Enter runs it), or press **Open editor** for a full-size editor with four views of
-  the same plan:
+  Ctrl+Enter runs it), or press **Open editor** for the plan editor, a page of its own
+  with four views of the same plan:
   - **Builder** (forms, no syntax to learn): what must be true (claims), then a card per
     step, an agent task, a team task (handed to a peer's [team](#team-steps-handing-work-down-a-level);
     only folders that take team steps are offered) or a sign-off: who does it (connected peers, their folders and
@@ -10534,8 +10534,39 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     plan check's problems marked on their steps (red for an error, amber for a warning).
     See [The plan graph](#the-plan-graph).
 
+  The plan editor is a page, not a dialog:
+  - **Its address** is `#plan/edit`, and each view has one: `#plan/edit/builder`,
+    `#plan/edit/text`, `#plan/edit/describe` and `#plan/edit/graph`. The address names the
+    editor and its view, never the plan's text, so a link you share opens the editor, not
+    your plan.
+  - **Its ways in**: **Open editor** opens the message box's plan in it, **Draft with a
+    model…** (and a Board item's draft) opens it on **Describe**, and a lead's **Edit plan**
+    opens the plan the lead asks to run. **Start from a playbook…**, **From an issue…** and
+    a run's plan from a step's work put the plan in the message box, where **Open editor**
+    takes it; **Schedule…** in the page takes its plan to the schedule.
+  - **The header** says what the page edits and has a **Back** to where you came from. The
+    browser's Back and Forward move between the views and out of the page.
+  - **Run plan** stays in the page's sticky footer, in view at any height. A started plan
+    returns you to **Tasks**, with the new plan's card in view.
+  - **Your work is kept**: the plan's text, the view you were on and **Describe**'s fields
+    survive a reload, Back and Forward, and a second tab.
+  - **Unsaved changes** are said on a line in the page. Leaving with any asks first: the
+    browser asks before a reload or a closed tab, and the page asks before Back or another
+    screen; you can stay, or discard.
+
   The plan is checked as you go, and problems with a clear fix come with a button that
   makes it (in the builder, on the card they are about).
+  The editor never loses work: the plan, the view you edit it in and Describe's fields are
+  kept in your browser as you change them (never in the page's address), and come back when
+  the editor opens again after a reload, Back or Forward, or in another tab of the same
+  browser profile. Tabs with the editor open follow each other's changes, and opening
+  another plan while one is unsaved asks **Replace your unsaved plan?** first. While what
+  you changed hasn't run or been scheduled, the editor's footer says **Unsaved changes to
+  this plan**, the browser asks before the tab closes or reloads, and leaving the editor
+  (its **Back**, the browser's Back, another screen) asks **Discard your changes to the plan?**:
+  **Keep editing** stays, **Discard changes** puts the plan back as it opened. The kept plan
+  is forgotten once it runs, is scheduled or is discarded; a run that fails keeps it, and the
+  page stays, saying so.
   As you type a plan, in Plan mode and in the editor's Text view, each part has its color:
   settings such as `track:` and `kind:`, step names and the steps `after` names, claim ids,
   `approve`, `pr` and the other step kinds, who runs it (`@peer:folder`, `#squad`), option
@@ -11511,11 +11542,17 @@ It opens these screens and dialogs:
   started, and its Set up more with each capability's guided steps;
 - New from an idea, filled with long text, at its idea step (a Lint check the folder doesn't
   offer, warned about) and at its preview, with a reviewers squad of eight members, on a test
-  agent of their own whose squads file has it ([e2e/ux/idea.mjs](e2e/ux/idea.mjs)).
+  agent of their own whose squads file has it ([e2e/ux/idea.mjs](e2e/ux/idea.mjs));
+- the plan editor's page ([#2671](https://github.com/mcbelton/proofkin/issues/2671)), opened by
+  its address, `#plan/edit`, and by each view's (`#plan/edit/builder`, `/text`, `/describe` and
+  `/graph`), never through a dialog: on arrival no dialog is open, the page's heading has the
+  focus and the address's view is checked. Each view then gets a plan of 12 steps, typed in
+  the Text view, and is measured with it; switching views changes the address, which never
+  holds the plan's text ([e2e/ux/plan-editor.mjs](e2e/ux/plan-editor.mjs)).
 
 It opens each at 390 (a phone, 390 × 844), 1024, 1440 and 1920 px wide, in the light and the
 dark theme; a screen can name sizes of its own (`sizes`), as New from an idea does: 1280×720
-and 390×844. A test fails when:
+and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
 
 - an element spills past its container or the window, or its text is cut off (content a
   scrolling container lets you scroll to is fine);
@@ -11577,7 +11614,12 @@ listed place's mode, when it answers and Remove sit beside its name, and that Tr
 and result are side by side (`e2e/ux/standin.mjs`). New from an idea checks that its title,
 its steps and its buttons stay in view while only its body scrolls, at the body's top, middle
 and end; that nothing in it scrolls sideways; and that each select, the Reviewers list
-included, fits its field, its longest option within the dialog (`e2e/ux/idea.mjs`).
+included, fits its field, its longest option within the dialog (`e2e/ux/idea.mjs`). The plan
+editor's page checks that **Run plan**, in its sticky footer, is in the window whole and
+uncovered with the page and each part of it that scrolls at its top, middle and end; that
+something scrolls in the Builder view of the 12-step plan, so the check sees it stay; and that
+only Describe, which drafts a plan with its own buttons, may hide it
+(`e2e/ux/plan-editor.mjs`).
 
 For the general checks, the page draws no text under 12 px, keeps step and peer names whole
 in Tasks' plan cards (their chips never cut a name off), in the conversation's notices and in
