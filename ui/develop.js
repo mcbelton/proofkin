@@ -55,6 +55,9 @@ const developState = {
   // provider they were for) while their provider is chosen and the owner keeps them.
   want: null,
   deciding: null,
+  // Send's requests not yet answered (#2670), by what they do ("session", or "message:" and its
+  // session's id): the body each went with and its idempotency key (developSendPost).
+  unsent: new Map(),
   // How the owner last approved each request this page sent an approval of, by request id: the
   // decision in their words if they edited it, else null. Should its change fail, Try again
   // approves it so again (#2349).
@@ -1948,9 +1951,25 @@ async function developCheckNode(id, plan, box) {
 
 // ---------- doing ----------
 
+/** POSTs `body` to `path` for Send (#2670), its request `what`, with an idempotency key: the
+ * one it went with before when the same body is sent again, as after a send whose reply was
+ * lost, so that it acts once; a new one once the body changes. The key goes once it succeeds. */
+async function developSendPost(what, path, body) {
+  const json = JSON.stringify(body);
+  if (developState.unsent.get(what)?.json !== json) {
+    developState.unsent.set(what, { json, key: newIdempotencyKey() });
+  }
+  const { key } = developState.unsent.get(what);
+  const answer = await api(path, { method: "POST", headers: { "Idempotency-Key": key }, body: json });
+  if (developState.unsent.get(what)?.key === key) developState.unsent.delete(what);
+  return answer;
+}
+
 /** Sends the owner's message, with its images (`images`, each { name, data }) and what else is
  * attached (`attachments`, as the request takes them, or null): to the open session, or to a
- * new one with the lead chosen. */
+ * new one with the lead chosen. Each request goes with an idempotency key (developSendPost):
+ * sent again unchanged, after a failure that may have reached the agent, neither starts a
+ * second session nor a second turn. */
 async function developSend(text, images = [], attachments = null) {
   $("#develop-error").textContent = "";
   let session = developState.open;
@@ -1964,10 +1983,7 @@ async function developSend(text, images = [], attachments = null) {
       ...developState.picker.selected(),
       mode: developState.newMode,
     };
-    session = await api("/api/develop/sessions", {
-      method: "POST",
-      body: JSON.stringify({ ...lead, ...(project ? { project } : {}) }),
-    });
+    session = await developSendPost("session", "/api/develop/sessions", { ...lead, ...(project ? { project } : {}) });
     developRememberLead({
       provider: lead.provider, where: lead.peer ?? "local", folder: lead.folder,
       model: lead.model ?? null, effort: lead.effort ?? null, mode: lead.mode,
@@ -1979,9 +1995,9 @@ async function developSend(text, images = [], attachments = null) {
     }
     developShow(session);
   }
-  const view = await api(`/api/develop/sessions/${encodeURIComponent(session.id)}/messages`, {
-    method: "POST", body: JSON.stringify({ text, ...(images.length ? { images } : {}), ...(attachments ? { attachments } : {}) }),
-  });
+  const view = await developSendPost(`message:${session.id}`,
+    `/api/develop/sessions/${encodeURIComponent(session.id)}/messages`,
+    { text, ...(images.length ? { images } : {}), ...(attachments ? { attachments } : {}) });
   developShow(view);
 }
 

@@ -371,6 +371,48 @@ async function newSessionCases() {
   assert.equal(feed.children[1].querySelector(".badge").textContent, "Cancelled");
   assert.equal(D.developComposer(true), "");
   assert.equal(document.activeElement, $("#develop-input"));
+
+  // Send acts once (#2670): each of its requests goes with an idempotency key, the same when it
+  // is sent again unchanged after its reply was lost, so the agent answers with what it did
+  // rather than starting a second session or turn; a new one once it succeeded, or changed.
+  const kept = D.developState.open.messages;
+  const keyOf = (r) => r.headers["Idempotency-Key"];
+  let lose = 0;
+  const answer = (body) => () => {
+    if (lose > 0) {
+      lose--;
+      throw new Error("the reply was lost");
+    }
+    return { body };
+  };
+  routes = {
+    "POST /api/develop/sessions": answer(view({ messages: kept })),
+    "POST /api/develop/sessions/s1/messages": answer(view({ messages: kept })),
+  };
+  await D.developOpen(null);
+  requests.length = 0;
+  lose = 1;
+  await assert.rejects(D.developSend("Go on"));
+  await D.developSend("Go on");
+  lose = 1;
+  await assert.rejects(D.developSend("Go on"));
+  await D.developSend("Go on, with #812");
+  const sent = requests.map((r) => [r.path, keyOf(r)]);
+  assert.deepEqual(sent.map(([p]) => p), ["/api/develop/sessions", "/api/develop/sessions",
+    "/api/develop/sessions/s1/messages", "/api/develop/sessions/s1/messages", "/api/develop/sessions/s1/messages"],
+    "the session its lost reply started is the one the retry goes on in");
+  for (const [, key] of sent) assert.match(key ?? "", /^[0-9a-f]{32}$/);
+  assert.equal(sent[1][1], sent[0][1], "a session started again unchanged goes with its key");
+  assert.notEqual(sent[2][1], sent[1][1]);
+  assert.notEqual(sent[3][1], sent[2][1], "a message sent once it succeeded is a new one");
+  assert.notEqual(sent[4][1], sent[3][1], "a changed message is a new one");
+  lose = 1;
+  requests.length = 0;
+  await assert.rejects(D.developSend("Go on"));
+  await D.developSend("Go on");
+  assert.equal(keyOf(requests[1]), keyOf(requests[0]), "a message sent again unchanged goes with its key");
+  assert.equal(D.developState.unsent.size, 0, "nothing is left unanswered");
+  assert.equal(D.developState.open.id, "s1");
 }
 
 async function approvalCases() {
