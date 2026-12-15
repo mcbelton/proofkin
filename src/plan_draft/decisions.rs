@@ -125,7 +125,8 @@ pub(super) fn section(earlier: &[Answer], latest: &[Answer], previous: Option<&s
 
 /// A problem for each `// decision:` line of `previous`, the plan a redraft changes, that
 /// `plan`, the redraft, no longer has, compared trimmed. Secrets are redacted from `previous`
-/// first, as the drafter read it.
+/// first, as the drafter read it. Each is a warning, not an error: a note can change a decision
+/// on purpose, and the owner runs the plan with the change once they have seen it.
 pub(super) fn dropped(previous: &str, plan: &str) -> Vec<Problem> {
     let now = lines(plan);
     lines(&super::redacted(previous))
@@ -137,13 +138,13 @@ pub(super) fn dropped(previous: &str, plan: &str) -> Vec<Problem> {
                 step: None,
                 claim: None,
                 code: Some(DROPPED),
-                error: true,
+                error: false,
                 info: false,
                 details: vec![line.clone()],
                 message: format!(
                     "The redraft dropped the owner's decision \"{decision}\" (a `{PREFIX}` line \
-                     of the plan it changes): check that the plan still keeps to it and put its \
-                     line back, or draft again with a note that changes it"
+                     of the plan it changes): if you didn't change it, check that the plan still \
+                     keeps to it and put its line back; if you did, run the plan with the change"
                 ),
                 fixes: Vec::new(),
             }

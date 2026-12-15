@@ -11,7 +11,7 @@
     {
       "id": "PLAN-DRAFT-DECISION-LINES-2728",
       "area": "plans",
-      "claim": "Every redraft's prompt asks the drafter to keep the // decision: lines of the plan it changes, word for word, and names them, with or without answers in the request. The draft is checked against that plan: each of its // decision: lines, compared with surrounding whitespace trimmed, that the redraft no longer has is an error of the draft's problems (code dropped_decision) naming the decision; a redraft that keeps them all has none. A first draft, without a plan, is asked nothing of decisions.",
+      "claim": "Every redraft's prompt asks the drafter to keep the // decision: lines of the plan it changes, word for word, and names them, with or without answers in the request. The draft is checked against that plan: each of its // decision: lines, compared with surrounding whitespace trimmed, that the redraft no longer has is a warning of the draft's problems (code dropped_decision) naming the decision, so a draft whose note changed a decision on purpose can still run; a redraft that keeps them all has none. A first draft, without a plan, is asked nothing of decisions.",
       "tests": [
         "lib::plan_draft::a_redraft_that_drops_a_decision_line_gets_a_problem_and_one_that_keeps_them_none",
         "lib::plan_draft::a_redraft_without_earlier_answers_still_keeps_and_checks_the_plans_decision_lines"

@@ -294,8 +294,8 @@ async function sessionCases() {
   // The draft's problem for the `// decision:` line it dropped, as the agent answers it, which
   // the check of the plan's text alone can't find.
   const DROPPED = {
-    step: null, code: "dropped_decision", error: true, details: [DECISION],
-    message: "The redraft dropped the owner's decision \"w3 writes the docs\": put its line back, or draft again",
+    step: null, code: "dropped_decision", error: false, details: [DECISION],
+    message: "The redraft dropped the owner's decision \"w3 writes the docs\": put its line back, or run the plan with the change",
   };
   const ask = { goal: GOAL, provider: "copilot", model: "planner-1" };
   try {
@@ -337,7 +337,8 @@ async function sessionCases() {
     assert.deepEqual(earlierShown(), ["Your earlier answers (3)", [first[0], ...second].map((a) => [a.question, a.answer])]);
 
     // That redraft dropped round 1's `// decision:` line: the editor's check, before Run plan,
-    // shows the draft's problem for it with its own, until the plan has the line again.
+    // shows the draft's warning for it with its own, until the plan has the line again. It is a
+    // warning, so a decision the owner changed on purpose doesn't keep the plan from running.
     page.answer = (request) => {
       assert.equal(request.at, "POST /api/plans/check");
       return { body: { ok: true, problems: [], steps: 4, claims: 0 } };
@@ -349,7 +350,7 @@ async function sessionCases() {
       const items = box.querySelector("ul")?.children ?? [];
       return [box.querySelector("p").textContent, items.map((li) => li.childNodes.slice(0, 2).map((n) => n.textContent).join(""))];
     };
-    assert.deepEqual(await checked(), ["Can't run yet:", [`Error: ${DROPPED.message}`]]);
+    assert.deepEqual(await checked(), ["Ready to run, with warnings:", [`Warning: ${DROPPED.message}`]]);
     editor().value = `${editor().value}\n  ${DECISION}\n`;
     assert.deepEqual(await checked(), ["✓ Ready to run: 4 steps, 0 claims", []]);
 
@@ -373,7 +374,7 @@ async function sessionCases() {
     await draft();
     assert.deepEqual(requests.at(-1).body, { ...ask, plan: reopened.trim(), note: "Add a review by #qa" });
     page.answer = () => ({ body: { ok: true, problems: [], steps: 4, claims: 0 } });
-    assert.deepEqual(await checked(), ["Can't run yet:", [`Error: ${DROPPED.message}`]]);
+    assert.deepEqual(await checked(), ["Ready to run, with warnings:", [`Warning: ${DROPPED.message}`]]);
 
     // The editor kept its work in the browser's storage all along, but never an answer.
     assert.ok(written.some((w) => w.startsWith("localStorage p2pagents-plan-draft=")));

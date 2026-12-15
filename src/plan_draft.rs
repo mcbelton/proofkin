@@ -4430,7 +4430,7 @@ mod tests {
     }
 
     /// Issue #2728: a redraft is checked against the plan it changes. Each `// decision:` line of
-    /// that plan the redraft no longer has, compared trimmed, is an error of the draft naming the
+    /// that plan the redraft no longer has, compared trimmed, is a warning of the draft naming the
     /// decision; a redraft that keeps them all, wherever and however indented, has none.
     #[tokio::test]
     async fn a_redraft_that_drops_a_decision_line_gets_a_problem_and_one_that_keeps_them_none() {
@@ -4451,7 +4451,7 @@ mod tests {
         let (drafted, _) = redrafted(ask.clone(), &dropping).await;
         let dropped = dropped_of(&drafted);
         assert_eq!(dropped.len(), 1, "{:?}", drafted.problems);
-        assert!(dropped[0].error);
+        assert!(!dropped[0].error);
         assert!(
             dropped[0].message.contains(
                 "dropped the owner's decision \"the outbound filter covers pull request bodies\""
@@ -4503,6 +4503,37 @@ mod tests {
         assert!(
             !first.contains("## The owner's decisions in the plan"),
             "{first}"
+        );
+    }
+
+    /// Issue #2728: a note can change one of the owner's decisions on purpose. The redraft that
+    /// writes the changed decision in place of the old one is runnable, without an error, and the
+    /// old decision it no longer has is reported as a warning naming it.
+    #[tokio::test]
+    async fn a_redraft_whose_note_changes_a_decision_is_runnable_and_reports_the_change() {
+        let ask = serde_json::json!({
+            "plan": format!("// Drafted by copilot (gpt-6-sol): Filter hidden text\n{DECIDED}{GOOD}\n"),
+            "note": "The outbound filter covers issue bodies only, not pull request bodies",
+        });
+        let written = format!(
+            "// decision: U+200C and U+200D survive between letters\n\
+             // decision: the outbound filter covers issue bodies only\n{GOOD}"
+        );
+        let (drafted, _) = redrafted(ask, &written).await;
+        assert_eq!(drafted.errors(), 0, "{:?}", drafted.problems);
+        let dropped = dropped_of(&drafted);
+        assert_eq!(dropped.len(), 1, "{:?}", drafted.problems);
+        assert!(!dropped[0].error);
+        assert_eq!(
+            dropped[0].details,
+            ["// decision: the outbound filter covers pull request bodies"]
+        );
+        assert!(
+            dropped[0].message.contains(
+                "dropped the owner's decision \"the outbound filter covers pull request bodies\""
+            ),
+            "{}",
+            dropped[0].message
         );
     }
 

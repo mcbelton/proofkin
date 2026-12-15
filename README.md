@@ -4647,11 +4647,12 @@ The drafter writes each answer in the plan as a line starting with `// decision:
 the `// decision:` lines of the previous plan word for word in every redraft, whether or not
 the request carries answers. The check compares the previous plan the request carries with
 the new one: each `// decision:` line (compared trimmed, so moving or indenting it is fine)
-that the new plan no longer has is a problem in the draft's `problems`, an error with code
+that the new plan no longer has is a problem in the draft's `problems`, a warning with code
 `dropped_decision` that names the decision. It is not sent back to the model to retry, so a
 decision you changed in your `note` isn't undone; it shows before **Run plan**, where you
-can put the line back or accept the change. The web UI's plan editor shows it in its check
-with the plan's other problems, until the plan has that line again. The agent keeps no
+can put the line back, or run the plan with the change, since a warning doesn't stop it. The
+web UI's plan editor shows it in its check with the plan's other problems, until the plan has
+that line again. The agent keeps no
 answers between drafts: once the session ends, a redraft carries only the plan and its
 `// decision:` lines, which are still kept and checked.
 
