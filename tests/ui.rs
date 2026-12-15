@@ -31163,6 +31163,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         practice: None,
         off_subject: None,
         lacking: None,
+        held_by: None,
     };
     let entries = [
         Entry {
@@ -31297,6 +31298,7 @@ fn standin_suggested(profile: &Profile) {
         practice: None,
         off_subject: None,
         lacking: None,
+        held_by: None,
     };
     let answered = Entry {
         id: "a7a7a7a7".into(),
@@ -35967,6 +35969,29 @@ fn inbox_handlers_show_the_rule_of_two_legs_and_when_auto_acts_as_ask() {
         .arg(&cases)
         .output()
         .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2709: Settings › Stand-in shows the Rule of Two's three legs with the Inbox's handler
+/// chips (#2668) on each topic that answers and offers MCP tools, whose note names where its
+/// answers wait (the live places listed, and anywhere not listed), and on each live place that
+/// answers from one, its own topics or its team's, as the list edits its status, mode and topics.
+/// The place's Live then notes "holds answers from topic X: Rule of Two", and how to drop a leg:
+/// remove topic X's MCP tools, or keep the place in Practice. A practicing place, one that answers
+/// only from topics without tools, and a topic that only takes messages show neither. The queue's
+/// card of a draft whose held_by has the reason rule_of_two says "Held: Rule of Two", with its
+/// topic and tools (tests/standin_rule_of_two.test.cjs, run in node).
+#[test]
+fn standin_topics_and_live_places_show_the_rule_of_two_legs_and_held_answers() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standin_rule_of_two.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the stand-in's web UI tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

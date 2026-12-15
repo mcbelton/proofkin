@@ -958,18 +958,101 @@ function renderStandinTopics() {
     list.replaceChildren(el("li", { class: "empty", text: "No topics yet: add one below, and it answers questions on it." }));
     return;
   }
-  list.replaceChildren(...topics.map((topic) => el("li", { class: "form-section standin-topic" },
+  list.replaceChildren(...topics.map((topic, i) => el("li", { class: "form-section standin-topic" },
     el("div", { class: "standin-topic-head" },
       el("h4", {}, ...wholeWords(topic.name)),
       el("span", { class: topic.mode === "answer" ? "badge ok" : "badge neutral", text: topic.mode === "answer" ? "Answers" : "Takes messages" })),
     topic.description ? el("p", { class: "standin-topic-about" }, ...wholeWords(topic.description)) : null,
     standinTopicFacts(topic),
+    ...standinTopicRule(topic, i),
     topic.warning ? el("p", { class: "small warn-text" }, ...wholeWords(topic.warning)) : null,
     topic.only_takes_messages
       ? el("p", { class: "muted small standin-topic-waiting" }, ...wholeWords(`${standinCap(topic.only_takes_messages)}.`)) : null,
     el("div", { class: "standin-topic-actions" },
       el("button", { type: "button", class: "btn small", "aria-label": `Change ${topic.name}`, onclick: () => standinEditTopic(topic.name) }, "Change"),
       el("button", { "data-icon": "trash", type: "button", class: "btn small danger", "aria-label": `Remove ${topic.name}`, onclick: () => standinRemoveTopic(topic.name) }, "Remove")))));
+}
+
+// ---------- the Rule of Two (#2709) ----------
+// A live reply runs alone only with at most two of these legs: it reads text someone untrusted
+// wrote (always: each question is someone else's), it reaches private systems (its topic offers
+// MCP tools, which read them live) and it speaks outside (the place is live, as everywhere the
+// owner didn't list is). With all three, the agent holds the answer as a draft for the owner. The
+// legs show with the Inbox's handler chips (inboxHandlerLegs in ui/inbox.js, #2668), on a page
+// that has them.
+
+/// Where the owner didn't list, in the stand-in's words: always live, answering from every topic.
+const STANDIN_UNLISTED = "anywhere you didn't list (1:1 chats, other chats, peers and agents)";
+
+/// Whether `topic` answers and offers MCP tools, which read systems live while it answers. A topic
+/// that only takes messages answers nothing, so the Rule of Two holds nothing of it.
+function standinAnswersWithTools(topic) {
+  return topic?.mode === "answer" && Object.values(topic.mcp ?? {}).some((names) => names?.length);
+}
+
+/// The names of the stand-in's topics the place `place` of `kind` answers from, where a channel
+/// without topics of its own takes its team's from `teams`.
+function standinAnswersFrom(kind, place, teams) {
+  const all = standinState.info.topics.map((t) => t.name);
+  let topics = place.topics;
+  if (kind === "channels" && topics === null) {
+    const id = (place.team_id ?? "").toLowerCase();
+    topics = (id && teams.find((team) => (team.id ?? "").toLowerCase() === id)?.topics) ?? null;
+  }
+  return Array.isArray(topics) ? all.filter((name) => topics.includes(name)) : all;
+}
+
+/// The topics whose answers the Rule of Two holds in the place `place` of `kind`: those it
+/// answers from that answer and offer MCP tools; none unless it is live and listens there.
+function standinHeldTopics(kind, place, teams) {
+  if (place.status !== "live" || place.mode === "off") return [];
+  const from = standinAnswersFrom(kind, place, teams);
+  return standinState.info.topics.filter((t) => from.includes(t.name) && standinAnswersWithTools(t)).map((t) => t.name);
+}
+
+/// The Rule of Two's chips (inboxHandlerLegs, #2668) of legs `legs`, labeled by `id`; none on a
+/// page without the Inbox's script.
+function standinLegs(legs, id) {
+  return typeof inboxHandlerLegs === "function" ? inboxHandlerLegs({ rule_of_two: legs }, id) : null;
+}
+
+/// The Rule of Two on the card of `topic` (the `index`th), when it answers and offers MCP tools:
+/// all three legs, as it answers live anywhere the owner didn't list, and where its answers wait
+/// for them as drafts: there, and in each live place they listed, as saved, that answers from it.
+function standinTopicRule(topic, index) {
+  if (!standinAnswersWithTools(topic)) return [];
+  const listening = standinState.info.listening;
+  const live = listening ? STANDIN_LISTED_KINDS.flatMap((kind) => (listening[kind] ?? [])
+    .filter((place) => standinHeldTopics(kind, place, listening.teams ?? []).includes(topic.name))
+    .map((place) => standinPlaceName(kind, place))) : [];
+  const where = live.length ? `in ${standinJoin(live)}, and ${STANDIN_UNLISTED}` : STANDIN_UNLISTED;
+  const practice = live.length ? `; in ${live.length === 1 ? "that place" : "those places"}, Practice drops one too` : "";
+  return [
+    standinLegs({ untrusted: true, private: true, outside: true }, `standin-topic-${index}`),
+    el("p", { class: "small warn-text standin-rule-note" }, ...wholeWords(
+      `Holds its answers ${where}: Rule of Two. They wait for you as drafts, and the asker gets the take-a-message reply. To drop a leg, remove its MCP tools${practice}.`)),
+  ];
+}
+
+/// What the Rule of Two does to the answers from the topics `held` where a place is live, and
+/// how to drop a leg.
+function standinRuleNote(held) {
+  const topics = `${held.length === 1 ? "topic" : "topics"} ${standinJoin(held)}`;
+  const tools = held.length === 1 ? `topic ${held[0]}'s MCP tools` : `the MCP tools of ${topics}`;
+  return `Live holds answers from ${topics}: Rule of Two. They wait for you as drafts, and the asker gets the take-a-message reply. To drop a leg, remove ${tools}, or keep the place in Practice.`;
+}
+
+/// Shows the Rule of Two under the Status of the listed `place` of `kind` (the `index`th), as the
+/// list edits it, in `box`: where it is live and answers from a topic with MCP tools, its legs and
+/// the note that its Live holds those answers; else nothing.
+function standinShowPlaceRule(kind, place, index, box = document.getElementById(`${standinPlaceId(kind, index)}-rule`)) {
+  if (!box) return;
+  const id = standinPlaceId(kind, index);
+  const held = standinHeldTopics(kind, place, standinState.listening.teams);
+  box.replaceChildren(...(held.length ? [
+    standinLegs({ untrusted: true, private: true, outside: true }, id),
+    el("p", { class: "small warn-text standin-rule-note", id: `${id}-rule-note` }, ...wholeWords(standinRuleNote(held))),
+  ] : []));
 }
 
 /// A checkbox for one of the names a topic picks from.
@@ -1700,6 +1783,7 @@ function standinRefreshChannelTopics() {
   standinState.listening.channels.forEach((place, i) => {
     const hint = document.getElementById(`${standinPlaceId("channels", i)}-topics-hint`);
     if (hint) standinWords(hint, standinTopicsHint("channels", place));
+    standinShowPlaceRule("channels", place, i);
   });
 }
 
@@ -1934,19 +2018,23 @@ function standinPlaceStatus(kind, place, index, name) {
   const offered = standinGoLiveOffered(saved);
   const status = el("select", {
     id: `${id}-status`, class: "standin-place-status", "aria-label": `Status in ${name}`,
-    "aria-describedby": `${id}-status-hint ${id}-status-error`,
+    "aria-describedby": `${id}-status-hint ${id}-rule ${id}-status-error`,
   }, ...standinState.info.listening.options.status.map((o) => el("option", {
     value: o.id, disabled: o.id === "live" && !offered,
     text: o.id === "live" && saved?.status !== "live" ? "Go live" : STANDIN_PLACE_STATUS[o.id] ?? standinCap(o.shown),
   })));
   status.value = place.status ?? "practice";
+  const rule = el("div", { class: "standin-place-rule", id: `${id}-rule` });
+  standinShowPlaceRule(kind, place, index, rule);
   status.addEventListener("change", () => {
     place.status = status.value;
+    standinShowPlaceRule(kind, place, index);
   });
   return {
     control: el("label", { class: "field" }, el("span", { text: "Status" }), status),
     notes: el("div", { class: "standin-place-practice" },
       el("p", { class: "muted small", id: `${id}-status-hint` }, ...wholeWords(standinStatusHint(saved))),
+      rule,
       el("p", { class: "form-error field-error", id: `${id}-status-error`, role: "alert" }),
       saved?.sent_back ? standinSentBack(saved.sent_back, name) : null),
   };
@@ -2003,6 +2091,7 @@ function standinPlaceAnswers(kind, place, index, name) {
   const topicsHint = el("span", { class: "muted small", id: `${id}-topics-hint` });
   const showHint = () => {
     standinWords(topicsHint, standinTopicsHint(kind, place));
+    standinShowPlaceRule(kind, place, index);
     if (kind === "teams") standinRefreshChannelTopics();
   };
   showHint();
@@ -2159,6 +2248,7 @@ function standinListenedEntry(kind, place, index) {
     place.mode = mode.value;
     when.disabled = place.mode === "off";
     answers.syncDefault();
+    standinShowPlaceRule(kind, place, index);
   });
   when.addEventListener("change", () => {
     place.when = when.value;
@@ -3471,6 +3561,19 @@ function standinHeld(entry) {
   return Boolean(draft) && draft.sent?.result !== "posted" && !draft.discarded;
 }
 
+/// Why the stand-in held `draft` for the owner when the Rule of Two held it, rather than its
+/// score: its `held_by`, as the log keeps it (#2709), with the reason rule_of_two, the topic and
+/// the MCP servers whose tools the topic offers (`tools`). "Held: Rule of Two", then its topic and
+/// those tools; nothing otherwise.
+function standinHeldWhy(draft) {
+  const held = draft.held_by;
+  if (held?.reason !== "rule_of_two") return null;
+  const tools = held.tools?.length ? `the MCP tools of ${standinJoin(held.tools)}` : "MCP tools";
+  return el("div", { class: "standin-held-why" },
+    el("span", { class: "badge warn", text: "Held: Rule of Two" }),
+    el("p", { class: "muted" }, ...wholeWords(`Its topic ${held.topic} reads systems live through ${tools}, and it would have posted to someone else's question in a live place: so it waits for you to send, and the asker got the take-a-message reply.`)));
+}
+
 /// The stand-in's draft answer to `entry`, as the stand-in wrote it or the owner edited it,
 /// with its topic and sources, and whether it was edited, sent or discarded.
 function standinDraft(entry) {
@@ -3483,6 +3586,7 @@ function standinDraft(entry) {
   if (draft.discarded) notes.push(`Discarded by you ${stamp(draft.discarded * 1000)}: the message stays taken`);
   const sources = draft.sources ?? [];
   return el("div", { class: "standin-draft small" },
+    standinHeldWhy(draft),
     el("p", { class: "muted", text: `The stand-in's draft answer, from the topic ${draft.topic}:` }),
     el("p", { class: "standin-reply", text: draft.answer }),
     sources.length ? el("ul", { class: "plain-list" }, ...sources.map(standinSource)) : null,

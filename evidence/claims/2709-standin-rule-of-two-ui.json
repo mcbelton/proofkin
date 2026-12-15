@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-RULE-OF-TWO-UI",
+      "area": "stand-in",
+      "claim": "Settings › Stand-in shows the Rule of Two's three legs (#2709) with the Inbox's handler chips (#2668) on each topic that answers and offers MCP tools, all three \"yes\" as it answers live anywhere the owner didn't list, with a note naming where its answers wait (each live listed place, as saved, that answers from it, and anywhere not listed) and how to drop a leg; and on each live place that answers from one, its own topics or its team's, as the list edits its status, mode and topics; the place's Live notes \"holds answers from topic X: Rule of Two\" and how to drop a leg (remove topic X's MCP tools, or keep the place in Practice), and a practicing place, one whose mode is off or one without such a topic shows neither. A topic that only takes messages answers nothing, so it shows none and holds nothing where a place answers from it. The queue's card of a draft whose held_by, as the log keeps it, has the reason rule_of_two says \"Held: Rule of Two\", with its topic and that topic's MCP servers; a draft its score held doesn't.",
+      "tests": [
+        "ui::standin_topics_and_live_places_show_the_rule_of_two_legs_and_held_answers"
+      ]
+    }
+  ]
+}
