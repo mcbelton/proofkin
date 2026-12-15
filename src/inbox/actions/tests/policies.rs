@@ -1061,3 +1061,137 @@ async fn a_reply_after_a_built_ins_proposal_that_wasnt_made_isnt_sent() {
     );
     assert!(reply.drafted().is_empty() && reply.made().is_empty());
 }
+
+/// The Rule of Two (#2668): a handler that takes requests everywhere, Teams and mail among
+/// them (untrusted), uses Alice's skill and a tool of her tickets server (private), and replies,
+/// reviews and plans at `auto` (outside) asks for every change, though it acts always; the run
+/// keeps why, naming the rule, its three legs and how to drop each. Dropping any one leg lets
+/// `auto` act on its own: taking requests only on GitHub, where a private repository's people
+/// write; or removing the skill and the tool. A plan at `auto`, which may open a pull request,
+/// keeps the outside leg on its own, so it asks until it too is set to practice.
+#[tokio::test]
+async fn auto_asks_by_the_rule_of_two_until_any_one_of_its_three_legs_is_dropped() {
+    let alice = Alice::new(600);
+    alice.connect(WIDGETS, octo());
+    alice.github(json!({ "contoso-labs/widgets": { "private": true } }));
+    alice.chat(CHAT, &[(OWNER, TENANT), (ADA, TENANT)]);
+    let auto = ActionPolicy::of(Policy::Auto);
+    let practice = ActionPolicy::of(Policy::Practice);
+    let skills = || vec!["release-notes".to_owned()];
+    let tools = || BTreeMap::from([("tickets".to_owned(), vec!["get_ticket".to_owned()])]);
+    let handler = Handler {
+        skills: skills(),
+        mcp: tools(),
+        actions: BTreeMap::from([
+            (ActionKind::Reply, auto.clone()),
+            (ActionKind::Review, auto.clone()),
+            (ActionKind::Plan, auto.clone()),
+        ]),
+        auto: AutoWhen::Always,
+        ..Handler::new("review", REVIEW_ABOUT)
+    };
+    handlers::add(&alice.profile, handler, &[]).unwrap();
+    let reply = Fake::new(ActionKind::Reply);
+    let review = Fake::new(ActionKind::Review);
+    let plan = Fake::new(ActionKind::Plan);
+    let actions = actions_of(&[&reply, &review, &plan]);
+    let env = Vars::default().reader();
+    let reply_and_plan = || {
+        proposing(json!([
+            { "action": "reply", "target": "T1", "title": null, "text": "Looking now." },
+            { "action": "plan", "target": "T3", "title": null,
+              "text": "fix widgets Add the missing test\nship after fix pr widgets\n" },
+        ]))
+    };
+    let model = Model::new(vec![
+        reply_and_plan(),
+        proposes("review", &["T1"], "It needs a test."),
+        proposes("reply", &["T1"], "Looking now."),
+        reply_and_plan(),
+        reply_and_plan(),
+    ]);
+    let review_pr = |number: u64| format!("Can you review {}?", widgets_pr(number));
+    let set = |change: HandlerChange| {
+        handlers::set(&alice.profile, "review", change, &[]).unwrap();
+    };
+
+    // All three legs: the reply and the plan each ask, saying why, and nothing is made.
+    let run = look_on(&alice, &model, &actions, &env, "t61", &review_pr(61)).await;
+    let why = |drop: &str| {
+        format!(
+            "the Rule of Two: this handler reads text someone untrusted wrote, reaches private \
+             data and changes things outside Proofkin on its own, so auto asks you; to let it \
+             act alone, drop one: untick Teams and Mail; or remove the skill release-notes, and \
+             remove the MCP tools of tickets; or {drop}"
+        )
+    };
+    let all = why("Reply → Practice and Review → Practice and Plan → Practice");
+    for proposal in [1, 2] {
+        let asking = acted(&run, proposal);
+        assert_eq!(
+            (asking.status, asking.policy, asking.why.as_str()),
+            (Status::Asking, Policy::Ask, all.as_str()),
+            "{proposal}"
+        );
+    }
+    assert!(reply.made().is_empty() && plan.made().is_empty());
+
+    // Untrusted dropped: taking requests only on GitHub, it reviews on its own.
+    set(HandlerChange {
+        places: Some(vec![Where::Github]),
+        ..HandlerChange::default()
+    });
+    let notification = notified(WIDGETS, 62, alice.now());
+    let request = alice.ask(notification, Verdict::Act, Some("review"), Some(WIDGETS));
+    alice.look_acting(&model, &[], &actions, &env).await;
+    let run = run_on(&alice, &request);
+    assert_eq!(acted(&run, 1).status, Status::Done, "{run:?}");
+    assert_eq!(automatic(&review), [true]);
+
+    // Private dropped: everywhere again, but with no skill or tool, it replies on its own.
+    set(HandlerChange {
+        places: Some(Vec::new()),
+        skills: Some(Vec::new()),
+        mcp: Some(BTreeMap::new()),
+        ..HandlerChange::default()
+    });
+    let run = look_on(&alice, &model, &actions, &env, "t63", &review_pr(63)).await;
+    assert_eq!(acted(&run, 1).status, Status::Done, "{run:?}");
+    assert_eq!(automatic(&reply), [true]);
+
+    // A plan keeps the outside leg: with its skill and tool back and replying and reviewing in
+    // practice, its plan at auto, which opens a pull request, still asks by the rule.
+    set(HandlerChange {
+        skills: Some(skills()),
+        mcp: Some(tools()),
+        actions: Some(BTreeMap::from([
+            (ActionKind::Reply, practice.clone()),
+            (ActionKind::Review, practice.clone()),
+            (ActionKind::Plan, auto),
+        ])),
+        ..HandlerChange::default()
+    });
+    let run = look_on(&alice, &model, &actions, &env, "t64", &review_pr(64)).await;
+    assert_eq!(acted(&run, 1).status, Status::Practice, "{run:?}");
+    let asking = acted(&run, 2);
+    assert_eq!(
+        (asking.status, asking.policy, asking.why.as_str()),
+        (Status::Asking, Policy::Ask, why("Plan → Practice").as_str()),
+        "{run:?}"
+    );
+
+    // Outside dropped: with its plan in practice too, nothing asks by the rule.
+    set(HandlerChange {
+        actions: Some(BTreeMap::from([
+            (ActionKind::Reply, practice.clone()),
+            (ActionKind::Review, practice.clone()),
+            (ActionKind::Plan, practice),
+        ])),
+        ..HandlerChange::default()
+    });
+    let run = look_on(&alice, &model, &actions, &env, "t65", &review_pr(65)).await;
+    assert_eq!(acted(&run, 1).status, Status::Practice, "{run:?}");
+    assert_eq!(acted(&run, 2).status, Status::Practice, "{run:?}");
+    assert_eq!(automatic(&reply), [true]);
+    assert!(plan.made().is_empty());
+}

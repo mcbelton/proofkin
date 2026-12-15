@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::builtin::{self, BuiltIn};
+use super::rule_of_two::RuleOfTwo;
 use crate::inbox::{Item, Source, repos};
 use crate::mcp::McpServer;
 use crate::profile::Profile;
@@ -1081,7 +1082,8 @@ impl Handler {
     /// settings, with whether it is on, whether it practices or is live (`mode`), where it
     /// takes requests (`places`, none for everywhere), what its kind covers for triage
     /// (`about_shown`), its built-in's own settings in words (`settings_shown`, each `{name,
-    /// value}`), and the handler in words (`shown`).
+    /// value}`), the handler in words (`shown`), and its legs of the Rule of Two
+    /// (`rule_of_two`, see [`RuleOfTwo`]).
     pub fn to_json(&self, builtins: &[Arc<dyn BuiltIn>]) -> Value {
         let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
         value["on"] = json!(self.on);
@@ -1097,6 +1099,7 @@ impl Handler {
             .map(|(name, said)| json!({ "name": name, "value": said }))
             .collect();
         value["shown"] = json!(self.describe(builtins));
+        value["rule_of_two"] = json!(RuleOfTwo::of(self));
         value
     }
 }

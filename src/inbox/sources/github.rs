@@ -13,6 +13,11 @@
 //! with that account become items, each keeping that repository's account to act with later
 //! (see [`crate::inbox::Arrived::account`]). Each call is in the agent's audit log (see
 //! [`crate::audit::InboxCallRecord`]).
+//!
+//! A notification for an assignment or a review request asks the owner directly (see [`Ask`])
+//! unless the thread's latest change is a comment (see [`commented`]): GitHub keeps a thread's
+//! reason while people comment on it. A mention is chatter here, as later comments on the
+//! thread keep that reason too; Teams and mail @mentions ask.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -22,7 +27,7 @@ use serde_json::Value;
 
 use super::{Look, MAX_PAGES, Meter, OnRepo, Stop, Tools, millis, secs, text_of};
 use crate::audit::InboxCallOutcome;
-use crate::inbox::{Arrived, Ref, Sender, Source};
+use crate::inbox::{Arrived, Ask, Ref, Sender, Source};
 use crate::repo_account::{Connected, RepoAccount, RepoHost, RepoRef};
 
 /// The notifications' reasons that become items: an issue or pull request assigned to the
@@ -393,6 +398,12 @@ fn notification(thread: &Value, login: &Login<'_>, updated: u64) -> Option<Arriv
     if id.is_empty() {
         return None;
     }
+    let ask = match reason {
+        "assign" => Some(Ask::Assignment),
+        "review_requested" => Some(Ask::ReviewRequest),
+        _ => None,
+    }
+    .filter(|_| !commented(subject));
     Some(Arrived {
         id: format!("{}/{id}@{updated}", login.host),
         at: updated,
@@ -412,5 +423,15 @@ fn notification(thread: &Value, login: &Login<'_>, updated: u64) -> Option<Arriv
         }),
         cc_only: false,
         answered: false,
+        ask,
     })
+}
+
+/// Whether the latest change to a notification's `subject` was a comment: its
+/// `latest_comment_url` names something other than the subject itself. A thread's reason
+/// stays as it was while people comment on it, so only a change that isn't a comment is a new
+/// assignment or review request.
+fn commented(subject: &Value) -> bool {
+    let latest = text_of(subject, "latest_comment_url");
+    !latest.is_empty() && latest != text_of(subject, "url")
 }
