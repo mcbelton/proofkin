@@ -13347,7 +13347,9 @@ its title says how many questions wait (none shows when none do):
 
 - **Waiting for you**: the queue, as `standin queue` lists it, oldest first: each question
   the stand-in took a message for, or whose reply failed to post (saying why), with who
-  asked, when, where (the Teams chat, or the peer) and the question, and where sending your
+  asked, when, where (the Teams chat, or the peer) and the question (its paragraphs, lists and
+  tables kept, extra blank lines collapsed, a long one clamped with its full text one press
+  away; see [How a question reads](docs/stand-in.md#how-a-question-reads)), and where sending your
   answer posts it (the chat, or the watched channel's thread), or why it can't be sent.
   **Done** marks it done,
   as `queue done` does: it leaves the queue and the count, and stays in the log.
@@ -13769,7 +13771,11 @@ nothing of the log goes to peers.
   address in full, or in the chosen Teams chat with only the counts and the command for the
   details (the chat may have other members: never a question's text, an asker, a place's name
   or a gap's subject, only how many messages taken had no source), sent once and never
-  retried (a failure is recorded, and the agent logs only its kind). With no notices set, it
+  retried (a failure is recorded, and the agent logs only its kind). The mail is laid out to be
+  scanned, with a heading for each section, the questions that wait for you under their own,
+  and a label for who asked, when and where; the gist, the redaction, the delivery rules and
+  the counts-only Teams digest are as before (see [The digest
+  mail](docs/stand-in.md#the-digest-mail)). With no notices set, it
   is in the web UI's Stand-in card and `standin digest` only. With `away auto`, coming back is
   noticed on a fresh read of your automatic replies, not a stale one. With `digest daily on`,
   the agent also sends one each morning at the start of your working hours (read from your

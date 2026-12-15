@@ -3724,6 +3724,25 @@ details.form-section { display: block; }
 .standin-entry a { color: var(--accent); }
 .standin-entry .btn.small { align-self: flex-start; }
 .standin-entry-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+/* A question in the queue, the log and the reactions (#2742): under its label, in a quote of
+   its own, its paragraphs, lists and tables as the asker laid them out. A long one is clamped,
+   fading out, until its button shows it whole. */
+.standin-question { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+.standin-question-text { align-self: stretch; display: flex; flex-direction: column; gap: 6px; min-width: 0; line-height: 1.45; }
+.standin-question-text.clamped {
+  max-height: calc(7 * 1.45em + 16px); overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent); mask-image: linear-gradient(to bottom, #000 70%, transparent);
+}
+.standin-question-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.list .standin-question-list li { display: flex; align-items: baseline; gap: 6px; padding: 0; border-radius: 0; }
+.list .standin-question-list li:hover { background: none; }
+.standin-question-marker { flex: none; min-width: 1.2em; }
+.standin-question-item { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.standin-question-table { max-width: 100%; overflow-x: auto; white-space: normal; }
+.standin-question-table table { border-collapse: collapse; }
+.standin-question-table th, .standin-question-table td {
+  padding: 2px 8px; border: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: anywhere;
+}
 /* Where it listens: each listed place a compact row, its name and what it is beside its mode,
    when it answers and Remove, then what it answers from there in the section's grid; a found
    team's channels under it, each with why questions there get only take-a-message replies on a

@@ -90,38 +90,109 @@ pub(super) fn invisible(c: char) -> bool {
     )
 }
 
-/// A list item's start tag, `<li>` with or without attributes.
-static LIST_ITEM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)<li(?:\s[^>]*)?>").expect("valid regex"));
+/// A tag that gives a Teams message its structure, start or end: a list's, a list item's, a
+/// table's, a row's or a cell's.
+static STRUCTURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(/?)(ul|ol|li|table|tr|td|th)(?:\s[^>]*)?>").expect("valid regex")
+});
 
-/// The end tag of a list item or of a list, `</li>`, `</ul>` or `</ol>`.
-static LIST_END: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)</(li|ul|ol)\s*>").expect("valid regex"));
+/// The number a numbered list starts at, as in `<ol start="3">`.
+static LIST_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\sstart\s*=\s*["']?(\d{1,3})\b"#).expect("valid regex"));
+
+/// A numbered list item's marker alone on its line, "1.".
+static NUMBER_MARKER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{1,3}\.$").expect("valid regex"));
+
+/// A numbered list item's line, "1. the date".
+static NUMBERED_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d{1,3}\.\s").expect("valid regex"));
 
 /// The Teams message `html` as plain text that reads like the message (see
 /// [`crate::workiq::changes::html_text`] for the tags and entities): each list item on a line
-/// of its own, "- " first, and the list apart from what follows it; each line's trailing
-/// whitespace trimmed; and each run of blank lines, or lines of only whitespace or invisible
-/// characters, as Teams' empty paragraphs and runs of `<br>` make, one blank line. Trimmed.
+/// of its own, "- " first, or its number ("1. ") in a numbered list, and the list apart from
+/// what follows it; each table row on a line of its own, apart from the text around the
+/// table, its cells' text each on one line and apart by tabs; each line's trailing whitespace
+/// trimmed; and each run of blank lines, or lines of only whitespace or invisible characters,
+/// as Teams' empty paragraphs and runs of `<br>` make, one blank line. Trimmed.
 pub(super) fn message_text(html: &str) -> String {
-    let html = LIST_ITEM.replace_all(html, "<br>- ");
-    let html = LIST_END.replace_all(&html, |end: &regex::Captures| {
-        if end[1].eq_ignore_ascii_case("li") {
-            ""
+    // Each open list: the number of its next item, or none for a bulleted one.
+    let mut lists: Vec<Option<u32>> = Vec::new();
+    // The open table cell's HTML so far.
+    let mut cell: Option<String> = None;
+    let mut text = String::with_capacity(html.len());
+    let mut rest = 0;
+    for found in STRUCTURE.captures_iter(html) {
+        let tag = found.get(0).expect("whole match");
+        let between = &html[rest..tag.start()];
+        rest = tag.end();
+        let name = found[2].to_ascii_lowercase();
+        let table = matches!(name.as_str(), "table" | "tr" | "td" | "th");
+        if let Some(mut open) = cell.take() {
+            open.push_str(between);
+            if !table {
+                open.push_str(tag.as_str());
+                cell = Some(open);
+                continue;
+            }
+            // A cell ends at its end tag, or at the next cell's, row's or table's tag.
+            text.push_str(&cell_text(&open));
+            text.push('\t');
         } else {
-            "<br><br>"
+            text.push_str(between);
         }
-    });
-    readable_lines(&crate::workiq::changes::html_text(&html))
+        match (name.as_str(), found[1].is_empty()) {
+            ("td" | "th", true) => cell = Some(String::new()),
+            ("tr", true) => text.push_str("<br>"),
+            ("table", _) => text.push_str("<br><br>"),
+            ("ul", true) => lists.push(None),
+            ("ol", true) => {
+                let start = LIST_START.captures(tag.as_str());
+                lists.push(Some(start.and_then(|n| n[1].parse().ok()).unwrap_or(1)));
+            }
+            ("ul" | "ol", false) => {
+                lists.pop();
+                text.push_str("<br><br>");
+            }
+            ("li", true) => match lists.last_mut() {
+                Some(Some(n)) => {
+                    text.push_str(&format!("<br>{n}. "));
+                    *n += 1;
+                }
+                _ => text.push_str("<br>- "),
+            },
+            _ => {}
+        }
+    }
+    match cell {
+        Some(mut open) => {
+            open.push_str(&html[rest..]);
+            text.push_str(&cell_text(&open));
+        }
+        None => text.push_str(&html[rest..]),
+    }
+    readable_lines(&crate::workiq::changes::html_text(&text))
 }
 
-/// `text` with each line's trailing whitespace trimmed, a list item's marker ("- ") left alone
-/// on its line joined to the line after it, no blank line between two list items, and each run
-/// of blank lines, or lines of only whitespace or invisible characters, one blank line.
-/// Trimmed.
+/// A table cell's HTML as its text on one line, escaped again for
+/// [`crate::workiq::changes::html_text`], which reads the whole message after it.
+fn cell_text(html: &str) -> String {
+    one_line(&crate::workiq::changes::html_text(html))
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// `text` with each line's trailing whitespace trimmed, a list item's marker ("- " or "1. ")
+/// left alone on its line joined to the line after it, no blank line between two list items,
+/// and each run of blank lines, or lines of only whitespace or invisible characters, one blank
+/// line. Trimmed.
 pub(super) fn readable_lines(text: &str) -> String {
     let blank = |line: &str| line.chars().all(|c| c.is_whitespace() || invisible(c));
-    let item = |line: &str| line.trim() == "-" || line.trim_start().starts_with("- ");
+    let alone = |line: &str| line.trim() == "-" || NUMBER_MARKER.is_match(line.trim());
+    let item = |line: &str| {
+        alone(line) || line.trim_start().starts_with("- ") || NUMBERED_ITEM.is_match(line)
+    };
     let mut lines: Vec<String> = Vec::new();
     let mut marker = false;
     for line in text.replace("\r\n", "\n").split('\n') {
@@ -144,7 +215,7 @@ pub(super) fn readable_lines(text: &str) -> String {
         {
             lines.pop();
         }
-        marker = line.trim() == "-";
+        marker = alone(line);
         lines.push(if marker {
             format!("{line} ")
         } else {
@@ -196,6 +267,37 @@ mod tests {
         assert_eq!(
             readable_lines("\r\n  First  \r\n\r\n \r\n\r\nSecond\t\n\n\n"),
             "First\n\nSecond",
+        );
+    }
+
+    /// #2742: a Teams numbered list keeps its numbers, from its start, an item's paragraph on
+    /// its number's line, and a list inside it its own markers.
+    #[test]
+    fn a_teams_numbered_list_keeps_its_numbers_one_item_a_line() {
+        let html = "<p>Before Friday:</p><ol><li><p>the date</p></li><li>the owner\
+                    <ul><li>Megan</li></ul></li><li><p>the runbook</p></li></ol>\
+                    <p>Then:</p><ol start=\"7\"><li>seven</li></ol><p>Thanks</p>";
+        assert_eq!(
+            message_text(html),
+            "Before Friday:\n\n1. the date\n2. the owner\n- Megan\n3. the runbook\n\nThen:\n\n\
+             7. seven\n\nThanks",
+        );
+    }
+
+    /// #2742: a Teams table reads a row a line, apart from the text around it, each cell's
+    /// text on one line and the cells apart by tabs, an empty cell kept in its place, and
+    /// markup in a cell's text staying text.
+    #[test]
+    fn a_teams_table_reads_a_row_a_line_with_its_cells_apart_by_tabs() {
+        let html = "<p>Dates:</p><table><tbody><tr><th><p>Region</p></th><th>Owner</th>\
+                    <th>Date</th></tr><tr><td><p>EU</p><p>west</p></td><td>&nbsp;</td>\
+                    <td>1&nbsp;March &amp; &lt;b&gt;later&lt;/b&gt;</td></tr><tr><td>US\
+                    </td><td><ul><li>Adele</li></ul></td><td>2 March</td></tr></tbody>\
+                    </table><p>Thanks</p>";
+        assert_eq!(
+            message_text(html),
+            "Dates:\n\nRegion\tOwner\tDate\nEU west\t\t1 March & <b>later</b>\n\
+             US\tAdele\t2 March\n\nThanks",
         );
     }
 }
