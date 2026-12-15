@@ -426,8 +426,8 @@ pub(super) async fn start_plan(
     start_plan_for(s, text, via, None).await
 }
 
-/// What is wrong with `plan`'s `wait:` lines (see [`crate::plan::waits::check`]): each as an
-/// error.
+/// What is wrong with `plan`'s `wait:` lines (see [`crate::plan::waits::check`] and
+/// [`crate::plan::waits::check_superseded`]): each as an error.
 pub(super) fn wait_problems(
     s: &Shared,
     profile: &crate::profile::Profile,
@@ -442,9 +442,21 @@ pub(super) fn wait_problems(
     };
     let running = running_plans(s);
     let runs_dir = s.info.profile.runs_dir();
-    crate::plan::waits::check(&plan.waits, repo.as_deref(), |n| {
+    let mut errors = crate::plan::waits::check(&plan.waits, repo.as_deref(), |n| {
         crate::plan::waits::known_plan(&runs_dir, &running, &s.ending, n)
-    })
+    });
+    if !plan.supersedes.is_empty() {
+        let squads = s.squads.lock().unwrap().clone();
+        let peers = s.agent.peers();
+        let work = crate::plan::work_repo(plan, &peers, &squads).map(|(_, slug)| slug);
+        errors.extend(crate::plan::waits::check_superseded(
+            &plan.waits,
+            &plan.supersedes,
+            repo.as_deref(),
+            work,
+        ));
+    }
+    errors
 }
 
 /// Starts plan `text` (see [`start_plan`]); lead session `session` asked for it, and follows

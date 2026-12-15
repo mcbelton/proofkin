@@ -586,8 +586,8 @@ async function saveModels(e) {
     }
   }
   const button = $("#models-save");
-  button.disabled = true;
-  button.textContent = "Saving…";
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Saving…");
   $("#models-error").textContent = "";
   try {
     for (const p of changed) {
@@ -608,8 +608,7 @@ async function saveModels(e) {
   } catch (err) {
     $("#models-error").textContent = err.message;
   } finally {
-    button.disabled = false;
-    button.textContent = "Save models";
+    restore();
   }
 }
 

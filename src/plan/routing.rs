@@ -527,10 +527,11 @@ pub(super) async fn within<T>(
 }
 
 /// [`within`] for step `id` of a run with `pauses`, its timeout on `clock`: only the time its
-/// task runs counts toward it (#1629), not the time it waits at its member before it starts
-/// nor the time the plan or the step is paused (see [`StepClock`]); a step it cancels says how
-/// long it ran and had waited ([`TimedOut`]). When `stoppable`, pausing the step stops its
-/// work ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed.
+/// task runs counts toward it (#1629), not the time it waits at its member before it starts,
+/// the time the plan or the step is paused, nor the time its pull request is ready while
+/// `pauses` hold its merge (#2607, see [`StepClock`]); a step it cancels says how long it ran
+/// and had waited ([`TimedOut`]). When `stoppable`, pausing the step stops its work
+/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed.
 pub(super) async fn within_pauses<T>(
     clock: StepClock,
     pauses: RunPauses,
@@ -554,7 +555,11 @@ pub(super) async fn within_pauses<T>(
             None => work.await,
             Some(secs) => crate::awake::timeout_tallied(
                 std::time::Duration::from_secs(secs),
-                || pauses.holds(&id) || !clock.runs(),
+                || {
+                    // Each look, before the tick is tallied, sees the step's hold as it is.
+                    clock.hold(pauses.merge_hold(&id).is_some());
+                    pauses.holds(&id) || !clock.runs()
+                },
                 |awake, counted| clock.tally(awake, counted),
                 work,
             )

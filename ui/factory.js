@@ -213,8 +213,8 @@ async function submitFactoryNew(e) {
     return;
   }
   const button = $("#factory-new-submit");
-  button.disabled = true;
-  button.textContent = description ? "Your model is drafting it…" : "Creating…";
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, description ? "Your model is drafting it…" : "Creating…");
   $("#factory-new-progress").textContent = description ? "Your model reads your words and writes the blueprint, read-only in an empty folder." : "";
   try {
     const body = { name };
@@ -232,8 +232,7 @@ async function submitFactoryNew(e) {
     const field = /name|taken|already/.test(err.message) ? nameInput : /description/.test(err.message) ? $("#factory-description") : null;
     (field ?? button).focus();
   } finally {
-    button.disabled = false;
-    button.textContent = "Create draft";
+    restore();
     $("#factory-new-progress").textContent = "";
   }
 }
@@ -501,8 +500,9 @@ function factoryRetireForm(agent, cancel) {
 }
 
 async function factoryLifecycleSet(button, body, done, error) {
+  if (buttonBusy(button)) return;
   if (error) error.textContent = "";
-  button.disabled = true;
+  const restore = markBusy(button);
   try {
     await api(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/lifecycle`, { method: "POST", body: JSON.stringify(body) });
     toast(done);
@@ -512,14 +512,14 @@ async function factoryLifecycleSet(button, body, done, error) {
   } catch (err) {
     if (error) error.textContent = err.message;
     else toast(err.message, "error");
-    button.disabled = false;
+    restore();
     button.focus();
   }
 }
 
 async function checkFactoryFolders(button, result) {
-  button.disabled = true;
-  button.textContent = "Checking…";
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Checking…");
   try {
     const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}/check`, { method: "POST", body: "{}" });
     const grants = res.grants?.length
@@ -532,9 +532,8 @@ async function checkFactoryFolders(button, result) {
   } catch (err) {
     result.replaceChildren(el("p", { class: "form-error", role: "alert", text: err.message }));
   } finally {
-    button.disabled = false;
-    button.textContent = "Check in its folders";
-    // A disabled button loses focus: back on it.
+    restore();
+    // The results drawn again may take the focus: back on it.
     if (document.activeElement === document.body) button.focus();
   }
 }
@@ -574,8 +573,8 @@ async function saveFactoryBlueprint(area, button, error, status) {
     area.focus();
     return;
   }
-  button.disabled = true;
-  button.textContent = "Saving…";
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Saving…");
   try {
     const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(blueprint) });
     factoryState.jsonEdited = false;
@@ -588,8 +587,7 @@ async function saveFactoryBlueprint(area, button, error, status) {
     error.textContent = err.message;
     area.focus();
   } finally {
-    button.disabled = false;
-    button.textContent = "Save changes";
+    restore();
   }
 }
 
@@ -920,8 +918,8 @@ async function saveFactoryForm(form, button, error) {
     said.field.focus();
     return;
   }
-  button.disabled = true;
-  button.textContent = "Saving…";
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Saving…");
   try {
     const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(said.blueprint) });
     factoryState.formEdited = false;
@@ -933,8 +931,7 @@ async function saveFactoryForm(form, button, error) {
     $("#factory-form-save").focus();
   } catch (err) {
     error.textContent = err.message;
-    button.disabled = false;
-    button.textContent = "Save changes";
+    restore();
     button.focus();
   }
 }
@@ -998,8 +995,8 @@ function factoryReleaseForm(agent, passed) {
       version.focus();
       return;
     }
-    go.disabled = true;
-    go.textContent = "Releasing…";
+    if (buttonBusy(go)) return;
+    const restore = markBusy(go, "Releasing…");
     try {
       const body = { evaluation: evaluation.value };
       if (v) body.version = v;
@@ -1012,8 +1009,7 @@ function factoryReleaseForm(agent, passed) {
       ($(`#factory-release-list [data-version="${CSS.escape(r.version)}"] button`) ?? $(`#factory-release-list [data-version="${CSS.escape(r.version)}"] summary`))?.focus();
     } catch (err) {
       error.textContent = err.message;
-      go.disabled = false;
-      go.textContent = "Release";
+      restore();
       go.focus();
     }
   });
@@ -1067,14 +1063,18 @@ function factoryOwnAnswer(name, version) {
   const note = el("input", { type: "text", maxlength: "500", class: "approval-note" });
   const error = el("p", { class: "form-error", role: "alert" });
   const answer = async (yes, button) => {
+    if (button.parentNode && [...button.parentNode.children].some(buttonBusy)) return;
     if (!yes && !note.value.trim()) {
       error.textContent = "Say why you reject it.";
       note.focus();
       return;
     }
-    button.disabled = true;
     try {
-      await api(`/api/approvals/${asked.id}`, { method: "POST", body: JSON.stringify({ approved: yes, changes: false, note: note.value }) });
+      // Approve carries an idempotency key, the same for each try until one succeeds (#2670).
+      await busyButton(button, yes ? "Approving…" : "Rejecting…", (key) => api(`/api/approvals/${asked.id}`, {
+        method: "POST", ...(yes ? { headers: { "Idempotency-Key": key } } : {}),
+        body: JSON.stringify({ approved: yes, changes: false, note: note.value }),
+      }));
       toast(yes ? `Approved ${name} ${version}` : `Rejected ${name} ${version}`);
       // Its answer goes when the factory records it: focus stays in the panel meanwhile.
       $("#ftab-releases").focus();
@@ -1082,7 +1082,6 @@ function factoryOwnAnswer(name, version) {
       // factory's event redraws them when it lands).
       if (factoryState.open === name) await refreshFactoryAgent(false).catch(() => {});
     } catch (err) {
-      button.disabled = false;
       error.textContent = err.message;
     }
   };
@@ -1181,7 +1180,7 @@ function factoryDeployForm(agent, released) {
   const sync = () => {
     hint.textContent = factoryDeployHint(named());
     none.hidden = !stuck();
-    go.disabled = busy || stuck();
+    go.disabled = stuck();
     if (stuck()) go.setAttribute("aria-describedby", "factory-dep-none");
     else go.removeAttribute("aria-describedby");
   };
@@ -1208,8 +1207,7 @@ function factoryDeployForm(agent, released) {
       return;
     }
     busy = true;
-    go.disabled = true;
-    go.textContent = "Deploying…";
+    const restore = markBusy(go, "Deploying…");
     try {
       const body = { version: version.value, canary: canary.checked, start: start.checked };
       if (picked.length) body.folders = picked;
@@ -1221,7 +1219,7 @@ function factoryDeployForm(agent, released) {
     } catch (err) {
       error.textContent = err.message;
       busy = false;
-      go.textContent = "Deploy";
+      restore();
       sync();
       go.focus();
     }
@@ -1267,7 +1265,8 @@ function factoryDeploymentItem(d) {
 }
 
 async function factoryWorkerPower(d, button) {
-  button.disabled = true;
+  if (buttonBusy(button)) return;
+  markBusy(button, d.running ? "Stopping…" : "Starting…");
   try {
     await api(`/api/workers/${encodeURIComponent(d.worker)}/${d.running ? "stop" : "start"}`, { method: "POST" });
     toast(`${d.running ? "Stopped" : "Started"} ${d.worker}`);
@@ -1312,10 +1311,11 @@ function factoryRollbackForm(agent, earlier) {
       body: `Its deployments take release ${to.value} within seconds (those running here start again), and plans use it as agent=${agent.name}. Release ${active} stays, for audit and to go back to.`,
       confirm: `Roll ${agent.name} ${way()}`,
       danger: true,
+      irreversible: true,
     });
     if (!ok) return;
-    go.disabled = true;
-    go.textContent = "Changing its release…";
+    if (buttonBusy(go)) return;
+    const restore = markBusy(go, "Changing its release…");
     try {
       await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/rollback`, { method: "POST", body: JSON.stringify({ to_version: to.value, reason: reason.value.trim() }) });
       toast(`Rolled ${agent.name} ${way()} to ${to.value}`);
@@ -1324,7 +1324,7 @@ function factoryRollbackForm(agent, earlier) {
       $("#ftab-deployments").focus();
     } catch (err) {
       error.textContent = err.message;
-      go.disabled = false;
+      restore();
       go.textContent = `Roll ${way()}`;
       go.focus();
     }
@@ -1350,8 +1350,9 @@ function factoryBudgetsForm(agent) {
     error,
     el("div", { class: "factory-actions" }, clear, save));
   const put = async (body, button, done) => {
+    if (buttonBusy(button)) return;
     error.textContent = "";
-    button.disabled = true;
+    const restore = markBusy(button);
     try {
       const now = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/budgets`, { method: "PUT", body: JSON.stringify(body) });
       toast(`${done}: ${factoryBudgetsText(now) || "no limits"}`);
@@ -1359,7 +1360,7 @@ function factoryBudgetsForm(agent) {
       $("#factory-budgets-btn")?.focus();
     } catch (err) {
       error.textContent = err.message;
-      button.disabled = false;
+      restore();
       button.focus();
     }
   };
@@ -1561,8 +1562,8 @@ async function estimateFactory(button, run, box, error) {
     $("#factory-candidates input")?.focus();
     return;
   }
-  button.disabled = true;
-  button.textContent = "Estimating…";
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Estimating…");
   try {
     const est = await api(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
       method: "POST", body: JSON.stringify(factoryEvaluationBody(false)),
@@ -1580,15 +1581,14 @@ async function estimateFactory(button, run, box, error) {
     error.textContent = err.message;
     button.focus();
   } finally {
-    button.disabled = false;
-    button.textContent = "Estimate";
+    restore();
   }
 }
 
 async function runFactoryEvaluation(button, error) {
+  if (buttonBusy(button)) return;
   error.textContent = "";
-  button.disabled = true;
-  button.textContent = "Starting…";
+  const restore = markBusy(button, "Starting…");
   try {
     const e = await api(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
       method: "POST", body: JSON.stringify(factoryEvaluationBody(true)),
@@ -1598,8 +1598,7 @@ async function runFactoryEvaluation(button, error) {
     $("#factory-cancel")?.focus();
   } catch (err) {
     error.textContent = err.message;
-    button.disabled = false;
-    button.textContent = "Run evaluation";
+    restore();
     button.focus();
   }
 }
@@ -1612,9 +1611,8 @@ async function cancelFactoryEvaluation(e, button) {
     danger: true,
     irreversible: true,
   });
-  if (!ok) return;
-  button.disabled = true;
-  button.textContent = "Cancelling…";
+  if (!ok || buttonBusy(button)) return;
+  const restore = markBusy(button, "Cancelling…");
   try {
     await api(`/api/factory/evaluations/${encodeURIComponent(e.id)}`, { method: "DELETE" });
     toast(`Cancelled evaluation ${e.id}`);
@@ -1622,8 +1620,7 @@ async function cancelFactoryEvaluation(e, button) {
     $("#factory-estimate-btn")?.focus();
   } catch (err) {
     toast(err.message, "error");
-    button.disabled = false;
-    button.textContent = "Cancel evaluation";
+    restore();
   }
 }
 

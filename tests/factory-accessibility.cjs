@@ -171,7 +171,7 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
   $("#factory-catalog-list input").checked = true;
   importBtn.focus();
   const importing = fire(importBtn, "click");
-  focusIs($("#confirm-ok"));
+  focusIs($("#confirm-cancel"));
   audit($("#confirm-dialog"));
   await key("Escape");
   await importing;
@@ -182,7 +182,7 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
   $("#factory-catalog-list input").checked = true;
   const reimporting = fire(refreshedImport, "click");
   await F.loadFactoryCatalog();
-  focusIs($("#confirm-ok"));
+  focusIs($("#confirm-cancel"));
   await key("Escape");
   await reimporting;
   const latestImport = $("#factory-catalog-list button");

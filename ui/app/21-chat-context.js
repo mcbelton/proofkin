@@ -263,7 +263,7 @@ function chatHistoryHead(shown, name) {
   const left = Number(kept.message_count) - (kept.messages?.length ?? 0);
   return el("div", { class: "chat-older" },
     el("button", {
-      type: "button", class: "btn small", id: `${name}-older`, disabled: loading,
+      type: "button", class: "btn small", id: `${name}-older`, ...drawnBusy(loading),
       onclick: () => chatLoadOlder(shown),
     }, loading ? "Loading earlier messages…" : `Show earlier messages${left > 0 ? ` (${left.toLocaleString()} more)` : ""}`),
     el("p", { class: "form-error", role: "alert", text: shown.older?.error ?? "" }));

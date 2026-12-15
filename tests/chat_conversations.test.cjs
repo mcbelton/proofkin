@@ -9,6 +9,8 @@
 // and app.js's own code on the small fake page of tests/fake-page.cjs, the agent played by a
 // fake fetch over a few conversations, and timers the cases run themselves.
 const assert = require("node:assert/strict");
+// A button busy while its request runs (#2670): aria-disabled, never disabled.
+const busyHeld = (b) => Boolean(b) && b.getAttribute("aria-disabled") === "true" && !b.disabled;
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -142,7 +144,8 @@ const sandbox = {
   },
 };
 loadApp(sandbox, statement("const chat ="), statement("const PRIVATE_CHAT ="), statement("const chatOptionSignatures ="),
-  statement("const chatList ="), statement("const CHAT_BUSY ="), statement("const CHAT_UNDO_MS ="), statement("const ICONS ="));
+  statement("const chatList ="), statement("const CHAT_BUSY ="), statement("const CHAT_UNDO_MS ="), statement("const ICONS ="),
+  statement("const undoOffers ="));
 for (const file of ["chat-audience.js", "m365.js", "models.js"]) vm.runInContext(read(file), sandbox, { filename: file });
 const $$ = (selector) => document.querySelectorAll(selector);
 Object.assign(sandbox, {
@@ -383,12 +386,14 @@ async function m365Cases() {
   assert.match(askFeed(), /The launch moved to May\.SourcesLaunch planResults withheld by Work IQ: 1\./);
   assert.match(askFeed(), /Who moved it\?Microsoft 365 Copilot \(Work IQ\)Asking Microsoft 365 Copilot… 1sStop$/);
   assert.equal(audience(), "Uses your Work IQ sign-in. Follow-ups include recent turns until you start a new conversation. No peer receives them.");
-  assert.equal($("#send-btn").disabled, true, "Microsoft 365 answers one question at a time");
+  assert.equal($("#send-btn").getAttribute("aria-disabled"), "true", "Microsoft 365 answers one question at a time");
+  assert.equal($("#send-btn").disabled, false, "busy, Send keeps its focus (#2670)");
   $("#chat-responder").value = `${BUILDER}:copilot`;
   await fire($("#chat-responder"), "change");
   assert.equal(audience(), "builder-one gets only your question: the earlier turns came from Microsoft 365. To bring an answer along, use Quote in question under it.");
   assert.deepEqual($("#chat-audience").querySelectorAll(".whole-word").map((w) => w.textContent), ["builder-one"]);
   assert.equal($("#send-btn").disabled, false);
+  assert.equal($("#send-btn").getAttribute("aria-disabled"), null);
   // This agent's own model isn't a peer: its label policy allows every label on the owner's
   // agent, so it gets the latest turns that fit, Microsoft 365's among them (#2064).
   $("#chat-responder").value = "local:copilot";
@@ -464,18 +469,49 @@ async function privateCases() {
   assert.deepEqual(messages.map((m) => m.querySelector(".md").textContent), ["Lunch at noon?", "Sure, 12:30?"]);
   assert.equal(row("c2").querySelector(".chat-item-open").getAttribute("aria-current"), "true");
   assert.equal(audience(), "Private: you and alice.");
-  // A message goes on in it; the feed shows it as the agent keeps it.
+  // A message goes on in it; the feed shows it as the agent keeps it. It goes with its send_id
+  // (#2670): a retry after a failure that may have reached the agent sends the same one, so it
+  // goes once; the next message gets a new one. While it is sent, Send is busy: aria-disabled,
+  // never disabled, so the focus stays on it, and a second Send does nothing.
+  let during = null;
+  routes = {
+    "POST /api/private-chat": () => {
+      const send = $("#send-btn");
+      during = { aria: send.getAttribute("aria-disabled"), disabled: send.disabled, focused: document.activeElement === send };
+      return { status: 503, body: { error: "The agent is restarting." } };
+    },
+  };
+  $("#chat-input").value = "12:30 works.";
+  $("#send-btn").focus();
+  const sending = sandbox.submitComposer();
+  await sandbox.submitComposer();
+  await sending;
+  await tick();
+  assert.deepEqual(during, { aria: "true", disabled: false, focused: true });
+  assert.equal(requests.filter((r) => r.path === "/api/private-chat").length, 1, "a second Send while busy sends nothing");
+  assert.equal($("#send-btn").getAttribute("aria-disabled"), null, "done, Send is ready again");
+  assert.equal($("#chat-input").value, "12:30 works.", "a failed message keeps what was typed");
+  const failedId = requests.filter((r) => r.path === "/api/private-chat").at(-1).body.send_id;
+  assert.match(failedId, /^[0-9A-HJKMNP-TV-Z]{26}$/);
   routes = {
     "POST /api/private-chat": (r) => {
       server.find("c2").messages.push({ role: "owner", text: r.body.text, at_ms: 900 });
       return { body: { sent: 1, item: { id: 1, ts: 900, from: ME, members: [ME, ALICE], text: r.body.text, conversation: "c2" } } };
     },
   };
+  await sandbox.submitComposer();
+  await tick();
+  assert.deepEqual(requests.filter((r) => r.path === "/api/private-chat").at(-1).body,
+    { text: "12:30 works.", recipients: [ALICE], send_id: failedId });
+  assert.equal(P.chat.unsentMessage, null, "sent, its id is done with");
+  assert.deepEqual($("#private-feed").querySelectorAll(".md").map((m) => m.textContent), ["Lunch at noon?", "Sure, 12:30?", "12:30 works."]);
+  // The same words sent again are a new message, with a new id.
   $("#chat-input").value = "12:30 works.";
   await sandbox.submitComposer();
   await tick();
-  assert.deepEqual(requests.filter((r) => r.path === "/api/private-chat").at(-1).body, { text: "12:30 works.", recipients: [ALICE] });
-  assert.deepEqual($("#private-feed").querySelectorAll(".md").map((m) => m.textContent), ["Lunch at noon?", "Sure, 12:30?", "12:30 works."]);
+  const again = requests.filter((r) => r.path === "/api/private-chat").at(-1).body.send_id;
+  assert.match(again, /^[0-9A-HJKMNP-TV-Z]{26}$/);
+  assert.notEqual(again, failedId);
 
   // New private chat: the first message starts its members' conversation, which then shows.
   $("#chat-conversation").value = "new";
@@ -540,7 +576,7 @@ async function renameCases() {
   };
   const saving = fire(input(), "keydown", { key: "Enter" });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(row("c1").querySelectorAll("button").find((b) => b.textContent === "Saving…")?.disabled, "Save title says Saving…");
+  assert.ok(busyHeld(row("c1").querySelectorAll("button").find((b) => b.textContent === "Saving…")), "Save title says Saving…, keeping its focus (#2670)");
   open();
   await saving;
   gate = Promise.resolve();
@@ -794,47 +830,45 @@ async function retentionCases() {
   assert.equal(document.activeElement, days);
   assert.equal(days.value, "0");
 
-  // Saving one that deletes conversations now asks first; Cancel saves nothing.
+  // Saving one that deletes conversations now saves at once (#2672): recoverable, it asks nothing,
+  // and Save says so while it saves, still focusable. The conversations it deleted leave the
+  // list, and one Undo, in the list and under the form, brings them back.
   days.value = "30";
   await fire(days, "input");
   const posts = () => requests.filter((r) => r.method === "POST" && r.path === "/api/chat/settings");
-  let saving = fire($("#chat-retention-form"), "submit");
-  await tick();
-  assert.ok($("#confirm-dialog").open);
-  assert.equal($("#confirm-h").textContent, "Delete 2 chat conversations now?");
-  assert.match($("#confirm-body").textContent, /archived or untouched for 30 days.*2 conversations now.*10 minutes/);
-  assert.equal($("#confirm-ok").textContent, "Save retention");
-  $("#confirm-dialog").close();
-  await saving;
-  assert.deepEqual(posts(), []);
-
-  // Confirmed: saved; the conversations it deleted leave the list, and one Undo brings them back.
+  let during = null;
   routes["POST /api/chat/settings"] = (r) => {
+    during = { aria: save.getAttribute("aria-disabled"), disabled: save.disabled, text: save.textContent };
     server.settings = { retention_days: r.body.retention_days };
     server.atHand = server.atHand.filter((c) => !["c3", "c6"].includes(c.id));
     return { body: { settings: server.settings, limits: server.limits, deleted: ["c3", "c6"] } };
   };
-  saving = fire($("#chat-retention-form"), "submit");
+  const saving = fire($("#chat-retention-form"), "submit");
   await tick();
-  $("#confirm-dialog").returnValue = "ok";
-  $("#confirm-dialog").close();
+  assert.ok(!$("#confirm-dialog").open, "no confirm");
   await saving;
-  await tick();
+  for (let i = 0; i < 20 && !toasts.at(-1)?.startsWith("Retention saved"); i += 1) await tick();
+  assert.deepEqual(during, { aria: "true", disabled: false, text: "Saving…" });
   assert.deepEqual(posts().map((r) => r.body), [{ retention_days: 30 }]);
-  assert.equal(toasts.at(-1), "Retention saved: 2 conversations deleted, which Undo in the list of conversations brings back");
+  assert.equal(save.getAttribute("aria-disabled"), null);
+  assert.equal(toasts.at(-1), "Retention saved: 2 conversations deleted, which Undo brings back");
   assert.ok(on.checked && days.value === "30" && save.disabled, "the form shows what is saved");
   assert.equal($("#chat-retention-due").textContent, "");
   assert.equal(row("c3"), null);
   assert.equal($("#chat-undo").querySelector("span").textContent, "2 conversations deleted by the retention: you can bring them back for 10 minutes.");
+  const formUndo = $("#chat-retention-form").querySelector(".undo-inline");
+  assert.equal(formUndo.querySelector("span").textContent, "2 conversations deleted by the retention: Undo brings it back for 10 minutes.");
   assert.match($("#chat-kept").textContent, /Each is deleted once it has been archived or untouched for 30 days, unless it is pinned\.$/);
   routes = {
     "POST /api/chat/conversations/c3/undelete": () => ({ body: { ...full(server.find("c3") ?? conversation("c3", "What changed in the launch plan?", ask("workiq", "Microsoft 365 Copilot"), [])), archived: null } }),
     "POST /api/chat/conversations/c6/undelete": () => ({ body: { ...full(conversation("c6", "Is the release branch green?", ask(BUILDER, "builder-one"), [])), archived: null } }),
   };
-  await fire($("#chat-undo").querySelector("button"), "click");
+  // The form's Undo brings them back, and the list's goes with it.
+  await fire(formUndo.querySelector("button"), "click");
   await tick();
   assert.equal(toasts.at(-1), "2 conversations brought back");
   assert.equal($("#chat-undo").textContent, "");
+  assert.equal($("#chat-retention-form").querySelector(".undo-inline"), null);
 
   // A refusal shows in the agent's words; Cancel shows what is saved again.
   days.value = "45";
@@ -971,7 +1005,8 @@ async function pagingCases() {
   const reading = fire(older(), "click");
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(older().textContent, "Loading earlier messages…");
-  assert.ok(older().disabled);
+  assert.ok(busyHeld(older()), "busy, it keeps its focus (#2670)");
+  assert.equal(document.activeElement, older());
   open();
   await reading;
   gate = Promise.resolve();

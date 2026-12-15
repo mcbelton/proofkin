@@ -765,6 +765,10 @@ pub(super) async fn plan_overlaps(
         files.add_sure(&pull.files);
     }
     pulls.retain(|p| !own.contains(&p.number));
+    // The pull requests it takes over aren't overlaps either: it makes no wait for them (#2529).
+    if let Some((_, slug)) = &work {
+        pulls.retain(|p| !plan.supersedes_pull(slug, p.number));
+    }
     let waitable = matches!(
         (&work, tracker_repo),
         (Some((_, slug)), Some(repo)) if slug.eq_ignore_ascii_case(repo)

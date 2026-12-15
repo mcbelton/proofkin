@@ -76,10 +76,12 @@ assert.equal(byClass(card(step(ready({ merge_queue: place }), { status: "done" }
   undefined);
 
 // The Merging card's One at a time (merge queue) switch (#1093, #1198): it shows its state,
-// and is disabled, saying why, while automatic merges are off.
+// and is aria-disabled, saying why, while automatic merges are off. It is never disabled, so it
+// keeps the focus (#2670).
 const control = (attrs = {}) => ({
-  textContent: "", disabled: true, attrs,
+  textContent: "", disabled: false, attrs,
   setAttribute(name, value) { this.attrs[name] = value; },
+  removeAttribute(name) { delete this.attrs[name]; },
 });
 const page = {
   "#plan-merge-queue": control({ "aria-checked": "false" }),
@@ -107,21 +109,24 @@ const setting = vm.runInContext(
   assert.equal(calls[0].url, "/api/plans/merge-queue");
   assert.equal(button.attrs["aria-checked"], "true");
   assert.equal(state.textContent, "On");
-  assert.equal(button.disabled, false);
+  assert.equal(button.attrs["aria-disabled"], undefined);
 
-  // While it saves, the switch is disabled and says so.
+  // While it saves, the switch is busy and says so, but is never disabled.
   let release;
   answer = () => new Promise((resolve) => { release = resolve; });
   const saving = setting.change();
   assert.equal(state.textContent, "Saving…");
-  assert.equal(button.disabled, true);
+  assert.equal(button.attrs["aria-disabled"], "true");
+  assert.equal(button.attrs["data-busy"], "");
+  assert.equal(button.disabled, false);
   assert.equal(calls.at(-1).options.method, "PUT");
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { mode: "off" });
   release({ mode: "off" });
   await saving;
   assert.equal(button.attrs["aria-checked"], "false");
   assert.equal(state.textContent, "Off");
-  assert.equal(button.disabled, false);
+  assert.equal(button.attrs["aria-disabled"], undefined);
+  assert.equal(button.attrs["data-busy"], undefined);
 
   // A refusal shows inline in the server's words; the setting stays as it was.
   answer = async () => { throw new Error("profile 'boss' is busy"); };
@@ -130,10 +135,11 @@ const setting = vm.runInContext(
   assert.equal(error.textContent, "profile 'boss' is busy");
   assert.equal(button.attrs["aria-checked"], "false");
 
-  // With automatic merges off it does nothing: disabled, and it says why.
+  // With automatic merges off it does nothing: aria-disabled, and it says why.
   setting.manual();
   setting.render();
-  assert.equal(button.disabled, true);
+  assert.equal(button.attrs["aria-disabled"], "true");
+  assert.equal(button.disabled, false);
   assert.match(page["#plan-merge-queue-why"].textContent, /^Not used while automatic merges are off/);
   const asked = calls.length;
   await setting.change();

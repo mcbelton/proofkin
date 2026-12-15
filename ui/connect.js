@@ -99,6 +99,7 @@ async function toggleConnect() {
       body: "Agents that use the token can no longer hand work to your peers. Work they already started keeps running.",
       confirm: "Stop connections",
       danger: true,
+      irreversible: true,
     });
     if (!ok) return;
     connectState.info = await api("/api/connect", { method: "DELETE" });

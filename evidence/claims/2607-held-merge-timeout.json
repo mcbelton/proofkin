@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STEP-TIMEOUT-2607",
+      "area": "plans",
+      "claim": "The time a pull request step's pull request is ready while its merge is held (its own hold, merge=hold, or a hold of every merge) doesn't count against its timeout= (issue #2607): it counts as waited, so a ready step with timeout=1h held for 5 hours isn't cancelled, and its card's Timeout line says \"ran 20 min of its 1 h, not counting 4 h 40 min with its merge held\" while a cancellation would say it had waited that time. Releasing the hold lets the boss merge it and the step end as usual, the time after the release counting again. The time the step isn't ready yet, such as its rounds, still counts: a held step whose rounds run past its timeout is cancelled as before.",
+      "tests": [
+        "lib::plan::step_clock::a_ready_pull_request_held_past_its_timeout_isnt_cancelled_and_merges_once_released",
+        "lib::plan::step_clock::a_held_pull_request_steps_other_work_still_counts_against_its_timeout"
+      ]
+    }
+  ]
+}

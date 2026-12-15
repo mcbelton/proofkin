@@ -113,7 +113,7 @@ const started = {
   await fire(start, "click");
   assert.deepEqual(requests.shift(), { method: "POST", url: "/api/sign-in/github", redirect: "error" });
   assert.equal(error(), setup);
-  assert.ok(!start.disabled);
+  assert.ok(!start.disabled && !start.hasAttribute("aria-disabled"));
   assert.equal(start.textContent, "Sign in with GitHub");
 
   // An agent the page can't reach says so, not "Failed to fetch".
@@ -128,7 +128,7 @@ const started = {
   answer = () => new Promise((resolve) => { release = () => resolve({ body: started }); });
   const starting = fire(start, "click");
   await settle();
-  assert.ok(start.disabled);
+  assert.ok(start.getAttribute("aria-disabled") === "true" && !start.disabled, "busy, keeping its focus (#2670)");
   assert.equal(start.textContent, "Starting…");
   assert.equal(error(), "", "a new try clears the last error");
   release();
@@ -151,7 +151,7 @@ const started = {
   assert.equal(link.getAttribute("aria-describedby"), warning.id);
   assert.match(code.textContent, /Approve the sign-in at GitHub\. This page opens by itself/);
   assert.equal($("#github-signin-status").textContent, "Waiting for the code to be entered at GitHub (it works for 15 minutes)…");
-  assert.ok(start.disabled);
+  assert.ok(start.getAttribute("aria-disabled") === "true" && !start.disabled);
   assert.equal(start.textContent, "Waiting for GitHub…");
   assert.equal(document.activeElement, link);
 
@@ -173,7 +173,7 @@ const started = {
   assert.ok(code.hidden && cancel.hidden);
   assert.ok(!$("#github-signin-next").hidden);
   assert.equal(error(), "");
-  assert.ok(!start.disabled);
+  assert.ok(!start.disabled && !start.hasAttribute("aria-disabled"));
   assert.equal(document.activeElement, start);
   assert.ok(timers.at(-1).cleared, "no more polls");
 
@@ -185,7 +185,7 @@ const started = {
   await poll();
   requests.length = 0;
   assert.equal(error(), refusal);
-  assert.ok(code.hidden && !start.disabled);
+  assert.ok(code.hidden && !start.disabled && !start.hasAttribute("aria-disabled"));
   assert.equal(document.activeElement, start);
   assert.equal(stored.size, 0);
   assert.equal(replaced, null);

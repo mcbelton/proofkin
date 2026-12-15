@@ -238,6 +238,11 @@ pub struct PullRequestAsk {
     /// for the Azure Boards app to link. Agents before [`WORK_ITEM_SINCE`] ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_item: Option<crate::plan::NamedWorkItem>,
+    /// The pull requests its plan takes over (`supersedes:`, #2529), as `#N` (of the folder's
+    /// repository) or `owner/repo#N`: its description names them. The boss closes those still
+    /// open once it merges. Agents before [`SUPERSEDES_SINCE`] ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
 }
 
 /// The first release whose pull request steps ask Copilot on their boss's switch
@@ -251,6 +256,13 @@ pub const LABELS_SINCE: &str = "0.56.6";
 /// The first release whose pull request steps link their run's Azure Boards work item
 /// ([`PullRequestAsk::work_item`]).
 pub const WORK_ITEM_SINCE: &str = "0.56.12";
+
+/// The first release whose pull request steps name the pull requests their plan supersedes
+/// ([`PullRequestAsk::supersedes`]).
+pub const SUPERSEDES_SINCE: &str = "0.56.19";
+
+/// The most superseded pull requests a description names.
+const MAX_SUPERSEDED: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullTakeover {
@@ -1333,6 +1345,9 @@ pub struct Asked {
     /// request's description names as `AB#N` for the Azure Boards app to link it. On Azure
     /// Repos the step links the pull request to it instead.
     pub work_item: Option<u64>,
+    /// The pull requests its plan takes over (see [`PullRequestAsk::supersedes`]), which a
+    /// GitHub pull request's description names.
+    pub supersedes: Vec<String>,
 }
 
 /// The agent and the model that did a pull request's work, as its description names them.
@@ -1803,10 +1818,42 @@ pub fn number_of(url: &str) -> Option<u64> {
         .and_then(|(_, n)| n.parse().ok())
 }
 
+/// The line of a pull request's description that names `pulls`, the pull requests its plan
+/// supersedes (#2529): `#N` for those of its own repository `slug` (a bare `#N` is one), else
+/// `owner/repo#N`. Its boss sent them, so one written otherwise is left out, as is one named
+/// twice; none without any.
+fn superseded_line(pulls: &[String], slug: &str) -> String {
+    let mut named: Vec<String> = Vec::new();
+    for pull in pulls {
+        let Some((repo, number)) = pull.rsplit_once('#') else {
+            continue;
+        };
+        let number_ok = (1..=12).contains(&number.len())
+            && number.bytes().all(|d| d.is_ascii_digit())
+            && number.bytes().any(|d| d != b'0');
+        let name = if !number_ok {
+            continue;
+        } else if repo.is_empty() || repo.eq_ignore_ascii_case(slug) {
+            format!("#{}", number.trim_start_matches('0'))
+        } else if crate::tracker::valid_ref(pull) {
+            format!("{repo}#{}", number.trim_start_matches('0'))
+        } else {
+            continue;
+        };
+        if named.len() < MAX_SUPERSEDED && !named.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            named.push(name);
+        }
+    }
+    if named.is_empty() {
+        return String::new();
+    }
+    format!("Supersedes {}.\n", named.join(", "))
+}
+
 /// The description of a pull request a step opens: the lines closing `issues` (those of
-/// `slug` by number), who asked for it and how (`asked`, with the owner's approval if the
-/// folder asks for one), and the plan's sign-offs before it, with the evidence run that has
-/// their records.
+/// `slug` by number) and naming the pull requests its plan supersedes, who asked for it and
+/// how (`asked`, with the owner's approval if the folder asks for one), and the plan's
+/// sign-offs before it, with the evidence run that has their records.
 pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[SignOff]) -> String {
     let clean = |text: &str| text.replace(['`', '*', '_', '[', ']', '\r', '\n'], "");
     // Words as code: they mention no one and link nothing.
@@ -1816,6 +1863,7 @@ pub fn description(issues: &[String], slug: &str, asked: &Asked, signoffs: &[Sig
         text.trim().chars().take(300).collect::<String>()
     };
     let mut body = crate::tracker::closing_lines(issues, slug);
+    body += &superseded_line(&asked.supersedes, slug);
     if !body.is_empty() {
         body.push('\n');
     }
@@ -2067,7 +2115,12 @@ impl PullRequests for ProfilePulls {
     ) -> Result<Opened> {
         if let Some(azure) = self.azure(share).await? {
             let profile = self.profile.reload()?;
-            return azure.open(&profile, ask, issues, asked).await;
+            // `#N` would name a work item there, and the boss closes only GitHub's (#2529).
+            let asked = Asked {
+                supersedes: Vec::new(),
+                ..asked.clone()
+            };
+            return azure.open(&profile, ask, issues, &asked).await;
         }
         let (repo, creds) = self.linked(share).await?;
         let api = crate::tracker::GhApi::new(creds.clone());
@@ -3139,6 +3192,7 @@ mod tests {
             requester_github: None,
             copilot_review: false,
             work_item: None,
+            supersedes: Vec::new(),
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())
@@ -3286,6 +3340,39 @@ mod tests {
         assert_eq!(number_of("https://github.com/acme/app/pull/12"), Some(12));
         assert_eq!(number_of("https://github.com/acme/app/pull/12/"), Some(12));
         assert_eq!(number_of("https://github.com/acme/app/issues/12"), None);
+    }
+
+    /// #2529: a plan's pull request names the pull requests it supersedes, by number in its
+    /// own repository and in full elsewhere, once each, after the issues it closes.
+    #[test]
+    fn a_description_names_the_pull_requests_its_plan_supersedes() {
+        let asked = |supersedes: &[&str]| Asked {
+            by: "boss".into(),
+            step: Some("ship".into()),
+            supersedes: supersedes.iter().map(|pull| (*pull).to_owned()).collect(),
+            ..Default::default()
+        };
+        let pulls = [
+            "#2502",
+            "Acme/App#7",
+            "other/lib#9",
+            "#2502",
+            "#0",
+            "bad#x",
+            "a b/c#4",
+        ];
+        assert_eq!(
+            description(&["acme/app#3".into()], "acme/app", &asked(&pulls), &[]),
+            "Closes #3\nSupersedes #2502, #7, other/lib#9.\n\nOpened by Proofkin for **boss**, as a pull request step of their plan.\n"
+        );
+        assert_eq!(
+            description(&[], "acme/app", &asked(&["#5"]), &[]),
+            "Supersedes #5.\n\nOpened by Proofkin for **boss**, as a pull request step of their plan.\n"
+        );
+        assert_eq!(
+            description(&[], "acme/app", &asked(&[]), &[]),
+            "Opened by Proofkin for **boss**, as a pull request step of their plan.\n"
+        );
     }
 
     /// #1890: the name a requester's owner gave themselves is the peer's word, so a pull

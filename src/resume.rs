@@ -541,6 +541,8 @@ impl ContinuedPull {
             requester_github: None,
             copilot_review: false,
             work_item: None,
+            // It takes over a pull request already open, whose description it doesn't change.
+            supersedes: Vec::new(),
         })
     }
 

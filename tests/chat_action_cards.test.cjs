@@ -14,6 +14,8 @@
 // markup and app.js's own code on the small fake page of tests/fake-page.cjs, the agent played by
 // a fake fetch over one conversation, as GET /api/chat/conversations/{id} answers with it.
 const assert = require("node:assert/strict");
+// A button busy while its request runs (#2670): aria-disabled, never disabled.
+const busyHeld = (b) => Boolean(b) && b.getAttribute("aria-disabled") === "true" && !b.disabled;
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -527,7 +529,7 @@ async function editCases() {
   const saving = fire(button("a2", "form"), "submit");
   await tick();
   assert.equal(button("a2", "save").textContent, "Saving…");
-  assert.ok(button("a2", "save").disabled && button("a2", "cancel").disabled);
+  assert.ok(busyHeld(button("a2", "save")) && busyHeld(button("a2", "cancel")), "busy, they keep their focus (#2670)");
   release();
   await saving;
   await tick();

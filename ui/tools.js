@@ -134,19 +134,15 @@ async function fetchPlugin(body, button) {
     $("#plugin-source").focus();
     return;
   }
-  const label = button.textContent;
-  button.disabled = true;
-  button.textContent = "Fetching for review…";
+  if (buttonBusy(button)) return;
   try {
-    tools.review = await api("/api/plugin-preview", { method: "POST", body: JSON.stringify(body) });
+    tools.review = await busyButton(button, "Fetching for review…", () =>
+      api("/api/plugin-preview", { method: "POST", body: JSON.stringify(body) }));
     renderReview();
     $("#plugin-review").querySelector("button, input")?.focus();
   } catch (err) {
     error.textContent = err.message;
     if (!body.token) $("#plugin-source").focus();
-  } finally {
-    button.disabled = false;
-    button.textContent = label;
   }
 }
 
@@ -249,10 +245,10 @@ async function installPlugin(rename, button) {
     $("#plugin-rename").focus();
     return;
   }
-  button.disabled = true;
-  button.textContent = "Importing…";
+  if (buttonBusy(button)) return;
   try {
-    const res = await api("/api/plugins", { method: "POST", body: JSON.stringify({ token: tools.review.token, rename }) });
+    const res = await busyButton(button, "Importing…", () =>
+      api("/api/plugins", { method: "POST", body: JSON.stringify({ token: tools.review.token, rename }) }));
     tools.review = null;
     renderReview();
     $("#plugin-source").value = "";
@@ -261,8 +257,6 @@ async function installPlugin(rename, button) {
     await loadTools();
   } catch (err) {
     error.textContent = err.message;
-    button.disabled = false;
-    button.textContent = "Import plugin";
   }
 }
 
@@ -311,16 +305,14 @@ async function togglePlugin(p, toggle) {
 }
 
 async function updatePlugin(p, button) {
-  button.disabled = true;
-  button.textContent = "Updating…";
   try {
-    const res = await api(`/api/plugins/${encodeURIComponent(p.name)}/update`, { method: "POST" });
+    const res = await busyButton(button, "Updating…", () =>
+      api(`/api/plugins/${encodeURIComponent(p.name)}/update`, { method: "POST" }));
+    if (!res) return;
     toast(`Updated ${p.name}: ${res.changes.join("; ")}`);
     await loadTools();
   } catch (err) {
     toast(err.message, "error");
-    button.disabled = false;
-    button.textContent = "Update";
   }
 }
 
@@ -331,6 +323,7 @@ async function removePlugin(p) {
     body: `Its files and skills are deleted${offered.length ? `, and your folders stop offering its MCP servers (${offered.join(", ")})` : ""}. You can import it again later.`,
     confirm: "Remove plugin",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -419,14 +412,12 @@ function offeredItem(sh, s) {
 }
 
 async function patchServer(path, body, button, done) {
-  button.disabled = true;
   try {
-    await api(path, { method: "PATCH", body: JSON.stringify(body) });
+    if (!await busyButton(button, "Saving…", () => api(path, { method: "PATCH", body: JSON.stringify(body) }).then(() => true))) return;
     toast(done);
     await loadTools();
   } catch (err) {
     toast(err.message, "error");
-    button.disabled = false;
   }
 }
 
@@ -493,22 +484,16 @@ function editServer(item, sh, s, path) {
         }
       }
       if (values.length) body.values = Object.fromEntries(values.map(([k, input]) => [k, input.value]));
-      save.disabled = true;
-      save.textContent = "Saving…";
+      if (buttonBusy(save)) return;
       try {
-        const saved = await confirmAsYou((confirm) => api(path, { method: "PATCH", body: JSON.stringify({ ...body, confirm }) }));
-        if (!saved) {
-          save.disabled = false;
-          save.textContent = "Save changes";
-          return;
-        }
+        const saved = await busyButton(save, "Saving…", () =>
+          confirmAsYou((confirm) => api(path, { method: "PATCH", body: JSON.stringify({ ...body, confirm }) })));
+        if (!saved) return;
         tools.editing = null;
         toast(`Saved ${s.name}`);
         await loadTools();
       } catch (err) {
         error.textContent = err.message;
-        save.disabled = false;
-        save.textContent = "Save changes";
       }
     },
   },
@@ -535,6 +520,7 @@ async function removeServer(sh, s, path) {
     body: `Peers' tasks in ${sh.name} can no longer use it.${s.plugin ? ` The plugin ${s.plugin.plugin} stays imported, so you can offer it again.` : " To offer it again, add it again."}`,
     confirm: "Stop offering server",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -852,6 +838,7 @@ function onConfigServerChange() {
 async function submitOffer(e) {
   e.preventDefault();
   const f = tools.f;
+  if (buttonBusy(f.submit)) return;
   f.error.textContent = "";
   const body = {
     share: f.share.value,
@@ -894,20 +881,20 @@ async function submitOffer(e) {
     f.error.textContent = err.message;
     return;
   }
-  f.submit.disabled = true;
   // A Dev Box server is installed and checked before it is offered.
-  f.submit.textContent = body.devbox ? "Installing…" : "Offering…";
   try {
-    const offered = await confirmAsYou((confirm) => api("/api/mcp", { method: "POST", body: JSON.stringify({ ...body, confirm }) }));
-    if (!offered) return;
-    toast(body.workiq ? `${body.share} offers the selected Work IQ tools` : `${body.share} offers ${body.name} to peers' tasks with ${accessText(body.access)} access or more`);
-    if (body.workiq) f.workiqPicker = null;
-    for (const field of [f.name, f.tools, f.rules, f.description, f.peers, f.command, f.url, f.clusterUri, f.adxVersion, f.devboxVersion]) field.value = "";
-    f.pairs.replaceChildren();
-    addPairRow(false);
-    for (const box of [f.pluginInputs, f.configInputs]) for (const input of box.querySelectorAll("input")) input.value = "";
-    await loadTools();
-    $("#mcp-offered").scrollIntoView({ block: "start" });
+    await busyButton(f.submit, body.devbox ? "Installing…" : "Offering…", async () => {
+      const offered = await confirmAsYou((confirm) => api("/api/mcp", { method: "POST", body: JSON.stringify({ ...body, confirm }) }));
+      if (!offered) return;
+      toast(body.workiq ? `${body.share} offers the selected Work IQ tools` : `${body.share} offers ${body.name} to peers' tasks with ${accessText(body.access)} access or more`);
+      if (body.workiq) f.workiqPicker = null;
+      for (const field of [f.name, f.tools, f.rules, f.description, f.peers, f.command, f.url, f.clusterUri, f.adxVersion, f.devboxVersion]) field.value = "";
+      f.pairs.replaceChildren();
+      addPairRow(false);
+      for (const box of [f.pluginInputs, f.configInputs]) for (const input of box.querySelectorAll("input")) input.value = "";
+      await loadTools();
+      $("#mcp-offered").scrollIntoView({ block: "start" });
+    });
   } catch (err) {
     f.error.textContent = err.message;
   } finally {
@@ -953,11 +940,11 @@ function buildSkillsPanel() {
         return;
       }
       const edited = tools.skillEdit;
-      save.disabled = true;
-      cancel.disabled = true;
-      save.textContent = "Saving…";
+      if (buttonBusy(save)) return;
+      const release = holdButtons([cancel]);
       try {
-        const res = await api("/api/skills", { method: "POST", body: JSON.stringify({ name: name.value.trim(), text: text.value }) });
+        const res = await busyButton(save, "Saving…", () =>
+          api("/api/skills", { method: "POST", body: JSON.stringify({ name: name.value.trim(), text: text.value }) }));
         const replaced = { "built-in": " (it replaces the built-in one)", profile: " (it replaces your earlier one)", plugin: " (used instead of the plugin's)" }[res.replaced] ?? "";
         toast(edited?.own
           ? `Saved changes to skill ${res.name}: it keeps its sharing`
@@ -975,8 +962,7 @@ function buildSkillsPanel() {
       } catch (err) {
         error.textContent = err.message;
       } finally {
-        save.disabled = false;
-        cancel.disabled = false;
+        release();
         save.textContent = skillSaveLabel();
       }
     },
@@ -1177,10 +1163,10 @@ function buildAgentsPanel() {
         text.focus();
         return;
       }
-      save.disabled = true;
-      save.textContent = "Saving…";
+      if (buttonBusy(save)) return;
       try {
-        const res = await api("/api/agents", { method: "POST", body: JSON.stringify({ name: name.value.trim(), text: text.value }) });
+        const res = await busyButton(save, "Saving…", () =>
+          api("/api/agents", { method: "POST", body: JSON.stringify({ name: name.value.trim(), text: text.value }) }));
         const replaced = { profile: " (it replaces your earlier one)", plugin: " (used instead of the plugin's)" }[res.replaced] ?? "";
         toast(`Saved agent ${res.agent.name}${replaced}. Use it with agent=${res.agent.name}`);
         for (const note of res.agent.notes ?? []) toast(note);
@@ -1191,9 +1177,6 @@ function buildAgentsPanel() {
         await loadSkills();
       } catch (err) {
         error.textContent = err.message;
-      } finally {
-        save.disabled = false;
-        save.textContent = "Save agent";
       }
     },
   },

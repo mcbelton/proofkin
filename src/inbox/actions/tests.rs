@@ -915,6 +915,84 @@ fn a_handler_keeps_its_kind_instructions_tools_actions_follow_and_budget_across_
     assert!(Catalogs::load(&alice.profile).unwrap().actions.is_empty());
 }
 
+/// #2672: a removed handler can be brought back for `handlers::UNDO_MS`, where it was in the
+/// list and as it was, once; after that it is gone for good, and refused saying so. Brought
+/// back, it is checked as an added one is: not over a handler of its kind added since, nor once
+/// the automatic approvals it takes are forbidden, which leaves it restorable.
+#[test]
+fn a_removed_handler_comes_back_within_its_window_and_is_gone_after_it() {
+    let alice = Alice::new(600);
+    alice.connect(WIDGETS, octo());
+    let review = review_handler();
+    let deploy = Handler {
+        actions: BTreeMap::from([(ActionKind::Reply, ActionPolicy::of(Policy::Practice))]),
+        ..Handler::new("deploy", "Someone asks Alice to deploy a release")
+    };
+    handlers::add(&alice.profile, review.clone(), &[]).unwrap();
+    handlers::add(&alice.profile, deploy.clone(), &[]).unwrap();
+    let kinds = |profile: &Profile| -> Vec<String> {
+        let kept = Handlers::load(profile).unwrap();
+        kept.handlers.into_iter().map(|h| h.kind).collect()
+    };
+    let named = || -> Vec<String> {
+        let catalogs = Catalogs::load(&alice.profile).unwrap();
+        catalogs.actions.into_iter().map(|a| a.kind).collect()
+    };
+    let (at, undo) = (1_000_000, handlers::UNDO_MS);
+    let gone = "the handler \"review\" can't be brought back: a removed handler can be for 10 \
+                minutes";
+
+    let removed = handlers::remove_at(&alice.profile, "Review", at).unwrap();
+    assert_eq!(removed, review);
+    assert_eq!(kinds(&alice.profile), ["deploy"]);
+    assert_eq!(named(), ["deploy"], "triage no longer names it");
+    let back = handlers::restore(&alice.profile, "REVIEW", &[], at + undo - 1).unwrap();
+    assert_eq!(back, review);
+    assert_eq!(kinds(&alice.profile), ["review", "deploy"], "where it was");
+    assert_eq!(named(), ["review", "deploy"]);
+    let (field, e) = handlers::restore(&alice.profile, "review", &[], at + 1).unwrap_err();
+    assert_eq!((field, e.to_string()), ("kind", gone.to_owned()), "once");
+
+    // Its time up, it is gone for good; the next removal lets it go from the file.
+    handlers::remove_at(&alice.profile, "review", at).unwrap();
+    let kept = Handlers::load(&alice.profile).unwrap();
+    assert!(kept.restorable("review", at + undo - 1));
+    assert!(!kept.restorable("review", at + undo));
+    let (_, e) = handlers::restore(&alice.profile, "review", &[], at + undo).unwrap_err();
+    assert_eq!(e.to_string(), gone);
+    assert_eq!(kinds(&alice.profile), ["deploy"]);
+    handlers::remove_at(&alice.profile, "deploy", at + undo).unwrap();
+    let kept = Handlers::load(&alice.profile).unwrap();
+    let removed: Vec<&str> = kept
+        .removed
+        .iter()
+        .map(|r| r.handler.kind.as_str())
+        .collect();
+    assert_eq!(removed, ["deploy"]);
+
+    // Not over a handler of its kind added since.
+    handlers::add(&alice.profile, deploy.clone(), &[]).unwrap();
+    let (_, e) = handlers::restore(&alice.profile, "deploy", &[], at + undo + 1).unwrap_err();
+    assert!(e.to_string().contains("added since"), "{e}");
+
+    // Nor once the automatic approvals it takes are forbidden.
+    handlers::add(&alice.profile, review.clone(), &[]).unwrap();
+    handlers::remove_at(&alice.profile, "review", at + undo).unwrap();
+    alice
+        .profile
+        .set_approve_auto(AutoApprove::Forbidden)
+        .unwrap();
+    let forbidding = alice.profile.reload().unwrap();
+    let (field, _) = handlers::restore(&forbidding, "review", &[], at + undo + 1).unwrap_err();
+    assert_eq!(field, "actions");
+    assert_eq!(kinds(&forbidding), ["deploy"]);
+    let kept = Handlers::load(&forbidding).unwrap();
+    assert!(
+        kept.restorable("review", at + undo + 1),
+        "refused, it stays"
+    );
+}
+
 /// The engine runs a handler that is on on each request waiting for the owner whose current
 /// triage names its kind, in any case, whatever source it came from: a Teams message, a mail,
 /// an Azure Repos pull request read with Azure Boards and a GitHub notification; never on a

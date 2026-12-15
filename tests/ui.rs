@@ -707,6 +707,26 @@ async fn the_allowlist_grants_and_withdraws_upgrade_and_control_while_connected(
             .call("POST", "/api/trust", Some(json!({ "ticket": ticket })))
             .await;
         assert_eq!(added.status, 200, "{}", added.body);
+        if page.id() == worker.id() {
+            // The worker's dial, before the boss allows it, must be refused before the boss's
+            // own: else both could connect, and the simultaneous dial's tie-break would close
+            // one while the test checks that the worker stays connected.
+            let refused = worker.id();
+            tokio::time::timeout(wait(), async {
+                loop {
+                    let state = boss.call("GET", "/api/state", None).await.json();
+                    if state["feed"]
+                        .as_array()
+                        .is_some_and(|feed| feed.iter().any(|item| item["peer"] == refused))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the boss refused the worker's dial before allowing it");
+        }
     }
     connect_chat(&boss, &worker).await;
 
@@ -16784,9 +16804,11 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
 
 /// Finished plans and tasks in the Tasks card each have a checkbox (running and waiting
 /// ones don't); once one is ticked a bar offers Clear selected (N), Select failed and Select
-/// all finished. Clearing asks once, sends only their IDs and keeps the rest, focus and
-/// the screen reader's status; a refusal shows inline and keeps the picks; Clear finished
-/// clears the done and cancelled ones, is disabled saying why while none can go and says the
+/// all finished. Clearing runs at once (no question), sends only their IDs and keeps the rest,
+/// focus and the screen reader's status, with the button busy (aria-disabled, never disabled)
+/// meanwhile; it offers an inline Undo that brings them back, showing a refusal by it; a refusal
+/// to clear shows inline and keeps the picks; Clear finished clears the done and cancelled ones,
+/// is aria-disabled saying why while none can go and says the
 /// failed ones stay until they are picked; the head counts the failed ones and offers Select
 /// failed; a failed plan a going resume takes up has no checkbox, and once something is
 /// selected the bar says where it's resumed, to clear it with that run; a plan and the runs that resume it clear together, from one
@@ -17780,6 +17802,16 @@ fn view_graph_fits_a_one_row_plans_canvas_to_its_drawing() {
 #[test]
 fn the_plan_view_shows_parallel_steps_and_the_fan_in_that_joins_them() {
     plan_view_places_cases("fanin");
+}
+
+/// Issue #2672: the plan editor's Builder removes a step or a claim at once, with no question,
+/// and offers its Undo under the list it left, saying what went and for how long, the focus on
+/// the list's Add button. Undo puts the plan's text back as it was and the focus on the card it
+/// brought back; it stays as the cards are drawn again, refuses in words once the plan changed
+/// since, rather than lose that change, and goes when the Builder draws another plan.
+#[test]
+fn the_plan_builder_removes_a_step_or_claim_at_once_and_offers_its_undo() {
+    plan_view_places_cases("undo");
 }
 
 /// Runs one section of the plan view layout's cases (tests/plan_layout.test.cjs, #1399) in
@@ -20008,7 +20040,7 @@ async fn a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dial
     // It starts the run, saying so meanwhile; a refusal shows in the server's words.
     for words in [
         r#"api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST""#,
-        r#"button.textContent = "Resuming…";"#,
+        r#"busyButton(button, "Resuming…","#,
         r##"$("#resume-error").textContent = err.message;"##,
     ] {
         assert!(js.contains(words), "{words}");
@@ -20831,6 +20863,16 @@ fn the_settings_page_sections_show_their_settings_and_save_through_the_same_api(
     settings_cases("sections");
 }
 
+/// Issues #2670 and #2672: a digital worker's Delete, which can't be undone and reaches its key,
+/// allowlist entry, squads and profile, asks first with the owner typing its name; another name
+/// keeps the dialog open with the error under the field. While it deletes, Delete is busy:
+/// aria-disabled, never disabled, keeping the focus, its words and accessible name alike
+/// "Deleting helper…", and another click asks and deletes nothing. Cancel deletes nothing.
+#[test]
+fn deleting_a_digital_worker_asks_for_its_name_and_is_busy_while_it_deletes() {
+    settings_cases("workers");
+}
+
 /// The header's gear and `#settings/<section>` open the page at that section, with focus on its
 /// heading; the search filters settings by name, says how many match, and Escape or a section's
 /// link clears it; closing returns to the main page and the gear.
@@ -20899,6 +20941,15 @@ fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
 #[test]
 fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for() {
     settings_cases("lessons");
+}
+
+/// Issue #2670: a setting's button while it saves (automatic resumes, Pause, the CI's checks
+/// menu) is aria-disabled, not disabled, keeps its focus, even in the button drawn again, says
+/// "Saving…" (the menu named so too), sends nothing on a second click, and is as it was once
+/// saved or refused, the refusal shown inline in the agent's words.
+#[test]
+fn settings_buttons_keep_their_focus_and_ignore_repeats_while_they_save() {
+    settings_cases("busy");
 }
 
 /// This agent › Your name (#1889), after Name and identity: empty, it shows the name the
@@ -25055,10 +25106,11 @@ async fn microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel() {
 /// search over titles and messages, archived ones too. The line under the box says what a
 /// follow-up to a peer's agent carries of the conversation, and Quote in question brings an
 /// answer along (#2061). Each answer's Context chip lists its receipt, and each question goes
-/// with its ULID, the same one when it is sent again, so it shows once (#2064). The retention, off
-/// by default, is on Settings › Data and retention: it says what it deletes before it is saved,
-/// asks first when it deletes now, and one Undo brings those back; the context limit is there
-/// too (tests/chat_conversations.test.cjs, run in node).
+/// with its ULID, the same one when it is sent again, so it shows once (#2064); a private
+/// message goes with its send_id, the same on a retry (#2670). The retention, off by default, is
+/// on Settings › Data and retention: it says what it deletes before it is saved, saves at once
+/// with Save busy but focusable, and one Undo, in the list and under its form, brings those back
+/// (#2672); the context limit is there too (tests/chat_conversations.test.cjs, run in node).
 #[test]
 fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search() {
     let cases =
@@ -35654,7 +35706,9 @@ fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_declin
 /// /api/inbox/actions answers, each with its kind, whether it is on, whether it practices or is
 /// live, where it takes requests, what it covers, its actions with their policies, when auto
 /// acts, its follow, instructions, skills, tools and budget, and Change…, Turn off (or on) and
-/// Remove (which asks first). Add a handler… opens a dialog with the places it takes requests in
+/// Remove (#2672: at once, then an Undo on the list for as long as the agent keeps it, which
+/// brings it back or shows a refusal by it). Add a handler… opens a dialog with the places it
+/// takes requests in
 /// (all of them ticked, everywhere; none ticked is said inline), practice or live, the skills and
 /// read-only MCP tools to pick as a stand-in topic's (from GET /api/standin's offer), each action
 /// to tick with its policy, approving at ask and acting on its own only in a connected repository
@@ -36902,4 +36956,215 @@ fn settings_shows_each_trackers_repositories_and_a_privacy_refusal_with_its_fixe
 #[test]
 fn the_plan_checks_tracker_error_shows_its_fixes_and_the_way_to_settings() {
     repo_settings_case("plan-check");
+}
+
+/// Runs one part of the cases of the page's busy buttons, incomplete forms, inline Undo and
+/// typed-name confirm (tests/busy_forms_undo.test.cjs) in node.
+fn busy_forms_undo_case(part: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("busy_forms_undo.test.cjs"))
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the busy button and Undo tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("ok: {part}"));
+}
+
+/// Issue #2670: a busy button is aria-disabled, never disabled, says what it does and keeps its
+/// focus; another click, Enter or Space does nothing; it is restored once its request ends, well
+/// or not, keeping its idempotency key for a retry after a failure.
+#[test]
+fn a_busy_button_keeps_its_focus_ignores_repeats_and_is_restored_on_success_and_error() {
+    busy_forms_undo_case("busy");
+}
+
+/// Issue #2670: an incomplete form's primary action stays enabled and lands on the error
+/// summary or the first field in error, each field saying its problem under it; a field that
+/// passes is cleared as the owner types; an option that doesn't apply is aria-disabled with its
+/// reason.
+#[test]
+fn an_incomplete_forms_primary_action_stays_enabled_and_lands_on_its_problems() {
+    busy_forms_undo_case("form");
+}
+
+/// Issue #2672: a recoverable action's timed Undo shows on the row or card it changed, said in a
+/// polite status; it calls the restore path, shows a refusal by it, and goes once undone or once
+/// the restore window ends.
+#[test]
+fn a_recoverable_actions_inline_undo_restores_it_until_its_window_ends() {
+    busy_forms_undo_case("undo");
+}
+
+/// Issue #2672: the confirm dialog asks for a typed name for a rare irreversible action with a
+/// wide reach: focus starts in the field, another name is refused under it, Escape cancels.
+#[test]
+fn a_typed_name_confirm_refuses_another_name_and_escape_cancels_it() {
+    busy_forms_undo_case("typed");
+}
+
+/// Issue #2670: an Approve sent again with its Idempotency-Key, as a second click or a retry
+/// is, acts once: the agent answers it as it answered the first, and the request is approved
+/// once. Another key acts again (here refused, the request being answered already), and a key
+/// that isn't one is refused in the agent's words.
+#[tokio::test]
+async fn an_approve_sent_again_with_its_idempotency_key_acts_once() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "owner").await;
+    let host = format!("127.0.0.1:{port}");
+    let asker = agent.clone();
+    let waiting = tokio::spawn(async move {
+        asker
+            .request_approval(None, "Plan step ship", "Ship it?")
+            .await
+    });
+    let read = || request(port, "GET", "/api/state", &host, Some(&token), None);
+    let approval = tokio::time::timeout(wait(), async {
+        loop {
+            if let Some(a) = read().await.json()["approvals"]
+                .as_array()
+                .and_then(|a| a.first().cloned())
+            {
+                return a;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the approval is asked for");
+    let path = format!("/api/approvals/{}", approval["id"]);
+    let approve = |key: &'static str| {
+        let (host, token, path) = (host.clone(), token.clone(), path.clone());
+        async move {
+            request_with(
+                port,
+                "POST",
+                &path,
+                &host,
+                Some(&token),
+                Some(r#"{"approved":true}"#),
+                &[("Idempotency-Key", key)],
+            )
+            .await
+        }
+    };
+
+    let first = approve("0f3a9c51d2e84b76a1c0e9f2d3b4a5c6").await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert!(waiting.await.unwrap().unwrap().ok);
+    let again = approve("0f3a9c51d2e84b76a1c0e9f2d3b4a5c6").await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.body, first.body);
+    let approved = format!("You approved request #{}", approval["id"]);
+    let feed = read().await.json()["feed"].to_string();
+    assert_eq!(feed.matches(&approved).count(), 1, "{feed}");
+
+    let other = approve("a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2").await;
+    assert_eq!(other.status, 400, "it acts, and is refused: {}", other.body);
+    let bad = approve("not one!").await;
+    assert_eq!(bad.status, 400, "{}", bad.body);
+    assert_eq!(
+        bad.json()["error"],
+        "An Idempotency-Key is 1 to 64 letters, digits, - or _."
+    );
+    agent.shutdown().await;
+}
+
+/// Issue #2670: a button that waits on a request is busy, aria-disabled (busyButton, markBusy,
+/// drawnBusy in ui/app/), never disabled, so that it keeps its focus. The page's scripts set
+/// `disabled = true` only on the controls listed here, each with why; a new one fails until it
+/// is made busy instead, or listed with its reason.
+#[test]
+fn the_pages_scripts_disable_no_busy_button_only_the_listed_controls() {
+    let allowed: &[(&str, &str, &str)] = &[
+        (
+            "ui/app/10-core.js",
+            "for (const c of document.querySelectorAll(\"#composer textarea, #composer button, #composer select, #composer fieldset, #add-peer-btn\")) c.disabled = true;",
+            "the session ended: nothing can be sent",
+        ),
+        (
+            "ui/app/30-squads.js",
+            "for (const i of inputs) i.disabled = true;",
+            "checkboxes, not buttons",
+        ),
+        (
+            "ui/app/40-schedules.js",
+            "if (box) { box.checked = false; box.disabled = true; }",
+            "a fix filed already: a checkbox that no longer applies",
+        ),
+        (
+            "ui/app/45-playbooks.js",
+            "submit.disabled = true;",
+            "the providers that could draft are still being read",
+        ),
+        (
+            "ui/app/55-github.js",
+            "toggle.disabled = true;",
+            "a checkbox",
+        ),
+        (
+            "ui/app/55-github.js",
+            "$(\"#pr-proof\").disabled = true;",
+            "a checkbox, until the commit's record is checked",
+        ),
+        (
+            "ui/docs-reader.js",
+            "d.buttons.large.disabled = true;",
+            "no diagram to show larger",
+        ),
+        (
+            "ui/docs-reader.js",
+            "d.buttons.copySvg.disabled = true;",
+            "no diagram to copy",
+        ),
+        (
+            "ui/factory.js",
+            "run.disabled = true;",
+            "no estimate yet for what changed",
+        ),
+        (
+            "ui/models.js",
+            "$(\"#models-save\").disabled = true;",
+            "the models are still being listed",
+        ),
+        ("ui/standin.js", "box.disabled = true;", "a checkbox"),
+        ("ui/tools.js", "toggle.disabled = true;", "a checkbox"),
+        ("ui/workers.js", "input.disabled = true;", "a text field"),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut scripts = Vec::new();
+    for dir in ["ui", "ui/app"] {
+        for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "js") {
+                let name = format!("{dir}/{}", path.file_name().unwrap().to_string_lossy());
+                scripts.push((name, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (name, text) in &scripts {
+        for line in text.lines().map(str::trim) {
+            if line.contains("disabled = true") {
+                found.push((name.clone(), line.to_owned()));
+            }
+        }
+    }
+    let unlisted: Vec<_> = found
+        .iter()
+        .filter(|(name, line)| !allowed.iter().any(|(f, l, _)| f == name && l == line))
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "make these busy (markBusy, busyButton or drawnBusy), or list them with why: {unlisted:#?}"
+    );
+    let gone: Vec<_> = allowed
+        .iter()
+        .filter(|(f, l, _)| !found.iter().any(|(name, line)| name == f && line == l))
+        .collect();
+    assert!(gone.is_empty(), "listed, but no longer there: {gone:#?}");
 }

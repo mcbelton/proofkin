@@ -222,7 +222,7 @@ function chatMemoryCorrectionButton(turn) {
   const busy = memory.marking.get(answer);
   return el("button", {
     type: "button", class: "btn small", id: `ask-correction-${turn.task.id}`, "aria-pressed": String(marked),
-    disabled: Boolean(busy),
+    ...drawnBusy(busy),
     title: marked ? "No longer read this answer as a correction"
       : "This answer corrects what came before: the next update of what this conversation remembers reads it again as a correction",
     onclick: () => chatMemoryMarkCorrection(answer, !marked, `ask-correction-${turn.task.id}`),
@@ -402,7 +402,7 @@ function renderChatMemoryUndo(view) {
   box.replaceChildren(
     el("span", {}, ...wholeWords(`“${chatMemoryCut(undo.text)}” forgotten: no question takes it now.`)),
     el("button", {
-      type: "button", class: "btn small", "data-focus": "undo", disabled: busy, onclick: () => chatMemoryRestore(undo.item),
+      type: "button", class: "btn small", "data-focus": "undo", ...drawnBusy(busy), onclick: () => chatMemoryRestore(undo.item),
     }, busy ? "Restoring…" : "Restore"));
 }
 
@@ -501,7 +501,7 @@ function chatMemoryActions(item, head) {
   const busy = chat.memory.busy.get(id);
   const action = (name, text, onclick, more = {}) => el("button", {
     type: "button", class: "btn link", "data-focus": `${id}:${name}`, "aria-describedby": `${head}-t`,
-    disabled: Boolean(busy), onclick, ...(more.attrs ?? {}),
+    ...drawnBusy(busy), onclick, ...(more.attrs ?? {}),
   }, busy && busy === (more.busy ?? name) ? chatMemoryBusyWords(busy) : text);
   if (item.status === "forgotten") {
     return el("div", { class: "chat-memory-actions" }, action("restore", "Restore", () => chatMemoryRestore(id)));
@@ -534,7 +534,7 @@ function chatMemoryCorrectionNode(correction) {
       text: correction.pending ? "The next update reads it again." : `Marked ${stamp(correction.at_ms)}, and read again.`,
     }),
     el("button", {
-      type: "button", class: "btn link", "data-focus": `${answer}:unmark`, disabled: Boolean(busy),
+      type: "button", class: "btn link", "data-focus": `${answer}:unmark`, ...drawnBusy(busy),
       onclick: () => chatMemoryMarkCorrection(answer, false, `${answer}:unmark`),
     }, busy === "unmark" ? "Unmarking…" : "Unmark"),
     error ? el("p", { class: "form-error", role: "alert", text: error }) : null);
@@ -681,10 +681,10 @@ function chatMemoryEditForm(item, editing, head) {
     el("p", { class: "form-error", id: `${head}-form-error`, role: "alert", text: editing.error }),
     el("div", { class: "chat-memory-form-buttons" },
       el("button", {
-        type: "button", class: "btn small", "data-focus": `${id}:cancel`, disabled: editing.saving, onclick: chatMemoryCancelEdit,
+        type: "button", class: "btn small", "data-focus": `${id}:cancel`, ...drawnBusy(editing.saving), onclick: chatMemoryCancelEdit,
       }, "Cancel"),
       el("button", {
-        type: "submit", class: "btn small primary", "data-icon": "save", "data-focus": `${id}:save`, disabled: editing.saving,
+        type: "submit", class: "btn small primary", "data-icon": "save", "data-focus": `${id}:save`, ...drawnBusy(editing.saving),
       }, editing.saving ? "Saving…" : "Save item")));
   form.addEventListener("submit", (submit) => {
     submit.preventDefault();
@@ -813,10 +813,10 @@ function chatMemoryKeepForm(item, keeping, head) {
     el("p", { class: "form-error", id: `${head}-keep-error`, role: "alert", text: keeping.error }),
     el("div", { class: "chat-memory-form-buttons" },
       el("button", {
-        type: "button", class: "btn small", "data-focus": `${id}:keep-cancel`, disabled: keeping.saving, onclick: chatMemoryCancelKeep,
+        type: "button", class: "btn small", "data-focus": `${id}:keep-cancel`, ...drawnBusy(keeping.saving), onclick: chatMemoryCancelKeep,
       }, "Cancel"),
       el("button", {
-        type: "submit", class: "btn small primary", "data-icon": "save", "data-focus": `${id}:keep-save`, disabled: keeping.saving,
+        type: "submit", class: "btn small primary", "data-icon": "save", "data-focus": `${id}:keep-save`, ...drawnBusy(keeping.saving),
       }, keeping.saving ? "Keeping…" : decisions ? "Keep as a decision" : "Keep in topic")));
   form.addEventListener("submit", (submit) => {
     submit.preventDefault();

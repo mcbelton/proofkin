@@ -120,12 +120,13 @@ function planContinuedBy(tasks, runId) {
 }
 
 /** Asks before resuming run `runId` while plan `plan` builds on its work (see planContinuedBy):
- * true to go on. */
+ * true to go on. It names the run, what is done again and what stays (#2672). */
 function planContinuedConfirm(plan, runId) {
   return confirmDialog({
-    title: `Plan ${plan} already builds on this run's work`,
-    body: `Plan ${plan} is running from run ${runId}'s work. Resuming this run does that work again in another run.`,
-    confirm: "Resume this run",
+    title: `Resume run ${runId}?`,
+    body: `Plan ${plan} is running from run ${runId}'s work. Resuming run ${runId} does that work again in another run, which may open and merge pull requests of its own. Plan ${plan} and what it has done stay as they are.`,
+    confirm: `Resume run ${runId}`,
+    irreversible: true,
   });
 }
 
@@ -205,9 +206,12 @@ const planResumeNowErrors = new Map();
  * manual resume that takes it over. One request at a time: the server refuses a second. */
 async function planResumeNow(runId, planId) {
   if (planResumeNowBusy.has(runId)) return;
+  // Drawn again, busy (#2670): the button keeps the focus it had.
+  const focused = document.activeElement?.id === `resume-now-${planId}`;
   planResumeNowBusy.add(runId);
   planResumeNowErrors.delete(runId);
   renderTasks();
+  if (focused) document.getElementById(`resume-now-${planId}`)?.focus();
   let started = null;
   try {
     started = await api(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: "POST", body: JSON.stringify({}) });
@@ -264,7 +268,7 @@ function planResumeParts(p, plans, offer) {
     line = el("div", { class: "plan-auto" },
       el("p", { class: "task-meta", id: `resume-auto-${planId}`, text: planFamilyPendingText(st.pending) }),
       el("button", {
-        type: "button", class: "btn small", id: `resume-now-${planId}`, disabled: busy,
+        type: "button", class: "btn small", id: `resume-now-${planId}`, ...drawnBusy(busy),
         "aria-describedby": `resume-auto-${planId}`,
         title: "Start the automatic resume now, rather than wait for it",
         onclick: () => planResumeNow(runId, planId),

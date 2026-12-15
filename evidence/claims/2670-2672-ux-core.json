@@ -1,0 +1,73 @@
+{
+  "claims": [
+    {
+      "id": "UX-2670-BUSY-BUTTON",
+      "area": "web-ui",
+      "claim": "A button whose request runs through busyButton (ui/app/10-core.js) is aria-disabled=\"true\", never disabled, says what it does (\"Saving…\") and keeps the keyboard's focus; another click, Enter or Space on it does nothing while it runs; once the request ends, well or not, it is as it was, its own words and badges too. The action gets an idempotency key that stays the same for a retry after a failure and is new after a success, so a second click or a retry can't act twice.",
+      "tests": [
+        "ui::a_busy_button_keeps_its_focus_ignores_repeats_and_is_restored_on_success_and_error"
+      ]
+    },
+    {
+      "id": "UX-2670-INCOMPLETE-FORM",
+      "area": "web-ui",
+      "claim": "formReady (ui/app/10-core.js) leaves an incomplete form's primary action enabled: pressed, it lands on the form's error summary (\"There is a problem\", a link to each field) or, without one, on the first field in error; each field in error says its problem under it, naming its label, tied by aria-describedby, not live, and is aria-invalid; each problem goes the moment its field passes as the owner types or chooses. notApplicable marks an option that doesn't apply aria-disabled with its reason shown under it, and ignores clicks, Enter and Space on it.",
+      "tests": [
+        "ui::an_incomplete_forms_primary_action_stays_enabled_and_lands_on_its_problems"
+      ]
+    },
+    {
+      "id": "UX-2672-INLINE-UNDO",
+      "area": "web-ui",
+      "claim": "offerUndo (ui/app/10-core.js) shows a recoverable action's timed Undo on the row or card it changed, never in a toast alone, and says it once in a polite status (#undo-status). Undo calls the server's restore path, busy meanwhile; done, the Undo goes, \"undone\" is said and the focus moves on; refused, the server's words show by it and the Undo stays. When the restore window ends the Undo goes and the action is final. A new offer for the same object replaces the last one, and a host drawn again can put it back.",
+      "tests": [
+        "ui::a_recoverable_actions_inline_undo_restores_it_until_its_window_ends"
+      ]
+    },
+    {
+      "id": "UX-2672-TYPED-CONFIRM",
+      "area": "web-ui",
+      "claim": "confirmDialog keeps #2565's contract (an alertdialog, the first focus on Cancel for an irreversible or merge-leading action, its own verb and object, Escape cancels) and, for a rare irreversible action with a wide reach, asks for a typed name: the focus starts in its field, the action stays enabled and refuses another name under the field with the dialog kept open, typing clears that and isn't a change guardDialog asks to discard, and the right name confirms.",
+      "tests": [
+        "ui::a_typed_name_confirm_refuses_another_name_and_escape_cancels_it"
+      ]
+    },
+    {
+      "id": "UX-2672-HANDLER-RESTORE",
+      "area": "inbox",
+      "claim": "A removed Inbox handler is kept for 10 minutes (handlers::UNDO_MS) in handlers.json, running nowhere and named by no triage; POST /api/inbox/actions/{kind}/restore brings it back once, where it was in the list and as it was, checked as an added one is (not over a handler of its kind added since, nor once the automatic approvals it takes are forbidden). After the window it is refused with 404, gone for good, and the next removal lets it go from the file. DELETE /api/inbox/actions/{kind} answers undo_ms.",
+      "tests": [
+        "lib::inbox::actions::a_removed_handler_comes_back_within_its_window_and_is_gone_after_it",
+        "lib::ui::inbox::the_api_brings_a_removed_handler_back_once"
+      ]
+    },
+    {
+      "id": "UX-2672-CLEARED-TASKS-RESTORE",
+      "area": "tasks",
+      "claim": "DELETE /api/tasks keeps the plans and tasks it clears, with their images, for 10 minutes, and answers undo {cleared, undo_ms}; POST /api/tasks/restore with that id puts them back once, where they were by their ids. After the window their images are removed and restoring them is refused with 404; a clearing that clears nothing offers no undo.",
+      "tests": [
+        "lib::ui::cleared_tasks::cleared_tasks_come_back_within_the_window_and_are_gone_after_it",
+        "lib::ui::cleared_tasks::tasks_brought_back_go_where_they_were",
+        "lib::ui::cleared_tasks::the_api_brings_cleared_tasks_back_until_their_window_ends"
+      ]
+    },
+    {
+      "id": "UX-2670-IDEMPOTENT-REQUESTS",
+      "area": "web-ui",
+      "claim": "The web UI's API makes a request that carries an Idempotency-Key act once (src/ui/idempotency.rs): the first acts and its reply is kept; a retry with the same key to the same method and path gets that reply without acting again, one while the first still runs is refused with 409, and one after a failure acts again; a request the page stops waiting for still acts, in a task of its own, and its reply is kept for the retry. A key that isn't 1 to 64 letters, digits, - or _ is refused. An Approve sent twice with its key approves once.",
+      "tests": [
+        "lib::ui::idempotency::a_key_acts_once_and_a_retry_gets_its_reply",
+        "lib::ui::idempotency::a_key_is_letters_digits_dashes_or_underscores",
+        "ui::an_approve_sent_again_with_its_idempotency_key_acts_once"
+      ]
+    },
+    {
+      "id": "UX-2670-NO-DISABLED-BUSY-BUTTON",
+      "area": "web-ui",
+      "claim": "No script of the page disables a button while its request runs: it is busy instead (busyButton, markBusy or drawnBusy, aria-disabled and focusable), and init holds a click, Enter or Space on any busy button before its own handlers. The page's scripts set disabled only on the listed controls, each with why: checkboxes and fields, options that don't apply, and what waits for a list to load.",
+      "tests": [
+        "ui::the_pages_scripts_disable_no_busy_button_only_the_listed_controls"
+      ]
+    }
+  ]
+}

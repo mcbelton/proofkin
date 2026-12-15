@@ -15,8 +15,15 @@ class Node {
     this.listeners = {};
   }
   append(...children) { this.children.push(...children); }
-  setAttribute(name, value) { this.attrs[name] = value; }
-  addEventListener(name, fn) { this.listeners[name] = fn; }
+  get childNodes() { return [new Node(this.textContent)]; }
+  replaceChildren(...nodes) { this.textContent = nodes.map((node) => node.textContent).join(""); }
+  setAttribute(name, value) { this.attrs[name] = String(value); }
+  getAttribute(name) { return this.attrs[name] ?? null; }
+  hasAttribute(name) { return name in this.attrs; }
+  removeAttribute(name) { delete this.attrs[name]; }
+  // busyButton's capture listeners hold a busy button's clicks; the test calls the handler.
+  addEventListener(name, fn, capture) { if (!capture) this.listeners[name] = fn; }
+  removeEventListener() {}
 }
 
 const fields = new Map();
@@ -25,7 +32,7 @@ const calls = [];
 let response;
 const { feedNode, showKeepAwake } = vm.runInContext(
   [feedCode, controls, "({ feedNode, showKeepAwake })"].join(eol),
-  Object.assign(loadApp({}), {
+  Object.assign(loadApp({ crypto: require("node:crypto").webcrypto }), {
     $: (selector) => {
       if (!fields.has(selector)) fields.set(selector, new Node());
       return fields.get(selector);
@@ -62,13 +69,18 @@ async function run() {
   const put = { url: "/api/plans/keep-awake", method: "PUT", body: { mode: "always" } };
   const failed = button.listeners.click();
   assert.deepEqual(calls, [put]);
-  assert.equal(button.disabled, true);
+  // Busy, it keeps its focus (aria-disabled, not disabled) and says so (#2670).
+  assert.deepEqual([button.getAttribute("aria-disabled"), button.disabled], ["true", false]);
   assert.equal(button.textContent, "Saving…");
+  await button.listeners.click();
+  assert.deepEqual(calls, [put], "a second click while it saves does nothing");
   response.reject(new Error("could not save the setting"));
   await failed;
   assert.equal(error.attrs.role, "alert");
   assert.equal(error.textContent, "could not save the setting");
   assert.equal(button.disabled, false);
+  assert.equal(button.hasAttribute("aria-disabled"), false);
+  assert.equal(button.textContent, "Keep awake on battery");
 
   const saved = button.listeners.click();
   assert.deepEqual(calls, [put, put]);

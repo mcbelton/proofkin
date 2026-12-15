@@ -39,8 +39,8 @@ assert.ok(pressed && pressed !== drawn.get("fullscreen"), "Full screen turns its
 // The rule that draws them: a mask in the text's color before the label, kept in forced colors.
 assert.match(css, /\.btn\[data-icon\]::before \{[^}]*content: "";[^}]*background-color: currentColor;[^}]*\bmask: var\(--icon\)/,
   "a .btn with data-icon draws its icon as a mask in the text's color");
-assert.match(css, /@media \(forced-colors: active\) \{\s*\.btn\[data-icon\]::before \{ forced-color-adjust: none; background-color: ButtonText; \}\s*a\.btn\[data-icon\]::before \{ background-color: LinkText; \}\s*\.btn\[data-icon\]:disabled::before \{ background-color: GrayText; \}\s*\}/,
-  "in forced colors the icon takes the system color of its button's text: ButtonText, LinkText on a link, GrayText when disabled");
+assert.match(css, /@media \(forced-colors: active\) \{\s*\.btn\[data-icon\]::before \{ forced-color-adjust: none; background-color: ButtonText; \}\s*a\.btn\[data-icon\]::before \{ background-color: LinkText; \}\s*\.btn\[data-icon\]:disabled::before, \.btn\[data-icon\]\[aria-disabled="true"\]::before \{ background-color: GrayText; \}\s*\}/,
+  "in forced colors the icon takes the system color of its button's text: ButtonText, LinkText on a link, GrayText when disabled or aria-disabled (#2670)");
 // The page's policy lets the stylesheet draw images from data: URLs, as the masks are.
 assert.match(fs.readFileSync(path.join(root, "src", "ui.rs"), "utf8"), /img-src 'self' data:/,
   "the web UI's Content-Security-Policy allows the icons' data: URLs");

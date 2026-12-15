@@ -22,6 +22,14 @@ class Node {
     this.parentNode = null;
     for (const n of nodes) n.parentNode = parent;
   }
+  after(...items) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    const nodes = items.map((i) => (typeof i === "string" ? new Text(i) : i));
+    for (const n of nodes) n.remove();
+    parent.childNodes.splice(parent.childNodes.indexOf(this) + 1, 0, ...nodes);
+    for (const n of nodes) n.parentNode = parent;
+  }
 }
 
 class Text extends Node {

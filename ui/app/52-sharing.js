@@ -305,18 +305,19 @@ function knowledgeApprovalItem(a) {
     share.textContent = widen.value ? "Share and widen scope" : "Share once";
   });
   const send = async (button, body, busy) => {
-    if (button.disabled) return;
+    if (buttons.some(buttonBusy)) return;
     error.textContent = "";
-    const text = button.textContent;
-    for (const b of buttons) b.disabled = true;
-    button.textContent = busy;
+    const restore = markBusy(button, busy);
+    const release = holdButtons(buttons.filter((b) => b !== button));
     try {
       const res = await api(`/api/knowledge/approvals/${a.id}`, { method: "POST", body: JSON.stringify(body) });
-      button.textContent = text;
+      restore();
+      // Answered: nothing more to press here until the card goes.
+      holdButtons([button]);
       toast(knowledgeAnswerText(k, res.answer));
     } catch (err) {
-      for (const b of buttons) b.disabled = false;
-      button.textContent = text;
+      restore();
+      release();
       error.textContent = err.message;
       if (focusLost()) button.focus();
     }
@@ -325,7 +326,7 @@ function knowledgeApprovalItem(a) {
     "Sharing…"));
   without.addEventListener("click", () => send(without, { share: false }, "Refusing…"));
   stop.addEventListener("click", async () => {
-    if (stop.disabled) return;
+    if (buttons.some(buttonBusy)) return;
     const ok = await confirmDialog({
       title: `Stop step ${k.step}?`,
       body: `You refuse to share ${k.kind} ${k.name} with ${k.peer}, and step ${k.step} of run ${k.run} fails, saying so: the steps that need it don't run. Nothing of the ${k.kind} goes to ${k.peer}.`,

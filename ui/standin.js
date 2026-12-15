@@ -412,17 +412,31 @@ function standinShowError(form, err, formError, fields = null) {
   (group ? target.querySelector("input:checked") ?? controls[0] ?? target : target).focus();
 }
 
-/// Runs `work` with `button` disabled and saying `busy` ("Saving…").
+/// Runs `work` with `button` busy and saying `busy` ("Saving…"), as busyButton does (#2670): it
+/// keeps its focus, and another activation while it runs does nothing (its promise never
+/// settles, so the caller doesn't act on it). `work` gets the button's idempotency key.
 async function standinBusy(button, busy, work) {
-  const text = button.textContent;
-  button.disabled = true;
-  button.textContent = busy;
-  try {
-    return await work();
-  } finally {
-    button.disabled = false;
-    button.textContent = text;
+  if (buttonBusy(button)) return new Promise(() => {});
+  return busyButton(button, busy, work);
+}
+
+/// Holds `buttons` while a request beside them runs (#2670): aria-disabled, so they keep their
+/// focus and say why, and a click, Enter or Space on them does nothing. Buttons already
+/// aria-disabled (an option that doesn't apply) stay as they are. Returns what lets them go.
+function standinHoldButtons(buttons) {
+  const held = buttons.filter((b) => b && b.getAttribute("aria-disabled") !== "true");
+  for (const b of held) {
+    b.setAttribute("aria-disabled", "true");
+    b.addEventListener("click", holdActivation, true);
+    b.addEventListener("keydown", holdActivation, true);
   }
+  return () => {
+    for (const b of held) {
+      b.removeEventListener("click", holdActivation, true);
+      b.removeEventListener("keydown", holdActivation, true);
+      b.removeAttribute("aria-disabled");
+    }
+  };
 }
 
 function standinChecked(name) {
@@ -896,6 +910,7 @@ async function standinRemoveNever(subject) {
     body: "Questions on it may then get an answer from a topic. You can add it again.",
     confirm: "Remove subject",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   $("#standin-never-list-error").textContent = "";
@@ -2760,8 +2775,10 @@ async function standinLearnApprove(draft, button) {
   const at = (standinState.learn?.drafts ?? []).findIndex((d) => d.id === draft.id);
   let answer;
   try {
-    answer = await standinBusy(button, "Approving…", () =>
-      api(`/api/standin/learn/drafts/${draft.id}/approve`, { method: "POST", body: JSON.stringify({ topic: topic || null }) }));
+    answer = await standinBusy(button, "Approving…", (key) =>
+      api(`/api/standin/learn/drafts/${draft.id}/approve`, {
+        method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify({ topic: topic || null }),
+      }));
   } catch (err) {
     standinLearnError(draft, err);
     return;
@@ -4064,6 +4081,8 @@ function openStandinAnswer(entry, opener) {
   if (first) $("#standin-answer-topic").value = first;
   standinAnswerDrafted();
   standinAnswerShow();
+  // A new question's send is a new send, not a retry of the last one's (busyButton's key).
+  $("#standin-answer-submit").removeAttribute("data-idempotency-key");
   $("#standin-answer-dialog").showModal();
   $("#standin-answer-text").focus();
 }
@@ -4113,12 +4132,13 @@ async function standinAnswerDraft(redraft) {
   const button = $(redraft ? "#standin-answer-redraft" : "#standin-answer-draft");
   const others = ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-undo", "#standin-answer-submit"]
     .map((id) => $(id)).filter((b) => b !== button && !b.disabled);
-  const busy = { button, label: button.textContent, others };
+  // Busy as busyButton makes a button (#2670), with the others held, but given back at once
+  // when the dialog closes mid-draft.
+  const busy = { button, label: [...button.childNodes], release: standinHoldButtons([button, ...others]) };
   standinAnswering.busy = busy;
   textarea.readOnly = true;
-  button.disabled = true;
+  button.setAttribute("data-busy", "");
   button.textContent = redraft ? "Redrafting…" : "Drafting…";
-  for (const b of others) b.disabled = true;
   let drafted;
   let failed = null;
   try {
@@ -4157,16 +4177,16 @@ async function standinAnswerDraft(redraft) {
 }
 
 /// Gives back what a draft the model is working on held: Your answer to edit, its button's
-/// label, and the buttons it disabled. When the dialog closes mid-draft, so the next question
+/// label, and the buttons it held. When the dialog closes mid-draft, so the next question
 /// opens it unblocked; the draft, when it comes back, is then dropped.
 function standinAnswerIdle() {
   const busy = standinAnswering.busy;
   if (!busy) return;
   standinAnswering.busy = null;
   $("#standin-answer-text").readOnly = false;
-  busy.button.disabled = false;
-  busy.button.textContent = busy.label;
-  for (const b of busy.others) b.disabled = false;
+  busy.release();
+  busy.button.removeAttribute("data-busy");
+  busy.button.replaceChildren(...busy.label);
 }
 
 /// Brings back Your answer as it was before the last draft, and whether it was drafted.
@@ -4208,8 +4228,10 @@ async function standinAnswer() {
   };
   let answer;
   try {
-    answer = await standinBusy($("#standin-answer-submit"), send ? "Sending…" : "Saving…", () =>
-      api(`/api/standin/queue/${encodeURIComponent(entry.id)}/answer`, { method: "POST", body: JSON.stringify(body) }));
+    answer = await standinBusy($("#standin-answer-submit"), send ? "Sending…" : "Saving…", (key) =>
+      api(`/api/standin/queue/${encodeURIComponent(entry.id)}/answer`, {
+        method: "POST", body: JSON.stringify(body), headers: send ? { "Idempotency-Key": key } : undefined,
+      }));
   } catch (err) {
     standinShowError(form, err, "#standin-answer-error", STANDIN_ANSWER_FIELDS);
     // A send that failed is logged, with the answer, and the question still waits.
@@ -4355,10 +4377,13 @@ function standinDraftChanged(answer) {
   renderStandinLog();
 }
 
-/// POSTs `action` (send, edit or discard) on the draft of `entry`, with `body`.
-function standinDraftCall(entry, action, body) {
+/// POSTs `action` (send, edit or discard) on the draft of `entry`, with `body`; a send carries
+/// `key`, its button's idempotency key (busyButton), so a retry of it is the same send.
+function standinDraftCall(entry, action, body, key) {
   return api(`/api/standin/queue/${encodeURIComponent(entry.id)}/${action}`, {
-    method: "POST", ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    method: "POST",
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(key ? { headers: { "Idempotency-Key": key } } : {}),
   });
 }
 
@@ -4378,7 +4403,7 @@ async function standinDraftSend(entry, button) {
   const at = standinQueueAt(entry.id);
   let answer;
   try {
-    answer = await standinBusy(button, "Sending…", () => standinDraftCall(entry, "send", {}));
+    answer = await standinBusy(button, "Sending…", (key) => standinDraftCall(entry, "send", {}, key));
   } catch (err) {
     if (err.body?.field === "send") await standinSendFailed("#standin-queue-error", err.message);
     else $("#standin-queue-error").textContent = err.message;
@@ -4435,36 +4460,39 @@ function openStandinDraft(entry, opener) {
   $("#standin-draft-text-hint").textContent = `The stand-in's answer from the topic ${entry.draft.topic}, at most 4000 characters. Its sources stay as they are.`;
   $("#standin-draft-send-to").textContent = standinDraftSendTo(entry);
   $("#standin-draft-submit").disabled = !standinSendable(entry);
+  // A new question's send is a new send, not a retry of the last one's (busyButton's key).
+  $("#standin-draft-submit").removeAttribute("data-idempotency-key");
   $("#standin-draft-dialog").showModal();
   $("#standin-draft-text").focus();
 }
 
 /// The Edit dialog's Send (`send`) or Save draft: sends the answer as edited, or saves the
 /// edit to send later. Errors show by the field the server names, keeping what was typed; a
-/// send that failed is in the log too. While it runs, both buttons are disabled.
+/// send that failed is in the log too. While it runs, it is busy (#2670) and the other button
+/// is held.
 async function standinDraftSubmit(send) {
   const entry = standinDrafting.entry;
   if (!entry) return;
+  const [button, other] = send
+    ? [$("#standin-draft-submit"), $("#standin-draft-save")]
+    : [$("#standin-draft-save"), $("#standin-draft-submit")];
+  if (buttonBusy(button) || buttonBusy(other)) return;
   const form = $("#standin-draft-form");
   standinClearErrors(form);
   $("#standin-draft-error").textContent = "";
   const text = $("#standin-draft-text").value;
-  const [button, other] = send
-    ? [$("#standin-draft-submit"), $("#standin-draft-save")]
-    : [$("#standin-draft-save"), $("#standin-draft-submit")];
-  const otherDisabled = other.disabled;
-  other.disabled = true;
+  const release = standinHoldButtons(other.disabled ? [] : [other]);
   const at = standinQueueAt(entry.id);
   let answer;
   try {
-    answer = await standinBusy(button, send ? "Sending…" : "Saving…", () =>
-      standinDraftCall(entry, send ? "send" : "edit", { text }));
+    answer = await standinBusy(button, send ? "Sending…" : "Saving…", (key) =>
+      standinDraftCall(entry, send ? "send" : "edit", { text }, send ? key : undefined));
   } catch (err) {
     if (err.body?.field === "send") await standinSendFailed("#standin-draft-error", err.message);
     else standinShowError(form, err, "#standin-draft-error", STANDIN_DRAFT_FIELDS);
     return;
   } finally {
-    other.disabled = otherDisabled;
+    release();
   }
   standinDraftChanged(answer);
   const who = entry.asker.name || entry.asker.id;

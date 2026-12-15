@@ -125,10 +125,14 @@ async function cardCases() {
     assert.deepEqual(JSON.parse(r.body), offer(tasks()[2]).body);
     return { body: { ...task(11, "running", { chat: { ...asked, repeats: 3 } }), context: { status: "skipped", excerpts: [] } } };
   };
+  button(3).focus();
   const clicked = fire(button(3), "click");
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(text(button(3)), "Asking…");
-  assert.ok(button(3).disabled);
+  // Busy, it is aria-disabled, never disabled, and keeps the focus (#2670).
+  assert.equal(button(3).getAttribute("aria-disabled"), "true");
+  assert.ok(!button(3).disabled);
+  assert.equal(document.activeElement, button(3), "the busy button keeps the focus");
   button(3).click();
   open();
   await clicked;

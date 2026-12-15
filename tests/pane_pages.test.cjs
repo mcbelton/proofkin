@@ -196,7 +196,9 @@ async function runsCases() {
   older.focus();
   let clicked = fire(older, "click");
   assert.deepEqual(server.urls().slice(1), ["/api/runs?limit=20&before=r26"]);
-  assert.equal(older.disabled, true);
+  assert.equal(older.getAttribute("aria-disabled"), "true", "busy, it keeps its focus (#2670)");
+  assert.equal(older.disabled, false);
+  assert.equal(document.activeElement, older);
   assert.equal(older.textContent, "Loading…");
   await section.older();
   assert.equal(server.calls.length, 2);
@@ -205,7 +207,7 @@ async function runsCases() {
   await clicked;
   assert.equal($("#runs-older-error").textContent, "The agent didn't answer in time.");
   assert.equal($("#runs-older-error").getAttribute("role"), "alert");
-  assert.equal(older.disabled, false);
+  assert.equal(older.hasAttribute("aria-disabled"), false);
   assert.equal(older.textContent, "Load older");
   assert.equal(list.children.length, 20);
   assert.equal(document.activeElement, older);

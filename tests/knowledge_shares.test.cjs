@@ -160,10 +160,11 @@ async function approvalCases() {
   answer("POST /api/knowledge/approvals/7", (body) => ({ answered: 7, answer: { share: body.share, by: "you", ...(body.widen ? { widened: `peers ${body.widen}` } : {}), ...(body.stop ? { stop: true } : {}) } }));
   const once = buttons(card)["Share once"];
   const sent = writes(() => fire(once, "click"));
-  assert.ok(once.disabled && once.textContent === "Sharing…", "it says so while it shares");
+  const held = (b) => b.getAttribute("aria-disabled") === "true" && !b.disabled;
+  assert.ok(held(once) && once.textContent === "Sharing…", "it says so while it shares, keeping its focus (#2670)");
   assert.deepEqual(await sent, [{ method: "POST", path: "/api/knowledge/approvals/7", body: { share: true } }]);
   assert.equal(toasts.at(-1), "Shared topic notes with bob this once");
-  assert.ok(Object.values(buttons(card)).every((b) => b.disabled), "answered: nothing more to send");
+  assert.ok(Object.values(buttons(card)).every(held), "answered: nothing more to send");
 
   // Widened for good to a squad: the button says so, and the answer names it.
   state.approvals = [share(7)];

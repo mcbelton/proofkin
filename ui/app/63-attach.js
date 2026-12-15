@@ -224,7 +224,7 @@ function attachmentBox(id, { image, files, busy }) {
         el("span", { class: "attach-name", text: item.shown }),
         detail ? el("span", { class: "muted small attach-detail", text: detail }) : null,
         el("button", {
-          "data-icon": "trash", type: "button", class: "btn small", "aria-label": `Remove ${item.shown}`, disabled: busy(),
+          "data-icon": "trash", type: "button", class: "btn small", "aria-label": `Remove ${item.shown}`, ...drawnBusy(busy()),
           onclick: () => remove(at),
         }, "Remove"));
     }));
@@ -328,8 +328,8 @@ function attachmentBox(id, { image, files, busy }) {
         if (!url) return stop("Paste the link to attach.");
         if (of("link").some((item) => item.url === url)) return stop("This link is attached already.");
         if (of("link").length >= limits.links) return stop("A message carries at most 5 links.");
-        primary.disabled = true;
-        primary.textContent = "Checking…";
+        if (buttonBusy(primary)) return undefined;
+        const restore = markBusy(primary, "Checking…");
         try {
           const { link } = await api("/api/attachments/link", { method: "POST", body: JSON.stringify({ url }) });
           add({ kind: "link", url, shown: link.name, title: link.title ?? null, told: { source: "link", name: link.name } });
@@ -337,8 +337,7 @@ function attachmentBox(id, { image, files, busy }) {
         } catch (err) {
           stop(err.message);
         } finally {
-          primary.disabled = false;
-          primary.textContent = "Attach link";
+          restore();
         }
         return undefined;
       },
@@ -375,16 +374,15 @@ function attachmentBox(id, { image, files, busy }) {
         error.textContent = `${file.name} is attached already.`;
         return;
       }
-      chooser.disabled = true;
-      chooser.textContent = "Checking…";
+      if (buttonBusy(chooser)) return;
+      const restore = markBusy(chooser, "Checking…");
       try {
         const { file: picked } = await api("/api/attachments/m365", { method: "POST", body: JSON.stringify({ url: file.url }) });
         add({ kind: "m365", url: picked.url, shown: picked.name, label: picked.label, told: { source: "document", name: picked.name } });
         closePick();
       } catch (err) {
         error.textContent = err.message;
-        chooser.disabled = false;
-        chooser.textContent = "Attach";
+        restore();
         chooser.focus();
       }
     };
@@ -398,8 +396,8 @@ function attachmentBox(id, { image, files, busy }) {
           input.focus();
           return;
         }
-        primary.disabled = true;
-        primary.textContent = "Searching…";
+        if (buttonBusy(primary)) return;
+        const restore = markBusy(primary, "Searching…");
         status.textContent = "";
         try {
           const answer = await api(`/api/attachments/m365?query=${encodeURIComponent(query)}`);
@@ -420,8 +418,7 @@ function attachmentBox(id, { image, files, busy }) {
           error.textContent = err.message;
           input.focus();
         } finally {
-          primary.disabled = false;
-          primary.textContent = "Search";
+          restore();
         }
       },
     }, "Search");

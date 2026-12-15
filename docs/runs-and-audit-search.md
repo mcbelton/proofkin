@@ -85,7 +85,7 @@ why in the section.
 
 Each section holds the newest page (20 runs, 50 entries). Its count says how many it holds, and
 of how many match when the server says: *20 of 57* (the audit log doesn't say). **Load older**
-under the list adds the page before, until the first. While it loads it is disabled and says
+under the list adds the page before, until the first. While it loads it is `aria-disabled` and says
 *Loading…*. If it fails, why shows under it and the list stays as it was. What it loaded is
 said in a status line, and once nothing older is left the focus goes to the first card it
 added. A live update asks again for as many as the section holds, so what Load older loaded

@@ -107,7 +107,7 @@ async function deleting(row, yes) {
   confirm.returnValue = "ok";
   confirm.close();
   await tick();
-  assert.ok(remove.disabled, "Delete decision is disabled while it deletes");
+  assert.ok(((b) => b.getAttribute("aria-disabled") === "true" && !b.disabled)(remove), "Delete decision is busy while it deletes, keeping its focus (#2670)");
   assert.equal(remove.textContent, "Deleting…");
   await done;
 }
@@ -184,13 +184,13 @@ async function run() {
   const long = "x".repeat(301);
   input.value = long;
   const refused = fire(form, "submit");
-  assert.ok(save.disabled, "Save decision is disabled while it saves");
+  assert.ok(((b) => b.getAttribute("aria-disabled") === "true" && !b.disabled)(save), "Save decision is busy while it saves");
   assert.equal(save.textContent, "Saving…");
   await refused;
   assert.equal(formError.textContent, "A decision is one line of at most 300 characters.");
   assert.equal(input.getAttribute("aria-invalid"), "true");
   assert.equal(input.value, long, "what was typed stays");
-  assert.ok(!save.disabled);
+  assert.ok(((b) => !b.disabled && !b.hasAttribute("aria-disabled"))(save));
   assert.equal(save.textContent, "Save decision");
   assert.equal((await listed())[0].text, TUESDAYS, "nothing was saved");
 
@@ -244,7 +244,7 @@ async function run() {
   assert.equal(error.getAttribute("role"), "alert");
   assert.equal(error.textContent, "That decision is no longer in owner-decisions.");
   const remove = buttons(stale)["Delete decision"];
-  assert.ok(!remove.disabled);
+  assert.ok(((b) => !b.disabled && !b.hasAttribute("aria-disabled"))(remove));
   assert.equal(remove.textContent, "Delete decision");
   assert.equal(document.activeElement, remove);
 

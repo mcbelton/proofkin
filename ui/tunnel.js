@@ -97,7 +97,7 @@ function tunnelButton(name, { primary = false, danger = false, disabled = false,
     type: "button",
     class: `btn small${primary ? " primary" : ""}${danger ? " danger" : ""}`,
     "data-tunnel-action": name,
-    disabled: disabled || tunnelState.busy !== null,
+    ...drawnBusy(tunnelState.busy !== null), disabled: tunnelState.busy === null && disabled,
     "aria-describedby": describedBy,
     onclick: () => tunnelAction(name),
   }, running ? action.running : action.label);
@@ -108,7 +108,7 @@ function tunnelReadiness(info) {
   if (info.ready === "ready") {
     return [el("p", { class: "small", text: `devtunnel CLI: installed and signed in${info.login ? ` as ${info.login}` : ""}.` })];
   }
-  const again = el("button", { "data-icon": "refresh", type: "button", class: "btn small", "data-tunnel-action": "recheck", disabled: tunnelState.busy !== null,
+  const again = el("button", { "data-icon": "refresh", type: "button", class: "btn small", "data-tunnel-action": "recheck", ...drawnBusy(tunnelState.busy !== null),
     onclick: () => loadTunnel() }, "Check again");
   const docs = el("a", { href: info.docs, target: "_blank", rel: "noopener noreferrer", text: "the devtunnel CLI's page" });
   if (info.ready === "not-installed") {

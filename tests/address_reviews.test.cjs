@@ -16,6 +16,7 @@ const scope = Object.assign(loadApp({}), {
   state: { runs: [], tasks: [] },
   stepRetryRequests: new Set(),
   stepRetryErrors: new Map(),
+  document: {},
   el: (tag, attrs, ...children) => ({ tag, attrs, children }),
   renderTasks() {},
   loadRuns: async () => {},
@@ -48,12 +49,13 @@ async function cases() {
   assert.equal(button.tag, "button");
   assert.equal(button.children[0], "Address review comments");
   assert.match(button.attrs.title, /every open review thread, the declined ones included/);
-  assert.equal(button.attrs.disabled, false);
+  assert.equal(button.attrs["aria-disabled"], undefined);
 
   const asked = retryStep(live, reviews);
   assert.deepEqual(requests, [["/api/pr/address-reviews", "POST", { pr: pull.url }]]);
   const pending = stepRetryNode(live, reviews).children[0];
-  assert.equal(pending.attrs.disabled, true);
+  // Busy, it stays focusable (#2670): aria-disabled, never disabled.
+  assert.deepEqual([pending.attrs["aria-disabled"], pending.attrs.disabled], ["true", undefined]);
   assert.equal(pending.children[0], "Asking…");
   // Its own request: the other button isn't busy meanwhile.
   assert.equal(stepRetryNode(live, round).children[0].children[0], "Try another round");
