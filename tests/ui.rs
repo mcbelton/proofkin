@@ -21286,6 +21286,29 @@ fn toasts_meet_wcag_aa_contrast_in_light_and_dark() {
     ux_screens_cases("toasts");
 }
 
+/// The UX check's fake GitHub CLI (e2e/agent/gh.cjs, tests/ux_fake_gh.test.cjs, #2698) takes
+/// back the state's lock a gh call killed while holding it left, and an old one that names no
+/// owner; waits on a running writer's lock, never taking it, and keeps its write; leaves the
+/// state whole JSON when a write is killed halfway; passes over the break file of a call killed
+/// while taking back a lock, but not a running one's; and fails a real filesystem error at once,
+/// naming its path and code, never as a lock that stayed.
+#[test]
+fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_whole() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ux_fake_gh.test.cjs");
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the fake GitHub CLI's tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 6"),
+        "all six cases must run and pass: {stdout}"
+    );
+}
+
 /// Runs one section of tests/start_steps.test.cjs in node: Get started's steps 3 and 4 as the
 /// page draws them with the peers it knows (#1395).
 fn start_steps_cases(section: &str) {

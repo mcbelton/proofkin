@@ -8,7 +8,9 @@
 // repository's files at a branch from its commits, in the bare repository UX_GH_ORIGIN names.
 "use strict";
 const { execFileSync } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const LOGIN = "alice";
@@ -49,28 +51,250 @@ function seeded() {
   };
 }
 
-/** Runs `change` on the kept state under a lock: the agent runs gh calls in parallel. */
-function withState(change) {
-  const lock = `${STATE}.lock`;
-  const until = Date.now() + 10000;
+/** An error the fake GitHub CLI reports as it is, with no stack: main() prints it and fails. */
+class FakeGhError extends Error {}
+
+/** What went wrong doing `doing` to `file`: its path and the error's code (#2698). */
+const fsError = (error, doing, file) =>
+  new FakeGhError(`the fake GitHub couldn't ${doing} ${file}: ${error.code ?? "error"} (${error.message})`);
+
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Runs `action`, trying again for up to a second on Windows' passing sharing errors (a file
+ * being deleted, or held a moment by a scanner); any other error, or one that stays, is
+ * thrown as it is. */
+function brief(action) {
+  const until = Date.now() + 1000;
   for (;;) {
     try {
-      fs.mkdirSync(lock);
-      break;
-    } catch {
-      if (Date.now() > until) fail("the fake GitHub's state stayed locked");
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      return action();
+    } catch (error) {
+      const passing = process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(error.code);
+      if (!passing || Date.now() > until) throw error;
+      sleep(10);
     }
   }
+}
+
+/** Removes `file` if it is there. */
+function remove(file, doing) {
   try {
-    const state = fs.existsSync(STATE) ? JSON.parse(fs.readFileSync(STATE, "utf8")) : seeded();
-    const result = change(state);
-    fs.writeFileSync(STATE, JSON.stringify(state));
-    return result;
-  } finally {
-    fs.rmdirSync(lock);
+    brief(() => fs.unlinkSync(file));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw fsError(error, doing, file);
   }
 }
+
+/** A process's state and start time from Linux's /proc, or null where there is none. */
+function procStat(pid) {
+  try {
+    const text = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = text.slice(text.lastIndexOf(")") + 2).split(" ");
+    return { state: fields[0], start: fields[19] };
+  } catch {
+    return null;
+  }
+}
+
+/** This process, as the owner a lock records: its pid, its start time (so a later process
+ * given the same pid isn't taken for it), and a token no other owner has. */
+function thisOwner() {
+  const token = `${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
+  return { pid: process.pid, start: procStat(process.pid)?.start ?? null, host: os.hostname(), token };
+}
+
+/** Whether the process that took a lock still runs: a pid that is gone, a zombie, or a pid now
+ * another process's (a different start time) is not; one on another host, or that this
+ * process may not signal, counts as running. */
+function ownerAlive(owner) {
+  if (owner.host && owner.host !== os.hostname()) return true;
+  try {
+    process.kill(owner.pid, 0);
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code !== "EPERM") throw fsError(error, "check the lock's owner", `pid ${owner.pid}`);
+  }
+  const stat = procStat(owner.pid);
+  if (stat && (stat.state === "Z" || stat.state === "X")) return false;
+  if (stat && owner.start && stat.start !== owner.start) return false;
+  return true;
+}
+
+/** How old a lock that names no owner must be to count as left behind: its owner writes its
+ * record right after making it, so only one stopped in between leaves it so. */
+const NAMELESS_STALE_MS = 5000;
+
+/** The owner a lock file records; for one that names none (its owner was stopped before it
+ * wrote it), `{ nameless: true, id, age }`, the id telling this file from a later one; or
+ * null once the lock is gone. */
+function lockOwner(lock) {
+  let text;
+  let stat;
+  try {
+    text = brief(() => fs.readFileSync(lock, "utf8"));
+    stat = fs.statSync(lock);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw fsError(error, "read the lock", lock);
+  }
+  try {
+    const owner = JSON.parse(text);
+    if (Number.isInteger(owner?.pid) && owner.pid > 0 && /^[\w-]+$/.test(owner.token ?? "")) return owner;
+  } catch {}
+  return { nameless: true, id: `nameless-${stat.ino}-${Math.round(stat.mtimeMs)}`, age: Date.now() - stat.mtimeMs };
+}
+
+/** What tells the lock `held` from any other: its owner's token. */
+const lockId = (held) => (held?.nameless ? held.id : held?.token);
+
+/** Whether the lock `held` was left behind: its owner is gone, or it names none and is old. */
+const leftBehind = (held) => (held.nameless ? held.age > NAMELESS_STALE_MS : !ownerAlive(held));
+
+/** The break files of the lock `id`: the first, then one more for each whose maker was gone. */
+const breakerName = (lock, id, n) => `${lock}.${id}.break${n ? n : ""}`;
+
+/** Removes the lock left behind (`held`), and the state its owner was writing, for `owner`;
+ * false if a running waiter is doing it. Only the waiter that makes a break file of that lock
+ * does it, and only while the lock is still the one it found: no other process removes that
+ * lock, so it can't change between that look and the removal, and a lock taken since is never
+ * removed. A break file names its maker like a lock: one whose maker was stopped (#2698) is
+ * passed over for the next, never removed while its lock is there, as a waiter that found it
+ * running may be removing that lock now. Once the lock is gone, so are its break files. */
+function breakLock(file, lock, held, owner) {
+  const id = lockId(held);
+  let made = 0;
+  for (; ; made++) {
+    const breaker = breakerName(lock, id, made);
+    try {
+      fs.writeFileSync(breaker, JSON.stringify(owner), { flag: "wx" });
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw fsError(error, "make the lock's break file", breaker);
+    }
+    const breaking = lockOwner(breaker);
+    // Gone: its maker removed it with the lock, so look at the lock again.
+    if (!breaking) return true;
+    if (!leftBehind(breaking)) return false;
+  }
+  try {
+    if (lockId(lockOwner(lock)) !== id) return true;
+    remove(lock, "remove the lock left behind");
+    if (!held.nameless) remove(`${file}.${held.token}.tmp`, "remove the state its dead owner was writing");
+    return true;
+  } finally {
+    for (let n = made; n >= 0; n--) remove(breakerName(lock, id, n), "remove the lock's break file");
+  }
+}
+
+/** Takes the lock on `file` for `owner`: a lock file only one process can make, which names its
+ * owner. A lock left behind is removed; one whose owner runs is waited on, for up to
+ * `timeoutMs`, and never taken. */
+function takeLock(file, lock, owner, timeoutMs) {
+  const record = JSON.stringify(owner);
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    let fd;
+    try {
+      fd = brief(() => fs.openSync(lock, "wx"));
+    } catch (error) {
+      if (error.code !== "EEXIST") throw fsError(error, "take the lock", lock);
+    }
+    if (fd !== undefined) {
+      try {
+        fs.writeSync(fd, record);
+        fs.closeSync(fd);
+      } catch (error) {
+        remove(lock, "remove the lock it couldn't name its owner in");
+        throw fsError(error, "write the lock's owner to", lock);
+      }
+      // A lock that went unnamed for NAMELESS_STALE_MS (this process stalled) may have been
+      // taken back meanwhile: it holds the lock only if the lock names it.
+      if (lockOwner(lock)?.token === owner.token) return;
+      continue;
+    }
+    const held = lockOwner(lock);
+    const stale = held && leftBehind(held);
+    if (stale && breakLock(file, lock, held, owner)) continue;
+    if (Date.now() > until) {
+      let by = "";
+      if (held?.nameless) by = ", which names no owner,";
+      else if (stale) by = ` by pid ${held.pid}, which is gone, while another gh call took it back,`;
+      else if (held) by = ` by pid ${held.pid}, which still runs,`;
+      throw new FakeGhError(`the fake GitHub's state stayed locked${by} for ${timeoutMs / 1000} s: ${lock}`);
+    }
+    sleep(20);
+  }
+}
+
+/** Gives the lock on `file` back, if it is still `owner`'s. */
+function releaseLock(lock, owner) {
+  const held = lockOwner(lock);
+  if (held?.token !== owner.token) {
+    throw new FakeGhError(`the fake GitHub's lock ${lock} was no longer this process's when it was done`);
+  }
+  remove(lock, "release the lock");
+}
+
+/** The kept state in `file`, or the seeded one before the first write. */
+function readState(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return seeded();
+    throw fsError(error, "read the state", file);
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new FakeGhError(`the fake GitHub's state ${file} isn't JSON: ${error.message}`);
+  }
+}
+
+/** Writes `state` to `file` whole or not at all: to a file of the owner's beside it, then
+ * renamed over it, so a process stopped while writing leaves the last state as it was.
+ * `wrote(bytes)`, for tests, is called after each part is written. */
+function writeState(file, state, owner, wrote) {
+  const temp = `${file}.${owner.token}.tmp`;
+  const bytes = Buffer.from(JSON.stringify(state));
+  try {
+    const fd = fs.openSync(temp, "wx");
+    try {
+      for (let at = 0; at < bytes.length; ) {
+        at += fs.writeSync(fd, bytes, at, Math.min(65536, bytes.length - at));
+        wrote?.(at);
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    brief(() => fs.renameSync(temp, file));
+  } catch (error) {
+    remove(temp, "remove the unfinished state");
+    throw error instanceof FakeGhError ? error : fsError(error, "write the state", file);
+  }
+}
+
+/** Runs `change` on the state kept in `file` under a lock, and keeps what it changed: the agent
+ * runs gh calls in parallel. A gh call stopped while it held the lock (#2698) leaves it to the
+ * next call that finds its owner gone. Options: `timeoutMs`, how long to wait for a running
+ * owner; `wrote`, see writeState. */
+function lockedState(file, change, { timeoutMs = 10000, wrote } = {}) {
+  const lock = `${file}.lock`;
+  const owner = thisOwner();
+  takeLock(file, lock, owner, timeoutMs);
+  try {
+    const state = readState(file);
+    const result = change(state);
+    writeState(file, state, owner, wrote);
+    return result;
+  } finally {
+    releaseLock(lock, owner);
+  }
+}
+
+/** Runs `change` on the kept state (UX_GH_STATE) under its lock. */
+const withState = (change) => lockedState(STATE, change);
 
 const issueUrl = (n) => `${URL}/issues/${n}`;
 const numberOf = (id) => Number(String(id ?? "").replace(/^[A-Za-z]+/, "")) || 0;
@@ -321,4 +545,13 @@ function main() {
   out(answer);
 }
 
-main();
+if (require.main === module) {
+  try {
+    main();
+  } catch (error) {
+    if (!(error instanceof FakeGhError)) throw error;
+    fail(error.message);
+  }
+}
+
+module.exports = { lockedState, seeded };

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UX-FAKE-GITHUB-STATE",
+      "area": "web ui",
+      "claim": "The UX check's fake GitHub CLI (e2e/agent/gh.cjs) keeps its state under a lock file only one process can make, which names its owner (pid, start time, host and a token). A lock whose owner is gone (no such process, a zombie, or a later process with its pid) is taken back by one waiter, only while it is still that lock, so a lock taken since is never removed; one that names no owner is taken back once it is 5 s old. The waiter taking it back makes a break file that names it too: a break file whose maker was killed is passed over for a new one, never removed while its lock is there, and a running maker's is waited on. A taker holds the lock only if the lock still names it once it has written its name. A running writer's lock is waited on, up to 10 s, never taken, and its write is kept. The state is written to a file of the writer's beside it and renamed over it, so a write killed halfway leaves the last state whole JSON, and the dead writer's unfinished file is removed when its lock is taken back. A real filesystem error, such as a missing folder, fails at once naming its path and error code, never as a lock that stayed (#2698).",
+      "tests": [
+        "ui::the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_whole"
+      ]
+    }
+  ]
+}

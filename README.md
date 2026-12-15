@@ -11279,7 +11279,12 @@ has the hook (it is off by default and never in a release; a build without it sa
 ignores the variable), and an agent refuses to start with the stand-ins on a profile whose
 allowlist has any other peer: they are for a throwaway test profile. GitHub is a
 fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository, its files
-and its board. Nothing reaches a real service, and no account is needed. Once the agent runs,
+and its board. The agent runs it in parallel, so it keeps its state under a lock that names
+its owner: a lock a gh call killed while holding it is taken back by the next call, as is a
+break file one killed while taking a lock back left, a running call's lock is waited on, and
+the state is written whole or not at all, so a call stopped
+halfway leaves it as it was (#2698). Nothing reaches a real service, and no account is
+needed. Once the agent runs,
 the check adds content through its API: a running plan whose hyphenated steps each have an
 issue on the board, a one-row plan, a lead session, three
 [chat conversations](#chat-conversations): a question to a stand-in peer whose answer is still
@@ -11454,7 +11459,9 @@ and on manual dispatch. Failures on `main` or in the nightly run open or update 
 **UX check is failing on main**, labeled `P0`, and the next pass on `main` closes it with a
 comment linking that run and its commit. It lists every failure in the job's summary, and
 uploads the screenshots and the report as the `ux-report` artifact whether it passes or
-fails. The node tests and the evidence job don't run it.
+fails. The node tests and the evidence job don't run it. After the full run, it runs Board
+items again five times each at 390 px light and 1024 px dark, where its fake GitHub's state
+lock once stayed (#2698).
 
 To run it locally (Node 20 or later):
 
@@ -11481,6 +11488,8 @@ Tests: `test_peers_connect_with_their_shares_and_machine_readings_and_offline_on
 (src/test_peers.rs) for the stand-in peers. The screens' tests are the Playwright tests in
 [e2e/tests/screens.spec.mjs](e2e/tests/screens.spec.mjs), and the checks' own tests are in
 [e2e/tests/self-test.spec.mjs](e2e/tests/self-test.spec.mjs).
+`the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_whole`
+(tests/ux_fake_gh.test.cjs) for the fake GitHub CLI's state lock and writes.
 
 ### Reach the web UI through a Dev Tunnel
 
