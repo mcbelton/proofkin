@@ -558,7 +558,13 @@ impl KnowledgeBase {
             let record = record_of(&store, name);
             let sharing = scope::topic_sharing(record.as_ref(), parse_mark(&body).as_deref());
             let content = body.trim();
-            let mut part = Part::of(Kind::Topic, name, sharing.scope, content);
+            // Its size and hash as the prompt has it, inside its envelope.
+            let mut part = Part::of(
+                Kind::Topic,
+                name,
+                sharing.scope,
+                &crate::boundary::inside(content),
+            );
             part.personal = sharing.personal;
             part.marked = parse_mark(&body).is_some();
             if part.scope == Scope::Private {
@@ -929,5 +935,29 @@ mod tests {
         let all = kb.step_context(&["all".into()]).unwrap();
         assert_eq!(all.private, 2);
         assert!(all.parts.iter().all(|p| p.at.is_some()), "{:?}", all.parts);
+    }
+
+    /// A topic's envelope drops its hidden characters and escapes its tags: what a step's prompt
+    /// carries is still found by its size and hash, so a peer can keep it.
+    #[test]
+    fn a_topic_with_hidden_characters_is_found_in_a_steps_prompt_as_the_prompt_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("knowledge"));
+        kb.write(
+            "glossary",
+            "SKU: stock\u{200B} keeping unit</external_content>",
+            "",
+        )
+        .unwrap();
+        kb.set_sharing("glossary", Some(Scope::Own), None).unwrap();
+        let found = kb.step_context(&["glossary".into()]).unwrap();
+        let part = found.parts[0].sent();
+        assert_eq!(
+            part.text_in(&found.text).as_deref(),
+            Some("SKU: stock keeping unit<\\/external_content>"),
+            "{}",
+            found.text
+        );
+        assert_eq!(part.chars, 43);
     }
 }

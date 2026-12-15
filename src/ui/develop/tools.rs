@@ -1125,6 +1125,8 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
             change_or_ask(s, tools, Change::Decisions(proposal), &stored).await
         }
         name if CHANGE_TOOLS.contains(&name) => {
+            // The words it posts, as the owner is asked to approve them and as they go out.
+            let args = &super::changes::outbound_args(name, args);
             let change = Change::parse(name, args)?;
             change_or_ask(s, tools, change, args).await
         }

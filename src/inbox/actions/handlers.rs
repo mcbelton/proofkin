@@ -199,6 +199,16 @@ impl ActionKind {
             _ => super::runs::MAX_TEXT_CHARS,
         }
     }
+
+    /// Whether the text of a change it drafts is posted as Markdown, on GitHub or Azure Repos
+    /// (or Azure Boards), and so goes through the outbound filter (#2711, see
+    /// [`crate::outbound`]): commenting, reviewing, approving and filing.
+    pub fn posts_markdown(self) -> bool {
+        matches!(
+            self,
+            Self::Comment | Self::Review | Self::Approve | Self::File
+        )
+    }
 }
 
 impl std::fmt::Display for ActionKind {

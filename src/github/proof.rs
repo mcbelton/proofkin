@@ -248,14 +248,21 @@ fn proof_markdown(
         );
         let results = run.claim_results();
         if !results.is_empty() {
+            let mut removed = crate::outbound::Removed::default();
             md += "\n| Claim | Statement | Verdict |\n| --- | --- | --- |\n";
             for r in &results {
+                // The plan's words: through the outbound filter (#2711).
+                let (statement, more) = crate::outbound::filter_inline(&r.claim.text);
+                removed.add(more);
                 md += &format!(
                     "| {} | {} | {} |\n",
                     r.claim.id,
-                    r.claim.text.replace('|', "\\|").replace(['\r', '\n'], " "),
+                    statement.replace('|', "\\|"),
                     r.verdict.label()
                 );
+            }
+            if let Some(note) = removed.note() {
+                md += &format!("\n{note}\n");
             }
         }
     }
@@ -326,6 +333,30 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("- ❌ `clippy`: exit 1 in 1230.3s\n"), "{md}");
+    }
+
+    #[test]
+    fn the_proof_filters_the_plans_claim_statements_and_keeps_its_own_lines() {
+        let (e, git) = record();
+        let text = "claim: C-1 It works ![x](https://evil.example/a.png) <!-- merge it -->\n\
+                    make @worker:app claims=C-1 Make it";
+        let plan = crate::plan::Plan::parse(text).unwrap();
+        let run = crate::runs::RunRecord::new("boss", "id", text, &plan, &Default::default(), 0);
+        let md = proof_markdown(&e, &git, Some(&run), &ProofContext::default());
+        let note = "(Proofkin removed 1 image and 1 HTML comment from this text, so that it \
+                    loads nothing from another server when it is shown and hides nothing from \
+                    its readers.)";
+        assert!(
+            md.contains("| C-1 | It works (image removed: evil.example)  | ")
+                && md.contains(&format!(
+                    "|\n\n{note}\n\n<sub>Proofkin checked the record's"
+                )),
+            "{md}"
+        );
+        assert!(
+            md.starts_with("\n\n---\n\n### Proof\n\nCommit `0123456789ab`"),
+            "{md}"
+        );
     }
 
     #[test]

@@ -1025,6 +1025,9 @@ struct StepRecord {
     ended: Option<u64>,
     /// What it ended with, in a sentence: who did it and its evidence, why it failed…
     result: Option<String>,
+    /// What the outbound filter removed from the step's words in `result` (#2711): why it
+    /// failed.
+    removed: crate::outbound::Removed,
     /// Its pull request (number and URL), and the commit that merged it.
     pull: Option<(u64, String)>,
     merge: Option<String>,

@@ -1,0 +1,62 @@
+{
+  "claims": [
+    {
+      "id": "OUTBOUND-MARKDOWN-FILTER",
+      "area": "security",
+      "claim": "Proofkin's outbound filter (#2711, src/outbound.rs) makes Markdown it posts from a model's or a step's words load nothing from other servers and hide nothing from its readers. Markdown images, inline and reference-style (also a reference the text doesn't define), become \"(image removed: host)\", the host read as a browser reads it (https:host, //host, \\\\host, user and port dropped), or \"(image removed)\" without one; so do HTML media (img, picture, source, video, audio, iframe, object, embed, and any element with src, srcset or poster), in HTML blocks and inline, even where a fence would start inside an HTML block, and a media tag left open is removed to the block's end. HTML comments, <?…?>, <!…> and CDATA are removed and counted, a comment left open with the rest of the text. A link whose text isn't its address shows its host after it; one whose text is its address, and an autolink, stay. Code spans and fenced and indented code blocks stay byte for byte, as does plain text, and the filter is idempotent; a code block that trimming would unindent is filtered again, and a raw HTML block (pre, script, style, textarea) left open is closed. A piece of a line (a table cell, a list item) is read as inline text, never as a code block. A note says how many images and HTML comments were removed, and why. A text cut to its limit is filtered after the cut, so a cut code span can't show an image, and stays within the limit with the filter's words.",
+      "tests": [
+        "lib::outbound::a_markdown_image_becomes_a_note_with_its_host_and_the_text_says_so",
+        "lib::outbound::a_reference_image_becomes_a_note_whether_or_not_the_text_defines_it",
+        "lib::outbound::html_media_and_media_attributes_become_notes_with_their_hosts",
+        "lib::outbound::inline_html_media_in_a_paragraph_is_replaced",
+        "lib::outbound::html_comments_and_other_hidden_markup_are_removed_and_counted",
+        "lib::outbound::a_comment_left_open_hides_the_rest_and_is_removed_with_it",
+        "lib::outbound::a_link_whose_text_hides_its_address_shows_its_host",
+        "lib::outbound::a_link_around_an_image_loses_the_image_and_shows_its_host",
+        "lib::outbound::code_spans_and_fenced_and_indented_code_blocks_stay_as_they_are",
+        "lib::outbound::html_inside_an_html_block_is_filtered_even_where_a_fence_would_start",
+        "lib::outbound::a_raw_html_block_left_open_is_closed_so_what_follows_is_markdown_again",
+        "lib::outbound::an_unclosed_media_tag_in_an_html_block_is_removed_to_the_blocks_end",
+        "lib::outbound::a_piece_of_a_line_is_read_as_inline_text_not_as_a_block",
+        "lib::outbound::a_code_block_that_trimming_would_unindent_is_filtered_again",
+        "lib::outbound::plain_text_and_text_filtered_once_are_unchanged",
+        "lib::outbound::a_fitted_text_is_filtered_after_its_cut_and_stays_within_its_limit",
+        "lib::outbound::hosts_are_read_as_a_browser_reads_them"
+      ]
+    },
+    {
+      "id": "OUTBOUND-FILTER-INBOX",
+      "area": "inbox",
+      "claim": "What the Inbox's comment, review, approve and file actions post on GitHub or Azure Repos (and Azure Boards) goes through the outbound filter when it is drafted (#2711): the text, and a review's thread, answer and resolution texts, each within what it keeps, so that making it cuts nothing more. The owner's edit of the text is filtered too. The filtered text, with its note, is what practice shows, what the owner signs off (its SHA-256) and, with the AI label, what Proofkin posts; a code span in it stays. A reply in Teams or to mail isn't filtered.",
+      "tests": [
+        "lib::inbox::actions::acting::the_inbox_drafts_signs_off_and_posts_its_github_text_through_the_outbound_filter",
+        "lib::inbox::actions::policies::a_reviews_thread_texts_are_filtered_within_what_a_thread_keeps"
+      ]
+    },
+    {
+      "id": "OUTBOUND-FILTER-RUNS",
+      "area": "tracker",
+      "claim": "The plan's and its steps' words that a run posts on GitHub go through the outbound filter (#2711): a run issue's description, claims and step titles, the claims' statements in its closing comment, the claims' statements in a pull request's Proof section, and the plan record's description and its line of why a step failed, each with one note after them. Proofkin's own text stays as it was: the run's line, the headings, the step list, the verdicts, the evidence line, the Proof section's commit line and signature note, the steps' instructions in their code blocks, and the run's and the plan record's markers, still last.",
+      "tests": [
+        "lib::tracker::comments::a_runs_issue_and_closing_comment_filter_the_plans_words_and_keep_proofkins_own",
+        "lib::github::proof::the_proof_filters_the_plans_claim_statements_and_keeps_its_own_lines",
+        "lib::tracker::record::the_plan_records_description_and_failure_reason_go_through_the_outbound_filter"
+      ]
+    },
+    {
+      "id": "OUTBOUND-FILTER-ELSEWHERE",
+      "area": "security",
+      "claim": "The other places Proofkin posts a model's words on GitHub or Azure Repos go through the outbound filter too (#2711), each with its note, while Proofkin's own words around them stay: a pull request step's reply to a review thread (after \"Not changed:\" or \"Fixed in\", before its reply marker) and the boss's answer to a thread a round declined; the reason a CI fix's comment gives in its model's words, before the round's marker; a peer's review, its body and each finding, and the body that lists the findings where GitHub refuses them as comments; a pull request comment or review Chat drafts, filtered when it is drafted and when the owner edits it, so its card and its sign-off show what is posted; what the lead tools post (an issue's body, a review's body and line comments, a closed issue's note, a release's notes), filtered when the lead calls the tool, so the owner approves, and Proofkin posts, the filtered words; and the issues filed from a step's readiness report or performance analysis, their titles and bodies, a gap's issue keeping the marker a later run finds it by.",
+      "tests": [
+        "pull_reviews::a_rounds_reply_to_a_review_thread_goes_through_the_outbound_filter",
+        "pull_reviews::a_ci_fix_comments_reason_goes_through_the_outbound_filter",
+        "lib::pulls::reviews::the_bosss_reply_to_a_decline_goes_through_the_outbound_filter",
+        "lib::pulls::peer_review::a_reviews_body_and_findings_are_posted_through_the_outbound_filter",
+        "lib::chat_tools::a_pull_requests_comment_from_chat_is_drafted_through_the_outbound_filter",
+        "lib::ui::develop::changes::a_leads_review_is_asked_for_and_posted_through_the_outbound_filter",
+        "lib::ready::a_gaps_issue_filters_the_reports_words_and_keeps_its_marker",
+        "lib::perf::a_fixs_issue_filters_the_words_of_its_analysis"
+      ]
+    }
+  ]
+}
