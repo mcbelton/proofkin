@@ -172,6 +172,40 @@ pub(crate) fn refuse_superseded_wait(wait: &Wait, superseded: &[NamedIssue]) -> 
     }
 }
 
+/// Refuses each of `waits` that waits for one of `superseded` once their repositories are
+/// known (#2529): a bare `#N` wait is in the plans' tracker repository `tracker`, a bare `#N`
+/// the plan supersedes in its steps' folders' repository `work`. Where those are the same,
+/// `wait: #7` and `supersedes: owner/repo#7` (or the reverse) name one pull request, which
+/// closes only once the plan's own merges. The problems, as errors.
+pub fn check_superseded(
+    waits: &[Wait],
+    superseded: &[NamedIssue],
+    tracker: Option<&str>,
+    work: Option<&str>,
+) -> Vec<String> {
+    waits
+        .iter()
+        .filter_map(|wait| {
+            let Wait::Issue(issue) = wait else {
+                return None;
+            };
+            let waited = issue.repo().or(tracker)?;
+            let pull = superseded.iter().find(|pull| {
+                pull.number() == issue.number()
+                    && pull
+                        .repo()
+                        .or(work)
+                        .is_some_and(|repo| repo.eq_ignore_ascii_case(waited))
+            })?;
+            Some(format!(
+                "wait: {issue} waits for a pull request the plan supersedes (supersedes: \
+                 {pull}), which closes only once the plan's own pull request merges: leave out \
+                 the wait: line"
+            ))
+        })
+        .collect()
+}
+
 /// Whether `superseded`, a plan's `supersedes:` pull requests, names pull request `number` of
 /// repository `repo` (`owner/repo`), which the plan's steps' folders are in: a bare `#N` is
 /// one of theirs.
@@ -2004,6 +2038,51 @@ mod tests {
         ] {
             let err = Plan::parse(text).unwrap_err().to_string();
             assert!(err.contains(said), "{text:?}: {err}");
+        }
+    }
+
+    /// Issue #2529: once the plans' tracker repository and its steps' folders' repository are
+    /// known, a wait for a pull request the plan supersedes is refused however each is
+    /// written: a bare `#N` wait is in the tracker repository, a bare `#N` superseded one in
+    /// the work repository. The same number in another repository isn't refused.
+    #[test]
+    fn the_wait_check_refuses_a_superseded_pull_request_written_bare_on_one_side() {
+        let refused = |text: &str, tracker: &str, work: Option<&str>| {
+            let plan = Plan::parse(text).unwrap();
+            check_superseded(&plan.waits, &plan.supersedes, Some(tracker), work)
+        };
+        for text in [
+            "supersedes: acme/app#7\nwait: #7\na @w:f Do",
+            "wait: Acme/App#7\nsupersedes: #7\na @w:f Do",
+        ] {
+            let errors = refused(text, "acme/app", Some("acme/app"));
+            assert_eq!(errors.len(), 1, "{text:?}: {errors:#?}");
+            assert!(
+                errors[0].contains("waits for a pull request the plan supersedes"),
+                "{}",
+                errors[0]
+            );
+        }
+        for (text, work) in [
+            (
+                "supersedes: other/lib#7\nwait: #7\na @w:f Do",
+                Some("other/lib"),
+            ),
+            (
+                "wait: acme/app#7\nsupersedes: #7\na @w:f Do",
+                Some("other/lib"),
+            ),
+            ("wait: acme/app#7\nsupersedes: #7\na @w:f Do", None),
+            (
+                "supersedes: acme/app#8\nwait: #7\na @w:f Do",
+                Some("acme/app"),
+            ),
+        ] {
+            assert_eq!(
+                refused(text, "acme/app", work),
+                Vec::<String>::new(),
+                "{text:?}"
+            );
         }
     }
 

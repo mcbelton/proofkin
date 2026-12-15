@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-SUPERSEDES-WAIT-RESOLVED",
+      "area": "plans",
+      "claim": "Issue #2529: the plan check and the plan's start, and adding a wait to a running plan, refuse a wait: line for a pull request the plan supersedes when one of them is written #N and the other owner/repo#N, resolving a bare wait in the plans' tracker repository and a bare superseded pull request in the repository of its steps' folders; a pull request with the same number in another repository isn't refused.",
+      "tests": [
+        "lib::plan::waits::the_wait_check_refuses_a_superseded_pull_request_written_bare_on_one_side"
+      ]
+    }
+  ]
+}

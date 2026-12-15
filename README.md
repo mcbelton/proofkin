@@ -6337,7 +6337,9 @@ fix @alice:app verify=test Redo the lopdf update the two pull requests make
   or supersedes pull requests, naming each one the goal names and no other.
 - **They make no wait.** A superseded pull request that changes the same files adds no
   `wait: overlapping` wait, and the plan check refuses a `wait:` line for one: it would wait
-  for a pull request that closes only after ours merges.
+  for a pull request that closes only after ours merges. Where the plans' tracker repository
+  is the one the steps work in, `wait: #7` and `supersedes: acme/app#7` (or the reverse) name
+  the same pull request, and the check refuses them too.
 - **Ours names them.** The plan's pull request step opens its pull request with a
   `Supersedes #2502, acme/app#2506` line in its description. On Azure Repos, where `#N` names
   a work item, the description names none.
