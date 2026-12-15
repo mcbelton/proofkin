@@ -35702,6 +35702,26 @@ fn the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_a
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2669: an ignored request that comes back, in the Inbox panel. A request back on a new
+/// direct ask says "Back: {who} asked you again", how (a new @mention, review request, 1:1
+/// message or assignment) and when, who asked shown as text, never markup; one never ignored, or
+/// ignored again, says nothing of it. In the Ignored fold each request offers Stop ignoring (POST
+/// .../unignore), which says "Stopping…" while it waits and shows a refusal on its row; the row it
+/// brings back offers Undo in Ignore's place, with focus, which ignores it again through the ignore
+/// route (tests/inbox_back.test.cjs, run in node).
+#[test]
+fn an_ignored_request_back_says_why_and_the_ignored_fold_offers_stop_ignoring_and_undo() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_back.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #2188: what the Inbox's handlers did with each request, under it in the Inbox panel, as
 /// GET /api/inbox/runs and GET /api/inbox/follows answer, the request still offering only its own
 /// four buttons and the panel's head counting the sign-offs and drafts that wait. Each follow
@@ -35766,6 +35786,29 @@ fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_declin
 fn inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows() {
     let cases =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_actions.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2668: each Inbox handler shows its Rule of Two's three legs as chips, "reads untrusted
+/// text", "reads private data" and "posts or changes state", each saying whether it holds: on its
+/// card, from GET /api/inbox/actions's rule_of_two, and in its Add a handler / Change… dialog,
+/// which sends its draft to POST /api/inbox/actions/rule-of-two once the owner pauses (once for
+/// changes in a row, never after it closes, an older answer dropped, a refusal keeping what
+/// shows). With all three, a policy at Auto, the action's or a repository's, still says Auto,
+/// with the note "acts as Ask: Rule of Two", the card's Actions say so, and the dialog says which
+/// leg to drop to let it act alone, in the agent's words as text (tests/inbox_rule_of_two.test.cjs,
+/// run in node).
+#[test]
+fn inbox_handlers_show_the_rule_of_two_legs_and_when_auto_acts_as_ask() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_rule_of_two.test.cjs");
     let out = std::process::Command::new("node")
         .arg(&cases)
         .output()

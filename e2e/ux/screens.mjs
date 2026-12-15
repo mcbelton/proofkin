@@ -740,8 +740,10 @@ export const SCREENS = [
       // Cancel closes it having sent nothing (#2563).
       const dialog = page.locator("#inbox-handler-dialog");
       const changes = [];
+      // The legs of its Rule of Two (#2668), which it asks for as it opens, change nothing.
       const watch = (request) => {
-        if (request.method() !== "GET" && new URL(request.url()).pathname.startsWith("/api/inbox/actions")) changes.push(request.url());
+        const where = new URL(request.url()).pathname;
+        if (request.method() !== "GET" && where.startsWith("/api/inbox/actions") && where !== "/api/inbox/actions/rule-of-two") changes.push(request.url());
       };
       page.on("request", watch);
       await page.locator("#settings-inbox").getByRole("button", { name: "Add a handler…", exact: true }).click();

@@ -33,8 +33,8 @@ use super::{ApiError, AppState, Shared, internal};
 use crate::audit::AuditLog;
 use crate::inbox::actions::{
     self, ActionKind, ActionPolicy, AutoWhen, Budget, BuiltIn, Edit, Follow, Follows, Grading,
-    Handler, HandlerChange, Handlers, ItemText, Planner, Policy, Proposal, Refusal, Run, Runs,
-    Started, Tools, Until, Where, act, assigned_work, builtin, follows,
+    Handler, HandlerChange, Handlers, ItemText, Planner, Policy, Proposal, Refusal, RuleOfTwo, Run,
+    Runs, Started, Tools, Until, Where, act, assigned_work, builtin, follows,
 };
 use crate::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State as RequestState, WorkItems, digest,
@@ -198,6 +198,15 @@ pub(super) async fn ignore(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     change_request(&s, &id, |requests| requests.ignore(&id))
+}
+
+/// Stops ignoring the request, as `proofkin inbox unignore` does: it goes back to where its
+/// triage put it (#2669). Refuses one that isn't ignored.
+pub(super) async fn unignore(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    change_request(&s, &id, |requests| requests.unignore(&id))
 }
 
 /// Has the request triaged again, ignored or not, as `proofkin inbox retriage` does: the agent
@@ -1160,29 +1169,60 @@ pub(super) async fn add_handler(
     };
     let kind = text("kind", kind)?;
     let builtins = builtin::all();
-    let made = match body.get("builtin") {
-        None | Some(Value::Null) => Handler::new(&kind, ""),
-        Some(name) => {
-            let name = text("builtin", name)?;
-            match builtin::named(&builtins, &name) {
-                Some(builtin) => Handler {
-                    kind: kind.clone(),
-                    ..Handler::of_builtin(builtin)
-                },
-                None => Handler {
-                    builtin: Some(name),
-                    ..Handler::new(&kind, "")
-                },
-            }
-        }
-    };
-    let handler = handler_change(body, &made)?.applied(made);
+    let handler = drafted(body, &kind, &builtins)?;
     let added = actions::handlers::add(&profile, handler, &builtins).map_err(refused_handler)?;
     Ok(Json(json!({
         "handler": added.handler.to_json(&builtins),
         "notice": added.notice,
         "handlers": handlers_of(&profile)?,
     })))
+}
+
+/// The handler of the kind `kind` that `body`, a handler's as [`add_handler`] takes it, makes,
+/// unchecked against the profile, among `builtins`.
+fn drafted(
+    body: &Map<String, Value>,
+    kind: &str,
+    builtins: &[Arc<dyn BuiltIn>],
+) -> Result<Handler, ApiError> {
+    let made = match body.get("builtin") {
+        None | Some(Value::Null) => Handler::new(kind, ""),
+        Some(name) => {
+            let name = text("builtin", name)?;
+            match builtin::named(builtins, &name) {
+                Some(builtin) => Handler {
+                    kind: kind.to_owned(),
+                    ..Handler::of_builtin(builtin)
+                },
+                None => Handler {
+                    builtin: Some(name),
+                    ..Handler::new(kind, "")
+                },
+            }
+        }
+    };
+    Ok(handler_change(body, &made)?.applied(made))
+}
+
+/// The Rule of Two for the handler `body` would add, as [`add_handler`] takes it, without
+/// adding it: its legs, whether `auto` acts as `ask` by it, and how to drop each leg (see
+/// [`RuleOfTwo`]), so the web UI can show them while the owner edits a handler. The kind may
+/// be left out.
+pub(super) async fn rule_of_two(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    owners(&s)?;
+    let body = object("handler", &body)?;
+    let mut known = vec!["kind", "builtin"];
+    known.extend(HANDLER_FIELDS);
+    only("handler", body, &known)?;
+    let kind = match body.get("kind") {
+        None | Some(Value::Null) => String::new(),
+        Some(kind) => text("kind", kind)?,
+    };
+    let handler = drafted(body, &kind, &builtin::all())?;
+    Ok(Json(json!(RuleOfTwo::of(&handler))))
 }
 
 /// Changes the handler of the kind `kind`, as `proofkin inbox action set` does: each field of

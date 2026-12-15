@@ -28,6 +28,9 @@ const requests = [];
 let answer = () => assert.fail("no request was expected");
 async function api(p, options = {}) {
   const method = options.method ?? "GET";
+  // The handler dialog asks for its Rule of Two's legs as it changes (#2668), which
+  // tests/inbox_rule_of_two.test.cjs covers: here the agent has none, and the dialog shows none.
+  if (p === "/api/inbox/actions/rule-of-two") throw Object.assign(new Error("not found"), { status: 404 });
   requests.push(`${method} ${p}${options.body ? ` ${options.body}` : ""}`);
   const { status = 200, body: answered } = await answer(`${method} ${p}`, options.body ? JSON.parse(options.body) : null);
   if (status >= 400) throw Object.assign(new Error(answered.error), { status, body: answered });

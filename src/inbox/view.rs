@@ -258,6 +258,11 @@ pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Valu
             "at_ms": ms(held.at),
             "why": held.why,
         })),
+        "back": request.back.as_ref().map(|back| json!({
+            "by": back.by,
+            "kind": back.kind,
+            "at_ms": ms(back.at),
+        })),
     });
     if full {
         value["items"] = request.items.iter().map(item_json).collect();
@@ -514,6 +519,14 @@ where
             when(held.at, tz),
             plain(&held.handler, 60),
             plain(&held.why, LINE_CHARS)
+        ));
+    }
+    if let Some(back) = &request.back {
+        text.push_str(&format!(
+            "back: {} asked you again {}, {}; ignore it again to put it away\n",
+            plain(&back.by, 60),
+            when(back.at, tz),
+            back.kind.words()
         ));
     }
     text.push_str("asked:\n");

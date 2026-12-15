@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-BACK-UI",
+      "area": "inbox",
+      "claim": "The Inbox panel shows an ignored request that came back (#2669). A request whose JSON has back {by, kind, at_ms} says \"Back: {by} asked you again\", with how (a new @mention, review request, 1:1 message or assignment) and when, who asked as text, never markup; one never ignored, or ignored again, says nothing of it. In the Ignored fold each request offers Stop ignoring, which POSTs /api/inbox/requests/{id}/unignore, says \"Stopping…\" while it waits and shows a refusal on its row; the row it brings back offers Undo in Ignore's place, with focus, which POSTs the ignore route.",
+      "tests": [
+        "ui::an_ignored_request_back_says_why_and_the_ignored_fold_offers_stop_ignoring_and_undo",
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade"
+      ]
+    }
+  ]
+}
