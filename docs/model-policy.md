@@ -1,5 +1,7 @@
 # Model picks for plan steps
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 Issue [#2269](https://github.com/mcbelton/proofkin/issues/2269). A plan's steps mostly ran on
 one model and effort, the plan's `model:` and `effort:`: docs steps, a two-line version
 bump's check and claims-only fixes ran on the strongest model like code steps, at 15 premium

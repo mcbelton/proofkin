@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "WORKIQ-CLI-WRITES-BOUNDED",
+      "area": "work-iq",
+      "claim": "Through the Work IQ CLI transport, a call whose caller stops waiting before its line is begun on the CLI's stdin is never sent, and no longer waits for an answer or holds a slot, while the CLI keeps running for other calls. A call's timeout covers starting the CLI, the handshake, writing the call and waiting for its answer: when the CLI stops reading its stdin, a call is failed when its timeout ends, the CLI is stopped, the call is not sent again and its slots are freed. A CLI stopped for being idle is waited for, so it leaves no zombie process while the transport keeps it.",
+      "tests": [
+        "lib::workiq::stdio::a_request_whose_caller_stops_before_it_is_written_is_never_sent",
+        "lib::workiq::stdio::a_cli_that_stops_reading_fails_the_message_in_its_time_and_frees_its_slots",
+        "lib::workiq::stdio::an_idle_cli_is_reaped_when_it_is_stopped"
+      ]
+    },
+    {
+      "id": "WORKIQ-CLI-CRASH-RETRYING",
+      "area": "work-iq",
+      "claim": "Against the synthetic fake Work IQ CLI (no Microsoft 365), a read sent again to a new CLI after the CLI crashed says Retrying on the client's call events, then Running once the new CLI has it, then Finished.",
+      "tests": [
+        "workiq_overlap::a_read_sent_again_after_a_crash_says_it_is_retrying_until_the_new_cli_has_it"
+      ]
+    },
+    {
+      "id": "ASK-TOOL-PROGRESS-PEER-SOURCES",
+      "area": "work-iq",
+      "claim": "A requester keeps a peer's tool summary's sources only when it knows them all as mail, calendar or Teams: a newer peer's source it doesn't know leaves no sources, so the summary says Microsoft 365 rather than naming only the sources it knows.",
+      "tests": [
+        "lib::tool_progress::a_peers_sources_are_kept_only_when_this_agent_knows_them_all"
+      ]
+    },
+    {
+      "id": "ASK-2757-UI-STATUS-ANNOUNCED",
+      "area": "chat",
+      "claim": "In Chat > Ask an agent, the status line's counts are not a live region: a separate polite status says only that calls failed, and the whole line once they are done or stopped, never each count as it changes. Stop clears the responder's progress text too, so an older peer's counts in it don't stay under Stopping.",
+      "tests": [
+        "ui::ask_shows_one_live_status_line_from_the_tools_summary_and_clears_it_when_the_turn_ends"
+      ]
+    }
+  ]
+}

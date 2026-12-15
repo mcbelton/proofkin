@@ -17,9 +17,9 @@
     {
       "id": "STANDIN-ANSWER-DIALOG-DRAFT-CLOSED-2489",
       "area": "stand-in",
-      "claim": "Closing the answer dialog while the stand-in's model drafts gives back Your answer and the buttons at once, and the draft, or its failure, when it comes back, is dropped: it never fills, blocks or shows an error in the dialog opened next (issue #2489).",
+      "claim": "Discarding a reply while the stand-in's model drafts it gives back Your answer and the buttons at once, and the draft, or its failure, when it comes back, is dropped: it never fills, blocks or shows an error in another message's reply (issue #2489).",
       "tests": [
-        "ui::the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it"
+        "ui::the_standin_card_answers_a_queued_question_inline_sending_and_saving_it"
       ]
     }
   ]

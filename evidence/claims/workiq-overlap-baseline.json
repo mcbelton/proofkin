@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "WORKIQ-OVERLAP-BASELINE",
+      "area": "work-iq",
+      "claim": "A synthetic fake Work IQ CLI (tests/fixtures/workiq_slow_mcp.py, no Microsoft 365) reads every message as it comes and answers each tools/call after its own configured delay, so reads sent together are answered out of order; it can throttle a read's first calls as Work IQ does (isError with errorCode Throttled and retryAfterSeconds), fail a read, and exit on a key's first call, and it records each process start with its account, each handshake, and each call it receives and answers, with the calls in flight. Through the CLI transport the client waits out its throttle and sends the read again, reports a failed read once, and never sends a throttled change again. Mail, calendar and three Teams chats read together, slow and fast in turn, each get their own answer from one CLI process, run at most 3 at a time, take less than their delays added up and less than the same reads sent one at a time, as the transport sent them before #2757, which the test times on the same machine; it prints both times, with the 2134 ms the workload took on the commit before #2757.",
+      "tests": [
+        "workiq_overlap::the_slow_fixture_answers_reads_sent_together_out_of_order_and_records_them",
+        "workiq_overlap::the_cli_transport_waits_out_the_fakes_throttle_and_reports_its_failures",
+        "workiq_overlap::reads_of_mail_calendar_and_three_chats_sent_together_get_their_own_answers_and_are_timed"
+      ]
+    },
+    {
+      "id": "WORKIQ-CLI-PARALLEL-READS",
+      "area": "work-iq",
+      "claim": "The Work IQ CLI transport runs reads sent together side by side, at most 3 in flight per client, and matches each answer to its call by id. Calls past the third wait for a slot, and the client's call events say Queued, then Running, then Finished for each. A change (send_mail) sent among reads waits for the reads sent before it, runs alone, goes before the reads sent after it, and is sent once. When the CLI crashes, the reads in flight go to one new CLI, which gets the handshake again; a change it may have made is reported as uncertain and never sent again. A read whose caller stopped waiting keeps its slot until the CLI answers it, and its late answer reaches no one, without stopping the CLI. A throttled read gives up its slot while it waits, says Retrying, and queues again like any read. Reads sent together never spend more than the daily budget. Two accounts each get their own CLI process with their own 3 slots. A CLI idle past its limit is stopped, never while a read is in flight, and the next read starts one with the handshake again.",
+      "tests": [
+        "workiq_overlap::five_reads_sent_together_run_three_at_a_time_and_say_which_wait_for_a_slot",
+        "workiq_overlap::a_change_sent_among_reads_runs_alone_once_after_the_reads_before_it",
+        "workiq_overlap::a_crash_sends_the_reads_in_flight_again_to_a_new_cli_but_never_a_change",
+        "workiq_overlap::a_read_nobody_waits_for_keeps_its_slot_until_answered_and_its_answer_reaches_no_one",
+        "workiq_overlap::a_throttled_read_gives_up_its_slot_while_it_waits_to_be_sent_again",
+        "workiq_overlap::reads_sent_together_never_spend_more_than_the_budget",
+        "workiq_overlap::two_accounts_reads_run_on_their_own_clis_each_with_its_own_slots",
+        "workiq_overlap::an_idle_cli_is_stopped_and_the_next_read_starts_one_with_the_handshake_again"
+      ]
+    },
+    {
+      "id": "WORKIQ-LOOKUPS-TOGETHER-GUIDANCE",
+      "area": "work-iq",
+      "claim": "A chat question's model with Work IQ, with or without the recall tool, is told to look up only what the question needs and to request lookups that don't depend on each other, such as mail, the calendar and separate chats, together in one turn; a question without Work IQ isn't.",
+      "tests": [
+        "lib::llm::copilot::a_chat_question_with_work_iq_is_told_to_request_independent_lookups_together"
+      ]
+    }
+  ]
+}

@@ -615,6 +615,13 @@ pub(super) fn start_task_with(
                             task.model.as_deref(),
                             task.effort.as_deref(),
                         )?;
+                        // Its MCP tool calls, as Copilot runs them (#2757).
+                        let tools = crate::tool_progress::ToolTally::default();
+                        let timing = crate::llm::timing::TimingRecorder::default();
+                        timing.count_tools(tools.clone());
+                        ctx.timing = Some(timing);
+                        let show = |summary| super::chat::show_tools(&shared, id, summary);
+                        return tools.during(executor.execute(&task, &ctx), show).await;
                     }
                     executor.execute(&task, &ctx).await
                 };
@@ -784,8 +791,15 @@ pub(super) async fn deliver_with(
 ) -> anyhow::Result<crate::agent::Delivered> {
     let delegation = shared.agent.send_task(peer, task.clone(), Some(origin))?;
     let progress = shared.clone();
+    // Never once it ended or was stopped: its count of tool calls goes with it (#2757).
     delegation
-        .finish(|p| progress.update_task(id, |t| t.progress = Some(p)))
+        .finish(|p| {
+            progress.update_task(id, |t| {
+                if t.status == "running" {
+                    t.progress = Some(p);
+                }
+            })
+        })
         .await
 }
 

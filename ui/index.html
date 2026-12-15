@@ -1323,38 +1323,73 @@
             <div id="standin"><p class="muted small">Loading…</p></div>
             <p class="form-error field-error" id="standin-card-error" role="alert"></p>
             <button type="button" class="btn small" id="standin-try-open" data-icon="chat">Try a question…</button>
+            <div class="standin-part standin-messages">
+              <div class="standin-messages-head">
+                <h3 id="standin-messages-h">Messages</h3>
+                <div class="standin-views" role="group" aria-label="Which messages to list">
+                  <button type="button" class="btn small" id="standin-view-waiting" aria-pressed="false">Waiting for you</button>
+                  <button type="button" class="btn small" id="standin-view-all" aria-pressed="false">All messages</button>
+                </div>
+                <div class="standin-jumps">
+                  <button type="button" class="btn small link" id="standin-jump-reactions" hidden>Suggested reactions</button>
+                  <button type="button" class="btn small link" id="standin-jump-digest">Digest of your time away</button>
+                </div>
+              </div>
+              <div class="standin-messages-tools">
+                <div class="field">
+                  <label for="standin-messages-search">Search messages</label>
+                  <input type="search" id="standin-messages-search" autocomplete="off" aria-describedby="standin-messages-search-hint">
+                  <span class="muted small" id="standin-messages-search-hint">By who asked, where, or words of the question.</span>
+                </div>
+                <div class="field">
+                  <label for="standin-log-kind">Decisions to show</label>
+                  <select id="standin-log-kind" aria-describedby="standin-log-hint">
+                    <option value="">Every decision</option>
+                    <option value="answer">Answered</option>
+                    <option value="take-message">Took a message</option>
+                    <option value="skip">Skipped</option>
+                  </select>
+                  <span class="muted small" id="standin-log-hint">What the stand-in decided for each question from Teams and peers.</span>
+                </div>
+              </div>
+              <div class="standin-messages-status">
+                <p class="muted small" id="standin-messages-status" role="status"></p>
+                <button type="button" class="btn small link" id="standin-messages-reset" hidden>Clear search and filter</button>
+              </div>
+              <p class="form-error field-error" id="standin-messages-error" role="alert"></p>
+              <p class="form-error field-error" id="standin-log-error" role="alert"></p>
+              <div class="standin-workspace" id="standin-workspace">
+                <div class="standin-list-pane" id="standin-messages-pane">
+                  <ul class="standin-rows" id="standin-messages" role="list" aria-labelledby="standin-messages-h" tabindex="-1">
+                    <li class="empty muted small">Loading…</li>
+                  </ul>
+                  <button type="button" class="btn small" id="standin-messages-more" hidden data-icon="more">Show more</button>
+                </div>
+                <section class="standin-reader" id="standin-reader" aria-labelledby="standin-reader-h" tabindex="-1">
+                  <div class="standin-reader-nav">
+                    <button type="button" class="btn small standin-reader-back" id="standin-reader-back">Back to messages</button>
+                    <h4 id="standin-reader-h">No message picked</h4>
+                    <div class="standin-reader-steps">
+                      <button type="button" class="btn small" id="standin-reader-prev" disabled>Previous message</button>
+                      <button type="button" class="btn small" id="standin-reader-next" disabled>Next message</button>
+                    </div>
+                  </div>
+                  <div class="standin-reader-body" id="standin-reader-body">
+                    <p class="muted small">Pick a message in the list to read it here.</p>
+                  </div>
+                  <p class="form-error field-error" id="standin-queue-error" role="alert"></p>
+                </section>
+              </div>
+            </div>
             <div class="standin-part">
-              <h3 id="standin-queue-h">Waiting for you</h3>
-              <ul class="list standin-entries" id="standin-queue" role="list" aria-labelledby="standin-queue-h" tabindex="-1">
-                <li class="empty muted small">Loading…</li>
-              </ul>
-              <p class="form-error field-error" id="standin-queue-error" role="alert"></p>
-              <h4 id="standin-reactions-h" hidden>Suggested reactions</h4>
-              <ul class="list standin-entries" id="standin-reactions" role="list" aria-labelledby="standin-reactions-h" hidden></ul>
+              <h3 id="standin-reactions-h" hidden>Suggested reactions</h3>
+              <ul class="list standin-entries" id="standin-reactions" role="list" aria-labelledby="standin-reactions-h" tabindex="-1" hidden></ul>
               <p class="form-error field-error" id="standin-reactions-error" role="alert"></p>
             </div>
             <div class="standin-part">
               <h3 id="standin-digest-h">Digest of your time away</h3>
-              <div class="standin-digest" id="standin-digest" role="group" aria-labelledby="standin-digest-h"><p class="muted small">Loading…</p></div>
+              <div class="standin-digest" id="standin-digest" role="group" aria-labelledby="standin-digest-h" tabindex="-1"><p class="muted small">Loading…</p></div>
               <p class="form-error field-error" id="standin-digest-error" role="alert"></p>
-            </div>
-            <div class="standin-part">
-              <h3 id="standin-log-h">Log</h3>
-              <div class="field">
-                <label for="standin-log-kind">Decisions to show</label>
-                <select id="standin-log-kind" aria-describedby="standin-log-hint">
-                  <option value="">Every decision</option>
-                  <option value="answer">Answered</option>
-                  <option value="take-message">Took a message</option>
-                  <option value="skip">Skipped</option>
-                </select>
-                <span class="muted small" id="standin-log-hint">What the stand-in decided for each question from Teams and peers, newest first.</span>
-              </div>
-              <ul class="list standin-entries" id="standin-log" role="list" aria-labelledby="standin-log-h" tabindex="-1">
-                <li class="empty muted small">Loading…</li>
-              </ul>
-              <button type="button" class="btn small" id="standin-log-more" hidden data-icon="more">Show more</button>
-              <p class="form-error field-error" id="standin-log-error" role="alert"></p>
             </div>
           </section>
         </section>
@@ -2564,67 +2599,6 @@
     </form>
   </dialog>
 
-  <dialog id="standin-answer-dialog" aria-labelledby="standin-answer-h" aria-describedby="standin-answer-intro" data-discard="your answer">
-    <form id="standin-answer-form" class="tool-form standin-form" novalidate>
-      <h2 id="standin-answer-h">Answer a question</h2>
-      <p class="muted small" id="standin-answer-intro">Write your answer, then send it to the asker, save it to a topic, or both. Either marks the question done.</p>
-      <p class="muted small" id="standin-answer-asked"></p>
-      <blockquote class="standin-quote standin-answer-quote" id="standin-answer-question" tabindex="0" aria-labelledby="standin-answer-asked"></blockquote>
-      <div class="field">
-        <label for="standin-answer-text">Your answer</label>
-        <textarea id="standin-answer-text" rows="8" maxlength="4000" aria-describedby="standin-answer-text-hint standin-answer-text-error"></textarea>
-        <span class="muted small" id="standin-answer-text-hint">In your own words, at most 4000 characters. You can change a draft as you like before you send it.</span>
-        <p class="form-error field-error" id="standin-answer-text-error" role="alert"></p>
-      </div>
-      <div class="standin-answer-drafting" id="standin-answer-drafting">
-        <div class="standin-answer-row">
-          <button type="button" class="btn" id="standin-answer-draft" data-icon="sparkle" aria-describedby="standin-answer-draft-hint">Draft</button>
-          <button type="button" class="btn" id="standin-answer-undo" data-icon="reset" hidden>Undo</button>
-        </div>
-        <span class="muted small" id="standin-answer-draft-hint">Asks the stand-in's model for an answer in your voice, from the question, the messages before it, the topic's knowledge, your earlier answers and, where the topic has a Microsoft 365 search, what that search finds in your Microsoft 365 now. It replaces Your answer; Undo brings back what was there. Nothing is sent.</span>
-        <div class="standin-answer-sources small" id="standin-answer-sources" hidden></div>
-        <div class="field">
-          <label for="standin-answer-note">How should it change?</label>
-          <div class="standin-answer-row">
-            <input id="standin-answer-note" type="text" maxlength="500" aria-describedby="standin-answer-note-hint standin-answer-note-error">
-            <button type="button" class="btn" id="standin-answer-redraft" data-icon="refresh">Redraft</button>
-          </div>
-          <span class="muted small" id="standin-answer-note-hint">Like shorter, more formal or in Spanish. Redraft rewrites Your answer as it says, your edits included.</span>
-          <p class="form-error field-error" id="standin-answer-note-error" role="alert"></p>
-        </div>
-        <p class="form-error field-error" id="standin-answer-draft-error" role="alert"></p>
-      </div>
-      <p class="muted small" id="standin-answer-never" hidden></p>
-      <div class="field">
-        <label class="check">
-          <input id="standin-answer-send" type="checkbox" aria-describedby="standin-answer-send-hint standin-answer-send-error">
-          <span>Send to asker</span>
-        </label>
-        <span class="muted small" id="standin-answer-send-hint">Posts your answer as you where they asked: in their Teams chat, quoting their question, or in their channel thread, without the stand-in's AI label.</span>
-        <p class="form-error field-error" id="standin-answer-send-error" role="alert"></p>
-      </div>
-      <div class="field">
-        <label class="check">
-          <input id="standin-answer-save" type="checkbox" aria-describedby="standin-answer-save-hint">
-          <span>Save to topic</span>
-        </label>
-        <span class="muted small" id="standin-answer-save-hint">Adds the question and your answer to the topic's knowledge as an FAQ entry, so the stand-in answers from it next time.</span>
-      </div>
-      <div class="field" id="standin-answer-topic-field" hidden>
-        <label for="standin-answer-topic">Topic</label>
-        <select id="standin-answer-topic" aria-describedby="standin-answer-topic-error"></select>
-        <p class="form-error field-error" id="standin-answer-topic-error" role="alert"></p>
-      </div>
-      <div class="dialog-footer">
-        <p class="form-error field-error" id="standin-answer-error" role="alert"></p>
-        <div class="dialog-actions">
-          <button type="button" class="btn" id="standin-answer-cancel">Cancel</button>
-          <button type="submit" class="btn primary" id="standin-answer-submit" data-icon="send">Send to asker</button>
-        </div>
-      </div>
-    </form>
-  </dialog>
-
   <dialog id="standin-gap-dialog" aria-labelledby="standin-gap-h" aria-describedby="standin-gap-intro" data-discard="your answer">
     <form id="standin-gap-form" class="tool-form standin-form" novalidate>
       <h2 id="standin-gap-h">Answer and save as FAQ</h2>
@@ -2647,28 +2621,6 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="standin-gap-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="standin-gap-submit" data-icon="book">Save as FAQ</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="standin-draft-dialog" aria-labelledby="standin-draft-h" aria-describedby="standin-draft-intro" data-discard="your edits to the answer">
-    <form id="standin-draft-form" class="tool-form standin-form" novalidate>
-      <h2 id="standin-draft-h">Edit the stand-in's answer</h2>
-      <p class="muted small" id="standin-draft-intro">Change its answer, then send it, or save your edit to send later. Sending marks the question done.</p>
-      <p class="muted small" id="standin-draft-asked"></p>
-      <blockquote class="standin-quote" id="standin-draft-question"></blockquote>
-      <div class="field">
-        <label for="standin-draft-text">Answer</label>
-        <textarea id="standin-draft-text" rows="6" maxlength="4000" aria-describedby="standin-draft-text-hint standin-draft-text-error"></textarea>
-        <span class="muted small" id="standin-draft-text-hint">At most 4000 characters.</span>
-        <p class="form-error field-error" id="standin-draft-text-error" role="alert"></p>
-      </div>
-      <p class="muted small" id="standin-draft-send-to"></p>
-      <p class="form-error field-error" id="standin-draft-error" role="alert"></p>
-      <div class="dialog-actions">
-        <button type="button" class="btn" id="standin-draft-cancel">Cancel</button>
-        <button type="button" class="btn" id="standin-draft-save" data-icon="save">Save draft</button>
-        <button type="submit" class="btn primary" id="standin-draft-submit" data-icon="send">Send</button>
       </div>
     </form>
   </dialog>

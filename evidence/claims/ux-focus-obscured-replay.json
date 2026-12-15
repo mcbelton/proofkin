@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "UI-UX-FOCUS-OBSCURED-REPLAY",
+      "area": "web ui",
+      "claim": "The UX check's rule 3 (e2e/ux/focus-obscured.mjs) fails a control hidden whole or out of view only when the move to it leaves it so again: a control found hidden is focused again from the control before, so a live update the page draws just as the focus moved (a peer's load every 15 s, a list drawn again), which carries the control off after the browser scrolled it in, isn't taken for a fault, while a page that hides it on each move still fails. The self-test proves a page that moves the control once on its own passes and one that moves it each time fails, out of view.",
+      "live": [
+        {
+          "check": "e2e/tests/self-test.spec.mjs focus not obscured (rule 3) fails a control out of view only when each move to it leaves it so, not when the page moved once on its own",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

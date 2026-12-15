@@ -215,7 +215,11 @@ async function check() {
   assert.equal($("#chat-input").value, "");
   assert(feed().includes(first.prompt), feed());
   assert(feed().includes("Asking Sales… 1s"), feed());
-  assert.equal($("#ask-feed").children[0].querySelector("span").attrs.role, "status");
+  // The line isn't a live region, so its counts aren't read out as they change; the turn's own
+  // polite status says what a screen reader hears (#2757, tests/ask_status.test.cjs).
+  const asking = $("#ask-feed").children[0];
+  assert.equal(asking.querySelector("span").attrs.role, undefined);
+  assert.equal(asking.children.find((part) => part.className === "ask-heard visually-hidden").attrs.role, "status");
   assert.equal(button("Stop").disabled, true); // Until the server names the task.
   // Named with what it says first (WCAG 2.5.3).
   assert.equal(button("Stop").attrs["aria-label"], "Stop this question");

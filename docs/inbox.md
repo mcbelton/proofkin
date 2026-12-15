@@ -1,5 +1,7 @@
 # Inbox: what people ask you for, in one place
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 Preview ([#2192](https://github.com/mcbelton/proofkin/issues/2192)). The Inbox gathers what
 people ask you for in Teams, your mail, GitHub notifications and Azure Boards into
 **requests**, sorts each one with **triage** (Proofkin's rules first, then your model), and

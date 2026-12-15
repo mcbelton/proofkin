@@ -17281,6 +17281,205 @@ async fn a_peers_model_calls_the_recall_tool_and_its_requester_answers_it() {
     worker.shutdown().await;
 }
 
+/// A peer's model answering a chat question with a synthetic MCP server's tools (#2757): it
+/// starts as many calls as its prompt's first word says, all at once, as Copilot's events say,
+/// and waits for the test. At the first go its first call fails and its second completes; at
+/// the second it answers.
+#[derive(Default)]
+struct ToolCallingModel {
+    gates: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+}
+
+impl ToolCallingModel {
+    fn gate(&self, prompt: &str) -> Arc<tokio::sync::Semaphore> {
+        let mut gates = self.gates.lock().unwrap();
+        let gate = gates.entry(prompt.to_owned());
+        gate.or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(0)))
+            .clone()
+    }
+}
+
+#[async_trait]
+impl Executor for ToolCallingModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let calls: usize = task
+            .prompt
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        let timing = ctx.timing.clone().expect("a question's run is timed");
+        let note = |kind: &str, data: serde_json::Value| {
+            timing.note_copilot_event(kind, &data, std::time::Instant::now());
+        };
+        for call in 0..calls {
+            note(
+                "tool.execution_start",
+                serde_json::json!({
+                    "toolCallId": format!("call-{call}"), "toolName": "search",
+                    "mcpServerName": "mcp-docs", "arguments": { "query": task.prompt },
+                }),
+            );
+        }
+        let gate = self.gate(&task.prompt);
+        gate.acquire().await?.forget();
+        for (call, success) in [(0, false), (1, true)].into_iter().take(calls) {
+            let data =
+                serde_json::json!({ "toolCallId": format!("call-{call}"), "success": success });
+            note("tool.execution_complete", data);
+        }
+        gate.acquire().await?.forget();
+        Ok(Ran::new(format!("answered: {}", task.prompt), None))
+    }
+}
+
+/// What a question's peer reports while it runs, kept in `seen`, until its tool calls hold
+/// `until`.
+async fn tools_until(
+    progress: &mut UnboundedReceiver<Progress>,
+    seen: &mut Vec<Progress>,
+    until: impl Fn(&proofkin::tool_progress::ToolSummary) -> bool,
+) -> Progress {
+    timeout(wait(), async {
+        loop {
+            let progress = progress.recv().await.expect("the question ended first");
+            seen.push(progress.clone());
+            if progress.tools.as_ref().is_some_and(&until) {
+                return progress;
+            }
+        }
+    })
+    .await
+    .expect("the peer reported its tool calls")
+}
+
+/// #2757: a peer answering chat questions with MCP tools sends each question's tool calls, as
+/// counts and in words for an older requester, live to the requester that asked it while the
+/// answer runs. Two requesters' questions are counted apart, and a requester's next question
+/// starts with nothing of its last; nothing of what they asked goes with the counts.
+#[tokio::test]
+async fn a_peers_tool_calls_reach_only_the_requester_and_turn_that_asked_while_it_answers() {
+    use proofkin::tool_progress::{ToolCategory, ToolState, ToolSummary};
+
+    let model = Arc::new(ToolCallingModel::default());
+    let mut worker = Node::new("worker");
+    worker.executor = Some(model.clone());
+    let (mut ada, mut bo) = (Node::new("ada"), Node::new("bo"));
+    mutual(&mut worker, &mut ada);
+    mutual(&mut worker, &mut bo);
+    let (worker, _we) = worker.start().await;
+    let (ada, _ae) = ada.start().await;
+    let (bo, _be) = bo.start().await;
+    ada.connect(worker.addr()).await.unwrap();
+    bo.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&ada, 1).await;
+    wait_for_peers(&bo, 1).await;
+    let ask = |agent: &Agent, prompt: &str| {
+        let mut question = LlmTask::new(Provider::Copilot, prompt);
+        question.question_only = true;
+        let sent = agent.send_task(worker.id(), question, None).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let finished = tokio::spawn(sent.finish(move |progress| {
+            let _ = tx.send(progress);
+        }));
+        (finished, rx)
+    };
+    let private = |seen: &[Progress]| {
+        let sent = serde_json::to_string(seen).unwrap();
+        for word in ["Osprey", "egrets", "pages", "call-", "search", "docs"] {
+            assert!(!sent.contains(word), "{word} in {sent}");
+        }
+    };
+
+    let (ada_asks, bo_asks) = (
+        "2 What do the notes say about Osprey?",
+        "3 Which pages moved?",
+    );
+    let (ada_first, mut ada_progress) = ask(&ada, ada_asks);
+    let (bo_first, mut bo_progress) = ask(&bo, bo_asks);
+    let (mut ada_seen, mut bo_seen) = (Vec::new(), Vec::new());
+    let running = tools_until(&mut ada_progress, &mut ada_seen, |t| t.running == 2).await;
+    assert_eq!(
+        running.tools,
+        Some(ToolSummary {
+            category: ToolCategory::Tool,
+            sources: Vec::new(),
+            queued: None,
+            running: 2,
+            complete: 0,
+            failed: 0,
+            state: ToolState::Running,
+        })
+    );
+    assert_eq!(
+        running.text, "Tool calls: 2 running",
+        "an older requester reads it"
+    );
+    assert!(
+        !ada_first.is_finished(),
+        "the counts came before the answer"
+    );
+    tools_until(&mut bo_progress, &mut bo_seen, |t| t.running == 3).await;
+
+    // Ada's first call fails and its second completes; Bo's question doesn't see it.
+    model.gate(ada_asks).add_permits(1);
+    let ended = tools_until(&mut ada_progress, &mut ada_seen, |t| t.running == 0).await;
+    let tools = ended.tools.clone().unwrap();
+    assert_eq!(
+        (tools.complete, tools.failed, tools.state),
+        (1, 1, ToolState::Done)
+    );
+    assert_eq!(ended.text, "Tool calls: 1 done, 1 failed");
+    model.gate(ada_asks).add_permits(1);
+    let answer = timeout(wait(), ada_first).await.unwrap().unwrap().unwrap();
+    assert!(answer.ok, "{}", answer.output);
+    while let Ok(progress) = ada_progress.try_recv() {
+        ada_seen.push(progress);
+    }
+    while let Ok(progress) = bo_progress.try_recv() {
+        bo_seen.push(progress);
+    }
+    let counts = |seen: &[Progress]| -> Vec<(u32, u32, u32)> {
+        let tools = seen.iter().filter_map(|p| p.tools.as_ref());
+        tools.map(|t| (t.running, t.complete, t.failed)).collect()
+    };
+    assert!(counts(&ada_seen).iter().all(|(running, ..)| *running <= 2));
+    assert!(
+        counts(&bo_seen).iter().all(|c| *c == (3, 0, 0)),
+        "{:?}",
+        counts(&bo_seen)
+    );
+
+    // Ada's next question is counted afresh.
+    let ada_next = "1 And the egrets?";
+    let (ada_second, mut ada_next_progress) = ask(&ada, ada_next);
+    let mut next_seen = Vec::new();
+    let first = tools_until(&mut ada_next_progress, &mut next_seen, |_| true).await;
+    let tools = first.tools.unwrap();
+    assert_eq!(
+        (tools.running, tools.complete, tools.failed),
+        (1, 0, 0),
+        "{tools:?}"
+    );
+    model.gate(ada_next).add_permits(2);
+    let answer = timeout(wait(), ada_second).await.unwrap().unwrap().unwrap();
+    assert!(answer.ok, "{}", answer.output);
+
+    model.gate(bo_asks).add_permits(2);
+    let answer = timeout(wait(), bo_first).await.unwrap().unwrap().unwrap();
+    assert!(answer.ok, "{}", answer.output);
+    for seen in [&ada_seen, &bo_seen, &next_seen] {
+        private(seen);
+    }
+    ada.shutdown().await;
+    bo.shutdown().await;
+    worker.shutdown().await;
+}
+
 struct EditStarted {
     workspace: std::path::PathBuf,
     finish: oneshot::Sender<()>,

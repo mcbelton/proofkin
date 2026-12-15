@@ -1,5 +1,7 @@
 # Searching evidence runs and the audit log
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 `GET /api/runs` and `GET /api/audit` search the saved runs and the agent's audit log
 on the server. They page back from the newest, so a client can reach every run and every
 entry, not only the newest 20 runs or 50 entries (#2499). Both answer at the web UI's address,

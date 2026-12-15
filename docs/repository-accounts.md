@@ -1,5 +1,7 @@
 # Repository accounts
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 Connecting a repository (issue #1396) starts with the account it uses. GitHub came first;
 part 2 adds Azure DevOps (`az login`, or an Azure DevOps token) for repositories on Azure Repos
 (see [Azure Repos](azure-repos.md)).

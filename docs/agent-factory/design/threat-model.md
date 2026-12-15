@@ -1,5 +1,8 @@
 # Agent factory: threat model
 
+For trust, privacy and compliance in one page, see
+[Trust, privacy and compliance](../../trust.md).
+
 STRIDE, per element and per data flow in `design/dataflow.md`. The factory adds new ways
 to change what agents do, so most threats are about privilege and integrity: who decides
 what an agent may do, and whether what runs is what was evaluated and approved.

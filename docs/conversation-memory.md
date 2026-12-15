@@ -1,5 +1,7 @@
 # Conversation memory
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 What a kept [chat conversation](../README.md#chat-conversations) remembers, what of it goes with
 each question, and what you can do with it: the design of
 [#2062](https://github.com/mcbelton/proofkin/issues/2062) as its phases 2 to 5 built it. This

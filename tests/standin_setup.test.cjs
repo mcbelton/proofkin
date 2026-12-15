@@ -338,8 +338,7 @@ const sandbox = Object.assign(loadApp({}), {
   btoa, setTimeout, clearTimeout, console,
 });
 mount(index, "section", 'class="card" aria-labelledby="standin-h"');
-const DIALOGS = ["standin-dialog", "standin-setup-dialog", "standin-answer-dialog", "standin-gap-dialog", "standin-draft-dialog",
-  "standin-grade-dialog", "confirm-dialog"];
+const DIALOGS = ["standin-dialog", "standin-setup-dialog", "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 const guarded = app.slice(0, app.indexOf("]) guardDialog($(id));")).split("for (const id of [").at(-1);
 for (const id of DIALOGS) {

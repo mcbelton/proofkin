@@ -461,6 +461,8 @@ struct Recording {
     /// When the machine was suspended while the model ran (see [`sampling_load`]), the first
     /// [`MAX_LISTED`]: left out of the durations it times itself.
     slept: Vec<(Instant, Instant)>,
+    /// Where its turn's MCP tool calls are counted as they run, for the asker (#2757).
+    tools: Option<crate::tool_progress::ToolTally>,
 }
 
 impl Recording {
@@ -639,8 +641,16 @@ impl TimingRecorder {
         });
     }
 
+    /// Counts the MCP tool calls of the Copilot events it notes in `tally` too.
+    pub fn count_tools(&self, tally: crate::tool_progress::ToolTally) {
+        self.with(|r| r.tools = Some(tally));
+    }
+
     /// Notes a Copilot session event of type `kind` with `data`, seen at `now`.
     pub fn note_copilot_event(&self, kind: &str, data: &Value, now: Instant) {
+        if let Some(tally) = self.with(|r| r.tools.clone()) {
+            tally.note_copilot_event(kind, data);
+        }
         match kind {
             "tool.execution_start" => {
                 let Some(id) = data["toolCallId"].as_str() else {
@@ -1205,5 +1215,30 @@ mod tests {
                 ..ProviderTime::default()
             })
         );
+    }
+
+    #[test]
+    fn a_recorder_counting_tools_passes_mcp_calls_to_the_turns_tally_as_they_run() {
+        let recorder = TimingRecorder::default();
+        let tools = crate::tool_progress::ToolTally::default();
+        tools.counted_elsewhere("workiq");
+        recorder.count_tools(tools.clone());
+        let now = Instant::now();
+        let start = |id: &str, server: &str| {
+            let data = json!({"toolCallId": id, "toolName": "t", "mcpServerName": server});
+            recorder.note_copilot_event("tool.execution_start", &data, now);
+        };
+        start("docs", "mcp-docs");
+        start("m365", "mcp-workiq");
+        let summary = tools.summary().unwrap();
+        assert_eq!(
+            summary.running, 1,
+            "Work IQ's calls are counted by its client"
+        );
+        let end = json!({"toolCallId": "docs", "success": true});
+        recorder.note_copilot_event("tool.execution_complete", &end, now);
+        let summary = tools.summary().unwrap();
+        assert_eq!((summary.running, summary.complete), (0, 1));
+        assert_eq!(summary.category, crate::tool_progress::ToolCategory::Tool);
     }
 }

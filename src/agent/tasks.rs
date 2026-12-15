@@ -1623,6 +1623,11 @@ impl Inner {
         // the owner may change Microsoft 365, each change signed off by them, but not a plan
         // step's: plans propose changes, and an apply step makes them.
         let mut workiq_sessions = Vec::new();
+        // A chat question's tool calls, counted as they run for its asker's progress (#2757);
+        // each question gets its own count.
+        let tools = task
+            .question_only
+            .then(crate::tool_progress::ToolTally::default);
         for (name, def) in ctx.mcp.iter_mut().filter(|(_, def)| def.workiq) {
             let gateway = self
                 .workiq_gateway
@@ -1633,9 +1638,12 @@ impl Inner {
             let sign_off = (owners && origin.is_none_or(|o| o.step.is_none()))
                 .then(|| self.owner_sign_off(id, origin, task));
             let (server, session) = gateway
-                .open(def, context, sign_off)
+                .open_counted(def, context, sign_off, tools.as_ref())
                 .await
                 .with_context(|| format!("MCP server '{name}'"))?;
+            if let Some(tools) = &tools {
+                tools.counted_elsewhere(name);
+            }
             *def = server;
             workiq_sessions.push(session);
         }
@@ -1649,13 +1657,17 @@ impl Inner {
             use crate::workiq::gateway::SERVER;
 
             let (server, session) = gateway
-                .open(
+                .open_counted(
                     &McpServer::workiq(Vec::new()),
                     CallContext::local(Purpose::ChatAsk),
                     None,
+                    tools.as_ref(),
                 )
                 .await
                 .context("MCP server 'workiq'")?;
+            if let Some(tools) = &tools {
+                tools.counted_elsewhere(SERVER);
+            }
             ctx.mcp.insert(SERVER.to_owned(), server);
             workiq_sessions.push(session);
         }
@@ -1898,6 +1910,9 @@ Your task:
                 ))
             } else {
                 let timing = timings.recorder(used);
+                if let Some(tools) = &tools {
+                    timing.count_tools(tools.clone());
+                }
                 ctx.timing = Some(timing.clone());
                 let model_started = std::time::Instant::now();
                 let run = async {
@@ -1917,6 +1932,17 @@ Your task:
                                 },
                             )
                             .await
+                    } else if let Some(tools) = &tools {
+                        // In words too: an older requester reads only the text.
+                        let send = |summary: crate::tool_progress::ToolSummary| {
+                            let progress = Progress {
+                                text: summary.describe(),
+                                tools: Some(summary),
+                                ..progress.clone()
+                            };
+                            self.send_progress(id, task_id, progress);
+                        };
+                        tools.during(executor.execute(&prompt, &ctx), send).await
                     } else {
                         executor.execute(&prompt, &ctx).await
                     }

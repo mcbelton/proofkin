@@ -2,6 +2,7 @@
 //! and audit.
 
 use super::*;
+use crate::tool_progress::{ToolCategory, ToolTally};
 
 /// A tool Work IQ offers.
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +69,90 @@ struct Reply {
     session_id: Option<String>,
 }
 
+/// Where a tool call is while the client makes it (see [`Client::with_calls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallPhase {
+    /// Waiting for one of the transport's slots: the Work IQ CLI runs a few reads at once,
+    /// and a change alone.
+    Queued,
+    /// Being sent, or waiting for Work IQ's answer.
+    Running,
+    /// Waiting to be sent again, after Work IQ throttled it, it failed for a moment, or the
+    /// Work IQ CLI stopped before answering it.
+    Retrying,
+    /// Over: `ok` when Work IQ answered it without an error.
+    Finished { ok: bool },
+    /// Over before it ended: its caller stopped waiting, or timed it out.
+    Cancelled,
+}
+
+/// A tool call's [`CallPhase`]: the client's number for the call, the tool's name and what it
+/// reads (see [`crate::tool_progress::workiq_category`]), never its arguments or what it
+/// returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallEvent {
+    pub call: u64,
+    pub tool: String,
+    pub category: ToolCategory,
+    pub phase: CallPhase,
+}
+
+/// Where a client's [`CallEvent`]s go.
+pub type CallSink = Arc<dyn Fn(CallEvent) + Send + Sync>;
+
+/// Says one call's phases on the client's [`CallSink`]; says it was cancelled if it is
+/// dropped before [`Phases::finish`].
+struct Phases {
+    sink: CallSink,
+    call: u64,
+    tool: String,
+    category: ToolCategory,
+    finished: bool,
+}
+
+impl Phases {
+    fn say(&self, phase: CallPhase) {
+        (self.sink)(CallEvent {
+            call: self.call,
+            tool: self.tool.clone(),
+            category: self.category,
+            phase,
+        });
+    }
+
+    /// What the transport says of the call's slot, as phases.
+    fn slot_sink(&self) -> SlotSink {
+        let (sink, call, tool) = (self.sink.clone(), self.call, self.tool.clone());
+        let category = self.category;
+        Arc::new(move |slot| {
+            let phase = match slot {
+                Slot::Waiting => CallPhase::Queued,
+                Slot::Running => CallPhase::Running,
+                Slot::Retrying => CallPhase::Retrying,
+            };
+            sink(CallEvent {
+                call,
+                tool: tool.clone(),
+                category,
+                phase,
+            });
+        })
+    }
+
+    fn finish(mut self, ok: bool) {
+        self.finished = true;
+        self.say(CallPhase::Finished { ok });
+    }
+}
+
+impl Drop for Phases {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.say(CallPhase::Cancelled);
+        }
+    }
+}
+
 /// An MCP client for Work IQ.
 pub struct Client {
     transport: Arc<dyn Transport>,
@@ -79,6 +164,8 @@ pub struct Client {
     audit: Option<Arc<Audit>>,
     context: CallContext,
     progress: Option<ProgressSink>,
+    calls: Option<CallSink>,
+    next_call: AtomicU64,
     answer_timeout: Duration,
 }
 
@@ -121,6 +208,8 @@ impl Client {
             audit: None,
             context: CallContext::command(),
             progress: None,
+            calls: None,
+            next_call: AtomicU64::new(1),
             answer_timeout: ANSWER_TIMEOUT,
         }
     }
@@ -129,6 +218,13 @@ impl Client {
     /// it reports, and any answer so far, to `sink` while the call runs.
     pub fn with_progress(mut self, sink: ProgressSink) -> Self {
         self.progress = Some(sink);
+        self
+    }
+
+    /// Tells `sink` where each tool call this client sends is: queued for a slot of the
+    /// transport, running, waiting to be sent again, or finished.
+    pub fn with_calls(mut self, sink: CallSink) -> Self {
+        self.calls = Some(sink);
         self
     }
 
@@ -164,6 +260,13 @@ impl Client {
 
     pub(in crate::workiq) fn is_cli(&self) -> bool {
         self.transport.is_cli()
+    }
+
+    /// Counts this client's tool calls in `tally`, saying how many wait for a slot when its
+    /// transport says (the Work IQ CLI's does; over HTTP each call runs at once).
+    pub fn counting_in(self, tally: &ToolTally) -> Self {
+        let sink = tally.workiq_sink(self.is_cli());
+        self.with_calls(sink)
     }
 
     /// The tools Work IQ offers, cached per client. Typed tool calls can refresh the list.
@@ -242,13 +345,34 @@ impl Client {
     }
 
     async fn send_tool(&self, name: &str, arguments: Value) -> Result<ToolResult> {
+        let phases = self.calls.clone().map(|sink| Phases {
+            sink,
+            call: self.next_call.fetch_add(1, Ordering::Relaxed),
+            tool: name.to_owned(),
+            category: crate::tool_progress::workiq_category(name, &arguments),
+            finished: false,
+        });
+        let result = self.send_tool_with(name, arguments, phases.as_ref()).await;
+        if let Some(phases) = phases {
+            phases.finish(result.as_ref().is_ok_and(|r| !r.is_error));
+        }
+        result
+    }
+
+    async fn send_tool_with(
+        &self,
+        name: &str,
+        arguments: Value,
+        phases: Option<&Phases>,
+    ) -> Result<ToolResult> {
         let params = json!({ "name": name, "arguments": arguments });
         let repeat = Repeat::of_tool(name);
         let reply = if name == "ask" {
             // A Microsoft 365 answer can take minutes. Each attempt may use the whole limit,
             // so an ask that timed out is never sent again.
             let limit = self.answer_timeout;
-            let call = self.rpc_with("tools/call", params, repeat, Some(limit + ANSWER_GRACE));
+            let timeout = Some(limit + ANSWER_GRACE);
+            let call = self.rpc_with("tools/call", params, repeat, timeout, phases);
             match tokio::time::timeout(limit, call).await {
                 Ok(reply) => reply?,
                 Err(_) => {
@@ -266,7 +390,8 @@ impl Client {
                 }
             }
         } else {
-            self.rpc("tools/call", params, repeat).await?
+            self.rpc_with("tools/call", params, repeat, None, phases)
+                .await?
         };
         let result = reply.result;
         let content = match result.get("content") {
@@ -482,22 +607,26 @@ impl Client {
     /// A request in the current session. A 404 on a session means the server forgot it: a new
     /// session is started once and the request sent again.
     async fn rpc(&self, method: &str, params: Value, repeat: Repeat) -> Result<Reply> {
-        self.rpc_with(method, params, repeat, None).await
+        self.rpc_with(method, params, repeat, None, None).await
     }
 
-    /// [`Client::rpc`], waiting up to `timeout` for each attempt when given.
+    /// [`Client::rpc`], waiting up to `timeout` for each attempt when given, and saying the
+    /// call's phases on `phases`.
     async fn rpc_with(
         &self,
         method: &str,
         params: Value,
         repeat: Repeat,
         timeout: Option<Duration>,
+        phases: Option<&Phases>,
     ) -> Result<Reply> {
         let mut renewed = false;
         loop {
             let session = self.session().await?;
             let outcome = self
-                .retrying(repeat, || self.call(&session, method, &params, timeout))
+                .retrying(repeat, phases, || {
+                    self.call(&session, method, &params, timeout, phases)
+                })
                 .await;
             match outcome {
                 Err(e) if !renewed && session.id.is_some() && is_http_status(&e, 404) => {
@@ -515,9 +644,11 @@ impl Client {
         method: &str,
         params: &Value,
         timeout: Option<Duration>,
+        phases: Option<&Phases>,
     ) -> Result<Reply> {
+        let slot = phases.map(Phases::slot_sink);
         let reply = self
-            .request(Some(session), method, params.clone(), timeout)
+            .request(Some(session), method, params.clone(), timeout, slot)
             .await?;
         if method == "tools/call" {
             let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -533,11 +664,23 @@ impl Client {
     /// - a transient failure of a read backs off with jitter, at most [`MAX_RETRIES`] times;
     /// - a change that timed out or lost its connection is reported as uncertain, not sent
     ///   again. Every other failure is returned as it is.
-    async fn retrying<T, F, Fut>(&self, repeat: Repeat, mut attempt: F) -> Result<T>
+    ///
+    /// A wait before sending it again is said on `phases` as [`CallPhase::Retrying`].
+    async fn retrying<T, F, Fut>(
+        &self,
+        repeat: Repeat,
+        phases: Option<&Phases>,
+        mut attempt: F,
+    ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
+        let retrying = || {
+            if let Some(phases) = phases {
+                phases.say(CallPhase::Retrying);
+            }
+        };
         let (mut refreshed, mut throttled, mut transient) = (false, 0, 0);
         loop {
             let error = match attempt().await {
@@ -564,9 +707,11 @@ impl Client {
                         && delay <= MAX_THROTTLE_WAIT =>
                 {
                     throttled += 1;
+                    retrying();
                     self.sleeper.sleep(delay).await;
                 }
                 Class::Transient if repeat == Repeat::Safe && transient < MAX_RETRIES => {
+                    retrying();
                     self.sleeper.sleep(backoff(transient)).await;
                     transient += 1;
                 }
@@ -615,8 +760,8 @@ impl Client {
             "clientInfo": { "name": "proofkin", "version": env!("CARGO_PKG_VERSION") },
         });
         let reply = self
-            .retrying(Repeat::Safe, || {
-                self.request(None, "initialize", params.clone(), None)
+            .retrying(Repeat::Safe, None, || {
+                self.request(None, "initialize", params.clone(), None, None)
             })
             .await?;
         let protocol_version = reply
@@ -630,8 +775,8 @@ impl Client {
             protocol_version,
         };
         let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        self.retrying(Repeat::Safe, || {
-            self.post(initialized.clone(), None, Some(&session), None, None)
+        self.retrying(Repeat::Safe, None, || {
+            self.post(initialized.clone(), None, Some(&session), None, None, None)
         })
         .await?;
         Ok(session)
@@ -643,6 +788,7 @@ impl Client {
         method: &str,
         mut params: Value,
         timeout: Option<Duration>,
+        slot: Option<SlotSink>,
     ) -> Result<Reply> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let progress = self.progress.clone().filter(|_| method == "tools/call");
@@ -651,7 +797,7 @@ impl Client {
         }
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let incoming = self
-            .post(message, Some(id), session, progress, timeout)
+            .post(message, Some(id), session, progress, timeout, slot)
             .await?;
         let ids = incoming.ids;
         let body = incoming.body.ok_or_else(|| {
@@ -694,6 +840,7 @@ impl Client {
         session: Option<&Session>,
         progress: Option<ProgressSink>,
         timeout: Option<Duration>,
+        slot: Option<SlotSink>,
     ) -> Result<Incoming> {
         let bearer = self
             .tokens
@@ -709,6 +856,7 @@ impl Client {
             client_request_id: uuid::Uuid::new_v4().to_string(),
             progress,
             timeout,
+            slot,
         };
         Ok(self.transport.send(outgoing).await?)
     }

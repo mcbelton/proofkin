@@ -1,5 +1,8 @@
 # Agent factory: data dictionary
 
+For trust, privacy and compliance in one page, see
+[Trust, privacy and compliance](../../trust.md).
+
 Every field the factory stores or exchanges: every schema of `spec/openapi.json`, then the
 records it keeps that the API doesn't return. Classification: Public, Internal,
 Confidential, Personal or Sensitive. Personal data has a purpose and a retention, and
