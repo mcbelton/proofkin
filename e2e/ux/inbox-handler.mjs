@@ -20,8 +20,10 @@ async function openAdd(page) {
  * built-in's, and Most files left empty is said under it, with nothing sent. */
 export async function openHandlerChecked(page) {
   const sent = [];
+  // The legs of its Rule of Two (#2668), which the dialog asks for as it changes, change nothing.
   const watch = (request) => {
-    if (request.method() !== "GET" && new URL(request.url()).pathname.startsWith("/api/inbox/actions")) sent.push(request.url());
+    const where = new URL(request.url()).pathname;
+    if (request.method() !== "GET" && where.startsWith("/api/inbox/actions") && where !== "/api/inbox/actions/rule-of-two") sent.push(request.url());
   };
   page.on("request", watch);
   await openAdd(page);

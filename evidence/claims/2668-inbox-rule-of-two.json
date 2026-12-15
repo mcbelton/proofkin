@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-RULE-OF-TWO-LEGS",
+      "area": "inbox",
+      "claim": "An Inbox handler's legs of the Rule of Two (#2668, src/inbox/actions/rule_of_two.rs): untrusted when it takes requests in Teams or mail, or everywhere; private when it has a skill or an MCP tool, Work IQ's among them; outside when an action is at auto, by its policy or a repository's own, approving counting only in a repository the owner opted in, a plan included, since its steps may write to its tracking issue or open a pull request. With all three, auto acts as ask, and the reason names the Rule of Two and its three legs. Each leg it has gives one way to drop it in the owner's words (untick Teams and/or Mail; remove Work IQ, the skills and the MCP tools it has; each outside action at auto, or a repository's, set to Practice), and dropping any one leg lets auto act.",
+      "tests": [
+        "lib::inbox::actions::rule_of_two::a_handler_with_all_three_legs_acts_as_ask_and_says_how_to_drop_each",
+        "lib::inbox::actions::rule_of_two::dropping_any_one_leg_lets_auto_act",
+        "lib::inbox::actions::rule_of_two::the_legs_name_every_place_tool_and_auto_action_to_drop"
+      ]
+    },
+    {
+      "id": "INBOX-RULE-OF-TWO-AUTO-ASKS",
+      "area": "inbox",
+      "claim": "A handler with all three legs of the Rule of Two (#2668) asks instead of making each change it proposes at auto, its plan at auto too, though it acts always, and its run keeps the proposal as asking by the ask policy, saying why: the Rule of Two, its three legs and how to drop each. Dropping any one leg lets auto act on its own again: taking requests only on GitHub, or removing its skill and MCP tool; its plan at auto, one with a pull request step, keeps the outside leg and asks, saying to set Plan to Practice, and with every action in practice nothing asks by the rule. Against fake actions with the engine's fake model, Work IQ (Teams), gh and az.",
+      "tests": [
+        "lib::inbox::actions::policies::auto_asks_by_the_rule_of_two_until_any_one_of_its_three_legs_is_dropped"
+      ]
+    },
+    {
+      "id": "INBOX-RULE-OF-TWO-FOLLOWS",
+      "area": "inbox",
+      "claim": "The Rule of Two (#2668) holds for a follow's runs too: a pull request follow of a handler with all three legs runs it again once a push moved the pull request, and that run's review at auto asks instead of being made, as the run on its triage did, each run saying why by the rule and how to drop each leg. Against the fake model and az.",
+      "tests": [
+        "lib::inbox::actions::following::a_follows_run_asks_by_the_rule_of_two_as_the_run_on_its_triage_does"
+      ]
+    },
+    {
+      "id": "INBOX-RULE-OF-TWO-API",
+      "area": "inbox",
+      "claim": "POST /api/inbox/actions/rule-of-two (#2668) takes the body POST /api/inbox/actions takes and answers the handler's legs of the Rule of Two, {untrusted, private, outside, acts_as_ask, drop}, without adding it; a field a handler doesn't take is refused (400) and a request without the owner's session is refused (401). A handler whose only action at auto is its plan still has the outside leg. Each handler the API answers, added or listed, carries the same as rule_of_two.",
+      "tests": [
+        "inbox::the_rule_of_two_api_previews_a_handlers_legs_and_each_handler_carries_them"
+      ]
+    }
+  ]
+}

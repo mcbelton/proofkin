@@ -18,6 +18,10 @@
 //! owner, nor another stand-in's reply. The first look starts from then: nothing older is read.
 //! A message of the owner's in a chat, or a reply of theirs in a thread, answers what was asked
 //! there before it (see [`crate::inbox::Requests::answered`]).
+//!
+//! A message that @mentions the owner asks them directly, and so does any message in their 1:1
+//! chat (see [`Ask`]); other messages in listed chats and channels, and replies, are chatter
+//! unless they mention the owner.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Answered, Look, Meter, OnRepo, Stop, call_function, fetch, secs, text_of};
-use crate::inbox::{Arrived, Sender};
+use crate::inbox::{Arrived, Ask, Sender};
 use crate::standin::channels::{self, Checkpoint as ChannelCheckpoint};
 use crate::standin::chats::{self, ME, graph_link, names, time_of, values};
 use crate::standin::listening::Mode;
@@ -283,6 +287,9 @@ pub async fn look(
                     let sender = (arrived.sender.id.as_str(), arrived.sender.name.as_str());
                     let listed = listed.map(String::as_str);
                     arrived.place_name = names::inbox_chat(chat.listing, &owner, sender, listed);
+                    if arrived.ask.is_none() && chat.kind == "oneOnOne" {
+                        arrived.ask = Some(Ask::DirectMessage);
+                    }
                     look.items.push(arrived);
                 }
             }
@@ -497,6 +504,7 @@ impl Reader<'_> {
             account: None,
             cc_only: false,
             answered: false,
+            ask: mentions(message, self.owner).then_some(Ask::Mention),
         })
     }
 }

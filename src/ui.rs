@@ -2696,6 +2696,7 @@ async fn start_inner(
         .route("/api/inbox", get(inbox::list_requests))
         .route("/api/inbox/requests/{id}", get(inbox::get_request))
         .route("/api/inbox/requests/{id}/ignore", post(inbox::ignore))
+        .route("/api/inbox/requests/{id}/unignore", post(inbox::unignore))
         .route("/api/inbox/requests/{id}/retriage", post(inbox::retriage))
         .route("/api/inbox/requests/{id}/grade", post(inbox::grade))
         .route(
@@ -2710,6 +2711,7 @@ async fn start_inner(
             "/api/inbox/actions",
             get(inbox::list_handlers).post(inbox::add_handler),
         )
+        .route("/api/inbox/actions/rule-of-two", post(inbox::rule_of_two))
         .route(
             "/api/inbox/actions/{kind}",
             put(inbox::set_handler).delete(inbox::remove_handler),
