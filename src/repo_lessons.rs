@@ -69,8 +69,9 @@ use crate::{Access, Executor, ExecutorConfig, Profile, Provider, SdkExecutor, Ta
 mod merge;
 mod proposals;
 
-pub(crate) use merge::Readiness;
-pub use merge::{Following, GRACE, MergeMode, approve, hold, mode_of, set_mode};
+pub use merge::{Following, GRACE, MergeMode, approve, deps_on, hold, mode_of, set_deps, set_mode};
+pub(crate) use merge::{Readiness, merge_hold};
+pub(crate) use proposals::audit as audit_repo;
 pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK, is_on,
     line_of, listing, set_on, tend_all,
@@ -1750,6 +1751,10 @@ struct Store {
     /// Who merges its lessons pull requests (#2462): `ask` unless its owner chose otherwise.
     #[serde(skip_serializing_if = "MergeMode::is_ask")]
     merge: MergeMode,
+    /// Its owner let the boss take over its Dependabot and Renovate pull requests (#2529, see
+    /// [`crate::repo_deps`]): off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    deps: bool,
     /// The lessons waiting for a lessons pull request, oldest first.
     lessons: Vec<Lesson>,
     gathered: Vec<u64>,

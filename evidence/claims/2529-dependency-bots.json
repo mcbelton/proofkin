@@ -1,0 +1,63 @@
+{
+  "claims": [
+    {
+      "id": "DEPS-SETTING",
+      "area": "repositories",
+      "claim": "Issue #2529: taking over Dependabot's and Renovate's pull requests is off by default, and turned on and off per linked repository (proofkin repo deps on|off, or PUT /api/repos/{name}/deps) with the repository's merge settings, which it leaves as they were; each change is audited, and a folder linked again to another repository starts over with it off.",
+      "tests": [
+        "lib::repo_deps::taking_over_bot_pull_requests_is_off_by_default_and_kept_per_repository"
+      ]
+    },
+    {
+      "id": "DEPS-TAKE",
+      "area": "plans",
+      "claim": "Issue #2529: proofkin repo deps take N starts a plan whose supersedes: line names the bot's pull request, even when the drafted plan left it out and waited for that pull request instead, which wait it drops while keeping the others. The goal names the update's packages and versions and the failing checks, but none of the bot's own words. A pull request a person opened is refused, and one a running plan supersedes isn't taken twice.",
+      "tests": [
+        "lib::repo_deps::take_starts_a_plan_that_supersedes_the_bots_pull_request"
+      ]
+    },
+    {
+      "id": "DEPS-MAJOR-WAITS",
+      "area": "plans",
+      "claim": "Issue #2529: with the setting on, the boss's look takes over a bot's failing update of a minor or patch version on its own, once; a major version update, or one whose versions can't be read, waits for its owner, which the feed says once with the command that takes it over,       and the owner may still take it over. A passing one whose diff can't be read isn't merged, a person's is left alone, and nothing is looked at with the setting off. Dependabot's and Renovate's titles and descriptions are read for what they update; a major version is a change of the version's first number.",
+      "tests": [
+        "lib::repo_deps::a_look_takes_a_failing_minor_update_and_leaves_a_major_one_to_its_owner",
+        "lib::repo_deps::dependabot_and_renovate_updates_are_read_and_major_ones_wait"
+      ]
+    },
+    {
+      "id": "DEPS-GREEN-MERGE",
+      "area": "repositories",
+      "claim": "Issue #2529: with the setting on, the boss's look merges a Dependabot or Renovate pull request whose CI passes once its diff passes the review, at the head it reviewed and only once, through the merge the boss uses for a plan's pull request, which holds to the base branch's rules (#2496), and says so in the feed and the audit. It doesn't merge while a merge freeze holds merges, nor one whose branch moved since its review, one the review holds (which the feed says once for each head and reason, and the record keeps), a major version update, or one a plan supersedes; under a merge queue it is added to the queue and recorded so.",
+      "tests": [
+        "lib::repo_deps::a_look_merges_a_green_bot_pull_request_once_its_diff_passes_the_review"
+      ]
+    },
+    {
+      "id": "DEPS-SETTINGS-UI",
+      "area": "web-ui",
+      "claim": "Issue #2529: Settings › Merging has a switch for each linked GitHub repository, none for one on Azure Repos, that shows whether the boss takes over its Dependabot and Renovate pull requests (off unless the agent says it is on) and turns it on or off through PUT /api/repos/{name}/deps, saying \"Saving…\" while it keeps the focus. Under it are the bot pull requests the boss handled, linked, with what it did, including one it merged and one the diff review held; Take over… on one that waits for its owner, such as a major version update or a held diff, or that couldn't be taken over, asks first and then takes it over through POST /api/repos/{name}/deps/take, busy meanwhile; none on one it merged. A refusal shows under the list in the agent's words.",
+      "tests": [
+        "ui::the_merging_card_turns_taking_over_dependency_bot_pull_requests_on_per_repository"
+      ]
+    },
+    {
+      "id": "DEPS-DIFF-REVIEW",
+      "area": "repositories",
+      "claim": "Issue #2529: before a merge, the boss reviews a Dependabot or Renovate pull request's diff, against where it branched, at the head it read. It passes only when the bot alone committed to it and its Cargo.toml and package.json change only the named packages' versions, its Cargo.lock and package-lock.json only the named packages' entries, from the source they came from and at the version named, and its workflows only the named actions' uses: references. Another dependency, a named one's features or source, another version, a section added, a package changed on the side, a workflow's commands, any other file, a file added or unreadable, a commit by anyone else, or a major version update holds it for its owner, saying why; a person's pull request isn't reviewed.",
+      "tests": [
+        "lib::repo_deps::review::a_bots_diff_that_changes_only_the_named_packages_passes_the_review",
+        "lib::repo_deps::review::the_review_holds_a_diff_that_changes_more_than_the_named_packages"
+      ]
+    },
+    {
+      "id": "DEPS-CI-LOGS",
+      "area": "plans",
+      "claim": "Issue #2529: the plan that takes over a bot's pull request whose CI fails holds, under the text of its first step that runs a model, the pull request's failing jobs and the ends of their failed steps' logs, which the boss read with its own account since steps can't read pull requests, as CI's output in an external-content envelope. A log it couldn't read, and a failing check that isn't a GitHub Actions job of the pull request's own repository, are named as missing. The logs never reach the drafter, the plan still supersedes the pull request, its other steps don't change, and a pull request whose CI passes gets none.",
+      "tests": [
+        "lib::repo_deps::the_plan_for_a_failing_bot_pull_request_holds_its_failing_jobs_logs",
+        "lib::repo_deps::only_the_repositorys_own_failing_actions_jobs_have_logs_to_read"
+      ]
+    }
+  ]
+}

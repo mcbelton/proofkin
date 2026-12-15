@@ -86,6 +86,7 @@ mod profile_name;
 mod proxy;
 mod releases;
 mod repo_connect;
+mod repo_deps;
 mod repo_lessons;
 mod repo_links;
 mod repo_settings;
@@ -158,8 +159,8 @@ use repo_links::{
     repo_branches, repo_fit, sync_repo, tell_kept_clones, unlink_repo, yes,
 };
 pub use running_ui::{
-    approvals_in_running_ui, check_health, freeze_merges_in_running_ui, hold_pull_in_running_ui,
-    idea_in_running_ui, merge_pull_in_running_ui, move_step_in_running_ui,
+    approvals_in_running_ui, check_health, deps_take_in_running_ui, freeze_merges_in_running_ui,
+    hold_pull_in_running_ui, idea_in_running_ui, merge_pull_in_running_ui, move_step_in_running_ui,
     pause_plan_in_running_ui, repo_connect_member_in_running_ui, retry_pull_in_running_ui,
     running_link,
 };
@@ -1797,6 +1798,9 @@ async fn start_inner(
     ideas::resume(&shared);
     settle_tracked_runs(&shared);
     repo_lessons::watch(&shared);
+    // The linked repositories' Dependabot and Renovate pull requests their owner lets the boss
+    // take over (#2529).
+    repo_deps::watch(&shared);
     develop::follow::resume(&shared);
     // The session keeping watch goes on, told what happened while the agent was stopped.
     develop::watch::start(&shared, stopped_note.as_deref());
@@ -2530,6 +2534,12 @@ async fn start_inner(
             put(repo_lessons::hold_lessons),
         )
         .route("/api/lessons/pulls", get(repo_lessons::lessons_pulls))
+        .route(
+            "/api/repos/{name}/deps",
+            get(repo_deps::get_deps).put(repo_deps::set_deps),
+        )
+        .route("/api/repos/{name}/deps/take", post(repo_deps::take_deps))
+        .route("/api/deps/pulls", get(repo_deps::deps_pulls))
         .route(
             "/api/tracker",
             get(tracker_state).put(link_tracker).delete(unlink_tracker),

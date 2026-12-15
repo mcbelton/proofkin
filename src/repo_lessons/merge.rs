@@ -138,6 +138,37 @@ pub fn set_mode(
     Ok(changed)
 }
 
+/// Whether the boss takes over linked repository `repo`'s Dependabot and Renovate pull requests
+/// (#2529, see [`crate::repo_deps`]), which is kept with its other merge settings: off unless
+/// its owner turned it on ([`set_deps`]).
+pub fn deps_on(profile: &Profile, repo: &Repo) -> Result<bool> {
+    Ok(Store::read(&profile.dir, repo)?.deps)
+}
+
+/// Turns taking over linked repository `repo`'s dependency bot pull requests on or off, as `by`
+/// asked from `from` (the command line, the web UI), and audits it: whether it changed.
+pub fn set_deps(profile: &Profile, repo: &Repo, on: bool, by: &By, from: &str) -> Result<bool> {
+    let changed = Store::update(&profile.dir, repo, |store| {
+        let changed = store.deps != on;
+        store.deps = on;
+        changed
+    })?;
+    if changed {
+        let what = if on { "on" } else { "off" };
+        audit(
+            profile,
+            repo,
+            by,
+            "",
+            format!(
+                "dependency bot pull requests of {} turned {what} by {} from {from}",
+                repo.slug, by.name
+            ),
+        );
+    }
+    Ok(changed)
+}
+
 /// How ready a lessons pull request is, as GitHub says (see [`Github::readiness`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Readiness {
@@ -414,7 +445,7 @@ pub(super) async fn follow(
 
 /// A merge freeze or failing-main hold that holds `repo`'s merges now, in words, as plan pull
 /// requests are held.
-fn merge_hold(profile: &Profile, repo: &Repo) -> Result<Option<String>> {
+pub(crate) fn merge_hold(profile: &Profile, repo: &Repo) -> Result<Option<String>> {
     let current = profile.reload()?;
     if let Some(freeze) = &current.config.plan_merge_freeze {
         return Ok(Some(format!("held by {} until released", freeze.by)));

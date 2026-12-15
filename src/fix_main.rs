@@ -82,7 +82,7 @@ use crate::audit::{AuditLog, FixMainEvent, FixMainRecord};
 use crate::plan::{NamedIssue, Plan, Priority, Track};
 use crate::profile::Profile;
 
-mod evidence;
+pub(crate) mod evidence;
 mod github;
 pub mod hold;
 mod recovered;

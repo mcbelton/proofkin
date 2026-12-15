@@ -242,6 +242,46 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Dependabot and Renovate pull requests: let the boss take them over for a linked GitHub
+    /// repository (on, off), take one over now (take N), or, with neither, show the setting and
+    /// what the boss did with each.
+    #[command(after_help = "\
+To take over a bot's pull request, the boss drafts a plan that redoes the bot's update in the
+plan's own pull request and fixes what the update breaks, and starts it. The plan supersedes
+the bot's pull request (supersedes:), which the bot closes once the plan's pull request merges.
+take does it now, for any of them, through the running web UI.
+
+With on, the boss also looks at the repository's open bot pull requests every half hour, and
+takes over each whose CI fails. A major version update, or one whose versions Proofkin can't
+read, waits for you: the activity says so once, with the take command. It is off by default,
+and kept with the repository's merge settings.
+
+examples:
+  proofkin repo deps on --repo shop --profile alice
+  proofkin repo deps --repo acme/shop --profile alice
+  proofkin repo deps take 42 --repo shop --profile alice")]
+    Deps {
+        /// on, off, or take; without it, shows the setting and the bots' pull requests.
+        #[arg(value_enum)]
+        setting: Option<DepsSetting>,
+        /// With take: the pull request's number.
+        #[arg(required_if_eq("setting", "take"))]
+        pull: Option<u64>,
+        /// The linked repository: its folder name, or owner/name.
+        #[arg(long)]
+        repo: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+/// What `proofkin repo deps` does.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum DepsSetting {
+    On,
+    Off,
+    /// Take over a bot's pull request now.
+    Take,
 }
 
 /// What `proofkin repo lessons` changes.
@@ -963,6 +1003,90 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
                 (None, _) => print_lessons(&profile, &repo)?,
             }
         }
+        RepoCommand::Deps {
+            setting,
+            pull,
+            repo,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let repo = linked_repo(&profile, &repo)?;
+            match (setting, pull) {
+                (Some(DepsSetting::Take), Some(pull)) => take_deps(&profile, &repo, pull).await?,
+                (Some(DepsSetting::Take), None) => bail!("take needs the pull request's number"),
+                (Some(_), Some(_)) => bail!("only take takes a pull request's number"),
+                (Some(setting), None) => switch_deps(&profile, &repo, setting == DepsSetting::On)?,
+                (None, Some(_)) => bail!("say take to take over a pull request"),
+                (None, None) => print_deps(&profile, &repo)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lets the boss take over linked repository `repo`'s dependency bot pull requests, or stops
+/// it, as its owner asked from the command line: audited.
+fn switch_deps(profile: &Profile, repo: &proofkin::github::Repo, on: bool) -> Result<()> {
+    use proofkin::repo_lessons::{By, set_deps};
+    let by = By {
+        name: profile.name.clone(),
+        id: profile.identity()?.public().to_string(),
+    };
+    let changed = set_deps(profile, repo, on, &by, "the command line")?;
+    let was = if changed { "" } else { " (it was already)" };
+    let what = if on {
+        "on: the boss takes over its Dependabot and Renovate pull requests whose CI fails, merges \
+         those whose CI passes once their diff passes its review, and major version updates \
+         wait for you"
+    } else {
+        "off: the boss neither takes over nor merges its Dependabot and Renovate pull requests \
+         on its own"
+    };
+    println!(
+        "profile '{}': dependency bot pull requests of {} {what}{was}",
+        profile.name, repo.slug
+    );
+    Ok(())
+}
+
+/// `proofkin repo deps take`: takes over a bot's pull request through the profile's running
+/// web UI, where its plans run.
+async fn take_deps(profile: &Profile, repo: &proofkin::github::Repo, pull: u64) -> Result<()> {
+    match proofkin::ui::deps_take_in_running_ui(profile, &repo.name, pull).await? {
+        Some(message) => println!("{message}"),
+        None => bail!(
+            "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \
+             take over a pull request",
+            profile.name
+        ),
+    }
+    Ok(())
+}
+
+/// Says whether the boss takes over linked repository `repo`'s dependency bot pull requests,
+/// and what it did with each.
+fn print_deps(profile: &Profile, repo: &proofkin::github::Repo) -> Result<()> {
+    use proofkin::repo_deps::{State, handled};
+    let on = if proofkin::repo_lessons::deps_on(profile, repo)? {
+        "on"
+    } else {
+        "off"
+    };
+    println!("dependency bot pull requests of {}: {on}", repo.slug);
+    for (number, pull) in handled(profile, repo)? {
+        let what = match &pull.state {
+            State::Waiting { why } => format!("waits for you: {why}"),
+            State::Taking { .. } => "its plan is being drafted".to_owned(),
+            State::Taken { plan, run, .. } => format!("taken over by plan {plan} (run {run})"),
+            State::Failed { why, .. } => format!("couldn't be taken over: {why}"),
+            State::Held { why, .. } => format!("waits for you: {why}"),
+            State::Merged { head, .. } => format!("merged by the boss at {head}"),
+            State::Queued { head, .. } => format!("in the merge queue at {head}"),
+            State::Rebasing { head, .. } => {
+                format!("behind its base branch at {head}: its bot was asked to rebase it")
+            }
+        };
+        println!("  #{number} ({}) {}: {what}", pull.bot, pull.title);
     }
     Ok(())
 }
