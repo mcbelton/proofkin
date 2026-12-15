@@ -121,6 +121,7 @@ fn word(verdict: Verdict) -> &'static str {
         Verdict::Real => "real",
         Verdict::Flaky => "flaky",
         Verdict::Urgent => "urgent",
+        Verdict::Recovered => "recovered",
     }
 }
 
@@ -133,9 +134,14 @@ fn marked(body: &str) -> Option<(EndpointId, Option<Verdict>)> {
     let by = words.next()?.parse().ok()?;
     // When it last acted comes first.
     let found = words.nth(1).and_then(|said| {
-        [Verdict::Real, Verdict::Flaky, Verdict::Urgent]
-            .into_iter()
-            .find(|verdict| word(*verdict) == said)
+        [
+            Verdict::Real,
+            Verdict::Flaky,
+            Verdict::Urgent,
+            Verdict::Recovered,
+        ]
+        .into_iter()
+        .find(|verdict| word(*verdict) == said)
     });
     Some((by, found))
 }

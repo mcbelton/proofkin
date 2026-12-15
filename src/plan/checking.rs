@@ -286,6 +286,19 @@ pub(super) fn work_item_version_note(peer: &PeerInfo) -> Option<String> {
     ))
 }
 
+/// What a pull request step's card says when its plan supersedes pull requests but `peer`
+/// runs a release from before [`crate::pulls::SUPERSEDES_SINCE`], which opens the pull request
+/// without naming them (#2529). The boss still closes them once it merges.
+pub(super) fn supersedes_version_note(peer: &PeerInfo) -> Option<String> {
+    let since = crate::pulls::SUPERSEDES_SINCE;
+    let version = peer.version.as_deref().filter(|_| peer.older_than(since))?;
+    Some(format!(
+        "its pull request won't name the pull requests the plan supersedes: {} runs v{version} \
+         (v{since} names them)",
+        peer.name
+    ))
+}
+
 /// What the check says of a step that names skills only its folder's repository keeps
 /// (`names`, see [`Skills::sections_in`]) when peers `able` to run it are from before
 /// [`crate::repository_skills::SINCE`]: they don't read repository skills, so they would run
@@ -440,6 +453,20 @@ pub(super) fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
             ));
         }
         if let Some(reason) = crate::shares::changed_refusal(share.access) {
+            return Some(format!("folder '{folder}' on {}: {reason}", peer.name));
+        }
+    }
+    if step.checks.iter().any(|c| c == crate::spec::HOOKS) {
+        if peer.older_than(crate::spec::HOOKS_SINCE) {
+            return Some(format!(
+                "{} runs v{}: it has no check {} (v{} does)",
+                peer.name,
+                peer.version.as_deref().unwrap_or_default(),
+                crate::spec::HOOKS,
+                crate::spec::HOOKS_SINCE
+            ));
+        }
+        if let Some(reason) = crate::shares::hooks_refusal(share.access) {
             return Some(format!("folder '{folder}' on {}: {reason}", peer.name));
         }
     }
@@ -2495,6 +2522,45 @@ ship after build pr #any:app",
         );
     }
 
+    /// Issue #2523: the plan check accepts the built-in `hooks` in `verify=` where the folder
+    /// can run it (a worker on v0.56.19 or later, with full access in it), with no folder
+    /// check of that name, and says why elsewhere.
+    #[test]
+    fn the_plan_check_accepts_the_hooks_check_where_the_folder_can_run_it() {
+        let mut worker = any_peer("worker", vec![Provider::Copilot], &["app"]);
+        worker.shares[0].access = Access::Full;
+        worker.shares[0].checks = vec!["fmt".into()];
+        let step = Plan::parse("fix @worker:app verify=fmt,hooks Fix it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(step.checks, ["fmt", "hooks"]);
+        for version in [None, Some("0.56.19"), Some("0.100.0")] {
+            worker.version = version.map(str::to_owned);
+            assert_eq!(unable(&step, &worker), None, "{version:?}");
+        }
+        worker.version = Some("0.56.18".into());
+        assert_eq!(
+            unable(&step, &worker).as_deref(),
+            Some("worker runs v0.56.18: it has no check hooks (v0.56.19 does)")
+        );
+        worker.version = None;
+        worker.shares[0].checks.clear();
+        let only_hooks = Plan::parse("fix @worker:app verify=hooks Fix it")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(unable(&only_hooks, &worker), None);
+        worker.shares[0].access = Access::WorkspaceWrite;
+        assert_eq!(
+            unable(&only_hooks, &worker).as_deref(),
+            Some(
+                "folder 'app' on worker: check hooks runs the repository's own git hooks, so it \
+                 needs full access"
+            )
+        );
+    }
+
     #[test]
     fn the_plan_check_says_whether_any_peer_can_run_an_any_step() {
         let dir = tempfile::tempdir().unwrap();
@@ -3081,6 +3147,24 @@ ship after build pr #any:app",
             ))
         );
         assert_eq!(work_item_version_note(&peers[1]), None);
+    }
+
+    /// Issue #2529: a pull request step of a plan that supersedes pull requests names, on its
+    /// card, a peer from before pull requests name them: its description wouldn't.
+    #[test]
+    fn a_pull_request_steps_card_names_a_peer_before_superseded_pull_requests_are_named() {
+        let since = crate::pulls::SUPERSEDES_SINCE;
+        let mut peers = worktree_peers(&["old", "new"]);
+        peers[0].version = Some("0.56.18".into());
+        peers[1].version = Some(since.into());
+        assert_eq!(
+            supersedes_version_note(&peers[0]),
+            Some(format!(
+                "its pull request won't name the pull requests the plan supersedes: old runs \
+                 v0.56.18 (v{since} names them)"
+            ))
+        );
+        assert_eq!(supersedes_version_note(&peers[1]), None);
     }
 
     /// Issue #2309: a fan-in goes only to a peer whose release merges the work of each step it

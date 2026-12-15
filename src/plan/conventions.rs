@@ -19,7 +19,8 @@
 //! ```
 //!
 //! `squad:` is the squad the folder's steps run on, `checks:` where checks run (as a plan's
-//! `checks:` line), `verify:` the checks each model step there runs (`verify=`), `wait:
+//! `checks:` line), `verify:` the checks each model step there runs (`verify=`): the folder's
+//! own or built-in ones, such as `hooks`, which runs the repository's own git hooks; `wait:
 //! overlapping` makes a plan wait for the plans running here that have started and the open
 //! pull requests that change the same files (`wait:` lines), `shared:` the shared docs, as
 //! CODEOWNERS patterns (README.md and CHANGELOG.md without it), `steps:` how many steps a
@@ -1079,7 +1080,8 @@ impl Linked {
     /// The `wait:` lines that the `wait: overlapping` of the conventions of `plan`'s steps'
     /// folders gives it, for the plans running here that have started (not `this`, the plan
     /// itself once it runs here, nor one of [`Self::unstarted`]) and the open pull requests
-    /// that change the same files: for each, those that settle it waiting least, for a
+    /// that change the same files (not those it takes over, `supersedes:`, #2529): for each,
+    /// those that settle it waiting least, for a
     /// running plan's open pull requests when the files come only from them, else for the
     /// plan or pull request ([`Overlap::narrowest_waits`]). What it waits for already isn't
     /// waited for again, and an overlap only in the conventions' shared docs
@@ -1165,7 +1167,9 @@ impl Linked {
                 .get(&repo.repo.to_ascii_lowercase())
                 .into_iter()
                 .flatten()
-                .filter(|pull| !own.contains(&pull.number))
+                .filter(|pull| {
+                    !own.contains(&pull.number) && !plan.supersedes_pull(&repo.repo, pull.number)
+                })
                 .cloned()
                 .collect();
             let waitable = tracker.is_some_and(|t| t.eq_ignore_ascii_case(&repo.repo));
@@ -2180,6 +2184,60 @@ mod tests {
         );
     }
 
+    /// Issue #2523: plan conventions whose `verify:` names the built-in `hooks` give it to each
+    /// model step in the folder, with the step's own checks, and not to its sign-offs, its
+    /// pull request steps or steps in other folders; the plan they give departs from nothing.
+    #[test]
+    fn plan_conventions_with_verify_hooks_give_it_to_the_folders_model_steps() {
+        let linked = Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse("---\nverify: fmt, hooks\n---\n").unwrap(),
+                missing_docs: Vec::new(),
+            }],
+            ..Linked::default()
+        };
+        assert_eq!(linked.repos[0].conventions.verify, ["fmt", "hooks"]);
+        let squads = SquadStore::default();
+        let text = "fix @w1:app verify=fmt Fix it\n\
+                    review after fix @w1:app apply=fix Review it\n\
+                    ok after review approve @me Approve it\n\
+                    ship after ok pr @w1:app\n\
+                    web @w1:web Change the site";
+        let applied = linked.apply(text, "", &[], &squads, None).text;
+        let plan = Plan::parse(&applied).unwrap();
+        let checks = |id: &str| {
+            let step = plan.steps.iter().find(|s| s.id == id).unwrap();
+            let mut checks = step.checks.clone();
+            checks.sort();
+            checks
+        };
+        assert_eq!(checks("fix"), ["fmt", "hooks"], "{applied}");
+        assert_eq!(checks("review"), ["fmt", "hooks"], "{applied}");
+        for id in ["ok", "ship", "web"] {
+            assert!(checks(id).is_empty(), "{id}: {applied}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let departures = linked.departures(&plan, &[], &squads, &skills, PlanChecks::Local);
+        assert_eq!(departures, Vec::new());
+        let unapplied = Plan::parse(text).unwrap();
+        let departed = linked.departures(&unapplied, &[], &squads, &skills, PlanChecks::Local);
+        assert_eq!(
+            departed[0].fixes,
+            [Fix {
+                label: "Add verify=hooks".into(),
+                edits: vec![Edit::Add {
+                    step: "fix".into(),
+                    option: "verify=hooks".into(),
+                }],
+            }],
+            "{departed:#?}"
+        );
+    }
+
     /// Issue #1943: a step that says `pin=strict` truly needs its machine. Applying its folder's
     /// plan conventions (as drafting does) leaves it on its peer, where a step without it goes
     /// to the conventions' squad, and the plan check doesn't warn that it departs from them,
@@ -2282,6 +2340,54 @@ mod tests {
     /// The comment a plan gets when the conventions of folder app (acme/app) change it.
     const APPLIED: &str =
         "// Plan conventions of app (acme/app, .proofkin/plan-conventions.md) applied";
+
+    /// Issue #2529: Dependabot's open pull requests #2502 and #2506 change Cargo.toml, as
+    /// does a plan of folder app, whose conventions say `wait: overlapping`, and so does #7.
+    /// Without a `supersedes:` line the plan waits for all three, at drafting and at its start.
+    /// With `supersedes: #2502, acme/app#2506` it waits for neither of them, only for #7, which
+    /// it doesn't take over; a pull request of another repository with #2506's number doesn't
+    /// take #2506 out.
+    #[test]
+    fn a_plan_makes_no_overlap_wait_for_the_pull_requests_it_supersedes() {
+        let mut linked = linked_app("---\nwait: overlapping\n---\n", Vec::new());
+        let pull = |number: u64, title: &str| OpenPull {
+            number,
+            title: title.into(),
+            files: BTreeSet::from(["Cargo.toml".to_owned()]),
+        };
+        linked.pulls.insert(
+            "acme/app".into(),
+            vec![
+                pull(2502, "Bump lopdf from 0.38 to 0.42"),
+                pull(2506, "Bump cross-spawn from 7.0.6 to 7.1.2"),
+                pull(7, "Pin the toolchain"),
+            ],
+        );
+        let squads = SquadStore::default();
+        let waits_of = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            let mut waits: Vec<String> = linked
+                .overlap_waits(&plan, None, &[], &squads, Some("acme/app"))
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            waits.sort();
+            waits
+        };
+        let deps = "deps @w1:app Change Cargo.toml to update lopdf and cross-spawn";
+
+        assert_eq!(waits_of(deps), ["#2502", "#2506", "#7"]);
+
+        let taking_over = format!("supersedes: #2502, acme/app#2506\n{deps}");
+        assert_eq!(waits_of(&taking_over), ["#7"]);
+        assert_eq!(
+            drafted(&linked, &taking_over),
+            format!("supersedes: #2502, acme/app#2506\n{APPLIED}\nwait: #7\n{deps}")
+        );
+
+        let elsewhere = format!("supersedes: #2502, acme/lib#2506\n{deps}");
+        assert_eq!(waits_of(&elsewhere), ["#2506", "#7"]);
+    }
 
     /// What the plan check says of an overlap that the `wait: overlapping` of folder app's
     /// conventions makes a plan wait for (#2577).

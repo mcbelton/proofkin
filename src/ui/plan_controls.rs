@@ -1472,11 +1472,17 @@ fn add_wait(shared: &Shared, plan: u64, text: &str) -> Result<String, ApiError> 
     }
     let running = running_plans(shared);
     let runs_dir = shared.info.profile.runs_dir();
-    let errors = waits::check(
+    let mut errors = waits::check(
         std::slice::from_ref(&wait),
         control.wait_repo.as_deref(),
         |n| waits::known_plan(&runs_dir, &running, &shared.ending, n),
     );
+    errors.extend(waits::check_superseded(
+        std::slice::from_ref(&wait),
+        &control.written.supersedes,
+        control.wait_repo.as_deref(),
+        control.repo.as_deref(),
+    ));
     if let Some(error) = errors.into_iter().next() {
         return Err(bad_request(error));
     }

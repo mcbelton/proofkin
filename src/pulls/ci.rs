@@ -25,6 +25,7 @@ mod artifacts;
 mod evidence;
 mod excerpt;
 
+pub(crate) use artifacts::{named_zip, zip_text};
 pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
 
 const CHECKS: &str = "(
@@ -1153,6 +1154,41 @@ async fn gh_output(
         .await
         .with_context(|| format!("GitHub didn't answer {what}"))?
         .with_context(|| format!("running gh for {what}"))
+}
+
+/// The failed steps' log of job `job` of repository `target` (`host/owner/name`), of a run that
+/// completed, read once with `creds` as a CI-fix round reads it ([`FailedCheck::log`]),
+/// redacted and excerpted ([`CiLog::read`]). Fix main first puts it in the plan of a real
+/// break of main (#2617), which can't wait the round's tries.
+pub(crate) async fn failed_job_log(
+    creds: &GithubCredentials,
+    target: &str,
+    job: u64,
+) -> Result<CiLog> {
+    let job = job.to_string();
+    let args = [
+        "run",
+        "view",
+        "--repo",
+        target,
+        "--job",
+        &job,
+        "--log-failed",
+    ];
+    let out = gh_output(creds, &args, "the failed job log request").await?;
+    if !out.status.success() {
+        let said = crate::redact::redact(&String::from_utf8_lossy(&out.stderr)).0;
+        let said: String = crate::runs::one_line(&said).chars().take(200).collect();
+        bail!("gh refused the job's log: {said}");
+    }
+    if out.stdout.is_empty() {
+        bail!("GitHub gave an empty log");
+    }
+    Ok(CiLog::read(
+        &String::from_utf8_lossy(&out.stdout),
+        "the failed job's log",
+        1,
+    ))
 }
 
 fn ordinal(n: u32) -> String {

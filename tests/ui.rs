@@ -707,6 +707,26 @@ async fn the_allowlist_grants_and_withdraws_upgrade_and_control_while_connected(
             .call("POST", "/api/trust", Some(json!({ "ticket": ticket })))
             .await;
         assert_eq!(added.status, 200, "{}", added.body);
+        if page.id() == worker.id() {
+            // The worker's dial, before the boss allows it, must be refused before the boss's
+            // own: else both could connect, and the simultaneous dial's tie-break would close
+            // one while the test checks that the worker stays connected.
+            let refused = worker.id();
+            tokio::time::timeout(wait(), async {
+                loop {
+                    let state = boss.call("GET", "/api/state", None).await.json();
+                    if state["feed"]
+                        .as_array()
+                        .is_some_and(|feed| feed.iter().any(|item| item["peer"] == refused))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the boss refused the worker's dial before allowing it");
+        }
     }
     connect_chat(&boss, &worker).await;
 

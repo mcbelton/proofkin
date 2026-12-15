@@ -132,6 +132,12 @@ pub(crate) fn changed_refusal(access: Access) -> Option<&'static str> {
         .then_some("check changed runs the folder's tests, so it needs full access")
 }
 
+/// Why a task may not run the built-in check `hooks`, which runs the repository's own hooks.
+pub(crate) fn hooks_refusal(access: Access) -> Option<&'static str> {
+    (access < Access::Full)
+        .then_some("check hooks runs the repository's own git hooks, so it needs full access")
+}
+
 /// What a peer learns about a share: its name, its repository, the access it would get
 /// and the names of its checks and MCP servers it may use. Local paths, commands
 /// and server definitions are never sent.

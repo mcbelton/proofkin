@@ -256,7 +256,7 @@ repository are built in the tests with test keys.
 
 ```powershell
 proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
-proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
+proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, each folder's git hook setup (pre-commit, husky, lefthook or a committed core.hooksPath folder, or none) with the hook tools and pre-commit hook environments it needs that this machine lacks and how to install them, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
 proofkin peers id --profile me                          # send your ticket to your peers
@@ -3090,8 +3090,12 @@ report after api,tests @helper Write a one-paragraph status report
   its timeout, not counting its checks. The time its member runs the step's checks after its
   model (`verify=`, on each attempt) doesn't count either, and has no limit of the timeout's:
   the checks keep their own limits, so a step whose model finishes in time isn't cancelled
-  while its checks run ([check time and timeouts](docs/check-time.md)). Once its task runs,
-  its card says how much of its timeout it has used (*Timeout: ran 52 min of its 1 h, not
+  while its checks run ([check time and timeouts](docs/check-time.md)). Nor does the time a
+  pull request step's pull request is ready while its merge is held (**Hold merge**,
+  `merge=hold`, or **Hold all merges**): it counts as waited, so a hold longer than its
+  timeout, overnight say, doesn't cancel the step ([Holding merges](#holding-merges)). Once
+  its task runs, its card says how much of its timeout it has used (*Timeout: ran 52 min of
+  its 1 h, not
   counting 25 min merging its base branch; checks 14 min, counted apart*), and while its
   member merges, whether this time counts. If its timeout still cancels it while it merges
   (it merged longer than its timeout, or a member on an older release doesn't say when it
@@ -3348,6 +3352,21 @@ after it**:
   `wait: off`: the plan waits for nothing, overlaps included, and runs beside them, so their
   pull requests may conflict. `wait: off` goes with no other `wait:` line, and stays with the
   plan through restarts and resumes ([#2577](https://github.com/mcbelton/proofkin/issues/2577)).
+- **A plan that takes over pull requests names them** with a `supersedes:` line, before its
+  steps: `supersedes: #2502, acme/app#2506` (`#N` is a pull request of the repository its
+  steps' folders are in; commas or spaces between them; several lines add up). The plan
+  makes no wait for them: the conventions' `wait: overlapping` leaves them out, and the plan
+  check shows no overlap with them. It refuses an entry written otherwise, one named twice,
+  and a `wait:` line for one of them, since such a pull request closes only once the plan's
+  own merges. When the goal says the plan takes over pull requests, the drafter writes the
+  line, naming each one the goal names
+  ([#2529](https://github.com/mcbelton/proofkin/issues/2529)). The plan's pull request names
+  them in its description (*Supersedes #2502, acme/app#2506.*), and once it merges, the boss
+  comments on each one in the same repository that is still open, naming the pull request
+  that merged, and closes it (a Dependabot or Renovate one closes itself, so it only gets the
+  comment). Those already merged or closed stay as they are, as do those of
+  another repository. A team run's boss closes none, and on Azure Repos neither happens. A
+  peer before v0.56.19 opens the pull request without the line, and the step's card says so.
 
 Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text`, which
 names the files that make the plan wait while it waits, *...: both change ui/app.js*,
@@ -4019,6 +4038,14 @@ while, for example during a release (#1125):
   release it (#1198). A hold is kept with the run, so it survives restarts of the boss
   and of the step's agent; `merge=hold` holds the step once per run, so a released step
   stays released after a restart.
+- **Held time doesn't count against the step's timeout** (#2607). The time a step spends with
+  its pull request ready and its merge held, by its own hold or by **Hold all merges**,
+  counts as waited, not run, so a hold longer than the step's `timeout=`, overnight for
+  example, doesn't cancel it. Its card's Timeout line says so (*Timeout: ran 1 h of its 3 h,
+  not counting 4 h 40 min with its merge held*), and its timing reports the held time as
+  waited. The progress line still says **merge held by you**, and releasing the hold merges
+  as usual. Time before the pull request is ready (conflicts, CI fixes and review rounds), and
+  other work the step does while held, still counts against its `timeout=`.
 - **Holds survive a resume.** A run that resumes a stopped one, whether resumed
   automatically after its member stopped, by **Resume…** or by a lead's `resume_run`, keeps
   the merge holds and step holds of the steps it reuses or runs again, with the same who,
@@ -4093,21 +4120,41 @@ the plan that fixes it, and holds other merges until main passes. The details:
 - **The triage.** For an issue a workflow opened about a failed run on main, or a person's that
   links a run of the repository that failed on main: if another of your agents or a person
   already re-ran that run, its newer attempt answers it, and the boss re-runs nothing and waits
-  for that attempt's result. Else the boss looks for a newer run of that workflow on main that
+  for that attempt's result. Else the boss checks whether main has recovered (below), then
+  looks for a newer run of that workflow on the failing commit, or an earlier one, that
   passed. Without one, it re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
   waits for the result; if GitHub refuses because a re-run already runs (HTTP 403, *This
   workflow is already running*), it waits for that one. Neither is a verdict by itself: the
   issue is judged from that attempt's result, flaky if it passed and real if it failed. Nor is
   a server error, a rate limit or a timeout: the next look tries again, and finds the attempt
   if GitHub started it.
+  - **Recovered** (a run of that workflow on a newer commit than the failing one passed):
+    before it calls a failure real, and again before it drafts the plan, the boss reads the
+    completed runs of the same workflow on the default branch. Newer is by the branch's
+    history, not by when a run ended: a re-run of the failing commit's run may end after the
+    runs of later commits. If the newest run on a commit that comes after the failing one
+    passed, main has recovered: the boss closes the issue as recovered, naming that run and its
+    commit, drafts no plan and holds no merge (a merge hold it already set is lifted). It does
+    this whoever re-ran the failing run, even when the re-run's attempt failed too. If that
+    newest run failed instead, the break is real on its commit. The last pass it names is the
+    newest passing run, not an older one.
   - **Flaky** (the newer run, or the re-run, passed): it comments so on the issue, labels it
     `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
     order between tests); it never raises a timeout or adds a retry.
-  - **Real** (the re-run failed again): it comments so, and drafts and starts a plan at
-    priority **urgent**. The plan's first step finds the merge that broke main by testing the
-    merges since main last passed, and ends with `Broke main: #N`; then the plan fixes the
-    break forward, in a pull request that closes the issue.
+  - **Real** (the re-run failed again, and no newer run has passed): it comments so, and drafts
+    and starts a plan at priority **urgent**. The plan's first step, `find`, finds the merge
+    that broke main by testing the merges since main last passed, and ends with `Broke main:
+    #N`; then the plan fixes the break forward, in a pull request that closes the issue.
+    - **The evidence is in the `find` step's text.** Steps can't run `gh` in their sandbox, so
+      the boss reads with its own GitHub account, and puts in that step's text, what the step
+      can't fetch: the names of the failing jobs, the tail of each failing job's log (as a
+      CI-fix round gets it), and, when the UX check failed, its failures from the small
+      `ux-summary` artifact (else from `ux-report`): the failing screens and their errors. A
+      part it can't read is named there as missing.
+    - **The `fix` step builds on `find`'s result, not on a patch.** `find` only reports, so
+      `fix` runs `after find` without `apply=find` and gets find's result. A later step, such
+      as the review or the pull request, applies the repair's change.
   - **A person's `P0` issue that links no failed run on main** skips the triage: its plan is
     urgent, and it holds no merge, since `P0` also means a release or the boss is blocked.
 
@@ -6230,7 +6277,8 @@ ship after ok pr @alice:shop
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person,
   or `merge=hold` (**Start with its merge held**) to start it with its merge
-  [held](#what-the-boss-does-by-itself) until you release it.
+  [held](#what-the-boss-does-by-itself) until you release it. The time it is ready and held
+  doesn't count against its `timeout=` ([holding merges](#holding-merges)).
   With the merge queue on (the default), the boss merges ready pull requests in turn per
   repository. It tests up to 4 together on a `proofkin/queue/<n>` branch with one CI run
   when the repository's CI runs on those branches (#1174). A pull request that takes its
@@ -6291,6 +6339,42 @@ ship after ok pr @alice:shop
   `merge=hold` and `delegate=off`. It needs edit access (`workspace-write` or `full`) in the
   folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
+
+#### Pull requests a plan supersedes
+
+A plan that takes over other pull requests, such as a bot's update whose CI fails, names
+them with a `supersedes:` line (#2529):
+
+```text
+supersedes: #2502, acme/app#2506
+fix @alice:app verify=test Redo the lopdf update the two pull requests make
+```
+
+- **What it names.** Pull requests of the plan's own repository as `#N`, others as
+  `owner/repo#N`; separate several with commas, or use several lines, which add up. A pull
+  request named twice counts once, and a name that isn't a pull request number is dropped
+  from the description. The drafter writes the line when the goal says the plan takes over
+  or supersedes pull requests, naming each one the goal names and no other.
+- **They make no wait.** A superseded pull request that changes the same files adds no
+  `wait: overlapping` wait, and the plan check refuses a `wait:` line for one: it would wait
+  for a pull request that closes only after ours merges. Where the plans' tracker repository
+  is the one the steps work in, `wait: #7` and `supersedes: acme/app#7` (or the reverse) name
+  the same pull request, and the check refuses them too.
+- **Ours names them.** The plan's pull request step opens its pull request with a
+  `Supersedes #2502, acme/app#2506` line in its description. On Azure Repos, where `#N` names
+  a work item, the description names none.
+- **The boss closes them when ours merges.** Once GitHub reports our pull request merged
+  from its step's branch, the boss comments on each superseded pull request of the same
+  repository that is still open, naming ours, and closes it. Dependabot and Renovate pull
+  requests get the comment only: their bot closes them once the update is on the base branch,
+  and would take one closed for it as the update declined. A superseded pull request that
+  is already merged or closed stays as it is, and so does one whose comment fails, which
+  stays open. Superseded pull requests in another repository, and those of a team run the
+  boss leads for a peer, are never closed. The results go to the boss's log; the card
+  doesn't show them.
+- **Peers.** Naming and closing need the folder's agent to run release 0.56.19 or later. The
+  step's card names an older peer, whose pull request doesn't name the superseded ones, and
+  the boss closes none for it.
 
 **After the run.** A plan without a `pr` step can still have its work opened: in the web
 UI, a finished run's card (under **Evidence runs**) has **Open pull request of `step`…**
@@ -6472,8 +6556,10 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `priority: urgent`, `high`, `normal` or `low` | Says how much the plan's work matters: where its work waits for room, the higher priority starts first, and no step that runs stops. Without it, `normal`. Any case; another value is refused. You can change it while the plan runs or waits; see [plan priority](#plan-priority). |
 | `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
 | `wait: #N`, `wait: owner/repo#N` or `wait: plan N` | Holds the whole plan: no step starts until the issue is closed as completed (or the pull request merged), or until plan N has finished with its pull requests merged. See [Plans that wait](#plans-that-wait-and-plans-that-touch-the-same-files). |
+| `supersedes: #N` or `supersedes: owner/repo#N`, several separated by commas | Names the pull requests this plan takes over, such as a bot's that failed CI. They make no wait: `wait: overlapping` adds none for them, and the plan check refuses a `wait:` line for one. The plan's pull request names them in its description, and when it merges the boss closes each that is still open. See [Pull requests a plan supersedes](#pull-requests-a-plan-supersedes) (#2529). |
 
-Use each of these lines at most once, except `wait:`, which a plan may have several of.
+Use each of these lines at most once, except `wait:` and `supersedes:`, which a plan may have
+several of; the pull requests of several `supersedes:` lines add up.
 `model:`, `effort:` and `context:` don't apply to sign-offs,
 pull requests, team steps or `@workiq` steps. The plan check warns about an unused
 choice, and refuses one that no peer a step may go to offers. Comments (`//`) stay out of the run, so say
@@ -6492,7 +6578,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 
 | Step option | What it does |
 | --- | --- |
-| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). |
+| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). `verify=hooks` runs the repository's own pre-commit and commit-msg hooks on the step's changes, from the base branch's hook config (see [the `hooks` check](#the-hooks-check)). |
 | `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. A Copilot run that reaches that limit on the step's last attempt, having changed files, goes on once more from where it stopped (*going on past the 1 h limit (once)*), and the step's checks then decide as usual; a second time-out fails the step ([a model run that stops](#model-run-stops)). |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
 | `apply=step` or `apply=a,b` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The step must run after each step it applies (`after`), and the earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). A change in that work to a file in the repository's `.proofkin/` applies only if this step's own words name the file as one it changes ([What tasks may do](#what-tasks-may-do)). Needs edit access in a `--worktrees` folder. Several steps (`apply=a,b`) make a [fan-in](#fan-in-steps): it runs after all of them, starts from the first one's commit, merges the others' patches onto it in the order given, and leaves any conflict for its model. |
@@ -6629,6 +6715,57 @@ the change adds or edits no Rust test, and changes no source file with unit test
 needs full access in the folder and a worker on v0.56.0 or later, which the plan check
 says; it isn't run on demand, nor by a merge round. Its output names the tests it ran.
 
+<a id="the-hooks-check"></a>
+
+**The `hooks` check: the repository's own commit hooks** (issue #2523). Proofkin's own git
+operations never run a repository's hooks: its worktrees commit with them off, and its clone
+updates and pushes run git with them off too, since a hook is the repository's code and a
+step's change could rewrite one. A step that should still pass the
+repository's pre-commit and commit-msg hooks names the built-in `hooks` check:
+`fix @alice:app verify=fmt,clippy,hooks ...`. After the model finishes, the worker's runtime
+runs it as it runs the other checks: in a check slot, without the agent's credentials, and
+within the checks' time limit, its failure going back to the model while attempts are left.
+It:
+
+- finds the hook setups of the commit the step started from, the way Connect and
+  `proofkin doctor` find them (below): pre-commit's `.pre-commit-config.yaml`, hook files in
+  husky's `.husky/`, lefthook's config, and a hooks folder committed to the repository that
+  `core.hooksPath` names. Scripts only in a clone's `.git/hooks` never run;
+- takes their config and scripts from that commit's tree, never from the step's worktree,
+  so a hook config or script the step changed is not what runs. That includes the scripts a
+  pre-commit config's local `language: script` hooks run;
+- first checks that what they need is installed on the member, as Connect and doctor check
+  it: pre-commit and the hook environments its config needs (`pre-commit install-hooks`
+  fetches them), lefthook, Node for husky, and the scripts' shell. Checks have no network, so
+  if one is missing it fails without running a hook, saying what is missing, on which member,
+  and how to install it;
+- runs them on a scratch copy of the repository with the step's change staged, never in the
+  step's folder: pre-commit hooks on the files the step changed, and commit-msg hooks on the
+  message the step's commit gets;
+- runs them only on a worker that can isolate them, denying them the network and writes
+  outside the check's scratch folder. No worker can yet: checks run on the host without an OS
+  sandbox. So there it launches no hook and fails, naming the hooks it found and why it ran
+  none; Connect and `proofkin doctor` still say which hook setup the repository has.
+
+With no hook setup, or no change, it passes, saying "Nothing to run". It needs full access in
+the folder. It isn't run on demand, nor in a pull request's review, CI-fix or merge rounds,
+which have no commit on the base branch to take the hooks from.
+
+**Which hook setup a repository has.** Connect a repository and `proofkin doctor` say which
+one it has, among the stack its checks use:
+
+- **pre-commit**: a `.pre-commit-config.yaml`;
+- **husky**: hook files in a `.husky/` folder;
+- **lefthook**: a lefthook configuration (`lefthook.yml`, `.lefthook.yml`, or another name
+  lefthook reads);
+- **a hooks folder**: a folder committed to the repository that `core.hooksPath` names.
+
+Plain scripts in a clone's `.git/hooks` are **no hook setup**: they differ per clone and can't
+come from the base branch. Nor does the `core.hooksPath` Proofkin sets for its own worktrees
+count. Connect and `proofkin doctor` also report a **hook tool or hook environment the setup
+needs and the worker lacks**, with its fix, so you can install it or drop `hooks` from
+`verify:` before a step fails on it ([Connect a repository](docs/connect-repository.md#git-hooks)).
+
 A step line is `name [after steps] [team|pr] @peer[:folder] or #squad [options] what to do`: options
 go before the task text (the plan check warns about one typed after it, but not text in
 backticks, which is taken as an example). The plan check also warns, without refusing the
@@ -6683,7 +6820,8 @@ review @alice:app verify=test Check the change:
 - <a id="worktrees"></a>**Worktrees** (`share add --worktrees`, for a git repository): each editing task runs on
   its own branch `p2p/<peer>/<task>-<time>` in its own worktree under
   `~/.proofkin-worktrees/<profile>` (in the profile's [work folder](docs/work-folder.md) when it
-  has one), with git hooks disabled. The work is committed there and
+  has one), with git hooks disabled (the repository's own hooks never run as git hooks; `verify=hooks`
+  [runs them as a check](#the-hooks-check)). The work is committed there and
   returned as a patch whose hash is signed. Your checkout is never touched and the tasks'
   checkouts stay separate. Review or merge the branch (`git log p2p/boss/...`) when you're
   happy. Removed worktrees keep their branch, until the agent's housekeeping deletes it once
@@ -7907,6 +8045,12 @@ missing, why (*Merge rules: 2 required reviewers: pull requests wait for people*
 fix, with a link to the setting or the doc. It reads only what Connect a repository and
 `proofkin doctor` read already, and changes nothing. See
 [How well Proofkin fits it](docs/connect-repository.md#how-well-proofkin-fits-it).
+
+Connect and `proofkin doctor` also say which **git hook setup** the repository has
+(pre-commit, husky, lefthook, or a committed hooks folder that `core.hooksPath` names), and
+whether the worker has the hook tool or environment it needs, so you can install it or leave
+`hooks` out of `verify:` ([the `hooks` check](#the-hooks-check),
+[Git hooks](docs/connect-repository.md#git-hooks)).
 
 #### Repositories without CI
 
@@ -11503,7 +11647,8 @@ and on manual dispatch. Failures on `main` or in the nightly run open or update 
 **UX check is failing on main**, labeled `P0`, and the next pass on `main` closes it with a
 comment linking that run and its commit. It lists every failure in the job's summary, and
 uploads the screenshots and the report as the `ux-report` artifact whether it passes or
-fails. The node tests and the evidence job don't run it. After the full run, it runs Board
+fails, and its failures alone (`summary.md` and `failures.json`) as the small `ux-summary`
+artifact. The node tests and the evidence job don't run it. After the full run, it runs Board
 items again five times each at 390 px light and 1024 px dark, where its fake GitHub's state
 lock once stayed (#2698).
 
@@ -15181,6 +15326,8 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/llm/copilot.rs](src/llm/copilot.rs): per-agent Copilot instance on the official Rust SDK (own token and `COPILOT_HOME`, and the developer prompt's MSVC environment its model's shell gets on Windows), with per-access tool allowlists and the path-checking permission handler
 - [src/llm/policy.rs](src/llm/policy.rs): workspace confinement, credential-file and code-execution-file rules, Proofkin's profile folders, the files of a repository's `.proofkin/` a step may change (and the plan check's rule for a file a step asks to change, and the paths no task may touch that the plan drafter is told), shell command scan, and what the shell sandbox may read of the Rust toolchain, the MSVC linker and C compiler with their developer prompt's environment, the Windows SDK and Node.js, and the model's temp folder
 - [src/changed_tests.rs](src/changed_tests.rs): the built-in [`changed` check](#the-changed-check): the Rust tests a change adds or edits and the unit tests of the source files it changes, each run by name, and checked again on the commit the step started from when they fail
+- [src/hooks_check.rs](src/hooks_check.rs): the built-in [`hooks` check](#the-hooks-check): the base branch's pre-commit, husky, lefthook and committed `core.hooksPath` hooks, taken from the commit the step started from and run on a scratch copy of its change, after checking the tools they need are installed, and only on a worker that isolates them (none yet)
+- [src/hook_setup.rs](src/hook_setup.rs): the git hook setups a repository has (pre-commit, husky, lefthook, a committed `core.hooksPath` folder), read from a working tree or a commit's tree, and the hook tools and pre-commit hook environments they need that the machine lacks: what Connect, `proofkin doctor` and the `hooks` check say
 - [src/profile.rs](src/profile.rs): profiles: private provider homes, per-profile secret storage, environment isolation, digital workers (owner accounts, role), one agent per profile
 - [src/workers.rs](src/workers.rs): digital workers: create (folders, both allowlists), delete, and the supervisor that runs them as background agents of their owner, starts again those that stop on their own, and takes over those that start with their owner but run out of its reach
 - [src/auth.rs](src/auth.rs): `auth login/status/logout` for Copilot, Claude and Codex

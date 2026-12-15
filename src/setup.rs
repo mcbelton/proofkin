@@ -1167,6 +1167,34 @@ fn keep_tools(
     }
 }
 
+/// Doctor's lines on the git hook setups of each of `profile`'s shared folders (see
+/// [`crate::hook_setup`]): which it has, or that it has none, and each hook tool or environment
+/// they need that this machine lacks, with how to install it. They don't make the machine
+/// unready: steps' commits don't run hooks.
+fn hook_setup_lines(profile: &Profile) -> Result<Vec<String>> {
+    use crate::hook_setup::{Line, Worker, folder_lines};
+    let shares = profile.shares()?;
+    if shares.shares.is_empty() {
+        return Ok(vec![format!(
+            "  hooks   {:<14} no shared folders",
+            profile.name
+        )]);
+    }
+    let worker = Worker::here();
+    let mut lines = Vec::new();
+    for share in &shares.shares {
+        let what = format!("hooks of {}", share.name);
+        for line in folder_lines(&share.path, &worker) {
+            lines.push(match &line {
+                Line::Ok(text) => report_line(true, &what, text),
+                Line::Missing(text) => report_line(false, &what, text),
+                Line::Note(text) => format!("       {what:<22} {text}"),
+            });
+        }
+    }
+    Ok(lines)
+}
+
 /// Doctor's lines on `profile`'s work folders for the OS `facts` tell of (see
 /// [`crate::work_folders`]): what set its work folder, if one did (see [`crate::work_dir`]), and
 /// its worktrees, clones and toolchain caches, each problem with what it costs and how to fix
@@ -1563,6 +1591,14 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         let (tools_ready, tools) = check_tools_ready(profile, &path)?;
         ready &= tools_ready;
         keep_tools(profile, toolchains, tools);
+        println!(
+            "  Git hook setups of profile {}'s folders (steps' commits don't run them), and the \
+             hook tools this machine lacks:",
+            profile.name
+        );
+        for line in hook_setup_lines(profile)? {
+            println!("{line}");
+        }
         for line in work_folder_lines(profile, &facts, &home) {
             println!("{line}");
         }

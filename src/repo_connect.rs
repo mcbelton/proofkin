@@ -1279,6 +1279,10 @@ impl<'a> Connector<'a> {
         if proposals.is_empty() {
             lines.push("No checks to add: none is proposed that the folder doesn't have".into());
         }
+        // Its git hook setups, which worktrees don't run, and the hook tools this machine lacks.
+        let hooks =
+            crate::hook_setup::folder_lines(&clone.path, &crate::hook_setup::Worker::here());
+        lines.extend(hooks.iter().map(|line| line.text().to_owned()));
         lines.extend(linked.notes.iter().cloned());
         let on = linked.on();
         let ask = (!proposals.is_empty()).then(|| {
@@ -2701,6 +2705,15 @@ mod tests {
         );
         assert_eq!(findings.as_deref(), Some("## Build\nRun `make build`."));
         assert!(read.iter().any(|f| f == "Makefile"), "{read:?}");
+        // It says the repository's git hook setup: none here.
+        assert!(
+            found
+                .lines
+                .iter()
+                .any(|l| l.starts_with("Git hooks: none (no pre-commit, husky or lefthook")),
+            "{:?}",
+            found.lines
+        );
         let (task, ctx) = &model.asked()[0];
         assert_eq!(ctx.access, ModelAccess::ReadOnly);
         assert!(task.prompt.contains("### Skill: build-run-discovery"));

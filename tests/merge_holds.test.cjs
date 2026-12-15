@@ -105,13 +105,15 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
 
   // Held and ready: who held it and since when, and Release hold… in that notice (#1198), not
   // in Hold merge's place next to Pause step. It says the boss merges it once the hold is
-  // released and CI is green, never that it merges it once it's green (#2424).
+  // released and CI is green, never that it merges it once it's green (#2424), and that the time
+  // it stays held doesn't count against the step's timeout (#2607).
   const ready = card.taskNode(step({ paused: holdBy }), true);
   assert.match(ready.textContent, /Waiting for the merge hold to be released/);
   assert.doesNotMatch(ready.textContent, /merges it once it's green/);
   const [line] = held(ready);
   assert.equal(line.textContent,
-    "Merge held Ready, held by you since at 1000. The boss merges it once the hold is released and CI is green.Release hold…");
+    "Merge held Ready, held by you since at 1000. The boss merges it once the hold is released and CI is green. "
+      + "The time it stays held doesn't count against the step's timeout.Release hold…");
   assert.equal(button(ready, "Hold merge"), undefined);
   const release = button(line, "Release hold…");
   assert.ok(release, "the notice of the hold offers Release hold…");
@@ -153,9 +155,11 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   // A plan that isn't going offers no release.
   assert.equal(button(card.taskNode(step({ paused: holdBy }), false), "Release hold…"), undefined);
 
-  // Held and not ready yet: it says so.
+  // Held and not ready yet: it says so, and that once ready the time held doesn't count (#2607).
   const notReady = step({ paused: holdBy, progress: { phase: "pull_request", text: "fixing CI" } });
-  assert.match(held(card.taskNode(notReady, true))[0].textContent, /^Merge held Held by you since at 1000\. Not ready yet/);
+  assert.equal(held(card.taskNode(notReady, true))[0].textContent,
+    "Merge held Held by you since at 1000. Not ready yet (its progress says why); once ready, it waits until you "
+      + "release the hold, and the time it stays held doesn't count against the step's timeout.Release hold…");
 
   // A refusal shows in the server's words.
   answer = async () => { throw new Error("step ship's merge is already held"); };

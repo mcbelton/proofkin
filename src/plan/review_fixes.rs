@@ -59,6 +59,13 @@ pub(crate) fn changes_nothing(step: &Step) -> bool {
     })
 }
 
+/// Whether `step` only reports (#2615): a model step told to change nothing that starts from
+/// no step's work, such as a diagnosis. It makes no work for a later step to build on: that
+/// step takes its result, not its patch.
+pub(crate) fn reports_only(step: &Step) -> bool {
+    step.apply.is_empty() && changes_nothing(step)
+}
+
 /// The checks that failed on the work a step ended with, signed by the peer that ran them:
 /// those the work caused, not ones that fail without it too. Empty for any other end.
 fn failed_checks(state: &StepState) -> Vec<&CheckResult> {

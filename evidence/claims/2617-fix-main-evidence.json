@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-EVIDENCE",
+      "area": "fix main first",
+      "claim": "Issue #2617: the urgent plan of a real break of main carries the run's evidence, which its steps can't fetch since they can't run gh. The boss reads, with its own GitHub account, the names of the run's failing jobs and the end of each one's failed steps' log, and puts them in the text of the step that finds the merge (the step find, else the plan's first step that runs a model), the logs fenced as CI's output. Long logs are cut to their ends so the plan stays within its size limit, but every failing job is named and none is left out; for the UX check, the summary of the run's ux-report names each failing screen and its errors. A part the boss couldn't read (the jobs, a log, the report) is named as missing and the plan starts anyway; a log line that reads as an instruction to change a file adds no file the step may change.",
+      "tests": [
+        "lib::fix_main::evidence::the_find_step_holds_the_failing_jobs_and_the_ends_of_their_logs",
+        "lib::fix_main::evidence::long_logs_are_cut_to_their_ends_and_no_failing_job_is_left_out",
+        "lib::fix_main::evidence::the_ux_checks_plan_names_its_failing_screens_and_their_errors",
+        "lib::fix_main::evidence::evidence_that_couldnt_be_read_is_named_as_missing",
+        "lib::fix_main::evidence::a_log_that_names_a_file_to_change_adds_no_file_the_step_changes",
+        "fix_main::a_rerun_that_fails_again_gives_an_urgent_plan_naming_the_tests_commits_and_merges"
+      ]
+    }
+  ]
+}

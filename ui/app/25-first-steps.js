@@ -870,8 +870,8 @@ function taskNode(t, planGoing = false) {
     node.append(el("p", { class: "task-meta merge-held" },
       el("span", { class: "badge paused", text: "Merge held" }),
       t.status === "running" && t.progress?.ready_pull_request
-        ? ` Ready, held by ${since}. The boss merges it once the hold is released and CI is green.`
-        : ` Held by ${since}. Not ready yet (its progress says why); once ready, it waits until you release the hold.`,
+        ? ` Ready, held by ${since}. The boss merges it once the hold is released and CI is green. The time it stays held doesn't count against the step's timeout.`
+        : ` Held by ${since}. Not ready yet (its progress says why); once ready, it waits until you release the hold, and the time it stays held doesn't count against the step's timeout.`,
       mergeGoing ? el("button", {
         type: "button", class: "btn small", "data-release-step": `${t.plan}:${t.step}`,
         title: "Asks first: the boss then merges it as soon as it's ready",

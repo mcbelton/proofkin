@@ -1,7 +1,9 @@
 //! What Fix main first reads and changes on GitHub, through the GitHub CLI's REST API with the
 //! profile's account: a repository's open `P0` issues, an issue's labels and comments, whether
-//! an issue's author can push, a workflow's runs on the default branch and a run's attempts, a
-//! re-run of a run's failed jobs, comments and labels.
+//! an issue's author can push, a workflow's runs on the default branch and a run's attempts,
+//! whether one commit comes after another, a re-run of a run's failed jobs, comments, labels,
+//! and closing an issue; and, for the plan of a real break, a run's jobs, their logs and its
+//! artifacts (see [`super::evidence`]).
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -85,6 +87,32 @@ impl Run {
                 .and_then(|a| u32::try_from(a).ok())
                 .unwrap_or(1),
             url: text("html_url"),
+        })
+    }
+}
+
+/// A job of a workflow run, as GitHub lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Job {
+    pub(super) id: u64,
+    pub(super) name: String,
+    pub(super) conclusion: Option<String>,
+}
+
+impl Job {
+    /// It failed or timed out: not one that passed, was skipped or cancelled.
+    pub(super) fn failed(&self) -> bool {
+        matches!(
+            self.conclusion.as_deref(),
+            Some("failure" | "timed_out" | "startup_failure")
+        )
+    }
+
+    pub(super) fn of(v: &Value) -> Option<Job> {
+        Some(Job {
+            id: v["id"].as_u64()?,
+            name: v["name"].as_str().unwrap_or_default().to_owned(),
+            conclusion: v["conclusion"].as_str().map(str::to_owned),
         })
     }
 }
@@ -193,6 +221,31 @@ impl Github {
         Ok(runs)
     }
 
+    /// Whether commit `head` comes after commit `base` in `repo`'s history: GitHub compares them
+    /// as `ahead`. A commit GitHub doesn't have (HTTP 404) comes after none.
+    pub(super) async fn comes_after(&self, repo: &str, base: &str, head: &str) -> Result<bool> {
+        match self
+            .get(&format!("repos/{repo}/compare/{base}...{head}?per_page=1"))
+            .await
+        {
+            Ok(compared) => Ok(compared["status"].as_str() == Some("ahead")),
+            Err(e) if format!("{e:#}").contains("(HTTP 404)") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Closes issue `number` of `repo` as completed.
+    pub(super) async fn close_issue(&self, repo: &str, number: u64) -> Result<()> {
+        self.api
+            .rest(
+                "PATCH",
+                &format!("repos/{repo}/issues/{number}"),
+                Some(&json!({ "state": "closed", "state_reason": "completed" })),
+            )
+            .await
+            .map(drop)
+    }
+
     /// Re-runs the failed jobs of run `id` of `repo` (`gh run rerun ID --failed`). GitHub
     /// refusing because the run is running again is [`Rerun::AlreadyRunning`]; any other
     /// refusal fails.
@@ -210,6 +263,43 @@ impl Github {
             Err(e) if already_running(&format!("{e:#}")) => Ok(Rerun::AlreadyRunning),
             Err(e) => Err(e),
         }
+    }
+
+    /// The jobs of the latest attempt of run `id` of `repo`, 100 at most, and how many GitHub
+    /// says it has.
+    pub(super) async fn jobs(&self, repo: &str, id: u64) -> Result<(Vec<Job>, u64)> {
+        let listed = self
+            .get(&format!(
+                "repos/{repo}/actions/runs/{id}/jobs?filter=latest&per_page=100"
+            ))
+            .await?;
+        let jobs: Vec<Job> = listed["jobs"]
+            .as_array()
+            .with_context(|| format!("GitHub didn't list the jobs of run {id} of {repo}"))?
+            .iter()
+            .filter_map(Job::of)
+            .collect();
+        let total = listed["total_count"].as_u64().unwrap_or(jobs.len() as u64);
+        Ok((jobs, total))
+    }
+
+    /// The failed steps' log of job `job` of `repo`, as a CI-fix round reads it, tried once
+    /// (see [`crate::pulls::ci::failed_job_log`]).
+    pub(super) async fn job_log(&self, repo: &str, job: u64) -> Result<crate::pulls::CiLog> {
+        let target = format!("{}/{repo}", self.creds.host);
+        crate::pulls::ci::failed_job_log(&self.creds, &target, job).await
+    }
+
+    /// The zip of artifact `name` of run `run` of `repo`, of at most `limit` bytes: none when
+    /// the run has no such artifact.
+    pub(super) async fn artifact_zip(
+        &self,
+        repo: &str,
+        run: u64,
+        name: &str,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        crate::pulls::ci::named_zip(&self.creds, repo, run, name, limit).await
     }
 
     /// Comments `body` on issue `number` of `repo`.
