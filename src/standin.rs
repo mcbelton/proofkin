@@ -98,6 +98,7 @@ pub mod polls;
 pub mod practice;
 pub mod reactions;
 mod responding;
+pub mod rule_of_two;
 mod settings;
 pub mod setup;
 pub mod sources;
@@ -937,8 +938,10 @@ impl StandIn {
     /// owner's Teams chats and when it wasn't running (see [`polls`]), the sensitivity labels its
     /// askers may get and the never-answer subjects included, with each topic (see
     /// [`Topic::describe`]) and a warning for each whose knowledge holds content they may not
-    /// get, or can't be read, and the watched Teams channels, then, while the agent should
-    /// poll, a warning unless it runs as a sign-in service (see [`hosting_warning`]), and
+    /// get, or can't be read, and the watched Teams channels, a warning for each live place and
+    /// topic where the Rule of Two holds answers (see [`rule_of_two::warnings`]), then, while
+    /// the agent should poll, a warning unless it runs as a sign-in service (see
+    /// [`hosting_warning`]), and
     /// whether the stand-in would be active now, and if not, why and what changes that.
     pub fn describe(&self, profile: &Profile) -> String {
         let name = &profile.name;
@@ -1011,6 +1014,9 @@ impl StandIn {
             "  mentions    {}\n",
             self.describe_mention_names()
         ));
+        for warning in rule_of_two::warnings(self) {
+            text.push_str(&format!("{warning}\n"));
+        }
         let why = self.inactive_when(&absence);
         if let Some(hosting) = polling.then(|| hosting_warning(profile)).flatten() {
             text.push_str(&format!("{hosting}\n"));

@@ -200,6 +200,7 @@ impl Decider {
             &standin,
             owner,
             asked,
+            &judged,
             poster.external_allowed_at,
             now,
         ) {
@@ -379,22 +380,25 @@ fn place_of(standin: &StandIn, asked: &Asked) -> Place {
 
 /// Why the stand-in holds a reply to the question `asked` instead of posting it at `now`, if
 /// it does: it was turned off, or turned off or paused where the question was asked, the owner
-/// is back and it answers there only while they are away, or a rule for posting holds it. A
-/// reply to an asker outside the owner's organization, or where people outside it can read it
-/// (see [`Asked::outsiders`]), is posted only while Outlook automatic replies are confirmed to
-/// go to everyone outside it.
+/// is back and it answers there only while they are away, or a rule for posting holds it, the
+/// Rule of Two among them, by the settings now, for `judged`, an answer decided while its place
+/// practiced (see [`StandIn::held_now`]). A reply to an asker outside the owner's organization,
+/// or where people outside it can read it (see [`Asked::outsiders`]), is posted only while
+/// Outlook automatic replies are confirmed to go to everyone outside it.
 fn held(
     profile: &Profile,
     standin: &StandIn,
     owner: &Owner,
     asked: &Asked,
+    judged: &Judgment,
     external_allowed_at: Option<i64>,
     now: i64,
 ) -> Option<String> {
     if !standin.enabled {
         return Some("the stand-in was turned off before the reply was posted".to_owned());
     }
-    if place_of(standin, asked).status == PlaceStatus::Paused {
+    let place = place_of(standin, asked);
+    if place.status == PlaceStatus::Paused {
         return Some(
             "you paused the stand-in where the question was asked before the reply was posted"
                 .to_owned(),
@@ -407,6 +411,9 @@ fn held(
              posted"
                 .to_owned(),
         );
+    }
+    if let Some(why) = standin.held_now(judged, &place) {
+        return Some(why);
     }
     let state = match standin.away {
         Away::Auto => away::State::load(&away::path(profile)).unwrap_or_default(),
@@ -2368,6 +2375,65 @@ mod tests {
         assert!(
             decided.iter().any(|line| line.contains(would)),
             "{decided:?}"
+        );
+    }
+
+    /// The Rule of Two holds by the settings when a reply would post: where the owner set the
+    /// place live while the stand-in decided a question there in practice, its answer from a
+    /// topic that offers MCP tools isn't posted. It is logged as not posted, saying why, and
+    /// waits in the queue, as a reply held after it was decided does.
+    #[tokio::test]
+    async fn a_place_set_live_while_deciding_posts_no_answer_from_a_topic_with_mcp_tools() {
+        let mut alice = Alice::new();
+        alice.with_agent(true);
+        alice.change(|standin| {
+            standin.topics[0].mcp = crate::standin::tests::mcp(&["tickets=get_ticket"]);
+            let standup = ListenedChat {
+                id: MEETING.to_owned(),
+                name: "Standup".to_owned(),
+                kind: ChatType::Meeting,
+                ..ListenedChat::default()
+            };
+            standin.set_listened_chats(vec![standup])
+        });
+        let path = alice.profile.standin_path();
+        alice.meanwhile("share the deck", move || {
+            StandIn::update(&path, |standin| {
+                standin.chats[0].status = Some(PlaceStatus::Live);
+                Ok(())
+            })
+            .unwrap();
+        });
+        alice.at("2026-12-15 09:00").await;
+        busy(&alice);
+        alice.at("2026-12-15 09:02").await;
+
+        let quoted: Vec<Value> = alice
+            .posts()
+            .iter()
+            .map(|post| post["jsonBody"]["messageIds"].clone())
+            .collect();
+        assert!(!quoted.contains(&json!(["meeting-2"])), "{quoted:?}");
+        let entries = alice.entries();
+        let standup = entries
+            .iter()
+            .find(|e| e.question_id.as_deref() == Some("meeting-2"))
+            .unwrap();
+        assert_eq!(
+            (standup.decision, standup.practice.as_ref()),
+            (Decision::Answer, None)
+        );
+        let why = "not posted: the Rule of Two holds the answer: by your settings now, the topic \
+                   payments-release offers the MCP tools of tickets, and the place is live";
+        assert!(
+            matches!(&standup.posting, Some(Posting::Failed { error, .. }) if error == why),
+            "{standup:?}"
+        );
+        let now = utc("2026-12-15 09:02") as u64;
+        let queue = log::queue(&alice.profile, now).unwrap();
+        assert!(
+            question_ids(&queue).contains(&"meeting-2".to_owned()),
+            "{queue:?}"
         );
     }
 

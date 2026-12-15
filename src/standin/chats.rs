@@ -978,12 +978,34 @@ pub(crate) mod tests {
     /// the excerpt it cites, and finds each answer grounded, counting the times it is asked
     /// and keeping each prompt. It writes the stand-in's replies only once `writes` is set
     /// (see [`written`]), and then passes each in the reply check; until then, the writing
-    /// step fails, and the template replies go.
+    /// step fails, and the template replies go. While it answers, the change
+    /// [`Alice::meanwhile`] set happens.
     #[derive(Default)]
     struct Model {
         asked: AtomicUsize,
         prompts: Mutex<Vec<String>>,
         writes: AtomicBool,
+        meanwhile: Mutex<Option<Meanwhile>>,
+    }
+
+    /// A change that happens once, while the model answers a question that holds the text.
+    type Meanwhile = (String, Box<dyn FnOnce() + Send>);
+
+    impl Model {
+        /// Makes the change [`Alice::meanwhile`] set, once, when the answer's `prompt` holds
+        /// its text.
+        fn answering(&self, prompt: &str) {
+            let change = {
+                let mut meanwhile = self.meanwhile.lock().unwrap();
+                match meanwhile.as_ref() {
+                    Some((text, _)) if prompt.contains(text.as_str()) => meanwhile.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, change)) = change {
+                change();
+            }
+        }
     }
 
     /// What Alice's model writes from the facts in the writing step's `prompt`: a greeting
@@ -1053,6 +1075,7 @@ pub(crate) mod tests {
                     "why": "The reply says only what the facts do.",
                 })
             } else {
+                self.answering(&task.prompt);
                 json!({
                     "answer": "The payments release ships on 4 June.",
                     "sources": [{
@@ -1346,6 +1369,12 @@ pub(crate) mod tests {
         /// Alice's model writes the stand-in's replies from here on (see [`written`]).
         pub(super) fn writes_replies(&self) {
             self.model.writes.store(true, Ordering::SeqCst);
+        }
+
+        /// `change` happens once, while the model answers the question that holds `text`: the
+        /// owner changing a setting while the stand-in decides, say.
+        pub(super) fn meanwhile(&self, text: &str, change: impl FnOnce() + Send + 'static) {
+            *self.model.meanwhile.lock().unwrap() = Some((text.to_owned(), Box::new(change)));
         }
 
         /// The prompts the model got since the last call, in order.

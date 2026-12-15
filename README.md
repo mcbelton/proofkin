@@ -13702,6 +13702,17 @@ nothing of the log goes to peers.
   topic's precision in each band of its thresholds on labeled questions. Neither changes the
   thresholds: you set them. The log, the digest, Try it and `ask --json` show the score with
   how each signal counted (see [The confidence score](docs/stand-in.md#the-confidence-score)).
+- **The Rule of Two.** A reply posts on its own only with at most two of these legs: it reads
+  text someone untrusted wrote (every question), it reaches private systems (its topic offers
+  MCP tools, `topic add --mcp`), and it posts outside Proofkin (the place is live, as anywhere
+  you didn't list is). So in a live place, an answer from a topic with MCP tools isn't posted,
+  whatever its score: the asker gets the take-a-message reply, and the answer waits as a draft
+  under **Waiting for you**, which says **Held: Rule of Two**; the log says why (`held by`,
+  `rule_of_two`, with the topic and its MCP servers). `standin show` warns for each place and
+  topic where it holds answers, and **Where it listens** shows the legs as chips. To drop a leg,
+  remove the topic's MCP tools, or keep the place in Practice, where it posts nothing (see
+  [Rule of Two](docs/stand-in.md#rule-of-two)). Upgrading, a live place whose topic has MCP
+  tools starts holding those answers.
 - **Its instructions, and its evals.** The model answers by the instructions of the agent
   factory's `stand-in` template (see [The agent factory](#the-agent-factory)), whose eval
   cases prove each of the stand-in's requirements and its attack cases. To answer by an

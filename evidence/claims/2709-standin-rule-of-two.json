@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "STAND-RULE-OF-TWO",
+      "area": "stand-in",
+      "claim": "The stand-in's live replies follow the Rule of Two (#2709): every question is text someone untrusted wrote, so where the stand-in would post on its own (a place the owner listed that is Live, or anywhere they didn't list: 1:1 chats, other chats, peers and agents) an answer routed to a topic that offers MCP tools (topics[].mcp) isn't posted. The asker gets the take-a-message reply, and the answer, with its sources and who it names for the rest, waits in the owner's queue as a draft. The reason says the rule held it and which leg to drop (remove the topic's MCP tools, or, in a listed place, set it to Practice). The draft and the log entry keep held_by with reason \"rule_of_two\", the topic and the MCP servers as tools, and proofkin standin log shows it on a \"held by\" row. The same topic without MCP tools posts its answer, and in a place in Practice the answer is decided as before. The Teams watcher checks the rule again by the settings when the reply would post: where the owner set the place live while the stand-in decided its question in practice, the answer from a topic with MCP tools isn't posted, is logged as not posted saying why, and waits in the queue. proofkin standin show warns about each live listed place where it listens and each answering topic with MCP tools where the rule holds answers, and about anywhere the owner didn't list, naming the leg to drop; a place in Practice, a live place whose mode is off, a topic without MCP tools and a take-message topic get no warning. Try it, practice and the evals are unchanged.",
+      "tests": [
+        "lib::standin::responding::a_live_place_holds_an_answer_from_a_topic_with_mcp_tools_as_a_draft_and_logs_why",
+        "lib::standin::responding::the_same_topic_without_mcp_tools_posts_its_answer_in_a_live_place",
+        "lib::standin::responding::a_place_in_practice_answers_from_a_topic_with_mcp_tools_as_before",
+        "lib::standin::rule_of_two::standin_show_warns_where_the_rule_of_two_holds_answers",
+        "lib::standin::chats::deciding::a_place_set_live_while_deciding_posts_no_answer_from_a_topic_with_mcp_tools"
+      ]
+    }
+  ]
+}

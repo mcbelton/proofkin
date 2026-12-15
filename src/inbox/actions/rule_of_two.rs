@@ -20,6 +20,13 @@ use serde::Serialize;
 
 use super::handlers::{ActionKind, Handler, Policy, Where};
 
+/// The untrusted leg, in the rule's words.
+pub const UNTRUSTED: &str = "reads text someone untrusted wrote";
+/// The private leg, in the rule's words.
+pub const PRIVATE: &str = "reaches private data";
+/// The outside leg, in the rule's words.
+pub const OUTSIDE: &str = "changes things outside Proofkin on its own";
+
 /// A handler's legs of the Rule of Two, whether `auto` asks instead by it, and, for each leg it
 /// has, how the owner drops it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -53,9 +60,8 @@ impl RuleOfTwo {
     pub fn why(&self) -> Option<String> {
         self.acts_as_ask.then(|| {
             format!(
-                "the Rule of Two: this handler reads text someone untrusted wrote, reaches \
-                 private data and changes things outside Proofkin on its own, so auto asks \
-                 you; to let it act alone, drop one: {}",
+                "the Rule of Two: this handler {UNTRUSTED}, {PRIVATE} and {OUTSIDE}, so auto \
+                 asks you; to let it act alone, drop one: {}",
                 self.drop.join("; or ")
             )
         })
@@ -101,7 +107,7 @@ fn private(handler: &Handler) -> Option<String> {
 }
 
 /// `names` in words: "a", "a and b", "a, b and c".
-fn listed(names: &[String]) -> String {
+pub(crate) fn listed(names: &[String]) -> String {
     match names {
         [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
         _ => names.join(""),

@@ -358,9 +358,10 @@ pub struct Judgment {
     /// the place or the default (see [`confidence::Applied`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thresholds: Option<confidence::Applied>,
-    /// An answer held as a draft for the owner, whose score was from draft-at up to post-at:
-    /// the decision is take-message, so the asker gets the take-a-message reply, and the
-    /// draft waits in the owner's queue to send, edit or discard (see [`drafts`]).
+    /// An answer held as a draft for the owner, whose score was from draft-at up to post-at, or
+    /// that the Rule of Two held (see [`rule_of_two`]): the decision is take-message, so the
+    /// asker gets the take-a-message reply, and the draft waits in the owner's queue to send,
+    /// edit or discard (see [`drafts`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<drafts::Draft>,
     /// What the writing step did with the reply (see [`StandIn::write`]): the tone it wrote it

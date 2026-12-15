@@ -1,5 +1,6 @@
 //! Answers the stand-in held as drafts for the owner (see docs/stand-in.md): an answer whose
-//! confidence score was from draft-at up to post-at (see [`super::confidence`]) isn't posted.
+//! confidence score was from draft-at up to post-at (see [`super::confidence`]), or that the
+//! Rule of Two held (see [`super::rule_of_two`]), isn't posted.
 //! The asker gets the take-a-message reply, and the question waits in the owner's queue,
 //! Waiting for you, with the draft, which the owner sends, edits or discards there
 //! (`proofkin standin queue send|edit|discard <id>`, or the queue's Send, Edit and Discard in
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::answers::{self, MAX_ANSWER, Refused};
 use super::chats;
 use super::log::{self, Entry, Posting};
+use super::rule_of_two::Held;
 use super::{Source, StandIn, owner_name};
 use crate::profile::Profile;
 use crate::workiq::client::Client;
@@ -48,6 +50,10 @@ pub struct Draft {
     /// When the owner discarded it, in seconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discarded: Option<u64>,
+    /// For an answer that would have posted but a rule held, what held it (see
+    /// [`super::rule_of_two`]); none for an answer held by its confidence score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<Held>,
 }
 
 impl Draft {
@@ -62,6 +68,15 @@ impl Draft {
             edited: None,
             sent: None,
             discarded: None,
+            held_by: None,
+        }
+    }
+
+    /// The draft, held by what `held` says.
+    pub fn with_held_by(self, held: Held) -> Self {
+        Self {
+            held_by: Some(held),
+            ..self
         }
     }
 

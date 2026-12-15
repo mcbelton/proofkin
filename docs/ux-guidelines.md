@@ -1019,9 +1019,12 @@ the owner. These rules assume the text is hostile and the owner is hurried.
   most two of these three: it reads input someone untrusted wrote, it reaches private data or
   systems, it changes state or speaks outside Proofkin. A handler that reads a Teams message,
   with Work IQ access, and posts in the owner's name has all three, so its `auto` asks
-  instead, saying which leg to remove (see [docs/inbox.md](inbox.md#the-rule-of-two)). Why:
-  with all three, one message from a stranger can make Proofkin leak data or act in the
-  owner's name.
+  instead, saying which leg to remove (see [docs/inbox.md](inbox.md#the-rule-of-two)). It
+  covers the stand-in's live replies too: in a live place, an answer from a topic that offers
+  MCP tools waits for the owner as a draft (see [docs/stand-in.md](stand-in.md#rule-of-two)).
+  Settings › Stand-in shows the legs with the same chips and says how to drop one (see
+  [docs/stand-in.md](stand-in.md#the-where-it-listens-tab)). Why: with all three, one message
+  from a stranger can make Proofkin leak data or act in the owner's name.
 - **An approval is bound to what the owner saw.** The Inbox's sign-off names the change's
   SHA-256 and is refused for another (see [docs/inbox.md](inbox.md#policies)); *to follow:*
   the page says so where the owner signs off ("Approves exactly this text, from 09:41"), and

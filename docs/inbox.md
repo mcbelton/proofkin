@@ -725,9 +725,9 @@ and posts in your name has all three.
   over to you (see [Follows](#follows)), the rule applies when it acts: a handler with all
   three legs then asks, and the follow's record says so.
 
-The Rule of Two doesn't cover the stand-in's own live replies to questions: those go live per
-place after practice and evals (see [stand-in.md](stand-in.md)), and whether the rule applies
-to them is a separate decision.
+The Rule of Two covers the stand-in's own live replies to questions too (#2709): in a live
+place, an answer from a topic that offers MCP tools waits for the owner as a draft, and its card
+says **Held: Rule of Two** (see [stand-in.md](stand-in.md#rule-of-two)).
 
 ### The away rule
 

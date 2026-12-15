@@ -360,7 +360,12 @@ impl StandIn {
 
     /// `judged`, an answer candidate, taking a message after all because of `why`, with the
     /// take-a-message reply for `owner`.
-    fn taking_message(&self, owner: &Owner, mut judged: Judgment, why: String) -> Judgment {
+    pub(super) fn taking_message(
+        &self,
+        owner: &Owner,
+        mut judged: Judgment,
+        why: String,
+    ) -> Judgment {
         judged.decision = Decision::TakeMessage;
         judged.noting(why);
         judged.reply = Some(self.take_message_reply(&owner.name, None));
@@ -2092,7 +2097,10 @@ mod tests {
     use crate::llm::Ran;
     use crate::standin::channels::Channel;
     use crate::standin::chats::ChatKind;
-    use crate::standin::listening::{Listed, ListenedChat, ListenedTeam, Mode, PlaceTopics};
+    use crate::standin::listening::{
+        Listed, ListenedChat, ListenedTeam, Mode, PlaceStatus, PlaceTopics,
+    };
+    use crate::standin::rule_of_two::{Held, HeldBy};
 
     /// What the fake model does when it is asked next.
     enum Step {
@@ -2507,6 +2515,185 @@ mod tests {
             }]
         );
         assert!(WEB_URL.find(text_of(&judged)).is_none(), "{judged:?}");
+    }
+
+    /// Decides `text`, asked in `place`, as the Teams watcher and peers do (see
+    /// [`StandIn::decide_in`]), with the owner away, on `model`, for `profile` signed in to
+    /// Copilot.
+    async fn decide_in(
+        standin: &StandIn,
+        profile: &Profile,
+        model: &FakeModel,
+        text: &str,
+        place: &Place,
+    ) -> Judgment {
+        let mut profile = profile.clone();
+        let host = "github.com".to_owned();
+        profile.config.copilot = Some(crate::profile::CopilotAuth::Token { host });
+        let absence = crate::standin::away::Absence::now(Away::On, &profile);
+        let bridge = std::path::PathBuf::new();
+        let (owner, question) = (alice(), asked(text));
+        standin
+            .decide_in(
+                &profile,
+                &owner,
+                &question,
+                &[],
+                &absence,
+                place,
+                Some(model),
+                bridge,
+            )
+            .await
+    }
+
+    /// The group chat Release, listed with the status `status`.
+    fn release_chat(status: PlaceStatus) -> Place {
+        Place {
+            name: Some("the group chat \"Release\"".to_owned()),
+            status,
+            ..Place::default()
+        }
+    }
+
+    /// [`answering`], its topic payments-release offering the tool get_ticket of the MCP
+    /// server tickets.
+    fn answering_with_tickets() -> StandIn {
+        StandIn {
+            topics: vec![Topic {
+                mcp: mcp(&["tickets=get_ticket"]),
+                ..topic("payments-release")
+            }],
+            ..answering()
+        }
+    }
+
+    /// A model that routes to payments-release, answers from it and passes the check.
+    fn answers_the_release() -> FakeModel {
+        FakeModel::new(vec![
+            routes_to("payments-release"),
+            answers(ships_on_4_june()),
+            grounded(),
+        ])
+    }
+
+    const RELEASE_QUESTION: &str = "When does the payments release ship?";
+
+    /// In a live place, listed or not, an answer from a topic that offers MCP tools has all
+    /// three legs of the Rule of Two, so it isn't posted: the asker gets the take-a-message
+    /// reply, and the answer, with its sources, waits as a draft for the owner, saying the
+    /// rule held it, the topic and its MCP servers. The log entry keeps that too, as
+    /// `held_by` with `reason: "rule_of_two"`, `standin log` shows it, and the question waits
+    /// in the queue.
+    #[tokio::test]
+    async fn a_live_place_holds_an_answer_from_a_topic_with_mcp_tools_as_a_draft_and_logs_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let standin = answering_with_tickets();
+        let held = Held {
+            reason: HeldBy::RuleOfTwo,
+            topic: "payments-release".to_owned(),
+            tools: strings(&["tickets"]),
+        };
+        let taken =
+            "Alice Smith's stand-in (AI): Alice Smith is out. I've saved your question for them.";
+        let mut judgments = Vec::new();
+        for (place, drop) in [
+            (
+                release_chat(PlaceStatus::Live),
+                "drop one: remove the topic payments-release's MCP tools; or set the place to \
+                 Practice",
+            ),
+            (
+                Place::default(),
+                "drop one: remove the topic payments-release's MCP tools",
+            ),
+        ] {
+            let model = answers_the_release();
+            let judged = decide_in(&standin, &profile, &model, RELEASE_QUESTION, &place).await;
+            assert_eq!((judged.decision, judged.rule), (Decision::TakeMessage, 8));
+            assert_eq!(text_of(&judged), taken);
+            assert!(
+                judged.reason.starts_with("the Rule of Two: "),
+                "{}",
+                judged.reason
+            );
+            assert!(judged.reason.ends_with(drop), "{}", judged.reason);
+            assert_eq!(judged.answer, None);
+            assert!(judged.confidence.is_some(), "{judged:?}");
+            let draft = judged.draft.as_ref().unwrap();
+            assert_eq!(draft.topic, "payments-release");
+            assert_eq!(draft.answer, "The payments release ships on 4 June.");
+            assert_eq!(draft.sources, its_sources());
+            assert_eq!(draft.held_by.as_ref(), Some(&held));
+            judgments.push(judged);
+        }
+        let live = &judgments[0];
+        assert!(
+            live.reason
+                .contains("it would post in the group chat \"Release\", which is live"),
+            "{}",
+            live.reason
+        );
+
+        let entry = log::record(&profile, &asked(RELEASE_QUESTION), None, live).unwrap();
+        let logged = serde_json::to_value(&entry).unwrap();
+        let why = json!({
+            "reason": "rule_of_two",
+            "topic": "payments-release",
+            "tools": ["tickets"],
+        });
+        assert_eq!(logged["held_by"], why, "{logged}");
+        assert_eq!(logged["draft"]["held_by"], why, "{logged}");
+        let shown = entry.describe();
+        let row = "held by   the Rule of Two (rule_of_two): the topic payments-release offers \
+                   the MCP tools of tickets, and the place is live";
+        assert!(shown.contains(row), "{shown}");
+        let queue = log::queue(&profile, NOW).unwrap();
+        let ids: Vec<&str> = queue.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, [entry.id.as_str()]);
+    }
+
+    /// The same topic without MCP tools lacks the private leg of the Rule of Two: in a live
+    /// place its answer is posted, with no draft.
+    #[tokio::test]
+    async fn the_same_topic_without_mcp_tools_posts_its_answer_in_a_live_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let model = answers_the_release();
+        let place = release_chat(PlaceStatus::Live);
+        let judged = decide_in(&answering(), &profile, &model, RELEASE_QUESTION, &place).await;
+        assert_eq!(judged.decision, Decision::Answer, "{judged:?}");
+        assert_eq!(judged.draft, None);
+        assert!(text_of(&judged).contains("4 June"), "{judged:?}");
+        let entry = log::record(&profile, &asked(RELEASE_QUESTION), None, &judged).unwrap();
+        assert_eq!(entry.held_by, None);
+        assert!(!entry.describe().contains("Rule of Two"));
+    }
+
+    /// Where the stand-in practices, it posts nothing, which drops the outside leg of the Rule
+    /// of Two: an answer from a topic with MCP tools is decided as before, an answer for the
+    /// owner to grade, not a draft.
+    #[tokio::test]
+    async fn a_place_in_practice_answers_from_a_topic_with_mcp_tools_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_with_topics(dir.path());
+        let model = answers_the_release();
+        let place = release_chat(PlaceStatus::Practice);
+        let standin = answering_with_tickets();
+        let judged = decide_in(&standin, &profile, &model, RELEASE_QUESTION, &place).await;
+        assert_eq!(judged.decision, Decision::Answer, "{judged:?}");
+        assert_eq!(judged.draft, None);
+        let answer = "The payments release ships on 4 June.";
+        assert_eq!(judged.answer.as_deref(), Some(answer));
+        assert!(
+            judged
+                .reasons
+                .iter()
+                .all(|why| !why.contains("Rule of Two")),
+            "{:?}",
+            judged.reasons
+        );
     }
 
     /// When the model says the chosen topic's knowledge doesn't cover the question, the
