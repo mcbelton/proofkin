@@ -12316,7 +12316,8 @@ complete · 18s*.
   turn or requester sees it.
 - **Doesn't get in the way**: it is one line, not a message in the conversation, and it
   doesn't move the scroll. Partial answers show as before and **Stop** stays usable; the line
-  ends with the turn, also when it fails or is stopped.
+  ends with the turn, also when it fails or is stopped. A screen reader isn't read each count:
+  it hears that calls failed, and the line once they are done or stopped.
 - **Older peers and providers without tool events** show what they did before: Work IQ's
   progress text and the time waited, with no counts.
 

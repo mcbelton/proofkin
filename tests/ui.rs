@@ -25427,9 +25427,11 @@ fn chat_tool_cards_show_exactly_what_they_make_and_read_only_on_click() {
 /// place, from the tool summary its progress carries: what it checks (mail, calendar and Teams
 /// only when every call is one of them, else Microsoft 365 or a tool), the queued count only
 /// where given, the running, complete and failed counts, retrying, stopped or done, and the
-/// elapsed time out of the live region, never a total. With no summary, as from an older peer,
-/// the progress text shows under the line. The answer so far and Stop stay usable; Stop clears
-/// the summary, and a stopped, failed or finished turn has no line. A turn never shows another's
+/// elapsed time, never a total. A screen reader hears only that calls failed, and the line once
+/// they are done or stopped, never each count. With no summary, as from an older peer, the
+/// progress text shows under the line. The answer so far and Stop stay usable; Stop clears the
+/// summary and the progress text, and a stopped, failed or finished turn has no line. A turn
+/// never shows another's
 /// summary, nothing is added to the conversation, and a narrow window wraps the line between its
 /// counts (tests/ask_status.test.cjs, run in node).
 #[test]

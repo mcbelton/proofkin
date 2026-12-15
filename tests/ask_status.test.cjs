@@ -56,7 +56,8 @@ function update(task) {
 }
 const node = (turn) => feed.querySelector(`#ask-turn-${turn.task.id}`);
 const line = (turn) => node(turn).querySelector(".ask-status")?.textContent ?? null;
-const said = (turn) => node(turn).querySelector(".ask-status [role=status]").textContent;
+const said = (turn) => node(turn).querySelector(".ask-status .ask-said").textContent;
+const heard = (turn) => node(turn).querySelector(".ask-heard[role=status]").textContent;
 const step = (turn) => node(turn).querySelector(".ask-step");
 const stop = (turn) => node(turn).querySelector(`#ask-stop-${turn.task.id}`);
 const summary = (id, tools, extra = {}) => running(id, { progress: { text: "Asking Work IQ", tools }, ...extra });
@@ -126,6 +127,23 @@ async function check() {
   update(summary(1, { category: "tool", running: 0, complete: 1, failed: 0, state: "done" }));
   assert.equal(said(first), "Ran a tool · 1 complete");
 
+  // A screen reader hears transitions, not ticks: the counts are no live region; its own region
+  // says only that calls failed, and the line once they are done or stopped.
+  assert.equal(node(first).querySelectorAll(".ask-status [role=status]").length, 0);
+  update(summary(1, { category: "mail", running: 2, complete: 0, failed: 0, state: "running" }));
+  assert.equal(heard(first), "");
+  update(summary(1, { category: "mail", running: 1, complete: 1, failed: 0, state: "running" }));
+  update(summary(1, { category: "mail", queued: 1, running: 2, complete: 3, failed: 0, state: "retrying" }));
+  assert.equal(heard(first), "", "no count is read out as it changes");
+  update(summary(1, { category: "mail", running: 1, complete: 3, failed: 1, state: "running" }));
+  assert.equal(heard(first), "1 failed");
+  update(summary(1, { category: "mail", running: 0, complete: 4, failed: 1, state: "running" }));
+  assert.equal(heard(first), "1 failed", "a count changing doesn't say it again");
+  update(summary(1, { category: "mail", running: 0, complete: 4, failed: 1, state: "done" }));
+  assert.equal(heard(first), "Checked mail, 4 complete, 1 failed");
+  update(summary(1, { category: "mail", queued: 1, running: 1, complete: 2, failed: 0, state: "cancelled" }));
+  assert.equal(heard(first), "Stopped checking mail, 2 complete");
+
   // A summary that says nothing, or isn't one, falls back to the progress text.
   for (const tools of [{}, "mail", [1], null]) {
     update(summary(1, tools));
@@ -155,6 +173,7 @@ async function check() {
   assert.equal(said(first), "Checking mail · 1 running");
 
   // Stop: the summary clears at once and the line says it is stopping; refused, it comes back.
+  // An older peer's progress text, which says its counts, goes too.
   refuse = "The agent couldn't stop it.";
   await stop(first).click();
   assert.equal(line(first), "Stopping… 18s");
@@ -162,9 +181,13 @@ async function check() {
   assert.deepEqual(toasts, [["The agent couldn't stop it.", "error"]]);
   assert.equal(said(first), "Checking mail · 1 running");
   refuse = null;
+  update(running(1, { progress: { text: "Tool calls: 2 running, 1 queued" } }));
+  assert.equal(step(first).textContent, "Tool calls: 2 running, 1 queued");
   await stop(first).click();
   assert.equal(line(first), "Stopping… 18s");
+  assert(step(first).hidden && step(first).textContent === "", "no stale counts under it");
   assert(!node(first).textContent.includes("Checking mail"));
+  assert(!node(first).textContent.includes("running"), node(first).textContent);
   await tick();
   assert.deepEqual(deleted, ["/api/tasks/1", "/api/tasks/1"]);
   assert.equal(line(first), "Stopping… 18s");

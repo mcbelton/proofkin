@@ -77,7 +77,8 @@ pub enum CallPhase {
     Queued,
     /// Being sent, or waiting for Work IQ's answer.
     Running,
-    /// Waiting to be sent again, after Work IQ throttled it or it failed for a moment.
+    /// Waiting to be sent again, after Work IQ throttled it, it failed for a moment, or the
+    /// Work IQ CLI stopped before answering it.
     Retrying,
     /// Over: `ok` when Work IQ answered it without an error.
     Finished { ok: bool },
@@ -127,6 +128,7 @@ impl Phases {
             let phase = match slot {
                 Slot::Waiting => CallPhase::Queued,
                 Slot::Running => CallPhase::Running,
+                Slot::Retrying => CallPhase::Retrying,
             };
             sink(CallEvent {
                 call,

@@ -97,11 +97,15 @@ pub struct ToolSummary {
 }
 
 impl ToolSummary {
-    /// A peer's summary as its requester keeps it: its sources only mail, the calendar and
-    /// Teams, each once and in order, and only when there are several, as this agent's own.
+    /// A peer's summary as its requester keeps it: its sources only when they are all mail,
+    /// the calendar or Teams, each once and in order, and only when there are several, as this
+    /// agent's own. A source it doesn't know leaves none named: the calls read more than those
+    /// it knows.
     #[must_use]
     pub fn checked(mut self) -> Self {
-        self.sources.retain(|source| source.is_source());
+        if !self.sources.iter().all(|source| source.is_source()) {
+            self.sources.clear();
+        }
         self.sources.sort_unstable();
         self.sources.dedup();
         if self.sources.len() < 2 {
@@ -637,6 +641,30 @@ mod tests {
             (read.category, read.state, read.running, read.queued),
             (ToolCategory::Other, ToolState::Other, 1, None)
         );
+    }
+
+    #[test]
+    fn a_peers_sources_are_kept_only_when_this_agent_knows_them_all() {
+        let peer = |sources: Value| {
+            let summary = json!({ "category": "microsoft365", "sources": sources, "running": 2 });
+            serde_json::from_value::<ToolSummary>(summary)
+                .unwrap()
+                .checked()
+        };
+        let kept = peer(json!(["teams", "mail", "calendar", "mail"]));
+        let all = [
+            ToolCategory::Mail,
+            ToolCategory::Calendar,
+            ToolCategory::Teams,
+        ];
+        assert_eq!(kept.sources, all);
+        // A newer peer's source this agent doesn't know: the calls read more than mail and
+        // calendar, so it names none.
+        let newer = peer(json!(["mail", "calendar", "files"]));
+        assert_eq!(newer.sources, []);
+        assert_eq!(newer.category, ToolCategory::Microsoft365);
+        assert_eq!(newer.describe(), "Microsoft 365 lookups: 2 running");
+        assert_eq!(peer(json!(["mail", "mail"])).sources, []);
     }
 
     #[test]

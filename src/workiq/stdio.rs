@@ -12,6 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -182,6 +183,32 @@ impl Drop for Expected {
     }
 }
 
+/// Set once the caller of [`Conn::write`] is done with it, or stopped waiting.
+#[derive(Default)]
+struct Abandoned(Arc<AtomicBool>);
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The time left until `deadline`.
+fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+/// A message the CLI didn't answer within `timeout`; not sent again.
+fn late(timeout: Duration) -> Failure {
+    Failure {
+        text: format!(
+            "the Work IQ CLI did not answer in {} seconds",
+            timeout.as_secs()
+        ),
+        retry: false,
+    }
+}
+
 /// A running CLI. Dropping it kills the CLI.
 struct Conn {
     child: Mutex<Child>,
@@ -219,13 +246,14 @@ impl Conn {
         !exited && !self.shared.calls().closed
     }
 
-    /// Waits for the response to `sent` (whose id is `id`) from now on; it gets `progress`.
+    /// Waits for the response to `sent` (whose id is `id`) from now on, until `deadline`; it
+    /// gets `progress`.
     fn expect(
         &self,
         id: u64,
         sent: &Value,
         progress: Option<ProgressSink>,
-        timeout: Duration,
+        deadline: Instant,
         slot: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<Expected, Failure> {
         let (reply, receiver) = oneshot::channel();
@@ -242,15 +270,14 @@ impl Conn {
                 retry: false,
             });
         }
-        let now = Instant::now();
-        calls.last_used = now;
+        calls.last_used = Instant::now();
         calls.waiting.insert(
             id,
             Waiter {
                 sent: sent.clone(),
                 progress,
                 reply: Some(reply),
-                deadline: now + timeout,
+                deadline,
                 _slot: slot,
             },
         );
@@ -261,21 +288,63 @@ impl Conn {
         })
     }
 
-    /// Writes `message` as one line. A task of its own writes it, so a caller that stops
-    /// waiting never leaves half a line for the next message.
-    async fn write(&self, message: &Value) -> io::Result<()> {
+    /// Writes `message`, the request `id` if it has one, as one line. A task of its own writes
+    /// it, so a caller that stops waiting never leaves half a line for the next message; one
+    /// that stops waiting before the line is begun leaves it unsent, and no longer waits for
+    /// its response.
+    async fn write(&self, message: &Value, id: Option<u64>) -> io::Result<()> {
         let mut line = serde_json::to_vec(message)?;
         line.push(b'\n');
         let stdin = self.stdin.clone();
+        let shared = self.shared.clone();
+        let abandoned = Abandoned::default();
+        let gone = abandoned.0.clone();
         let written = tokio::spawn(async move {
             let mut stdin = stdin.lock().await;
+            if gone.load(Ordering::SeqCst) {
+                if let Some(id) = id {
+                    shared.calls().waiting.remove(&id);
+                }
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let Some(stdin) = stdin.as_mut() else {
                 return Err(io::ErrorKind::BrokenPipe.into());
             };
             stdin.write_all(&line).await?;
             stdin.flush().await
         });
-        written.await.unwrap_or_else(|e| Err(io::Error::other(e)))
+        let written = written.await.unwrap_or_else(|e| Err(io::Error::other(e)));
+        drop(abandoned);
+        written
+    }
+
+    /// Writes `message` as [`Conn::write`] does, by `deadline`. A CLI that hasn't taken it by
+    /// then has stopped reading: it is stopped, and the message, which it may have begun to
+    /// take, fails without being sent again.
+    async fn write_by(
+        &self,
+        message: &Value,
+        id: Option<u64>,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<(), Failure> {
+        match tokio::time::timeout(left(deadline), self.write(message, id)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(self.stopped(Some(&error)).await),
+            Err(_) => {
+                self.shared.close(None);
+                self.kill().await;
+                Err(late(timeout))
+            }
+        }
+    }
+
+    /// Kills the CLI and waits a little for it to end, so it leaves no zombie behind while
+    /// the transport keeps it.
+    async fn kill(&self) {
+        let mut child = self.child.lock().await;
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(EXIT_WAIT, child.wait()).await;
     }
 
     /// Stops the CLI, and the requests still waiting learn that it stopped, if `now` holds of
@@ -284,7 +353,7 @@ impl Conn {
         if !self.shared.close_if(now) {
             return false;
         }
-        let _ = self.child.lock().await.start_kill();
+        self.kill().await;
         true
     }
 
@@ -310,7 +379,7 @@ impl Conn {
         if !tail.is_empty() {
             text.push_str(&format!(": {tail}"));
         }
-        let _ = self.child.lock().await.start_kill();
+        self.kill().await;
         Failure { text, retry: true }
     }
 
@@ -501,9 +570,17 @@ impl StdioTransport {
     }
 
     /// The running CLI, starting it first when it isn't. A freshly started CLI first gets
-    /// the handshake again when `replay`, each step waiting up to `timeout`.
-    async fn connection(&self, replay: bool, timeout: Duration) -> Result<Arc<Conn>, Failure> {
-        let mut state = self.state.lock().await;
+    /// the handshake again when `replay`. Fails if that isn't done by `deadline`, of a
+    /// message that waits up to `timeout`.
+    async fn connection(
+        &self,
+        replay: bool,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<Arc<Conn>, Failure> {
+        let Ok(mut state) = tokio::time::timeout(left(deadline), self.state.lock()).await else {
+            return Err(late(timeout));
+        };
         if let Some(conn) = state.conn.as_ref().filter(|conn| conn.is_open()) {
             return Ok(conn.clone());
         }
@@ -513,14 +590,12 @@ impl StdioTransport {
             for step in state.handshake.clone() {
                 let id = step.get("id").and_then(Value::as_u64);
                 let expected = match id {
-                    Some(id) => Some(conn.expect(id, &step, None, timeout, None)?),
+                    Some(id) => Some(conn.expect(id, &step, None, deadline, None)?),
                     None => None,
                 };
-                if let Err(error) = conn.write(&step).await {
-                    return Err(conn.stopped(Some(&error)).await);
-                }
+                conn.write_by(&step, id, deadline, timeout).await?;
                 if let Some(expected) = expected {
-                    response(&conn, expected, timeout).await?;
+                    response(&conn, expected, deadline, timeout).await?;
                 }
             }
         }
@@ -528,56 +603,58 @@ impl StdioTransport {
         Ok(conn)
     }
 
-    /// Sends `outgoing` and waits up to its timeout for the response, starting the CLI first
-    /// when it isn't running. `written` says whether the message was written to a CLI.
+    /// Sends `outgoing` and waits for the response, starting the CLI first when it isn't
+    /// running; all of it within the message's timeout. `written` says whether the message
+    /// was written to a CLI. `resent`: the message is being sent again, so the slot sink
+    /// hears when it runs again.
     async fn attempt(
         &self,
         outgoing: &Outgoing,
         replay: bool,
         slot: &Arc<OwnedSemaphorePermit>,
         written: &mut bool,
+        resent: bool,
     ) -> Result<Option<Value>, Failure> {
         let timeout = outgoing.timeout.unwrap_or(REQUEST_TIMEOUT);
-        let conn = self.connection(replay, timeout).await?;
+        let deadline = Instant::now() + timeout;
+        let conn = self.connection(replay, deadline, timeout).await?;
+        if resent && let Some(sink) = &outgoing.slot {
+            sink(Slot::Running);
+        }
         let message = &outgoing.message;
         let expected = match outgoing.expect_id {
             Some(id) => {
                 let progress = outgoing.progress.clone();
-                Some(conn.expect(id, message, progress, timeout, Some(slot.clone()))?)
+                Some(conn.expect(id, message, progress, deadline, Some(slot.clone()))?)
             }
             None => None,
         };
-        if let Err(error) = conn.write(message).await {
-            return Err(conn.stopped(Some(&error)).await);
-        }
+        conn.write_by(message, outgoing.expect_id, deadline, timeout)
+            .await?;
         *written = true;
         match expected {
-            Some(expected) => Ok(Some(response(&conn, expected, timeout).await?)),
+            Some(expected) => Ok(Some(response(&conn, expected, deadline, timeout).await?)),
             None => Ok(None),
         }
     }
 }
 
-/// The response `expected` waits for, up to `timeout`. A CLI that stops fails it; one that
-/// doesn't answer in time is stopped if nobody else waits for it.
+/// The response `expected` waits for, until `deadline`, of a message that waits up to
+/// `timeout`. A CLI that stops fails it; one that doesn't answer in time is stopped if nobody
+/// else waits for it.
 async fn response(
     conn: &Conn,
     mut expected: Expected,
+    deadline: Instant,
     timeout: Duration,
 ) -> Result<Value, Failure> {
-    match tokio::time::timeout(timeout, &mut expected.reply).await {
+    match tokio::time::timeout(left(deadline), &mut expected.reply).await {
         Ok(Ok(body)) => Ok(body),
         Ok(Err(_)) => Err(conn.stopped(None).await),
         Err(_) => {
             drop(expected);
             conn.stop_if_hung().await;
-            Err(Failure {
-                text: format!(
-                    "the Work IQ CLI did not answer in {} seconds",
-                    timeout.as_secs()
-                ),
-                retry: false,
-            })
+            Err(late(timeout))
         }
     }
 }
@@ -599,15 +676,22 @@ impl Transport for StdioTransport {
         // Kept through a second attempt, so the CLI never has more in flight than its slots.
         let slot = Arc::new(self.slots_for(message, outgoing.slot.as_ref()).await);
         let mut written = false;
-        let mut outcome = self.attempt(&outgoing, replay, &slot, &mut written).await;
+        let mut outcome = self
+            .attempt(&outgoing, replay, &slot, &mut written, false)
+            .await;
         // A change that may have reached the CLI before it stopped is not sent again.
         let again = outcome
             .as_ref()
             .err()
             .is_some_and(|failure| failure.retry && !(written && is_change(message)));
         if again {
+            if let Some(sink) = &outgoing.slot {
+                sink(Slot::Retrying);
+            }
             written = false;
-            outcome = self.attempt(&outgoing, replay, &slot, &mut written).await;
+            outcome = self
+                .attempt(&outgoing, replay, &slot, &mut written, true)
+                .await;
         }
         let body = outcome.map_err(|failure| WorkIqError::transport(failure.text, ids.clone()))?;
         let result = body.as_ref().and_then(|body| body.get("result")).cloned();
@@ -802,6 +886,130 @@ pub fn default_account_in(shown: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    const SLOW_CLI: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/workiq_slow_mcp.py"
+    );
+
+    fn python() -> &'static str {
+        if cfg!(windows) { "python" } else { "python3" }
+    }
+
+    /// The synthetic slow fake CLI, keeping its record in `state`.
+    fn slow_cli(state: &Path) -> StdioTransport {
+        StdioTransport::with_command(python(), &[SLOW_CLI, state.to_str().unwrap()], None)
+    }
+
+    /// A `retrieve` of `query`, with id `id`, that waits up to `timeout`.
+    fn read(id: u64, query: &str, timeout: Duration) -> Outgoing {
+        Outgoing {
+            message: json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "retrieve", "arguments": { "query": query } } }),
+            expect_id: Some(id),
+            session_id: None,
+            protocol_version: None,
+            bearer: String::new(),
+            client_request_id: format!("request-{id}"),
+            progress: None,
+            timeout: Some(timeout),
+            slot: None,
+        }
+    }
+
+    /// The keys of the calls the fake CLI received, from its record in `state`.
+    fn received(state: &Path) -> Vec<String> {
+        std::fs::read_to_string(state.join("calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|call| call["event"] == "received")
+            .map(|call| call["key"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn running(transport: &StdioTransport) -> Arc<Conn> {
+        transport.state.lock().await.conn.clone().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_whose_caller_stops_before_it_is_written_is_never_sent() {
+        let state = tempfile::tempdir().unwrap();
+        let transport = slow_cli(state.path());
+        let wait = Duration::from_secs(20);
+        transport.send(read(1, "first", wait)).await.unwrap();
+        let conn = running(&transport).await;
+
+        // Another message's line holds the CLI's stdin while the caller gives up.
+        let held = conn.stdin.lock().await;
+        let gave_up = tokio::time::timeout(
+            Duration::from_millis(300),
+            transport.send(read(2, "dropped", wait)),
+        )
+        .await;
+        assert!(gave_up.is_err(), "the caller stopped waiting");
+        drop(held);
+        let after = transport.send(read(3, "after", wait)).await.unwrap();
+
+        assert!(
+            after.body.unwrap()["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("after")
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(received(state.path()), ["first", "after"]);
+        assert!(
+            conn.shared.calls().waiting.is_empty(),
+            "nothing waits for it"
+        );
+        assert_eq!(transport.slots.available_permits(), MAX_IN_FLIGHT);
+        assert!(conn.is_open(), "the CLI keeps running for the others");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cli_that_stops_reading_fails_the_message_in_its_time_and_frees_its_slots() {
+        // A CLI that never reads its stdin, so a long message fills the pipe.
+        let transport =
+            StdioTransport::with_command(python(), &["-c", "import time; time.sleep(60)"], None);
+        let mut change = read(1, &"x".repeat(8 << 20), Duration::from_millis(500));
+        change.message["params"]["name"] = json!("send_mail");
+
+        let started = Instant::now();
+        let failed = tokio::time::timeout(Duration::from_secs(15), transport.send(change))
+            .await
+            .expect("the message fails in its time, not waiting on the pipe for ever");
+
+        let error = failed.err().expect("the message fails");
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(transport.slots.available_permits(), MAX_IN_FLIGHT);
+        let conn = running(&transport).await;
+        assert!(!conn.is_open(), "the stuck CLI was stopped");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_cli_is_reaped_when_it_is_stopped() {
+        let state = tempfile::tempdir().unwrap();
+        let transport = slow_cli(state.path()).with_idle_limit(Duration::from_millis(200));
+        transport
+            .send(read(1, "first", Duration::from_secs(20)))
+            .await
+            .unwrap();
+        let conn = running(&transport).await;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Never `try_wait`: only the stop itself may reap the CLI.
+        while conn.child.lock().await.id().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the stopped CLI was never waited for"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(conn.shared.calls().closed);
+    }
 
     #[test]
     fn the_cli_is_found_where_npm_installs_it_and_names_its_default_account() {

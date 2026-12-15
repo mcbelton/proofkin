@@ -182,7 +182,11 @@ Anything else runs alone: a change tool, a tool not in the read list above (`cal
 too, though the gateway treats it as a read), and the session handshake. Slots are taken in
 the order calls come, so a change waits for the reads sent before it, and reads sent after it
 wait for it. A crash of the CLI sends the reads in flight once more to a new CLI, which gets
-the handshake again; a change it may have made is reported as uncertain, never sent again.
+the handshake again, and their call sink hears they are retrying; a change it may have made
+is reported as uncertain, never sent again. A call's timeout covers starting the CLI, the
+handshake, writing the call and waiting for its answer: a CLI that stops reading its input is
+stopped when the timeout ends, and the call isn't sent again. A call whose caller stops waiting
+before it is written is never sent.
 A call whose caller stopped waiting, or timed out, keeps its slot until the CLI answers it,
 so the CLI never has more than 3 at once; the CLI is stopped when only such calls are left
 and one is past its time, or when it has had nothing in flight for 10 minutes, and the next
@@ -278,7 +282,8 @@ gateway's calls. Updates come at most every 250 ms while the turn runs, and none
 ends. Each turn counts in a new tally, so nothing carries over from an earlier turn or another
 asker's; the progress is cleared when the answer comes, when the turn fails, and on **Stop**.
 When a peer answers, its summary reaches only the task that asked, and the asking agent keeps
-only the counts and the known sources of a question's summary. The peer also says the counts
+only the counts and the sources of a question's summary, the sources only when it knows them
+all (else the summary names none and says Microsoft 365). The peer also says the counts
 in its progress text (*Tool calls: 1 done, 1 failed*), so an older asking agent still shows
 them; an older peer sends no summary, and its progress text shows as before.
 While the answer runs, one status line updates under the question, from the tool events of

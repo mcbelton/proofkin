@@ -18,8 +18,8 @@ pub struct Outgoing {
     pub progress: Option<ProgressSink>,
     /// How long to wait for the response, when not the transport's usual limit.
     pub timeout: Option<Duration>,
-    /// Told whether the message waits for one of the transport's slots, and when it has one
-    /// and is being sent.
+    /// Told whether the message waits for one of the transport's slots, when it has one and
+    /// is being sent, and when it is sent again after the process that had it stopped.
     pub slot: Option<SlotSink>,
 }
 
@@ -31,6 +31,8 @@ pub enum Slot {
     Waiting,
     /// It has a slot and is being sent, or waits for its response.
     Running,
+    /// It is being sent again, keeping its slot, after the process that had it stopped.
+    Retrying,
 }
 
 /// Where a message's [`Slot`] changes go.

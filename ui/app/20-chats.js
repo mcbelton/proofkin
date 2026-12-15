@@ -426,9 +426,12 @@ function askTurnNode(turn, announce = false) {
   turn.view = { node };
   if (askRunning(task)) {
     const who = name.replace(/ \(Work IQ\)$/, "");
-    const said = el("span", { role: "status" });
+    const said = el("span", { class: "ask-said" });
     const sep = el("span", { class: "ask-sep", "aria-hidden": "true" });
     const step = el("p", { class: "ask-step muted small", role: "status" });
+    // The line's counts change as often as every 250 ms: a screen reader hears only when the
+    // calls end, fail or are stopped (askToolAnnouncement), not each count.
+    const heard = el("p", { class: "ask-heard visually-hidden", role: "status" });
     const partial = el("div", { class: "result ask-partial", tabindex: "0" });
     const stop = el("button", {
       type: "button", class: "btn small", id: task.id == null ? null : `ask-stop-${task.id}`,
@@ -441,8 +444,8 @@ function askTurnNode(turn, announce = false) {
           class: "ask-elapsed", "data-start": task.started_ms,
           text: duration(Date.now() - task.started_ms),
         })),
-      step, partial, el("div", { class: "task-actions" }, stop));
-    Object.assign(turn.view, { who, said, sep, step, partial, stop, shown: null, status: null });
+      heard, step, partial, el("div", { class: "task-actions" }, stop));
+    Object.assign(turn.view, { who, said, sep, step, heard, partial, stop, shown: null, status: null });
     showAskProgress(turn);
   } else if (task.status === "done") {
     node.append(askAnswerNode(task));
@@ -558,9 +561,19 @@ function askStatusParts(words) {
   return [...wholeWords(first), ...rest.flatMap((part) => [" · ", el("span", { class: "ask-part", text: part })])];
 }
 
+/** What a screen reader hears of the status line `words` of tool summary `tools`: the whole
+ * line once its calls are done or stopped, else only how many failed, so it changes on those
+ * transitions and never with each count (docs/ux-guidelines.md, "Announce transitions, not
+ * ticks"). Empty without a summary. */
+function askToolAnnouncement(tools, words) {
+  if (!words) return "";
+  if (tools.state === "done" || tools.state === "cancelled") return words.join(", ");
+  return words.find((part) => part.endsWith(" failed")) ?? "";
+}
+
 /** What a running turn's responder reported: one status line, from its tools' summary where its
  * progress carries one (else its step, under it), and the answer so far. Stop clears the
- * summary: the line says it is stopping. */
+ * summary and the step: the line says it is stopping. */
 function showAskProgress(turn) {
   const { task, view } = turn;
   const tools = turn.stopping ? null : askToolStatus(task.progress?.tools);
@@ -570,9 +583,12 @@ function showAskProgress(turn) {
     view.status = status;
     view.said.replaceChildren(...askStatusParts(words));
   }
+  const heard = askToolAnnouncement(task.progress?.tools, tools);
+  if (view.heard.textContent !== heard) view.heard.textContent = heard;
   const sep = tools ? "· " : "";
   if (view.sep.textContent !== sep) view.sep.textContent = sep;
-  const step = tools ? "" : task.progress?.text ?? "";
+  // A peer's step says its counts too: stopping, they are stale.
+  const step = tools || turn.stopping ? "" : task.progress?.text ?? "";
   if (view.step.textContent !== step) view.step.textContent = step;
   view.step.hidden = !step;
   const partial = task.output ?? "";

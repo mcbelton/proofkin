@@ -518,6 +518,30 @@ async fn a_crash_sends_the_reads_in_flight_again_to_a_new_cli_but_never_a_change
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_read_sent_again_after_a_crash_says_it_is_retrying_until_the_new_cli_has_it() {
+    let state = tempfile::tempdir().unwrap();
+    plan(state.path(), json!({ "crash": { "exit": true } }));
+    let (client, seen) = watched(state.path());
+    client.list_tools().await.unwrap();
+
+    let answer = read(&client, "crash").await.unwrap();
+
+    assert_eq!(answered_key(text(&answer)), "crash");
+    assert_eq!(count(&calls(state.path()), "start"), 2);
+    let phases = phases_by_call(&seen);
+    assert_eq!(
+        phases[0],
+        [
+            CallPhase::Running,
+            CallPhase::Retrying,
+            CallPhase::Running,
+            CallPhase::Finished { ok: true },
+        ],
+        "{phases:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_read_nobody_waits_for_keeps_its_slot_until_answered_and_its_answer_reaches_no_one() {
     let state = tempfile::tempdir().unwrap();
     plan(
