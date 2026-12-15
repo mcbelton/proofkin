@@ -43,6 +43,8 @@ pub mod fix_main;
 pub mod gh_auth;
 pub mod github;
 pub mod github_policy;
+pub mod hook_setup;
+pub mod hooks_check;
 pub mod housekeeping;
 pub mod idea;
 pub mod images;
