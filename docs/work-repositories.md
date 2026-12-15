@@ -1,5 +1,7 @@
 # Work repositories and company-managed machines
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 Issue [#2311](https://github.com/mcbelton/proofkin/issues/2311). A company may allow its code,
 and what its people know from Microsoft 365, on machines it manages only. So each member tells
 its bosses whether its machine is **company-managed**, and Proofkin keeps **work repositories**

@@ -1,5 +1,7 @@
 # Sharing your knowledge with peers
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 Plan steps put your knowledge topics (`context=`) and your own skills (`skill=`, and the skills
 an `agent=` follows) in their prompts, and a step's prompt goes to the peer that runs it. Each
 topic, and each skill of your own, has a **sharing scope** that says which peers may get it

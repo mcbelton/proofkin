@@ -7,6 +7,9 @@ takes you from installing to the first plan on your own repository: **Get starte
 web UI, then **Connect a repository** for a GitHub or Azure DevOps repository (or
 `proofkin start` and `proofkin repo connect` in a terminal).
 
+**Trust, privacy and compliance:** [`docs/trust.md`](docs/trust.md) is the one page that says
+what Proofkin does and links each rule to where it is explained.
+
 Peer-to-peer agents in Rust that run and delegate LLM coding tasks **over the internet**.
 Agents connect with [iroh](https://iroh.computer) (encrypted QUIC, NAT hole punching, relay
 fallback), are addressed by public key instead of IP, only talk to peers on their

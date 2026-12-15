@@ -1,5 +1,7 @@
 # Housekeeping: what an agent's work keeps on disk
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 An agent's tasks leave things on its machine: the build caches of their worktrees, their
 branches in the folders it shares, and the model's session logs. Each agent cleans them up by
 itself, keeping what its running and resumable work uses, by four limits that only its owner

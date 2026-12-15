@@ -1,5 +1,7 @@
 # Skills: where they live and which one wins
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 A **skill** is a set of instructions a model follows in a plan step: the procedure, the
 rules and the output format, in Markdown with front matter:
 

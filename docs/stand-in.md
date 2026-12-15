@@ -1,5 +1,7 @@
 # Stand-in: answers for you in Teams while you're away (design)
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 Status: designed, not built yet. Tracked in
 [#824](https://github.com/mcbelton/proofkin/issues/824), one sub-issue per piece of work (see
 [Phases and work items](#phases-and-work-items)); this page is

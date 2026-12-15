@@ -1,5 +1,7 @@
 # Work IQ in Proofkin: Microsoft 365 work context (design)
 
+For trust, privacy and compliance in one page, see [Trust, privacy and compliance](trust.md).
+
 Status: designed, being built with Proofkin. Tracked in
 [#36](https://github.com/mcbelton/proofkin/issues/36), one sub-issue per piece of work (see
 [Work items](#work-items)). Until an item is closed, what it describes doesn't exist yet.
