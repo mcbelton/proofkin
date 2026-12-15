@@ -7,10 +7,10 @@
 //!   which only people with access write in.
 //! - **private**: it reaches private data: a skill, which carries the profile's knowledge, or
 //!   an MCP tool, Work IQ's among them.
-//! - **outside**: it changes state outside Proofkin on its own: an action other than a plan at
-//!   `auto`, by its policy or a repository's own (approving only in the repositories the owner
-//!   opted in). A plan runs on the owner's peers, through its own steps and gates, so it stays
-//!   inside Proofkin, except the assigned-work handler's, which posts on its issue or work item.
+//! - **outside**: it changes state outside Proofkin on its own: an action at `auto`, by its
+//!   policy or a repository's own (approving only in the repositories the owner opted in). A
+//!   plan counts too: nothing holds the plan it starts to Proofkin alone, and its steps may
+//!   write to its tracking issue or work item or open a pull request.
 //!
 //! With all three, `auto` asks the owner instead, for every change the handler proposes, on its
 //! requests and on what it follows alike (see [`super::policies`]), saying why and which leg
@@ -18,7 +18,6 @@
 
 use serde::Serialize;
 
-use super::assigned_work;
 use super::handlers::{ActionKind, Handler, Policy, Where};
 
 /// A handler's legs of the Rule of Two, whether `auto` asks instead by it, and, for each leg it
@@ -113,14 +112,10 @@ fn is_workiq(server: &str) -> bool {
     server.eq_ignore_ascii_case(crate::workiq::gateway::SERVER)
 }
 
-/// How to drop the outside leg, if `handler` has it: each outside action at `auto` set to
-/// practice.
+/// How to drop the outside leg, if `handler` has it: each action at `auto` set to practice.
 fn outside(handler: &Handler) -> Option<String> {
     let mut parts = Vec::new();
     for (action, policies) in &handler.actions {
-        if !acts_outside(handler, *action) {
-            continue;
-        }
         let name = shown(*action);
         // Approving at auto acts only in the repositories the owner opted in.
         if policies.policy == Policy::Auto && *action != ActionKind::Approve {
@@ -133,11 +128,6 @@ fn outside(handler: &Handler) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join(" and "))
-}
-
-/// Whether `action` of `handler`, made, changes state outside Proofkin.
-fn acts_outside(handler: &Handler, action: ActionKind) -> bool {
-    action != ActionKind::Plan || assigned_work::made_from(handler)
 }
 
 /// `action`'s name as the web UI shows it.
@@ -204,7 +194,7 @@ mod tests {
             .insert(ActionKind::Reply, ActionPolicy::of(Policy::Practice));
         no_outside
             .actions
-            .insert(ActionKind::Plan, ActionPolicy::of(Policy::Auto));
+            .insert(ActionKind::Plan, ActionPolicy::of(Policy::Practice));
         for (handler, leg) in [
             (no_untrusted, "untrusted"),
             (no_private, "private"),
@@ -242,5 +232,19 @@ mod tests {
             ]
         );
         assert!(rule.acts_as_ask);
+    }
+
+    #[test]
+    fn a_plan_at_auto_is_outside_proofkin() {
+        let mut handler = three_legs();
+        handler
+            .actions
+            .insert(ActionKind::Reply, ActionPolicy::of(Policy::Practice));
+        handler
+            .actions
+            .insert(ActionKind::Plan, ActionPolicy::of(Policy::Auto));
+        let rule = RuleOfTwo::of(&handler);
+        assert!(rule.outside && rule.acts_as_ask, "{rule:?}");
+        assert_eq!(rule.drop.last().unwrap(), "Plan → Practice");
     }
 }

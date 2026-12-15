@@ -1063,12 +1063,12 @@ async fn a_reply_after_a_built_ins_proposal_that_wasnt_made_isnt_sent() {
 }
 
 /// The Rule of Two (#2668): a handler that takes requests everywhere, Teams and mail among
-/// them (untrusted), uses Alice's skill and a tool of her tickets server (private), and replies
-/// and reviews at `auto` (outside) asks for every change, its plan at `auto` too, though it acts
-/// always; the run keeps why, naming the rule, its three legs and how to drop each. Dropping any
-/// one leg lets `auto` act on its own: taking requests only on GitHub, where a private
-/// repository's people write; removing the skill and the tool; or setting replying and
-/// reviewing to practice, which leaves only its plan, inside Proofkin, at `auto`.
+/// them (untrusted), uses Alice's skill and a tool of her tickets server (private), and replies,
+/// reviews and plans at `auto` (outside) asks for every change, though it acts always; the run
+/// keeps why, naming the rule, its three legs and how to drop each. Dropping any one leg lets
+/// `auto` act on its own: taking requests only on GitHub, where a private repository's people
+/// write; or removing the skill and the tool. A plan at `auto`, which may open a pull request,
+/// keeps the outside leg on its own, so it asks until it too is set to practice.
 #[tokio::test]
 async fn auto_asks_by_the_rule_of_two_until_any_one_of_its_three_legs_is_dropped() {
     let alice = Alice::new(600);
@@ -1099,13 +1099,15 @@ async fn auto_asks_by_the_rule_of_two_until_any_one_of_its_three_legs_is_dropped
     let reply_and_plan = || {
         proposing(json!([
             { "action": "reply", "target": "T1", "title": null, "text": "Looking now." },
-            { "action": "plan", "target": "T3", "title": null, "text": "Add the missing test." },
+            { "action": "plan", "target": "T3", "title": null,
+              "text": "fix widgets Add the missing test\nship after fix pr widgets\n" },
         ]))
     };
     let model = Model::new(vec![
         reply_and_plan(),
         proposes("review", &["T1"], "It needs a test."),
         proposes("reply", &["T1"], "Looking now."),
+        reply_and_plan(),
         reply_and_plan(),
     ]);
     let review_pr = |number: u64| format!("Can you review {}?", widgets_pr(number));
@@ -1115,15 +1117,20 @@ async fn auto_asks_by_the_rule_of_two_until_any_one_of_its_three_legs_is_dropped
 
     // All three legs: the reply and the plan each ask, saying why, and nothing is made.
     let run = look_on(&alice, &model, &actions, &env, "t61", &review_pr(61)).await;
-    let why = "the Rule of Two: this handler reads text someone untrusted wrote, reaches private \
-               data and changes things outside Proofkin on its own, so auto asks you; to let it \
-               act alone, drop one: untick Teams and Mail; or remove the skill release-notes, and \
-               remove the MCP tools of tickets; or Reply → Practice and Review → Practice";
+    let why = |drop: &str| {
+        format!(
+            "the Rule of Two: this handler reads text someone untrusted wrote, reaches private \
+             data and changes things outside Proofkin on its own, so auto asks you; to let it \
+             act alone, drop one: untick Teams and Mail; or remove the skill release-notes, and \
+             remove the MCP tools of tickets; or {drop}"
+        )
+    };
+    let all = why("Reply → Practice and Review → Practice and Plan → Practice");
     for proposal in [1, 2] {
         let asking = acted(&run, proposal);
         assert_eq!(
             (asking.status, asking.policy, asking.why.as_str()),
-            (Status::Asking, Policy::Ask, why),
+            (Status::Asking, Policy::Ask, all.as_str()),
             "{proposal}"
         );
     }
@@ -1152,21 +1159,39 @@ async fn auto_asks_by_the_rule_of_two_until_any_one_of_its_three_legs_is_dropped
     assert_eq!(acted(&run, 1).status, Status::Done, "{run:?}");
     assert_eq!(automatic(&reply), [true]);
 
-    // Outside dropped: with its skill and tool back, replying and reviewing practice, and its
-    // plan, which stays inside Proofkin, starts on its own.
+    // A plan keeps the outside leg: with its skill and tool back and replying and reviewing in
+    // practice, its plan at auto, which opens a pull request, still asks by the rule.
     set(HandlerChange {
         skills: Some(skills()),
         mcp: Some(tools()),
         actions: Some(BTreeMap::from([
             (ActionKind::Reply, practice.clone()),
-            (ActionKind::Review, practice),
+            (ActionKind::Review, practice.clone()),
             (ActionKind::Plan, auto),
         ])),
         ..HandlerChange::default()
     });
     let run = look_on(&alice, &model, &actions, &env, "t64", &review_pr(64)).await;
     assert_eq!(acted(&run, 1).status, Status::Practice, "{run:?}");
-    assert_eq!(acted(&run, 2).status, Status::Done, "{run:?}");
+    let asking = acted(&run, 2);
+    assert_eq!(
+        (asking.status, asking.policy, asking.why.as_str()),
+        (Status::Asking, Policy::Ask, why("Plan → Practice").as_str()),
+        "{run:?}"
+    );
+
+    // Outside dropped: with its plan in practice too, nothing asks by the rule.
+    set(HandlerChange {
+        actions: Some(BTreeMap::from([
+            (ActionKind::Reply, practice.clone()),
+            (ActionKind::Review, practice.clone()),
+            (ActionKind::Plan, practice),
+        ])),
+        ..HandlerChange::default()
+    });
+    let run = look_on(&alice, &model, &actions, &env, "t65", &review_pr(65)).await;
+    assert_eq!(acted(&run, 1).status, Status::Practice, "{run:?}");
+    assert_eq!(acted(&run, 2).status, Status::Practice, "{run:?}");
     assert_eq!(automatic(&reply), [true]);
-    assert_eq!(automatic(&plan), [true]);
+    assert!(plan.made().is_empty());
 }

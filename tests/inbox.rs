@@ -1923,7 +1923,7 @@ async fn the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_a
 /// The Rule of Two (#2668) through the web UI's API: the preview takes a handler as adding one
 /// does and answers its legs without adding it. Taking requests in Teams, with Work IQ and
 /// replying at auto, it has all three, so auto acts as ask, and it says how to drop each leg;
-/// with replying in practice and only its plan at auto, it acts outside Proofkin no more. A
+/// with replying in practice and only its plan at auto, it still acts outside Proofkin. A
 /// field a handler doesn't take is refused, and only the owner's session gets an answer. Each
 /// handler the API answers carries its legs.
 #[tokio::test]
@@ -1955,18 +1955,18 @@ async fn the_rule_of_two_api_previews_a_handlers_legs_and_each_handler_carries_t
         !Handlers::path(&profile).exists(),
         "the preview adds nothing"
     );
-    let inside = json!({
+    let plan_only = json!({
         "places": ["one-on-one"],
         "mcp": { "workiq": ["ask_work_iq"] },
         "actions": { "reply": "practice", "plan": "auto" },
     });
-    let previewed = call(port, owner, "POST", path, inside).await;
+    let previewed = call(port, owner, "POST", path, plan_only).await;
     assert_eq!(previewed.status, 200, "{}", previewed.body);
     assert_eq!(
         previewed.body,
         json!({
-            "untrusted": true, "private": true, "outside": false, "acts_as_ask": false,
-            "drop": ["untick Teams", "remove Work IQ"],
+            "untrusted": true, "private": true, "outside": true, "acts_as_ask": true,
+            "drop": ["untick Teams", "remove Work IQ", "Plan → Practice"],
         })
     );
     let unknown = call(port, owner, "POST", path, json!({ "colour": "red" })).await;

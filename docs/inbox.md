@@ -699,7 +699,7 @@ An action may run alone (`auto`) only if its handler has at most two of these th
 | --- | --- | --- |
 | It reads input someone untrusted wrote | **reads untrusted text** | The handler's places: it takes requests in Teams (1:1 chats, group chats or channels) or your mail, or everywhere, where anyone who can reach you writes. GitHub and Azure DevOps don't count: their requests come only from the private repositories and projects the Inbox reads, which only people with access write in |
 | It reaches private data or systems | **reads private data** | Its skills, which carry your knowledge, and its MCP tools, Work IQ's among them |
-| It changes state or speaks outside Proofkin | **posts or changes state** | Its actions at `auto`, by their policy or a repository's own: a reply, comment, review, approval (only in a repository you opted in) or filing. A plan doesn't count, since it runs on your peers through its own steps and gates, except the assigned-work handler's, which posts on its issue or work item |
+| It changes state or speaks outside Proofkin | **posts or changes state** | Its actions at `auto`, by their policy or a repository's own: a reply, comment, review, approval (only in a repository you opted in), filing or plan. A plan counts since nothing holds it to Proofkin alone: its steps may write to its tracking issue or work item, or open a pull request |
 
 With one or two legs, `auto` acts alone, within the handler's limits and the
 [away rule](#the-away-rule). With all three, one message from a stranger could make Proofkin
