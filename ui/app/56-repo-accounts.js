@@ -305,7 +305,7 @@ function githubEventsHeard(s) {
 function githubEventsLooking(s) {
   return [
     el("p", { text: `Its parts look every minute instead, as ${s.says ?? s.why}.` }),
-    s.detail ? el("p", { class: "muted", text: `Details: ${s.detail}` }) : null,
+    s.detail ? el("p", { class: "muted" }, ...wholeWords(`Details: ${s.detail}`)) : null,
     s.fix ? el("p", {}, "To listen, run ", el("code", {}, ...wholeWords(s.fix)), " on this computer.") : null,
   ].filter(Boolean);
 }
