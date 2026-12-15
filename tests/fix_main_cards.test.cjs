@@ -43,6 +43,8 @@ class Node {
 }
 
 const requests = [];
+// The Idempotency-Key each request sent.
+const keys = [];
 const asked = [];
 const toasts = [];
 let confirmed = true;
@@ -70,6 +72,7 @@ const context = Object.assign(loadApp({}), {
   },
   api: async (url, options = {}) => {
     requests.push({ url, method: options.method ?? "GET", body: options.body && JSON.parse(options.body) });
+    keys.push(options.headers?.["Idempotency-Key"]);
     return answer(url);
   },
   toast: (text, kind) => toasts.push({ text, kind }),
@@ -168,8 +171,12 @@ async function heldCases() {
   await new Promise((resolve) => setImmediate(resolve));
   const busy = button(card(held()));
   assert.equal(busy.textContent, "Releasing…");
-  assert.equal(busy.attrs.disabled, "");
+  // Busy, it stays focusable (#2670): aria-disabled, never disabled.
+  assert.deepEqual([busy.attrs["aria-disabled"], busy.attrs.disabled], ["true", undefined]);
   assert.deepEqual(requests, [{ url: "/api/pr/merge-anyway", method: "POST", body: { pr: url } }]);
+  // It sends an idempotency key, so that a retry can't merge twice (#2670).
+  const sentKey = keys.at(-1);
+  assert.match(sentKey, /^[0-9a-f]{32}$/);
   release({ message: "Released pull request #12: the boss merges it once it is ready, though main is failing (#7)." });
   await going;
   assert.equal(toasts.at(-1).text, "Released pull request #12: the boss merges it once it is ready, though main is failing (#7).");
@@ -187,6 +194,11 @@ async function heldCases() {
   await button(card(other)).on.click();
   assert.deepEqual(toasts.at(-1), { text: "pull request #13 was already released to merge anyway", kind: "error" });
   assert.equal(button(card(other)).textContent, "Merge anyway…");
+  // Another pull request has its own key; a retry after the refusal sends the same one.
+  const refusedKey = keys.at(-1);
+  assert.notEqual(refusedKey, sentKey);
+  await button(card(other)).on.click();
+  assert.equal(keys.at(-1), refusedKey);
 }
 
 async function planCases() {

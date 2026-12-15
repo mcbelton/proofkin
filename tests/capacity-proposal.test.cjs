@@ -196,7 +196,7 @@ assert.deepEqual(page.document.root.querySelectorAll("[data-dismiss-proposal]").
 let pending = button("A").attrs.onclick();
 assert.deepEqual(requests, [["/api/capacity/proposals/A/dismiss", "POST"]]);
 assert.equal(button("A").text, "Dismissing…");
-assert.equal(button("A").attrs.disabled, true);
+assert.deepEqual([button("A").attrs["aria-disabled"], Boolean(button("A").attrs.disabled)], ["true", false], "busy, it keeps its focus (#2670)");
 answer.resolve({ dismissed: "A", agents: 2 });
 await pending;
 assert.deepEqual(page.state.peers.map((p) => p.capacity_proposal?.id ?? null), [null, null, "B"]);

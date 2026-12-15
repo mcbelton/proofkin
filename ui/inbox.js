@@ -82,7 +82,8 @@ const inboxState = {
   answering: new Map(),
   /** A proposal's or a follow's error, in the agent's words, by its key. */
   answerErrors: new Map(),
-  /** The answer a proposal's Retry sends again after it failed, by its key: { answer, body }. */
+  /** The answer a proposal's Retry sends again after it failed, by its key: { answer, body,
+   * key }, its idempotency key the same as the failed answer's. */
   retries: new Map(),
   /** The forms open under proposals and follows, by key: { kind: "grade", "edit" or
    * "extend", what was typed, busy, error }. */
@@ -96,6 +97,9 @@ const inboxState = {
   handlersError: "",
   /** What the last change of a handler said: approving on its own (#1209). */
   handlerNotice: "",
+  /** The handlers just removed whose Undo still shows (#2672), by kind: where each was in the
+   * list (at) and its Undo (offer, see offerUndo). */
+  removedHandlers: new Map(),
   /** The handler the dialog changes (null: it adds one), the button that opened it, and the
    * handler it saved, whose Change… gets focus once it closes. */
   handlerEditing: null,
@@ -217,8 +221,9 @@ function inboxWaitingAnswers() {
 /** Draws the panel from what the page knows. Focus that was in a request's row goes back to
  * the same control of its row drawn again, else to the control the gone one names as its
  * fallback (what a proposal or a follow says it ended as), else to the row's first control, or
- * to the panel's heading once the row is gone; a control disabled while its request runs gets
- * it back once it is enabled again, with the caret where it was in a field. */
+ * to the panel's heading once the row is gone; a field disabled while its request runs gets
+ * it back once it is enabled again, with the caret where it was (a busy button keeps it: it is
+ * only aria-disabled, #2670). */
 function renderInbox() {
   const panel = $("#inbox-panel");
   if (!panel) return;
@@ -324,6 +329,19 @@ function inboxGradeWords(g) {
   return `Your grade: kind ${g.kind_right ? "right" : "wrong"}${right}, repository ${g.repo_right ? "right" : "wrong"}.`;
 }
 
+/** `button`, drawn while a request it or its neighbours sent runs (`held`), as busyButton
+ * makes one (#2670): aria-disabled, not disabled, so it keeps its focus when the panel is drawn
+ * again and still says what it does; a click, Enter or Space on it does nothing. `busy` marks
+ * the one whose request it is (data-busy). Returns `button`. */
+function inboxHold(button, held, busy = false) {
+  if (!held) return button;
+  button.setAttribute("aria-disabled", "true");
+  if (busy) button.setAttribute("data-busy", "");
+  button.addEventListener("click", holdActivation, true);
+  button.addEventListener("keydown", holdActivation, true);
+  return button;
+}
+
 /** Request `r`'s row: what it is about and its state; who sent its newest message and what
  * Proofkin checked of them, apart from what they wrote; where and when it was asked, and why it
  * came back from the ignored ones; what they wrote, folded; its triage and why, and the owner's
@@ -359,9 +377,9 @@ function inboxRow(r) {
     el("ul", {}, ...r.places.map((p) => el("li", {},
       ...wholeWords(`${p.source_name} in ${p.where}, ${stamp(p.at_ms)}`),
       p.link ? [" ", externalLink(p.link, "Open", `Open it in ${p.source_name}`)] : null)))) : null;
-  const button = (key, text, attrs) => el("button", {
-    type: "button", class: "btn small", "data-inbox-focus": key, "aria-describedby": `${id}-title`, disabled: Boolean(busy), ...attrs,
-  }, text);
+  const button = (key, text, attrs) => inboxHold(el("button", {
+    type: "button", class: "btn small", "data-inbox-focus": key, "aria-describedby": `${id}-title`, ...attrs,
+  }, text), Boolean(busy), busy === key);
   return el("li", { class: "task inbox-request", "data-request": r.id, "aria-labelledby": `${id}-title` },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(r.headline || "No subject")),
@@ -567,22 +585,22 @@ function inboxGradeForm(r, grading) {
       });
       return el("label", { class: "check", for: input.id }, input, el("span", { text }));
     })));
-  const save = el("button", { type: "submit", class: "btn small primary", "data-icon": "save", "data-inbox-focus": "grade-save", disabled: grading.busy },
-    grading.busy ? "Saving…" : "Save grade");
+  const save = inboxHold(el("button", { type: "submit", class: "btn small primary", "data-icon": "save", "data-inbox-focus": "grade-save" },
+    grading.busy ? "Saving…" : "Save grade"), grading.busy, true);
   const form = el("form", { class: "inbox-grade", id: `${id}-grade`, novalidate: true, "aria-label": `Grade the triage of: ${r.headline || "No subject"}` },
     choice("kind", `Its kind: ${kindWords}`),
     rightKind,
     choice("repo", `Its repository: ${t.repo ?? "none named"}`),
     error,
     el("div", { class: "form-actions" },
-      el("button", {
-        type: "button", class: "btn small", "data-inbox-focus": "grade-cancel", disabled: grading.busy,
+      inboxHold(el("button", {
+        type: "button", class: "btn small", "data-inbox-focus": "grade-cancel",
         onclick: () => {
           inboxState.grading.delete(r.id);
           renderInbox();
           $(`#inbox-panel [data-request="${r.id}"] [data-inbox-focus="grade"]`)?.focus();
         },
-      }, "Cancel"),
+      }, "Cancel"), grading.busy),
       save));
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -815,10 +833,10 @@ function inboxFollowNode(f, view = "panel") {
   const listens = following ? f.looks_instead ?? "" : "";
   // On its handler's card, the handler goes without saying.
   const what = view === "panel" ? `${f.handler} follows ${f.what} until ${f.until_shown}` : `${inboxCapital(f.what)}, until ${f.until_shown}`;
-  const button = (name, text, attrs) => el("button", {
+  const button = (name, text, attrs) => inboxHold(el("button", {
     type: "button", class: "btn small", "data-inbox-focus": `${key}-${name}`, "data-inbox-fallback": `${key}-what`,
-    "aria-describedby": `${id}-what`, disabled: Boolean(busy), ...attrs,
-  }, text);
+    "aria-describedby": `${id}-what`, ...attrs,
+  }, text), Boolean(busy), busy === "stop" && name === "stop");
   return el("li", { class: "inbox-follow", "data-follow": f.id, "data-state": f.status },
     el("div", { class: "inbox-follow-top" },
       el("span", { class: "inbox-follow-what", id: `${id}-what`, tabindex: "-1", "data-inbox-focus": `${key}-what` },
@@ -926,15 +944,15 @@ function inboxExtendForm(f, form, view = "panel") {
       input,
       el("span", { class: "muted small", id: `${id}-${name}-hint`, text: hint }));
   };
-  const back = { "data-inbox-fallback": `${key}-extend`, disabled: form.busy };
+  const back = { "data-inbox-fallback": `${key}-extend` };
   const node = el("form", { class: "inbox-answer-form", id: `${id}-extend`, novalidate: true, "aria-label": `Extend the follow of ${f.what}` },
     el("div", { class: "form-grid" },
       number("hours", "More hours", `At most ${room.hours}: never past ${stamp(room.latest)}, 14 days after it started.`),
       number("runs", "More runs", `At most ${room.runs}: it has ${f.max_runs}, and a follow runs ${INBOX_FOLLOW_MAX_RUNS} times at most.`)),
     error,
     el("div", { class: "form-actions" },
-      el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-extend-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-extend`, view) }, "Cancel"),
-      el("button", { type: "submit", class: "btn small primary", "data-inbox-focus": `${key}-extend-save`, ...back }, form.busy ? "Extending…" : "Extend")));
+      inboxHold(el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-extend-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-extend`, view) }, "Cancel"), form.busy),
+      inboxHold(el("button", { type: "submit", class: "btn small primary", "data-inbox-focus": `${key}-extend-save`, ...back }, form.busy ? "Extending…" : "Extend"), form.busy, true)));
   node.addEventListener("submit", (e) => {
     e.preventDefault();
     return inboxExtend(f, view);
@@ -1001,6 +1019,7 @@ async function inboxStopFollow(f, view = "panel") {
     body: "It looks no more, and the request stays as it is. Its handler still runs on the request's next triage, which may follow it again.",
     confirm: "Stop following request",
     danger: true,
+    irreversible: true,
     focusFallback: () => document.querySelector(`${root} [data-inbox-focus="${key}-stop"]`) ?? $(view === "panel" ? "#inbox-h" : "#inbox-actions-h"),
   });
   if (!ok) return;
@@ -1197,11 +1216,12 @@ function inboxProposalButtons(run, p, n, form) {
   const key = `${run.id}-${n}`;
   const id = `inbox-p-${key}`;
   const busy = inboxState.answering.get(key);
+  const busyName = { "sign-off": "sign", decline: "decline", undo: "undo" }[busy] ?? null;
   const acted = p.acted ?? null;
-  const button = (name, text, attrs) => el("button", {
+  const button = (name, text, attrs) => inboxHold(el("button", {
     type: "button", class: "btn small", "data-inbox-focus": `${key}-${name}`, "data-inbox-fallback": `${key}-said`,
-    "aria-describedby": `${id}-h`, disabled: Boolean(busy), ...attrs,
-  }, text);
+    "aria-describedby": `${id}-h`, ...attrs,
+  }, text), Boolean(busy), busyName === name);
   const buttons = [];
   if (acted?.status === "practice") {
     buttons.push(button("grade", "Grade…", {
@@ -1218,7 +1238,7 @@ function inboxProposalButtons(run, p, n, form) {
       }),
       button("decline", busy === "decline" ? "Declining…" : "Decline", { "data-icon": "reject", onclick: () => inboxDecline(run, p, n) }),
       button("sign", busy === "sign-off" ? verb.doing : verb.sign, {
-        class: "btn small primary inbox-sign-off", "data-icon": verb.icon, disabled: Boolean(busy) || Boolean(form) || !acted.digest,
+        class: "btn small primary inbox-sign-off", "data-icon": verb.icon, disabled: Boolean(form) || !acted.digest,
         title: "Signs off exactly the change shown, and makes it, once", onclick: () => inboxSignOff(run, p, n),
       }));
   }
@@ -1252,7 +1272,7 @@ function inboxToggleDraftGrade(run, p, n) {
 function inboxDraftGradeForm(run, p, n, form) {
   const key = `${run.id}-${n}`;
   const id = `inbox-p-${key}`;
-  const back = { "data-inbox-fallback": `${key}-grade`, disabled: form.busy };
+  const back = { "data-inbox-fallback": `${key}-grade` };
   const text = el("textarea", {
     id: `${id}-grade-text`, rows: "5", maxlength: String(p.action === "plan" ? 64000 : 4000), "data-inbox-focus": `${key}-grade-text`,
     disabled: form.busy, "aria-describedby": `${id}-grade-text-hint ${id}-grade-error`,
@@ -1299,8 +1319,8 @@ function inboxDraftGradeForm(run, p, n, form) {
   noteField,
   el("p", { class: "form-error", id: `${id}-grade-error`, role: "alert", text: form.error }),
   el("div", { class: "form-actions" },
-    el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-grade-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-grade`) }, "Cancel"),
-    el("button", { type: "submit", class: "btn small primary", "data-icon": "save", "data-inbox-focus": `${key}-grade-save`, ...back }, form.busy ? "Saving…" : "Save grade")));
+    inboxHold(el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-grade-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-grade`) }, "Cancel"), form.busy),
+    inboxHold(el("button", { type: "submit", class: "btn small primary", "data-icon": "save", "data-inbox-focus": `${key}-grade-save`, ...back }, form.busy ? "Saving…" : "Save grade"), form.busy, true)));
   node.addEventListener("submit", (e) => {
     e.preventDefault();
     return inboxSaveDraftGrade(run, p, n);
@@ -1366,7 +1386,7 @@ function inboxEditForm(run, p, n, form) {
   const id = `inbox-p-${key}`;
   const titled = p.acted?.change?.title != null;
   const plan = p.action === "plan";
-  const back = { "data-inbox-fallback": `${key}-edit`, disabled: form.busy };
+  const back = { "data-inbox-fallback": `${key}-edit` };
   let title = null;
   if (titled) {
     title = el("input", {
@@ -1399,8 +1419,8 @@ function inboxEditForm(run, p, n, form) {
     el("span", { class: "muted small", id: `${id}-edit-text-hint`, text: hint })),
   el("p", { class: "form-error", id: `${id}-edit-error`, role: "alert", text: form.error }),
   el("div", { class: "form-actions" },
-    el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-edit-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-edit`) }, "Cancel"),
-    el("button", { type: "submit", class: "btn small primary", "data-icon": "save", "data-inbox-focus": `${key}-edit-save`, ...back }, form.busy ? "Saving…" : "Save changes")));
+    inboxHold(el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-edit-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-edit`) }, "Cancel"), form.busy),
+    inboxHold(el("button", { type: "submit", class: "btn small primary", "data-icon": "save", "data-inbox-focus": `${key}-edit-save`, ...back }, form.busy ? "Saving…" : "Save changes"), form.busy, true)));
   node.addEventListener("submit", (e) => {
     e.preventDefault();
     return inboxSaveEdit(run, p, n);
@@ -1444,21 +1464,25 @@ async function inboxSaveEdit(run, p, n) {
 /** Runs `answer` ("sign-off", "decline" or "undo") on proposal `p`, number `n` of run `run`,
  * with `body`: its button says so meanwhile, and the card then shows how it ended. A refusal
  * shows on the card in the agent's words, with the runs read again: its change may have changed,
- * or been answered in another tab. */
-async function inboxAnswer(run, p, n, answer, body = null) {
+ * or been answered in another tab. It carries an idempotency key (#2670): `retry`'s, so Retry
+ * sends the same answer as the same request, else a new one. */
+async function inboxAnswer(run, p, n, answer, body = null, retry = null) {
   const key = `${run.id}-${n}`;
   if (inboxState.answering.has(key)) return;
   inboxState.answering.set(key, answer);
   inboxState.answerErrors.delete(key);
   renderInbox();
+  const idempotency = retry?.key ?? newIdempotencyKey();
   try {
-    const options = body ? { method: "POST", body: JSON.stringify(body) } : { method: "POST" };
+    const options = {
+      method: "POST", headers: { "Idempotency-Key": idempotency }, ...(body ? { body: JSON.stringify(body) } : {}),
+    };
     const answered = await api(inboxProposalPath(run.id, n, answer), options);
     inboxState.retries.delete(key);
     inboxKeepRun(answered.run);
   } catch (err) {
     inboxState.answerErrors.set(key, err.message);
-    inboxState.retries.set(key, { answer, body });
+    inboxState.retries.set(key, { answer, body, key: idempotency });
     await inboxReloadRuns();
   } finally {
     inboxState.answering.delete(key);
@@ -1485,11 +1509,11 @@ function inboxRetryButton(run, p, n) {
   const busy = inboxState.answering.get(key);
   if (!retry || !(busy || inboxState.answerErrors.has(key)) || !inboxRetryApplies(p, retry)) return null;
   return el("div", { class: "inbox-retry" },
-    el("button", {
+    inboxHold(el("button", {
       type: "button", class: "btn small", "data-icon": "refresh", "data-inbox-focus": `${key}-retry`,
-      "data-inbox-fallback": `${key}-said`, "aria-describedby": `inbox-p-${key}-error`, disabled: Boolean(busy),
-      onclick: () => inboxAnswer(run, p, n, retry.answer, retry.body),
-    }, busy ? "Retrying…" : "Retry"));
+      "data-inbox-fallback": `${key}-said`, "aria-describedby": `inbox-p-${key}-error`,
+      onclick: () => inboxAnswer(run, p, n, retry.answer, retry.body, retry),
+    }, busy ? "Retrying…" : "Retry"), Boolean(busy), true));
 }
 
 /** Signs off exactly the change proposal `p`'s card shows, by its SHA-256, and the agent makes
@@ -1674,7 +1698,7 @@ function inboxChannelRow(channel = {}) {
  * it did, or why it couldn't, shows under the row in the agent's words. Added, the row keeps
  * the names and IDs the stand-in saved. */
 async function addInboxChannelToStandIn(row, button) {
-  if (button.disabled) return;
+  if (buttonBusy(button)) return;
   const { status, error } = row.said;
   status.textContent = "";
   error.textContent = "";
@@ -1687,22 +1711,19 @@ async function addInboxChannelToStandIn(row, button) {
     missing.focus();
     return;
   }
-  button.disabled = true;
-  button.textContent = "Adding…";
   try {
-    const answer = await api("/api/standin/channels", { method: "POST", body: JSON.stringify({ team, channel }) });
-    const saved = answer.channel ?? {};
-    row.channel = { ...row.channel, ...saved };
-    row.inputs.team.value = saved.team ?? team;
-    row.inputs.name.value = saved.channel ?? channel;
-    const done = answer.replaced ? "still watches" : "now watches";
-    status.replaceChildren(...wholeWords([`The stand-in ${done} it for @mentions of you: ${answer.shown}.`, answer.take_messages_only]
-      .filter(Boolean).join(" ")));
+    await busyButton(button, "Adding…", async () => {
+      const answer = await api("/api/standin/channels", { method: "POST", body: JSON.stringify({ team, channel }) });
+      const saved = answer.channel ?? {};
+      row.channel = { ...row.channel, ...saved };
+      row.inputs.team.value = saved.team ?? team;
+      row.inputs.name.value = saved.channel ?? channel;
+      const done = answer.replaced ? "still watches" : "now watches";
+      status.replaceChildren(...wholeWords([`The stand-in ${done} it for @mentions of you: ${answer.shown}.`, answer.take_messages_only]
+        .filter(Boolean).join(" ")));
+    });
   } catch (err) {
     error.textContent = err.message;
-  } finally {
-    button.disabled = false;
-    button.textContent = "Add to the stand-in";
   }
 }
 
@@ -1791,15 +1812,13 @@ function inboxRepoBody() {
 async function submitInboxRepo(e) {
   e.preventDefault();
   const save = $("#inbox-repo-save");
-  if (!inboxState.editing || save.disabled) return;
+  if (!inboxState.editing || save.disabled || buttonBusy(save)) return;
   $("#inbox-repo-error").textContent = "";
   for (const input of document.querySelectorAll("#inbox-repo-dialog [aria-invalid]")) input.removeAttribute("aria-invalid");
   const body = inboxRepoBody();
   if (!body) return;
-  save.disabled = true;
-  save.textContent = "Saving…";
   try {
-    const answer = await api("/api/inbox/repos", { method: "PUT", body: JSON.stringify(body) });
+    const answer = await busyButton(save, "Saving…", () => api("/api/inbox/repos", { method: "PUT", body: JSON.stringify(body) }));
     inboxState.repos = answer.repos;
     renderInboxRepos();
     $("#inbox-repo-dialog").close();
@@ -1812,9 +1831,6 @@ async function submitInboxRepo(e) {
     } else {
       showRequestError($("#inbox-repo-error"), err);
     }
-  } finally {
-    save.disabled = false;
-    save.textContent = "Save changes";
   }
 }
 
@@ -1945,10 +1961,21 @@ function renderInboxHandlers() {
     caret: typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null,
   } : null;
   const handlers = answer.handlers ?? [];
-  list.replaceChildren(...(handlers.length ? handlers.map(inboxHandlerItem) : [el("li", {
+  // A handler listed again, such as restored in another tab, no longer offers its Undo.
+  for (const [kind, removed] of [...inboxState.removedHandlers]) {
+    if (!handlers.some((h) => h.kind === kind)) continue;
+    inboxState.removedHandlers.delete(kind);
+    removed.offer?.end();
+  }
+  const items = handlers.map(inboxHandlerItem);
+  const removed = [...inboxState.removedHandlers].sort((a, b) => a[1].at - b[1].at);
+  for (const [kind, { at }] of removed) items.splice(Math.min(at, items.length), 0, inboxRemovedHandlerItem(kind));
+  const undoFocus = active?.closest?.(".undo-inline") ? active : null;
+  list.replaceChildren(...items, ...(handlers.length ? [] : [el("li", {
     class: "empty muted small",
     text: "No handlers yet. Add one, and triage names its kind for the requests it handles; until then, every request that needs action waits for you.",
   })]));
+  if (undoFocus?.isConnected && document.activeElement !== undoFocus) undoFocus.focus();
   if (!kept) return;
   const again = list.querySelector(`[data-handler="${kept.kind}"]`);
   const find = (key) => (key && again ? again.querySelector(`[data-inbox-focus="${key}"]`) : null);
@@ -2078,18 +2105,17 @@ function inboxHandlerItem(h) {
         title: h.on ? "Off, it doesn't run and its follows stop" : "On, it runs on the requests of its kind",
         onclick: (e) => inboxHandlerSwitch(h, e.currentTarget),
       }, h.on ? "Turn off" : "Turn on"),
-      button({ class: "btn small danger", "data-icon": "trash", "data-handler-remove": "", "data-inbox-focus": "remove", onclick: () => removeInboxHandler(h) }, "Remove")),
+      button({ class: "btn small danger", "data-icon": "trash", "data-handler-remove": "", "data-inbox-focus": "remove", onclick: (e) => removeInboxHandler(h, e.currentTarget) }, "Remove")),
     inboxHandlerFollows(h));
 }
 
-/** Turns handler `h` off, or on: its button says so meanwhile, and a refusal shows on the card
- * in the agent's words. */
+/** Turns handler `h` off, or on: its button says so meanwhile, keeping its focus (busyButton),
+ * and a refusal shows on the card in the agent's words. */
 async function inboxHandlerSwitch(h, button) {
-  if (button.disabled) return;
-  button.disabled = true;
-  button.textContent = h.on ? "Turning off…" : "Turning on…";
+  if (buttonBusy(button)) return;
   try {
-    const answer = await api(`/api/inbox/actions/${encodeURIComponent(h.kind)}`, { method: "PUT", body: JSON.stringify({ on: !h.on }) });
+    const answer = await busyButton(button, h.on ? "Turning off…" : "Turning on…", () =>
+      api(`/api/inbox/actions/${encodeURIComponent(h.kind)}`, { method: "PUT", body: JSON.stringify({ on: !h.on }) }));
     inboxState.handlers = answer.handlers;
     inboxState.handlersError = "";
     inboxState.handlerNotice = answer.notice ?? "";
@@ -2102,28 +2128,60 @@ async function inboxHandlerSwitch(h, button) {
   document.querySelector(`#inbox-handlers [data-handler="${h.kind}"] [data-handler-switch]`)?.focus();
 }
 
-/** Removes handler `h` once the owner confirms; a refusal shows on the card in the agent's
- * words. */
-async function removeInboxHandler(h) {
-  const ok = await confirmDialog({
-    title: `Remove the handler ${h.kind}?`,
-    body: "It no longer acts on the requests of its kind, triage no longer names the kind, and its follows stop. Its runs stay in the Inbox until their retention ends.",
-    confirm: "Remove handler",
-    danger: true,
-  });
-  if (!ok) return;
+/** Removes handler `h` at once, from its card's Remove, `button` (#2672): the agent can bring a
+ * removed handler back for a while, so nothing asks first. Where its card was, the list then
+ * offers Undo until the agent's restore window ends; Undo puts it back as it was, with focus on
+ * its card. A refusal shows on the card in the agent's words. */
+async function removeInboxHandler(h, button) {
+  if (buttonBusy(button)) return;
+  const kind = h.kind;
+  let answer;
   try {
-    const answer = await api(`/api/inbox/actions/${encodeURIComponent(h.kind)}`, { method: "DELETE" });
-    inboxState.handlers = answer.handlers;
-    inboxState.handlersError = "";
-    inboxState.handlerNotice = "";
-    renderInboxHandlers();
-    $("#inbox-actions-h").focus();
-    toast(`Removed the handler ${h.kind}`);
+    answer = await busyButton(button, "Removing…", () => api(`/api/inbox/actions/${encodeURIComponent(kind)}`, { method: "DELETE" }));
   } catch (err) {
     inboxState.handlersError = err.message;
     renderInboxHandlers();
+    return;
   }
+  const at = (inboxState.handlers?.handlers ?? []).findIndex((x) => x.kind === kind);
+  inboxState.handlers = answer.handlers;
+  inboxState.handlersError = "";
+  inboxState.handlerNotice = "";
+  inboxState.removedHandlers.set(kind, { at: Math.max(0, at), offer: null });
+  const forget = () => {
+    inboxState.removedHandlers.delete(kind);
+    renderInboxHandlers();
+  };
+  renderInboxHandlers();
+  const host = document.querySelector(`#inbox-handlers [data-handler-removed="${kind}"]`);
+  const offer = offerUndo({
+    key: `handler:${kind}`,
+    host,
+    what: `Removed the handler ${kind}`,
+    ms: answer.undo_ms,
+    restore: () => api(`/api/inbox/actions/${encodeURIComponent(kind)}/restore`, { method: "POST" }),
+    undone: (restored) => {
+      inboxState.handlers = restored.handlers;
+      inboxState.handlersError = "";
+      forget();
+      const card = document.querySelector(`#inbox-handlers [data-handler="${kind}"]`);
+      (card?.querySelector("[data-handler-remove]") ?? $("#inbox-actions-h")).focus();
+    },
+    gone: forget,
+    focusAfter: () => $("#inbox-actions-h"),
+  });
+  const removed = inboxState.removedHandlers.get(kind);
+  if (removed) removed.offer = offer;
+  $("#inbox-actions-h").focus();
+}
+
+/** The place in Settings › Inbox › Inbox actions of handler `kind`, just removed, where its
+ * Undo shows while it lasts (see removeInboxHandler). */
+function inboxRemovedHandlerItem(kind) {
+  const host = el("li", { class: "inbox-handler-removed", "data-handler-removed": kind });
+  const offered = undoOffered(`handler:${kind}`);
+  if (offered) host.append(offered);
+  return host;
 }
 
 /** Reads what a handler's model can pick from, as a stand-in topic's: the profile's skills, and
@@ -2145,13 +2203,9 @@ async function loadInboxOffer() {
 async function openInboxHandler(kind, opener, builtin = null) {
   const answer = inboxState.handlers;
   const handler = kind ? answer?.handlers?.find((h) => h.kind === kind) ?? null : null;
-  if (!answer || (kind && !handler) || opener?.disabled) return;
-  if (opener) opener.disabled = true;
-  try {
-    await Promise.all([loadInboxOffer(), inboxState.repos ? null : loadInboxRepos()]);
-  } finally {
-    if (opener) opener.disabled = false;
-  }
+  if (!answer || (kind && !handler) || buttonBusy(opener)) return;
+  const load = () => Promise.all([loadInboxOffer(), inboxState.repos ? null : loadInboxRepos()]);
+  await (opener ? busyButton(opener, "Opening…", load) : load());
   inboxState.handlerEditing = handler;
   inboxState.handlerOpener = opener;
   inboxState.handlerSaved = null;
@@ -2784,18 +2838,15 @@ function inboxHandlerDraft() {
 async function submitInboxHandler(e) {
   e.preventDefault();
   const save = $("#inbox-handler-save");
-  if (save.disabled || !inboxState.handlers) return;
+  if (save.disabled || buttonBusy(save) || !inboxState.handlers) return;
   inboxHandlerClearErrors();
   const body = inboxHandlerBody();
   if (!body) return;
   const editing = inboxState.handlerEditing;
-  const label = save.textContent;
-  save.disabled = true;
-  save.textContent = "Saving…";
   try {
-    const answer = editing
-      ? await api(`/api/inbox/actions/${encodeURIComponent(editing.kind)}`, { method: "PUT", body: JSON.stringify(body) })
-      : await api("/api/inbox/actions", { method: "POST", body: JSON.stringify(body) });
+    const answer = await busyButton(save, "Saving…", () => (editing
+      ? api(`/api/inbox/actions/${encodeURIComponent(editing.kind)}`, { method: "PUT", body: JSON.stringify(body) })
+      : api("/api/inbox/actions", { method: "POST", body: JSON.stringify(body) })));
     inboxState.handlers = answer.handlers;
     inboxState.handlersError = "";
     inboxState.handlerNotice = answer.notice ?? "";
@@ -2805,9 +2856,6 @@ async function submitInboxHandler(e) {
     toast(editing ? `Saved the handler ${answer.handler.kind}` : `Added the handler ${answer.handler.kind}`);
   } catch (err) {
     inboxHandlerShowError(err);
-  } finally {
-    save.disabled = false;
-    save.textContent = label;
   }
 }
 
@@ -2913,9 +2961,9 @@ function inboxAssignedFollowNode(f) {
     `${f.looks} ${f.looks === 1 ? "look" : "looks"}`,
     ...when,
   ].join(" · ");
-  const button = (name, text, attrs) => el("button", {
-    type: "button", class: "btn small", "data-assigned-focus": `${f.id}-${name}`, "aria-describedby": `${id}-what`, disabled: Boolean(busy), ...attrs,
-  }, text);
+  const button = (name, text, attrs) => inboxHold(el("button", {
+    type: "button", class: "btn small", "data-assigned-focus": `${f.id}-${name}`, "aria-describedby": `${id}-what`, ...attrs,
+  }, text), Boolean(busy), busy === "stop" && name === "stop");
   return el("li", { class: "inbox-follow", "data-follow": f.id, "data-state": f.status },
     el("div", { class: "inbox-follow-top" },
       el("span", { class: "inbox-follow-what", id: `${id}-what`, tabindex: "-1", "data-assigned-focus": `${f.id}-what` },
@@ -2994,8 +3042,8 @@ function inboxAssignedExtendForm(f, form) {
       number("runs", "More runs", `It has ${f.max_runs}; never more than 100.`)),
     el("p", { class: "form-error", id: `${id}-extend-error`, role: "alert", text: form.error }),
     el("div", { class: "form-actions" },
-      el("button", { type: "button", class: "btn small", "data-assigned-focus": `${f.id}-extend-cancel`, disabled: form.busy, onclick: () => inboxAssignedCloseExtend(f) }, "Cancel"),
-      el("button", { type: "submit", class: "btn small primary", "data-assigned-focus": `${f.id}-extend-save`, disabled: form.busy }, form.busy ? "Extending…" : "Extend")));
+      inboxHold(el("button", { type: "button", class: "btn small", "data-assigned-focus": `${f.id}-extend-cancel`, onclick: () => inboxAssignedCloseExtend(f) }, "Cancel"), form.busy),
+      inboxHold(el("button", { type: "submit", class: "btn small primary", "data-assigned-focus": `${f.id}-extend-save` }, form.busy ? "Extending…" : "Extend"), form.busy, true)));
   node.addEventListener("submit", (e) => {
     e.preventDefault();
     return inboxAssignedExtend(f);
@@ -3057,6 +3105,7 @@ async function inboxAssignedStop(f) {
     body: "It looks no more, and reports nothing more on the issue or work item. Its plan runs on.",
     confirm: "Stop follow-through",
     danger: true,
+    irreversible: true,
     focusFallback: () => document.querySelector(`#inbox-assigned [data-assigned-focus="${f.id}-stop"]`) ?? $("#inbox-assigned-h"),
   });
   if (!ok) return;
@@ -3135,7 +3184,7 @@ function inboxAssignedInvalid(field, message) {
 async function submitInboxAssigned(e) {
   e.preventDefault();
   const save = $("#inbox-assigned-save");
-  if (save.disabled) return;
+  if (save.disabled || buttonBusy(save)) return;
   inboxAssignedClearErrors();
   const me = inboxAssignedParse($("#inbox-assigned-me").value);
   if (me.wrong !== undefined) {
@@ -3148,11 +3197,8 @@ async function submitInboxAssigned(e) {
     return;
   }
   const body = { work_repositories_only: $("#inbox-assigned-only").checked, me: me.by, members: members.by };
-  const label = save.textContent;
-  save.disabled = true;
-  save.textContent = "Saving…";
   try {
-    inboxState.assigned = await api("/api/inbox/assigned-work", { method: "PUT", body: JSON.stringify(body) });
+    inboxState.assigned = await busyButton(save, "Saving…", () => api("/api/inbox/assigned-work", { method: "PUT", body: JSON.stringify(body) }));
     inboxState.assignedError = "";
     renderInboxAssigned();
     $("#inbox-assigned-dialog").close();
@@ -3165,9 +3211,6 @@ async function submitInboxAssigned(e) {
     const field = String(err.body?.field ?? "").split(".")[0];
     if (field === "me" || field === "members") inboxAssignedInvalid(field, err.message);
     else showRequestError($("#inbox-assigned-dialog-error"), err);
-  } finally {
-    save.disabled = false;
-    save.textContent = label;
   }
 }
 

@@ -71,7 +71,8 @@ renderMe();
 let button = removeButton();
 assert.equal(button.attrs.type, "button");
 assert.match(button.attrs.class, /\bdanger\b/);
-assert.equal(button.attrs.disabled, false);
+assert.ok(!button.attrs["aria-disabled"]);
+assert.equal(button.attrs.disabled, undefined, "never disabled: it keeps its focus (#2670)");
 assert.deepEqual(button.children, ["Remove"]);
 
 (async () => {
@@ -92,18 +93,23 @@ assert.deepEqual(button.children, ["Remove"]);
   assert.deepEqual(calls.api, [{ path: `/api/ui-hosts/${encodeURIComponent(tunnel)}`, method: "DELETE" }]);
   assert.deepEqual(calls.toasts, [{ text: "could not save profile.json", kind: "error" }]);
   assert.deepEqual(state.me.ui_hosts, [tunnel]);
-  assert.equal(removeButton().attrs.disabled, false);
+  assert.ok(!removeButton().attrs["aria-disabled"]);
 
-  // While the request runs, the button says so, named so too, and is disabled; then the host
-  // is gone.
+  // While the request runs, the button says so, named so too, and is busy: aria-disabled, so it
+  // keeps its focus, and another click does nothing; then the host is gone.
   let answer;
   apiReply = new Promise((resolve) => { answer = resolve; });
   const removing = removeButton().attrs.onclick();
   await tick();
   assert.equal(removeButton(), undefined);
   button = removeButton("Removing");
-  assert.equal(button.attrs.disabled, true);
+  assert.equal(button.attrs["aria-disabled"], "true");
+  assert.equal(button.attrs["data-busy"], true);
+  assert.equal(button.attrs.disabled, undefined);
   assert.deepEqual(button.children, ["Removing…"]);
+  await button.attrs.onclick();
+  assert.equal(calls.api.length, 2, "a click while it removes sends nothing");
+  assert.equal(calls.confirms.length, 3, "nor asks again");
   answer({ ui_hosts: [], ui_hosts_link_only: [] });
   await removing;
   assert.deepEqual(state.me.ui_hosts, []);

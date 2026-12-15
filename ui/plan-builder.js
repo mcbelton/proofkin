@@ -161,6 +161,48 @@ const planBuilder = (() => {
   const removeButton = (label, onclick) =>
     el("button", { type: "button", class: "icon-btn", title: label, "aria-label": label, onclick }, icon(ICONS.trash));
 
+  // ---------- removing a card, with its Undo (#2672) ----------
+  const UNDO_KEY = "plan-builder:remove";
+  /// How long a removal's Undo lasts: the plan is only in the editor, so this is the page's own.
+  const UNDO_MS = 5 * 60_000;
+  /// The last removal Undo can take back: its kind ("claim" or "step") and the plan's text
+  /// before and after it.
+  let removal = null;
+
+  /// Removes the card of `kind` at `index` at once with `remove()` and offers its Undo, under
+  /// the list it left: Undo puts the plan's text back as it was, while the plan is still as the
+  /// removal left it. The focus goes to the list's Add button.
+  function removeCard(kind, index, what, remove) {
+    const before = editor().value;
+    remove();
+    focusNext = kind === "claim" ? "add-claim" : "add-step";
+    changed(true);
+    const after = editor().value;
+    removal = { kind, before, after };
+    const offer = offerUndo({
+      key: UNDO_KEY,
+      host: root().querySelector(`[data-section="${kind}s"]`),
+      what,
+      ms: UNDO_MS,
+      restore: () => {
+        if (editor().value !== after) throw new Error("The plan changed since it was removed: Undo would lose that change.");
+        removal = null;
+        editor().value = before;
+        load(before);
+        editor().dispatchEvent(new Event("input", { bubbles: true }));
+      },
+      focusAfter: () => root().querySelector(`[data-key="${cardKey(kind, index)}-id"]`),
+      gone: () => { if (removal?.after === after) removal = null; },
+    });
+    removal.offer = offer;
+  }
+
+  /// Takes the last removal's Undo back, if it is still offered.
+  function endRemoval() {
+    removal?.offer?.end();
+    removal = null;
+  }
+
   // ---------- claims ----------
   function claimRow(c, i) {
     const k = cardKey("claim", i);
@@ -170,16 +212,8 @@ const planBuilder = (() => {
     const text = el("input", { type: "text", spellcheck: "true", placeholder: "What must be true at the end, e.g. The login change has an approved API contract" });
     text.value = planText.isTodoClaim(c.text) ? "" : c.text;
     text.addEventListener("input", () => { c.text = text.value; changed(); });
-    const remove = removeButton(`Remove claim ${c.id}`, async () => {
-      const proving = plan.steps.filter((s) => planText.valuesOf(s, "claims").includes(c.id)).map((s) => s.id);
-      if (!planText.isTodoClaim(c.text) && !(await confirmDialog({
-        title: `Remove claim ${c.id}?`,
-        body: `Its statement goes${proving.length ? `, and ${proving.join(", ")} no longer ${proving.length === 1 ? "proves" : "prove"} it` : ""}.`,
-        confirm: "Remove claim", danger: true, irreversible: true,
-      }))) return;
-      planText.removeClaim(plan, c.id);
-      changed(true);
-    });
+    const remove = removeButton(`Remove claim ${c.id}`, () =>
+      removeCard("claim", i, `Claim ${c.id} removed`, () => planText.removeClaim(plan, c.id)));
     return el("li", { class: "pb-claim", "data-card": k },
       el("div", { class: "pb-claim-row" },
         field(`${k}-id`, "Id", id),
@@ -203,15 +237,8 @@ const planBuilder = (() => {
         tabindex: current === name ? "0" : "-1", "data-key": `${k}-kind-${name}`,
       }, label)));
     radioGroup(kind, (btn) => setKind(s, btn.dataset.key.slice(btn.dataset.key.lastIndexOf("-") + 1)));
-    const remove = removeButton(`Remove step ${s.id}`, async () => {
-      if ((s.availability || !planText.isTodo(planText.taskOf(s))) && !(await confirmDialog({
-        title: `Remove step ${s.id}?`,
-        body: "What it does goes, and steps that wait for it no longer do.",
-        confirm: "Remove step", danger: true, irreversible: true,
-      }))) return;
-      planText.removeStep(plan, s.id);
-      changed(true);
-    });
+    const remove = removeButton(`Remove step ${s.id}`, () =>
+      removeCard("step", i, `Step ${s.id} removed`, () => planText.removeStep(plan, s.id)));
     const head = el("div", { class: "pb-head" },
       field(`${k}-id`, "Step", name), kind,
       el("span", { class: "pb-badge", "data-badge": k, hidden: true, text: "Incomplete" }),
@@ -809,12 +836,12 @@ const planBuilder = (() => {
     root().replaceChildren(...[
       empty ? el("p", { class: "pb-intro", text: "Start with a step: what an agent should do, and where. Then add what must be true, and a sign-off or checks that prove it." }) : null,
       notes,
-      el("section", { class: "pb-section" },
+      el("section", { class: "pb-section", "data-section": "claims" },
         el("h3", { class: "pb-h", text: "What must be true" }),
         el("p", { class: "muted small", text: "Claims the run proves. Only a check a peer runs, or a sign-off, proves a claim." }),
         plan.claims.length ? el("ul", { class: "pb-claims" }, ...plan.claims.map(claimRow)) : null,
         el("button", { type: "button", class: "btn small", "data-key": "add-claim", onclick: addClaim }, "+ Add a claim")),
-      el("section", { class: "pb-section" },
+      el("section", { class: "pb-section", "data-section": "steps" },
         el("h3", { class: "pb-h", text: "Steps" }),
         el("p", { class: "muted small", text: "Steps run at the same time unless one waits for another." }),
         plan.steps.length ? el("ol", { class: "pb-steps" }, ...plan.steps.map(stepCard)) : null,
@@ -822,6 +849,8 @@ const planBuilder = (() => {
           el("button", { type: "button", class: "btn small", "data-key": "add-step", onclick: () => addStep() }, "+ Add a step"),
           el("button", { type: "button", class: "btn small", "data-key": "add-signoff", onclick: () => addSignoff() }, "+ Add a sign-off"))),
     ].filter(Boolean));
+    const undo = removal && undoOffered(UNDO_KEY);
+    if (undo) root().querySelector(`[data-section="${removal.kind}s"]`).append(undo);
     marks();
     const target = focusNext ?? key;
     focusNext = null;
@@ -958,6 +987,8 @@ const planBuilder = (() => {
   /// Draws the builder for plan `text` (when the editor opens, after the Text view or
   /// a fix).
   function load(text) {
+    // Another plan, or this one changed in the Text view: the last removal's Undo goes.
+    if (removal && text !== removal.after) endRemoval();
     plan = planText.parsePlan(text);
     lines = sourceLines(text);
     render();
@@ -1080,6 +1111,7 @@ const planBuilder = (() => {
   }
 
   function reset() {
+    endRemoval();
     fresh = new WeakMap();
     showAll = false;
     check = null;

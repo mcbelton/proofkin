@@ -1254,7 +1254,8 @@ pub(super) async fn set_handler(
 }
 
 /// Removes the handler of the kind `kind`, as `proofkin inbox action remove` does. Its runs
-/// stay in the Inbox until their retention ends.
+/// stay in the Inbox until their retention ends. `POST /api/inbox/actions/{kind}/restore`
+/// brings it back within `undo_ms` (#2672), after which it is gone.
 pub(super) async fn remove_handler(
     State(s): State<AppState>,
     Path(kind): Path<String>,
@@ -1267,11 +1268,49 @@ pub(super) async fn remove_handler(
     {
         return Err(no_handler(&kind));
     }
-    let removed = actions::handlers::remove(&profile, &kind).map_err(refused_handler)?;
+    let at = now_ms();
+    let removed = actions::handlers::remove_at(&profile, &kind, at).map_err(refused_handler)?;
     Ok(Json(json!({
         "removed": removed.to_json(&builtin::all()),
         "handlers": handlers_of(&profile)?,
+        "undo_ms": actions::handlers::UNDO_MS,
+        "undo_until_ms": at.saturating_add(actions::handlers::UNDO_MS),
     })))
+}
+
+/// `POST /api/inbox/actions/{kind}/restore`: brings back the handler of the kind `kind`
+/// removed less than [`actions::handlers::UNDO_MS`] ago, where it was (#2672), checked as
+/// [`add_handler`] checks one. Its time up, it is gone: 404.
+pub(super) async fn restore_handler(
+    State(s): State<AppState>,
+    Path(kind): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let at = now_ms();
+    if !Handlers::load(&profile)
+        .map_err(failed)?
+        .restorable(&kind, at)
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": actions::handlers::gone_for_good(&kind).to_string(),
+                "field": "kind",
+            })),
+        ));
+    }
+    let builtins = builtin::all();
+    let restored =
+        actions::handlers::restore(&profile, &kind, &builtins, at).map_err(refused_handler)?;
+    Ok(Json(json!({
+        "handler": restored.to_json(&builtins),
+        "handlers": handlers_of(&profile)?,
+    })))
+}
+
+/// The time now, in ms since the Unix epoch.
+fn now_ms() -> u64 {
+    u64::try_from(super::now_ms()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -1350,6 +1389,67 @@ mod tests {
             about.is_some_and(|about| about.contains("**From the Inbox**\nDrafted by Proofkin")),
             "{drafted}"
         );
+        agent.shutdown().await;
+    }
+
+    /// #2672: removing a handler through the API answers how long it can be brought back, and
+    /// `POST /api/inbox/actions/{kind}/restore` brings it back, once: then it answers 404, as
+    /// it does once the window ends (see the handlers' own test of that).
+    #[tokio::test]
+    async fn the_api_brings_a_removed_handler_back_once() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "owner").unwrap();
+        let deploy = Handler {
+            actions: BTreeMap::from([(ActionKind::Reply, ActionPolicy::of(Policy::Practice))]),
+            ..Handler::new("deploy", "Someone asks the owner to deploy a release")
+        };
+        actions::handlers::add(&profile, deploy.clone(), &[]).unwrap();
+        let mut config = AgentConfig::new("owner", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::ReadOnly,
+                workspace: home.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let kinds = |answer: &Value| -> Vec<String> {
+            let listed = answer["handlers"]["handlers"].as_array().unwrap();
+            listed
+                .iter()
+                .map(|h| h["kind"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let path = || Path("deploy".to_owned());
+        let Json(removed) = remove_handler(State(s.clone()), path()).await.unwrap();
+        assert_eq!(removed["undo_ms"], actions::handlers::UNDO_MS);
+        assert!(kinds(&removed).is_empty());
+        let Json(back) = restore_handler(State(s.clone()), path()).await.unwrap();
+        assert_eq!(back["handler"]["kind"], "deploy");
+        assert_eq!(kinds(&back), ["deploy"]);
+        let (status, Json(gone)) = restore_handler(State(s.clone()), path()).await.unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            gone["error"],
+            "the handler \"deploy\" can't be brought back: a removed handler can be for 10 \
+             minutes"
+        );
+        drop(server);
         agent.shutdown().await;
     }
 }

@@ -12,10 +12,17 @@ assert(dialogStart >= 0, "the allowlist dialog exists");
 const dialog = html.slice(dialogStart).split("</dialog>")[0];
 const allowlist = slice("// ---------- allowlist ----------", "async function removePeer");
 
-const fields = Object.fromEntries([...dialog.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, {
-  value: "", checked: false,
-  focus() {}, removeAttribute() {}, replaceChildren() {},
-}]));
+const fields = Object.fromEntries([...dialog.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => {
+  const attributes = new Map();
+  return [id, {
+    value: "", checked: false, childNodes: [],
+    focus() {}, replaceChildren() {}, addEventListener() {}, removeEventListener() {},
+    setAttribute(name, value) { attributes.set(name, String(value)); },
+    getAttribute(name) { return attributes.has(name) ? attributes.get(name) : null; },
+    hasAttribute(name) { return attributes.has(name); },
+    removeAttribute(name) { attributes.delete(name); },
+  }];
+}));
 for (const id of ["add-upgrade", "add-control", "add-control-limits"]) {
   const input = dialog.match(new RegExp(`<input id="${id}" type="checkbox"[^>]*>`))?.[0];
   assert(input, `${id} is a checkbox in the dialog`);
@@ -45,6 +52,7 @@ const { openAddDialog, openGrantDialog, submitAdd } = vm.runInContext(
       return { name: "new peer" };
     },
     toast() {},
+    crypto,
   }));
 
 const peer = { name: "release-boss", id: "boss-id", connected: true };
@@ -68,9 +76,12 @@ const submit = () => submitAdd({ preventDefault() {} });
     control.checked = can_control;
     fields["add-control-limits"].checked = can_control;
     const saving = submit();
-    assert.equal(button.disabled, true);
+    // Busy, it stays focusable (#2670): aria-disabled, never disabled.
+    assert.equal(button.getAttribute("aria-disabled"), "true");
+    assert.notEqual(button.disabled, true);
     assert.equal(button.textContent, "Saving…");
     await saving;
+    assert.equal(button.getAttribute("aria-disabled"), null);
     assert.equal(error.textContent, "");
     assert.equal(fields["add-dialog"].open, false);
     const { url, method, body } = requests.shift();

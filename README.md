@@ -3090,8 +3090,12 @@ report after api,tests @helper Write a one-paragraph status report
   its timeout, not counting its checks. The time its member runs the step's checks after its
   model (`verify=`, on each attempt) doesn't count either, and has no limit of the timeout's:
   the checks keep their own limits, so a step whose model finishes in time isn't cancelled
-  while its checks run ([check time and timeouts](docs/check-time.md)). Once its task runs,
-  its card says how much of its timeout it has used (*Timeout: ran 52 min of its 1 h, not
+  while its checks run ([check time and timeouts](docs/check-time.md)). Nor does the time a
+  pull request step's pull request is ready while its merge is held (**Hold merge**,
+  `merge=hold`, or **Hold all merges**): it counts as waited, so a hold longer than its
+  timeout, overnight say, doesn't cancel the step ([Holding merges](#holding-merges)). Once
+  its task runs, its card says how much of its timeout it has used (*Timeout: ran 52 min of
+  its 1 h, not
   counting 25 min merging its base branch; checks 14 min, counted apart*), and while its
   member merges, whether this time counts. If its timeout still cancels it while it merges
   (it merged longer than its timeout, or a member on an older release doesn't say when it
@@ -3348,6 +3352,21 @@ after it**:
   `wait: off`: the plan waits for nothing, overlaps included, and runs beside them, so their
   pull requests may conflict. `wait: off` goes with no other `wait:` line, and stays with the
   plan through restarts and resumes ([#2577](https://github.com/mcbelton/proofkin/issues/2577)).
+- **A plan that takes over pull requests names them** with a `supersedes:` line, before its
+  steps: `supersedes: #2502, acme/app#2506` (`#N` is a pull request of the repository its
+  steps' folders are in; commas or spaces between them; several lines add up). The plan
+  makes no wait for them: the conventions' `wait: overlapping` leaves them out, and the plan
+  check shows no overlap with them. It refuses an entry written otherwise, one named twice,
+  and a `wait:` line for one of them, since such a pull request closes only once the plan's
+  own merges. When the goal says the plan takes over pull requests, the drafter writes the
+  line, naming each one the goal names
+  ([#2529](https://github.com/mcbelton/proofkin/issues/2529)). The plan's pull request names
+  them in its description (*Supersedes #2502, acme/app#2506.*), and once it merges, the boss
+  comments on each one in the same repository that is still open, naming the pull request
+  that merged, and closes it (a Dependabot or Renovate one closes itself, so it only gets the
+  comment). Those already merged or closed stay as they are, as do those of
+  another repository. A team run's boss closes none, and on Azure Repos neither happens. A
+  peer before v0.56.19 opens the pull request without the line, and the step's card says so.
 
 Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text`, which
 names the files that make the plan wait while it waits, *...: both change ui/app.js*,
@@ -4019,6 +4038,14 @@ while, for example during a release (#1125):
   release it (#1198). A hold is kept with the run, so it survives restarts of the boss
   and of the step's agent; `merge=hold` holds the step once per run, so a released step
   stays released after a restart.
+- **Held time doesn't count against the step's timeout** (#2607). The time a step spends with
+  its pull request ready and its merge held, by its own hold or by **Hold all merges**,
+  counts as waited, not run, so a hold longer than the step's `timeout=`, overnight for
+  example, doesn't cancel it. Its card's Timeout line says so (*Timeout: ran 1 h of its 3 h,
+  not counting 4 h 40 min with its merge held*), and its timing reports the held time as
+  waited. The progress line still says **merge held by you**, and releasing the hold merges
+  as usual. Time before the pull request is ready (conflicts, CI fixes and review rounds), and
+  other work the step does while held, still counts against its `timeout=`.
 - **Holds survive a resume.** A run that resumes a stopped one, whether resumed
   automatically after its member stopped, by **Resume…** or by a lead's `resume_run`, keeps
   the merge holds and step holds of the steps it reuses or runs again, with the same who,
@@ -4093,21 +4120,41 @@ the plan that fixes it, and holds other merges until main passes. The details:
 - **The triage.** For an issue a workflow opened about a failed run on main, or a person's that
   links a run of the repository that failed on main: if another of your agents or a person
   already re-ran that run, its newer attempt answers it, and the boss re-runs nothing and waits
-  for that attempt's result. Else the boss looks for a newer run of that workflow on main that
+  for that attempt's result. Else the boss checks whether main has recovered (below), then
+  looks for a newer run of that workflow on the failing commit, or an earlier one, that
   passed. Without one, it re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
   waits for the result; if GitHub refuses because a re-run already runs (HTTP 403, *This
   workflow is already running*), it waits for that one. Neither is a verdict by itself: the
   issue is judged from that attempt's result, flaky if it passed and real if it failed. Nor is
   a server error, a rate limit or a timeout: the next look tries again, and finds the attempt
   if GitHub started it.
+  - **Recovered** (a run of that workflow on a newer commit than the failing one passed):
+    before it calls a failure real, and again before it drafts the plan, the boss reads the
+    completed runs of the same workflow on the default branch. Newer is by the branch's
+    history, not by when a run ended: a re-run of the failing commit's run may end after the
+    runs of later commits. If the newest run on a commit that comes after the failing one
+    passed, main has recovered: the boss closes the issue as recovered, naming that run and its
+    commit, drafts no plan and holds no merge (a merge hold it already set is lifted). It does
+    this whoever re-ran the failing run, even when the re-run's attempt failed too. If that
+    newest run failed instead, the break is real on its commit. The last pass it names is the
+    newest passing run, not an older one.
   - **Flaky** (the newer run, or the re-run, passed): it comments so on the issue, labels it
     `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
     order between tests); it never raises a timeout or adds a retry.
-  - **Real** (the re-run failed again): it comments so, and drafts and starts a plan at
-    priority **urgent**. The plan's first step finds the merge that broke main by testing the
-    merges since main last passed, and ends with `Broke main: #N`; then the plan fixes the
-    break forward, in a pull request that closes the issue.
+  - **Real** (the re-run failed again, and no newer run has passed): it comments so, and drafts
+    and starts a plan at priority **urgent**. The plan's first step, `find`, finds the merge
+    that broke main by testing the merges since main last passed, and ends with `Broke main:
+    #N`; then the plan fixes the break forward, in a pull request that closes the issue.
+    - **The evidence is in the `find` step's text.** Steps can't run `gh` in their sandbox, so
+      the boss reads with its own GitHub account, and puts in that step's text, what the step
+      can't fetch: the names of the failing jobs, the tail of each failing job's log (as a
+      CI-fix round gets it), and, when the UX check failed, its failures from the small
+      `ux-summary` artifact (else from `ux-report`): the failing screens and their errors. A
+      part it can't read is named there as missing.
+    - **The `fix` step builds on `find`'s result, not on a patch.** `find` only reports, so
+      `fix` runs `after find` without `apply=find` and gets find's result. A later step, such
+      as the review or the pull request, applies the repair's change.
   - **A person's `P0` issue that links no failed run on main** skips the triage: its plan is
     urgent, and it holds no merge, since `P0` also means a release or the boss is blocked.
 
@@ -6230,7 +6277,8 @@ ship after ok pr @alice:shop
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person,
   or `merge=hold` (**Start with its merge held**) to start it with its merge
-  [held](#what-the-boss-does-by-itself) until you release it.
+  [held](#what-the-boss-does-by-itself) until you release it. The time it is ready and held
+  doesn't count against its `timeout=` ([holding merges](#holding-merges)).
   With the merge queue on (the default), the boss merges ready pull requests in turn per
   repository. It tests up to 4 together on a `proofkin/queue/<n>` branch with one CI run
   when the repository's CI runs on those branches (#1174). A pull request that takes its
@@ -6291,6 +6339,42 @@ ship after ok pr @alice:shop
   `merge=hold` and `delegate=off`. It needs edit access (`workspace-write` or `full`) in the
   folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
+
+#### Pull requests a plan supersedes
+
+A plan that takes over other pull requests, such as a bot's update whose CI fails, names
+them with a `supersedes:` line (#2529):
+
+```text
+supersedes: #2502, acme/app#2506
+fix @alice:app verify=test Redo the lopdf update the two pull requests make
+```
+
+- **What it names.** Pull requests of the plan's own repository as `#N`, others as
+  `owner/repo#N`; separate several with commas, or use several lines, which add up. A pull
+  request named twice counts once, and a name that isn't a pull request number is dropped
+  from the description. The drafter writes the line when the goal says the plan takes over
+  or supersedes pull requests, naming each one the goal names and no other.
+- **They make no wait.** A superseded pull request that changes the same files adds no
+  `wait: overlapping` wait, and the plan check refuses a `wait:` line for one: it would wait
+  for a pull request that closes only after ours merges. Where the plans' tracker repository
+  is the one the steps work in, `wait: #7` and `supersedes: acme/app#7` (or the reverse) name
+  the same pull request, and the check refuses them too.
+- **Ours names them.** The plan's pull request step opens its pull request with a
+  `Supersedes #2502, acme/app#2506` line in its description. On Azure Repos, where `#N` names
+  a work item, the description names none.
+- **The boss closes them when ours merges.** Once GitHub reports our pull request merged
+  from its step's branch, the boss comments on each superseded pull request of the same
+  repository that is still open, naming ours, and closes it. Dependabot and Renovate pull
+  requests get the comment only: their bot closes them once the update is on the base branch,
+  and would take one closed for it as the update declined. A superseded pull request that
+  is already merged or closed stays as it is, and so does one whose comment fails, which
+  stays open. Superseded pull requests in another repository, and those of a team run the
+  boss leads for a peer, are never closed. The results go to the boss's log; the card
+  doesn't show them.
+- **Peers.** Naming and closing need the folder's agent to run release 0.56.19 or later. The
+  step's card names an older peer, whose pull request doesn't name the superseded ones, and
+  the boss closes none for it.
 
 **After the run.** A plan without a `pr` step can still have its work opened: in the web
 UI, a finished run's card (under **Evidence runs**) has **Open pull request of `step`…**
@@ -6472,8 +6556,10 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `priority: urgent`, `high`, `normal` or `low` | Says how much the plan's work matters: where its work waits for room, the higher priority starts first, and no step that runs stops. Without it, `normal`. Any case; another value is refused. You can change it while the plan runs or waits; see [plan priority](#plan-priority). |
 | `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
 | `wait: #N`, `wait: owner/repo#N` or `wait: plan N` | Holds the whole plan: no step starts until the issue is closed as completed (or the pull request merged), or until plan N has finished with its pull requests merged. See [Plans that wait](#plans-that-wait-and-plans-that-touch-the-same-files). |
+| `supersedes: #N` or `supersedes: owner/repo#N`, several separated by commas | Names the pull requests this plan takes over, such as a bot's that failed CI. They make no wait: `wait: overlapping` adds none for them, and the plan check refuses a `wait:` line for one. The plan's pull request names them in its description, and when it merges the boss closes each that is still open. See [Pull requests a plan supersedes](#pull-requests-a-plan-supersedes) (#2529). |
 
-Use each of these lines at most once, except `wait:`, which a plan may have several of.
+Use each of these lines at most once, except `wait:` and `supersedes:`, which a plan may have
+several of; the pull requests of several `supersedes:` lines add up.
 `model:`, `effort:` and `context:` don't apply to sign-offs,
 pull requests, team steps or `@workiq` steps. The plan check warns about an unused
 choice, and refuses one that no peer a step may go to offers. Comments (`//`) stay out of the run, so say
@@ -10352,9 +10438,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   ones stay). Failed ones stay until you clear them: a task that failed, and a plan whose
   newest run failed (see below), so you can look at them first, or while the boss waits to
   resume them. The button stays in the **Tasks** head; while nothing that didn't fail can
-  go it is disabled and says why ("Nothing finished to clear: plans that run, wait or are
-  being resumed stay", as its tooltip and to screen readers), and its confirmation says the
-  failed ones stay. While failed plans or tasks can be cleared, the head says how many ("2
+  go it is aria-disabled (it keeps the focus, and pressing it does nothing) and says why
+  ("Nothing finished to clear: plans that run, wait or are being resumed stay", as its
+  tooltip and to screen readers). It clears at once, with no question: an **Undo** under the
+  **Tasks** head ("Cleared 3 finished tasks; failed ones stay: Undo brings it back for 10
+  minutes.") brings them back, where they were, for 10 minutes. While failed plans or tasks can be cleared, the head says how many ("2
   failed, kept until you clear them") and offers **Select failed**, which ticks them and
   shows the bar below. A plan that failed while a run resuming it goes on has no box: once
   you select something, the bar says "Plan N is resumed in plan M: clear it with that run".
@@ -10362,14 +10450,20 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   included, tick
   the box on each finished plan or task card (done, failed or cancelled; running and waiting
   ones have none): a bar then offers **Select failed**, **Select all finished** and **Clear
-  selected (N)**, which asks once, saying how many plans and tasks go. A plan goes with its
+  selected (N)**, which runs at once, offering an inline **Undo** for ten minutes in place of
+  a question. While a clear is sent, its button says "Clearing…" and does nothing more if
+  pressed again. A plan goes with its
   steps, and evidence runs stay either way. The boxes are labeled for screen readers, the
   bar's buttons are reached with Tab, and once nothing is selected focus goes back to the
   **Tasks** heading. The page clears them with `DELETE /api/tasks` and a body such as
   `{"plans": [7], "tasks": [3, 5]}`: only those go, failed or not, and it refuses the whole
   list, clearing nothing, if one of them hasn't finished (409), isn't in the list (404) or is
   a plan's step (400: clear its plan). Without a body it clears every finished one but the
-  failed ones, as **Clear finished** does.
+  failed ones, as **Clear finished** does. Its answer's `undo` (`{"cleared": ID, "undo_ms":
+  600000}`, or null when nothing was cleared) names what `POST /api/tasks/restore` with
+  `{"cleared": ID}` brings back; after 10 minutes that is refused (404). The plans and tasks
+  go back once, and their images stay until that window ends. The window is kept in memory,
+  so restarting the agent ends it early, and then they are gone.
   A plan and the runs that resume it go together: they show as one card (see
   [Resume…](#web-ui-resume)) with one box, on the outer card, offered once the newest run
   has finished, and both **Clear finished** and **Clear selected** clear the whole family
@@ -10729,7 +10823,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   windows, honours reduced motion. From 1180 px wide down the page scrolls instead of
   squeezing the composer, while the conversation and its composer stay in view. On phones
   the feed scrolls in itself and the composer is shorter, so both fit the first screen.
-  Anything that deletes or withdraws something asks first, in the page, saying what stays.
+  Friction follows recoverability: what can be undone (clearing finished tasks, removing a
+  handler, deleting a conversation) runs at once, with a timed **Undo** on the row or card it
+  changed; anything that can't be undone, or leads to a merge, asks first, in the page, saying
+  what is lost and what stays. [The UX guidelines](docs/ux-guidelines.md#audit-of-confirmdialog-callers)
+  list each action's tier. While a button's request runs it is `aria-disabled` and says so
+  (*Saving…*), keeps its focus and ignores a second click, and a form that isn't complete yet
+  keeps its main button enabled and shows what is missing.
 - **Your layout**: the peers pane (left) and the tasks pane (right) each have a head with
   their counts ("3 online", "1 running"), a **Maximize** button and a collapse button.
   Collapsed, a pane is a slim rail with its title and counts, and the conversation takes the
@@ -11133,7 +11233,11 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 `POST /api/chat/ask` goes on in a kept conversation given its id as `conversation`, and
 starts a new one without it. Its answer names the `conversation`, and the
 `archived_conversation` archived to make room, if one was. A private message's item names its
-`conversation`. Live updates come on the page's event stream as
+`conversation`. A message to every peer (`POST /api/chat`) or a private one
+(`POST /api/private-chat`) may carry a `send_id`, a ULID the page makes once per message: sent
+again with the same id, as after a lost answer, it goes no further and gets the first send's
+answer (409 while that send is still going; the agent keeps the ids of its latest sends until it
+restarts). Live updates come on the page's event stream as
 `{"type": "chats", "conversation"}`, with `"deleted": true` once it is deleted, and as
 `{"type": "chats"}` when the retention changes; a conversation's working memory as
 `{"type": "chat-memory", "conversation"}` once you change it or an update of it ends, by its
@@ -11502,15 +11606,29 @@ sharing and hold one live stream at most; a hidden tab closes its stream and, sh
 shows a change made meanwhile, in its open private chat too; and a save the agent never
 answers gives its button back with the message once the page's clock passes 15 s.
 The `dialogs` project (`e2e/tests/dialog-contract.spec.mjs`) checks the dialog contract
-(#2565). Rule 8 reads every confirmation in the scripts the page serves, and fails one whose
-title or button says "Are you sure?", "OK" or "Confirm", whose action label doesn't name a verb
-and its object ("Turn off" fails, "Stop connections" passes), or that leads to a merge without
-opening on Cancel. Each one is then shown through the page's own `confirmDialog`: an
-alertdialog named by its title, whose first focus is Cancel exactly when it can't be undone.
+(#2565), with friction by how recoverable an action is (#2672). Rule 8 reads every
+confirmation in the scripts the page serves and sorts it into a tier
+([e2e/ux/tiers.mjs](e2e/ux/tiers.mjs)): a recoverable action, such as removing an inbox handler
+or clearing finished tasks, fails if it confirms at all, as it runs at once with an Undo
+instead; one that leads to a merge, or can't be undone, fails unless it opens on Cancel (or on
+the field where its object's name is typed). Any confirmation fails if its title or button says
+"Are you sure?", "OK" or "Confirm", or its action label doesn't name a verb and its object
+("Turn off" fails, "Stop connections" passes). Each one left is then shown through the page's
+own `confirmDialog`: an alertdialog named by its title, whose first focus is Cancel exactly
+when it can't be undone, and that Escape and Cancel each close without doing anything.
 **Release all merges** is opened from Settings as a person opens it, and Escape keeps every
 merge held. Rule 9 opens each form dialog: unchanged, Escape and its Cancel close it at once;
 changed, each asks "Discard …?" with **Keep editing** focused, Keep editing goes back to the
 field with the edit kept, and **Discard** closes it.
+The `recoverable-light` and `recoverable-dark` projects (`e2e/tests/recoverable.spec.mjs`)
+check an Undo and busy buttons (#2672, #2670) in Settings › Inbox, on agents of their own.
+**Remove** on a handler removes it at once, with no confirm; an **Undo** shows on the Inbox
+actions card, is said in a polite status, passes the checks above and axe, and brings the
+handler back. Once the window the agent answers ends (on the page's clock), the Undo goes and
+the handler stays removed. While **Turn off** or **Undo** waits on the agent, its button says
+so ("Turning off…"), is `aria-disabled` but keeps the focus, and a click, Enter or Space sends
+nothing more; it is as it was after the agent refuses, with the agent's words shown, and after
+it succeeds.
 The `standin-setup-light` and `standin-setup-dark` projects
 (`e2e/tests/standin-setup.spec.mjs`) walk the stand-in's
 [Set up answering here](docs/stand-in.md) (#1847) with the keyboard alone, at the three widths
@@ -11538,7 +11656,8 @@ and on manual dispatch. Failures on `main` or in the nightly run open or update 
 **UX check is failing on main**, labeled `P0`, and the next pass on `main` closes it with a
 comment linking that run and its commit. It lists every failure in the job's summary, and
 uploads the screenshots and the report as the `ux-report` artifact whether it passes or
-fails. The node tests and the evidence job don't run it. After the full run, it runs Board
+fails, and its failures alone (`summary.md` and `failures.json`) as the small `ux-summary`
+artifact. The node tests and the evidence job don't run it. After the full run, it runs Board
 items again five times each at 390 px light and 1024 px dark, where its fake GitHub's state
 lock once stayed (#2698).
 
@@ -11553,6 +11672,7 @@ npx playwright test                 # all: the self-test and every screen in bot
 npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
+npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
 npx playwright test --project inbox-settings-light --project inbox-settings-dark    # Inbox settings and Assigned work
 npx playwright test --project light -g "Plan table"

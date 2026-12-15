@@ -11,6 +11,9 @@ const chat = {
   // The kept private conversation the private feed shows ({ id, conversation }): one opened
   // from the list, else the latest at hand with the chosen members; null when there is none.
   privateShown: null,
+  // The public or private message last sent and not yet acknowledged (#2670): its text, whom it
+  // went to and its send_id, which a retry sends again so that it goes once; null when none.
+  unsentMessage: null,
   // The answers whose Context chip is open, by their ids (#2064).
   receiptsOpen: new Set(),
   // What the open Ask conversation remembers (#2067, ui/app/23-chat-memory.js): whether its panel
@@ -770,7 +773,7 @@ function updateChatQuestion(typing = false) {
   const label = send.querySelector("span");
   const text = composerBusy || pending ? (m365 ? "Asking…" : "Sending…")
     : m365 ? "Ask Microsoft 365" : checking ? "Checking…" : "Ask agent";
-  send.disabled = authLost || composerBusy || Boolean(pending) || !canAsk || !ready;
+  setButtonBusy(send, composerBusy || Boolean(pending) || Boolean(checking), authLost || !canAsk || !ready);
   if (label.textContent !== text) label.textContent = text;
 }
 
@@ -881,7 +884,7 @@ function updateChatAudience() {
   const note = $("#chat-audience");
   // Each peer's name whole on one line (m365-meeting-notes, never m365- / meeting-notes; #1676).
   if (note.textContent !== audience) note.replaceChildren(...wholeWords(audience));
-  $("#send-btn").disabled = authLost || composerBusy || !state.me || (!isPublic && (!canSend || archived));
+  setButtonBusy($("#send-btn"), composerBusy, authLost || !state.me || (!isPublic && (!canSend || archived)));
 }
 
 /** The kept private conversation the private feed shows now, with its messages: the one shown
@@ -1318,7 +1321,7 @@ function renderChatUndo() {
   box.replaceChildren(...[
     el("span", { text: what }),
     el("button", {
-      type: "button", class: "btn small", "data-focus": "undo", disabled: undo.undoing, onclick: chatUndoDelete,
+      type: "button", class: "btn small", "data-focus": "undo", ...drawnBusy(undo.undoing), onclick: chatUndoDelete,
     }, undo.undoing ? "Undoing…" : "Undo"),
     undo.error ? el("span", { class: "form-error", text: undo.error }) : null,
   ].filter(Boolean));
@@ -1360,7 +1363,7 @@ function chatItemNode(c, found = null, open = chatOpenId()) {
   if (found) item.append(el("p", { class: "chat-item-found", text: chatFoundLine(found) }));
   const action = (name, text, onclick, more = {}) => el("button", {
     type: "button", class: `btn link${more.danger ? " danger" : ""}`, "data-focus": `${id}:${name}`,
-    "aria-describedby": `${head}-t`, disabled: Boolean(busy) || Boolean(more.why), title: more.why || null,
+    "aria-describedby": `${head}-t`, ...drawnBusy(busy), disabled: !busy && Boolean(more.why), title: more.why || null,
     onclick, ...(more.attrs ?? {}),
   }, busy && busy === (more.busy ?? name) ? CHAT_BUSY[busy] : text);
   item.append(el("div", { class: "chat-item-actions" },
@@ -1404,11 +1407,11 @@ function chatRenameNode(renaming, head) {
     el("p", { class: "form-error", id: `${head}-title-error`, role: "alert", text: renaming.error }),
     el("div", { class: "chat-rename-actions" },
       el("button", {
-        type: "button", class: "btn small", "data-focus": `${renaming.id}:cancel-title`, disabled: renaming.saving,
+        type: "button", class: "btn small", "data-focus": `${renaming.id}:cancel-title`, ...drawnBusy(renaming.saving),
         onclick: chatCancelRename,
       }, "Cancel"),
       el("button", {
-        type: "button", class: "btn small primary", "data-focus": `${renaming.id}:save-title`, disabled: renaming.saving,
+        type: "button", class: "btn small primary", "data-focus": `${renaming.id}:save-title`, ...drawnBusy(renaming.saving),
         onclick: chatSaveTitle,
       }, renaming.saving ? "Saving…" : "Save title")));
 }
@@ -1575,6 +1578,7 @@ async function chatDelete(id) {
     return;
   }
   clearTimeout(chatList.undo?.timer);
+  chatList.undo?.offer?.end();
   const undo = { ids: [id], title, ms: deleted.undo_ms ?? CHAT_UNDO_MS, wasOpen, undoing: false, error: "" };
   undo.timer = setTimeout(() => chatUndoGone(undo), undo.ms);
   chatList.undo = undo;
@@ -1598,6 +1602,15 @@ function chatUndoGone(undo) {
 async function chatUndoDelete() {
   const undo = chatList.undo;
   if (!undo || undo.undoing) return;
+  const { back, left } = await chatUndoRun(undo);
+  if (left.length) chatFocus("undo");
+  else chatFocus(`${back[0]?.id}:open`, $("#chat-new"));
+}
+
+/** Brings deleted conversations `undo` back, from the list's Undo or the retention form's:
+ * those it brought back ({ back }) and those it couldn't ({ left }, which keep their Undo with
+ * the agent's words). */
+async function chatUndoRun(undo) {
   undo.undoing = true;
   undo.error = "";
   renderChatList();
@@ -1614,14 +1627,12 @@ async function chatUndoDelete() {
   }
   const room = back.map((view) => chatRoomWords(view.archived)).find(Boolean) ?? "";
   for (const view of back) chatRemember(view);
-  if (chatList.undo === undo) {
-    if (left.length) {
-      Object.assign(undo, { ids: left, undoing: false, error });
-    } else {
-      clearTimeout(undo.timer);
-      chatList.undo = null;
-    }
+  Object.assign(undo, { ids: left, undoing: false, error });
+  if (chatList.undo === undo && !left.length) {
+    clearTimeout(undo.timer);
+    chatList.undo = null;
   }
+  if (!left.length) undo.offer?.end();
   const reopened = back.find((view) => view.id === undo.wasOpen);
   if (reopened) chatReopen(reopened);
   if (back.length) {
@@ -1629,8 +1640,7 @@ async function chatUndoDelete() {
   }
   renderChatList();
   await loadChats();
-  if (left.length) chatFocus("undo");
-  else chatFocus(`${back[0]?.id}:open`, $("#chat-new"));
+  return { back, left };
 }
 
 /** The search box changed: searches once typing pauses; an empty box shows the list again. */
@@ -1773,7 +1783,7 @@ function renderChatRetention() {
   field.max = String(chatRetentionMost());
   const changed = r.choice !== null && (choice === "days" ? days : null) !== (chatList.settings?.retention_days ?? null);
   const save = $("#chat-retention-save");
-  save.disabled = !loaded || r.saving || !changed;
+  setButtonBusy(save, r.saving, !loaded || !changed);
   chatSetText(save, r.saving ? "Saving…" : "Save retention");
   $("#chat-retention-cancel").disabled = r.saving || r.choice === null;
   chatSetText($("#chat-retention-due"), chatRetentionWords());
@@ -1824,8 +1834,8 @@ function cancelChatRetention() {
   renderChatRetention();
 }
 
-/** Saves the retention, asking first when it deletes conversations now; those it deletes can be
- * brought back from the list for as long as a deletion can. */
+/** Saves the retention at once; those it deletes now can be brought back, from the form or the
+ * list of conversations, for as long as a deletion can. */
 async function saveChatRetention(submit) {
   submit?.preventDefault();
   const r = chatList.retention;
@@ -1845,11 +1855,8 @@ async function saveChatRetention(submit) {
   }
   const due = days === null ? 0 : await chatRetentionPreview(days);
   if (due === null) return;
-  if (due && !(await confirmDialog({
-    title: `Delete ${nOf(due, "chat conversation")} now?`,
-    body: `A ${nOf(days, "day")} retention deletes the chat conversations archived or untouched for ${nOf(days, "day")}, unless they are pinned or an answer is coming in them: ${nOf(due, "conversation")} now, then each other one once it is. Undo in the list of conversations brings them back for 10 minutes; after that they are gone, with their images. Their tasks stay under Tasks.`,
-    confirm: "Save retention", danger: true, irreversible: true, focusFallback: () => $("#chat-retention-save"),
-  }))) return;
+  // Recoverable (#2672): it saves at once, and Undo, here and in the list of conversations,
+  // brings back what it deleted.
   r.saving = true;
   r.error = "";
   renderChatRetention();
@@ -1860,11 +1867,12 @@ async function saveChatRetention(submit) {
     Object.assign(r, { choice: null, days: null, due: null, dueFor: null, saving: false });
     const deleted = answer.deleted ?? [];
     if (deleted.length) chatRetentionDeleted(deleted);
-    toast(deleted.length ? `Retention saved: ${nOf(deleted.length, "conversation")} deleted, which Undo in the list of conversations brings back`
+    toast(deleted.length ? `Retention saved: ${nOf(deleted.length, "conversation")} deleted, which Undo brings back`
       : "Retention saved");
     renderChatRetention();
     renderChatList();
     loadChats();
+    if (focusLost()) $(choice === "days" ? "#chat-retention-on" : "#chat-retention-off").focus();
   } catch (err) {
     r.saving = false;
     r.error = err.message;
@@ -1874,23 +1882,37 @@ async function saveChatRetention(submit) {
 }
 
 /** The retention just saved deleted conversations `ids`: they leave the lists, and one Undo
- * brings them all back. */
+ * brings them all back, in the list of conversations and under the retention's form (#2672). */
 function chatRetentionDeleted(ids) {
   const open = chatOpenId();
   for (const id of ids) chatForget(id);
   clearTimeout(chatList.undo?.timer);
+  chatList.undo?.offer?.end();
   const undo = {
     ids, title: null, ms: chatList.kept?.undo_ms ?? CHAT_UNDO_MS, wasOpen: ids.includes(open) ? open : null,
     undoing: false, error: "",
   };
   undo.timer = setTimeout(() => chatUndoGone(undo), undo.ms);
   chatList.undo = undo;
+  undo.offer = offerUndo({
+    key: "chat-retention",
+    host: $("#chat-retention-form"),
+    what: `${nOf(ids.length, "conversation")} deleted by the retention`,
+    ms: undo.ms,
+    restore: async () => {
+      if (undo.undoing) throw new Error("They are being brought back already.");
+      await chatUndoRun(undo);
+      if (undo.ids.length) throw new Error(undo.error);
+    },
+    focusAfter: () => $("#chat-retention-on"),
+  });
 }
 
 /** The session ended: the page forgets the owner's conversations (private chat is the owner's
  * alone). */
 function forgetChatList() {
   clearTimeout(chatList.undo?.timer);
+  chatList.undo?.offer?.end();
   clearTimeout(chatList.searchTimer);
   clearTimeout(chatList.retention.timer);
   Object.assign(chatList, {

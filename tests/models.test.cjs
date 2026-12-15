@@ -252,7 +252,15 @@ for (const id of ["chat-responder", "chat-model", "chat-effort"]) {
   fields[id] = { value: "", parentElement: {}, replaceChildren() { this.options = Array.from(arguments); } };
 }
 Object.assign(fields, {
-  "chat-ask": {}, "send-btn": { label: {}, querySelector() { return this.label; } }, "chat-error": {},
+  "chat-ask": {}, "chat-error": {},
+  "send-btn": {
+    label: {}, attrs: {},
+    querySelector() { return this.label; },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; },
+    hasAttribute(name) { return name in this.attrs; },
+    removeAttribute(name) { delete this.attrs[name]; },
+  },
   // As in a browser: its text is that of the parts it holds.
   "chat-audience": {
     parts: [],
@@ -353,13 +361,17 @@ async function checkChatSubmit() {
   const send = fields["send-btn"];
   type("Question");
   assert.strictEqual(note.textContent, "Checking what the lookup sends...");
-  assert.strictEqual(send.disabled, true, "wait for what the lookup would send");
+  // Busy while it checks (#2670): it says so and keeps its focus, aria-disabled, and sends nothing.
+  assert.strictEqual(send.getAttribute("aria-disabled"), "true", "wait for what the lookup would send");
+  assert.strictEqual(send.disabled, false);
+  assert.strictEqual(send.label.textContent, "Checking…");
   advance(400);
   assert.deepStrictEqual(posted.pop(), ["/api/chat/context-preview", { target: "named-peer", prompt: "Question" }]);
   await replyWithPreview(["server-word"], ["source-peer"]);
   assert.strictEqual(note.textContent,
     "Looks up context: the hashed words server-word go to source-peer. A peer can guess common words from them.");
   assert.strictEqual(send.disabled, false);
+  assert.strictEqual(send.getAttribute("aria-disabled"), null);
 
   const dropdowns = ["chat-responder", "chat-model", "chat-effort"].map((id) => fields[id]);
   const options = dropdowns.map((select) => select.options);
@@ -371,7 +383,7 @@ async function checkChatSubmit() {
   assert.strictEqual(previewWrites.length, writes, "typing never empties or rewrites the hint");
   assert.strictEqual(note.ariaBusy, "true");
   assert.strictEqual(send.label.textContent, "Checking…");
-  assert.strictEqual(send.disabled, true);
+  assert.strictEqual(send.getAttribute("aria-disabled"), "true");
   await submitComposer();
   assert.strictEqual(posted.length, 0, "the earlier preview cannot be used to send changed text");
 
@@ -401,7 +413,7 @@ async function checkChatSubmit() {
   fakeState.peers = [...fakeState.peers, { id: "new-source", chat_context: true, capabilities: [] }];
   renderChatAsk();
   assertOptionsStay();
-  assert.strictEqual(send.disabled, true);
+  assert.strictEqual(send.getAttribute("aria-disabled"), "true");
   advance(400);
   assert.deepStrictEqual(posted.pop(), ["/api/chat/context-preview", { target: "named-peer", prompt: "Revised question" }]);
   await replyWithPreview(["revised"], ["source-peer", "new-source"]);
@@ -449,7 +461,9 @@ async function checkChatSubmit() {
   fakeChat.active = "all";
   fields["chat-input"].value = "Plain text";
   await submitComposer();
-  assert.deepStrictEqual(posted.pop(), ["/api/chat", { text: "Plain text" }]);
+  const [route, { send_id: sendId, ...plain }] = posted.pop();
+  assert.deepStrictEqual([route, plain], ["/api/chat", { text: "Plain text" }]);
+  assert.match(sendId, /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/, "a message to all goes with its send_id (#2670)");
   console.log("ok: model lists and chat composer");
 }
 checkChatSubmit().catch((error) => { console.error(error); process.exitCode = 1; });

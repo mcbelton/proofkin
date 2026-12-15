@@ -141,13 +141,15 @@ pub(super) fn previous_prs<'a>(
 }
 
 /// The model work this pull request waits for in its folder, minus work already covered
-/// by an earlier pull request it waits for in that folder.
+/// by an earlier pull request it waits for in that folder, and a diagnosis whose result a later
+/// step of that work takes (#2615, see [`diagnosis`]).
 pub(crate) fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
     let before = ancestors(plan, &pr.id);
     let covered: Vec<_> = previous_prs(plan, pr, &before)
         .map(|earlier| (earlier, ancestors(plan, &earlier.id)))
         .collect();
-    plan.steps
+    let sources: Vec<&Step> = plan
+        .steps
         .iter()
         .filter(|s| before.contains(&s.id) && s.runs_model() && same_pr_folder(s, pr))
         .filter(|s| {
@@ -155,7 +157,25 @@ pub(crate) fn pr_sources<'a>(plan: &'a Plan, pr: &Step) -> Vec<&'a Step> {
                 .iter()
                 .any(|(earlier, work)| work.contains(&s.id) && same_pr_folder(s, earlier))
         })
+        .collect();
+    sources
+        .iter()
+        .copied()
+        .filter(|s| !diagnosis(plan, s, &sources))
         .collect()
+}
+
+/// Whether `step`, among a pull request's `sources`, is a diagnosis (#2615): it only reports
+/// (see [`super::reports_only`]), no step applies its work, and another of `sources` runs after
+/// it, taking its result and making the work. It commits nothing for the pull request, so its
+/// branch is never the one opened. A plan with such a step used to fail its check, the
+/// diagnosis's branch apart from the work's, so this changes no plan that passed it.
+fn diagnosis(plan: &Plan, step: &Step, sources: &[&Step]) -> bool {
+    super::reports_only(step)
+        && !plan.steps.iter().any(|s| s.apply.contains(&step.id))
+        && sources
+            .iter()
+            .any(|s| s.id != step.id && ancestors(plan, &s.id).contains(&step.id))
 }
 
 /// Whether the work of `step` starts from that of step `id`: its `apply=` steps, theirs and so
@@ -481,6 +501,8 @@ pub(crate) fn pr_ask(
         requester_github: None,
         copilot_review: false,
         work_item: None,
+        // Named in its description; the boss closes those still open once it merges (#2529).
+        supersedes: plan.supersedes.iter().map(ToString::to_string).collect(),
     })
 }
 

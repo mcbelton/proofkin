@@ -810,6 +810,7 @@ impl RunRecord {
             checks: None,
             waits: Vec::new(),
             wait_off: false,
+            supersedes: Vec::new(),
             priority: None,
         };
         let state = StepState::from_delivered(peer.to_owned(), &step, delivered);

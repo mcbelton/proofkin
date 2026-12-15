@@ -36,7 +36,7 @@ async function dialogCases() {
   mount(index, "dialog", 'id="peer-limits-dialog"');
   const requests = [];
   const toasts = [];
-  const sandbox = { document, Node, console };
+  const sandbox = { document, Node, console, crypto: require("node:crypto").webcrypto };
   loadApp(sandbox, slice("let peerLimitsPeer = null;", "function resolvedRefusal("));
   Object.assign(sandbox, {
     api: async (url, { method, body }) => {
@@ -100,7 +100,9 @@ async function dialogCases() {
   field("queue").value = "5";
   field("memory").value = "4GiB";
   const saving = submit();
-  assert.equal($("#peer-limits-submit").disabled, true);
+  // Busy (#2670): aria-disabled, not disabled, so it keeps its focus.
+  assert.equal($("#peer-limits-submit").getAttribute("aria-disabled"), "true");
+  assert.equal($("#peer-limits-submit").disabled, false);
   assert.equal($("#peer-limits-submit").textContent, "Saving…");
   await saving;
   assert.deepEqual(requests.shift(), {
@@ -160,7 +162,7 @@ async function cardCases() {
 async function grantCases() {
   mount(index, "dialog", 'id="add-dialog"');
   const requests = [];
-  const sandbox = { document, Node, console, HTMLElement: Element, state: { me: { shares: [] } } };
+  const sandbox = { document, Node, console, crypto, HTMLElement: Element, state: { me: { shares: [] } } };
   loadApp(sandbox, slice("// ---------- allowlist ----------", "async function removePeer("));
   Object.assign(sandbox, {
     api: async (url, { method, body }) => {

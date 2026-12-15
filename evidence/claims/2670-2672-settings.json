@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "UX-2670-SETTINGS-BUSY",
+      "area": "web-ui",
+      "claim": "On the Settings page (ui/app/15-rendering.js, 35-plan-settings.js, 55-github.js, 56-repo-accounts.js, 60-workiq.js, ui/inbox.js, ui/tools.js), a button whose request is running is busy as busyButton makes it: automatic resumes, Pause (drawn again while it saves), a web UI host's Remove, keep awake's Save and the feed's Keep awake on battery, the CI's checks menu, delegated knowledge approvals, fix main first, limits' Save, a capacity proposal's Apply (Dismiss beside it then doing nothing), peer reviews' Save, a peer's machine limits, a repository account's and a tracker's Save, the tracker link's Save, an MCP server's Offer, the skill and agent forms' Save, and an Inbox handler's Turn off and Remove. While it saves it is aria-disabled, not disabled, says what it does (\"Saving…\"), the checks menu and a host's Remove named so too, and keeps the keyboard's focus, even in the button drawn again; a second click sends nothing; saved or refused, it is as it was, the refusal shown inline in the agent's words.",
+      "tests": [
+        "ui::settings_buttons_keep_their_focus_and_ignore_repeats_while_they_save",
+        "ui::this_agent_shows_the_allowed_web_ui_hosts_each_with_remove",
+        "ui::the_sleep_warning_button_sets_always_in_the_plans_card",
+        "ui::the_limits_setting_shows_the_bosss_change_within_the_owners_range_and_resets_it",
+        "ui::the_pull_request_reviews_setting_opts_in_per_repository_and_peer",
+        "ui::the_limits_setting_offers_the_bosss_capacity_proposal_with_its_evidence_to_apply",
+        "ui::the_delegated_knowledge_approvals_setting_never_covers_labeled_or_personal_topics",
+        "ui::the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on",
+        "ui::the_machine_limits_dialog_shows_the_owners_ranges_and_accepts_only_values_within_them",
+        "ui::settings_shows_each_hosts_accounts_with_their_repositories_and_change_refuses_one_without_access",
+        "ui::settings_shows_each_trackers_repositories_and_a_privacy_refusal_with_its_fixes",
+        "ui::the_tracker_link_in_settings_takes_an_azure_devops_project_with_its_work_item_type",
+        "ui::ui_mcp_form_offers_devbox_preset",
+        "ui::the_skills_list_shows_a_long_description_whole_and_notes_front_matter_yaml_cant_read",
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows"
+      ]
+    },
+    {
+      "id": "UX-2672-SETTINGS-HANDLER-UNDO",
+      "area": "inbox",
+      "claim": "Settings › Inbox › Inbox actions removes a handler at once, asking nothing (#2672), then offers an inline Undo on the list, focused and never in a toast, saying \"Removed the handler <kind>: Undo brings it back for <time>.\" for the time the agent answers (undo_ms). The Undo stays when the list is drawn again; it brings the handler back through POST /api/inbox/actions/{kind}/restore and moves focus to its card's heading; refused, the agent's words show by it and it stays; once the window ends it goes and focus moves to the list's heading.",
+      "tests": [
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows"
+      ]
+    }
+  ]
+}

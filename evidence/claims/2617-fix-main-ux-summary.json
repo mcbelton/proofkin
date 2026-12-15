@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-UX-SUMMARY",
+      "area": "fix main first",
+      "claim": "Issue #2617: the UX check's workflow uploads its failures (summary.md and failures.json) as a small ux-summary artifact apart from ux-report, whose screenshots and traces can run to hundreds of MiB. For the plan that fixes a break of main, the boss reads the failing screens and their errors from ux-summary (at most 16 MiB), and reads ux-report (at most 100 MiB) only when ux-summary gave none, as in a run from before it: a ux-report over its cap, as the 299,104,471-byte one of #2698's run, still gives the find step the failing screen and its error without being downloaded, and when neither can be read, why for each is named as missing.",
+      "tests": [
+        "lib::fix_main::evidence::the_failing_screens_come_from_ux_summary_when_ux_report_is_too_big"
+      ]
+    }
+  ]
+}

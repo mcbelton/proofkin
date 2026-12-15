@@ -1203,6 +1203,7 @@ impl Fixture {
             requester_github: Some("boss".into()),
             copilot_review: false,
             work_item: None,
+            supersedes: Vec::new(),
         }));
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
         let reviewer = self.reviewer.clone();

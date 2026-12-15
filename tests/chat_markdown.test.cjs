@@ -58,6 +58,8 @@ class Element extends Node {
     else this.attrs.set(name, String(value));
   }
   getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+  hasAttribute(name) { return this.attrs.has(name); }
+  removeAttribute(name) { this.attrs.delete(name); }
   get children() { return this.childNodes.filter((n) => n instanceof Element); }
   get firstChild() { return this.childNodes[0] ?? null; }
   get lastChild() { return this.childNodes.at(-1) ?? null; }
@@ -524,11 +526,13 @@ async function recipientCases() {
   const posted = [];
   const nodes = new Map();
   const $ = (selector) => {
-    if (!nodes.has(selector)) nodes.set(selector, { value: "", textContent: "", disabled: false, checked: false, focus() {} });
+    if (!nodes.has(selector)) {
+      nodes.set(selector, { value: "", textContent: "", disabled: false, checked: false, focus() {}, hasAttribute: () => false });
+    }
     return nodes.get(selector);
   };
   const context = loadApp({
-    console,
+    console, crypto: require("node:crypto").webcrypto,
     state: {
       mode: "chat", me: { id: ids.me, name: "me-agent" },
       trusted: [...allowlist, { id: ids.carol, name: "carol" }],
@@ -556,7 +560,10 @@ async function recipientCases() {
     posted.length = 0;
     await vm.runInContext("submitComposer()", context);
     assert.equal(posted.length, 1, `${text} is sent once`);
-    return posted[0];
+    // Each message goes with its own send_id (#2670), which these cases leave aside.
+    const { send_id: sendId, ...body } = posted[0].body;
+    assert.match(sendId, /^[0-9A-HJKMNP-TV-Z]{26}$/);
+    return { route: posted[0].route, body };
   };
   const mentions = "Hi @alice, @bob and @carol: see #12";
   // Public: to all connected, allowlisted peers, as before; the message says only its text.

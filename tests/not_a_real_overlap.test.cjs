@@ -131,8 +131,8 @@ const cases = {
     const clear = button(drawn[2], "Not a real overlap");
     assert.equal(clear.attrs["aria-label"], "Not a real overlap: wait for plan 1824");
 
-    // It asks the agent to stop that wait alone: while it does, its button is disabled and says
-    // so, and the plan's other buttons aren't.
+    // It asks the agent to stop that wait alone: while it does, its button is busy (aria-disabled,
+    // never disabled, #2670) and says so, and the plan's other buttons aren't.
     let release;
     answer = () => new Promise((resolve) => { release = resolve; });
     const clearing = clear.on.click();
@@ -142,10 +142,10 @@ const cases = {
     assert.deepEqual(JSON.parse(calls[0].options.body), { wait: "plan 1824" });
     const busy = find(drawn[2], (n) => n.tag === "button" && n.attrs["data-wait-for"] === "9:not-overlap:plan 1824");
     assert.equal(busy.textContent, "Clearing…");
-    assert.equal(busy.attrs.disabled, "");
+    assert.deepEqual([busy.attrs["aria-disabled"], busy.attrs.disabled], ["true", undefined]);
     assert.equal(busy.attrs["aria-label"], "Clearing…: wait for plan 1824");
-    assert.equal(button(drawn[0], "Not a real overlap").attrs.disabled, undefined);
-    assert.equal(button(drawn[2], "Start without waiting").attrs.disabled, undefined);
+    assert.equal(button(drawn[0], "Not a real overlap").attrs["aria-disabled"], undefined);
+    assert.equal(button(drawn[2], "Start without waiting").attrs["aria-disabled"], undefined);
     // A second click while it runs sends nothing.
     await busy.on.click();
     assert.equal(calls.length, 1);

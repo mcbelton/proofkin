@@ -113,15 +113,16 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   assert.deepEqual(ids("#inbox-ignored-list"), ["r6"]);
   assert.equal(words(control(rowOf("r6"), "unignore")), "Stop ignoring");
 
-  // Stop ignoring says so while it waits, disabled; then the request is with the others, and
-  // Undo, in Ignore's place, has focus.
+  // Stop ignoring says so while it waits, busy (#2670): aria-disabled, keeping its focus; then the
+  // request is with the others, and Undo, in Ignore's place, has focus.
   control(rowOf("r6"), "unignore").focus();
   let release = deferred();
   let clicked = fire(control(rowOf("r6"), "unignore"), "click");
   await tick();
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/requests/r6/unignore"]);
   assert.equal(words(control(rowOf("r6"), "unignore")), "Stopping…");
-  assert.equal(control(rowOf("r6"), "unignore").disabled, true);
+  assert.equal(control(rowOf("r6"), "unignore").getAttribute("aria-disabled"), "true");
+  assert.equal(control(rowOf("r6"), "unignore").disabled, false, "it keeps its focus");
   release({ body: changed(digest, { state: "waiting", back: null }) });
   await clicked;
   assert.equal(words($("#inbox-r6-error")), "");
@@ -139,7 +140,8 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   await tick();
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/requests/r6/ignore"]);
   assert.equal(words(control(rowOf("r6"), "undo")), "Undoing…");
-  assert.equal(control(rowOf("r6"), "undo").disabled, true);
+  assert.equal(control(rowOf("r6"), "undo").getAttribute("aria-disabled"), "true");
+  assert.equal(control(rowOf("r6"), "undo").disabled, false, "it keeps its focus");
   release({ body: changed(digest, { state: "ignored" }) });
   await clicked;
   assert.deepEqual(ids("#inbox-ignored-list"), ["r6"]);

@@ -1615,7 +1615,7 @@ A link or a search can be set to **Refresh each week** as it is added; the hint 
 reads it again a week after it was last read while the stand-in is on, and that a search
 counts on the stand-in's Work IQ budget. Enter in **Link** or **What to look for** adds the
 source; it doesn't save the topic. While a source is added or refreshed, its button is
-disabled and says so ("Adding…", "Refreshing…").
+`aria-disabled` and says so ("Adding…", "Refreshing…").
 
 A refusal shows in the server's words, keeping what was typed, next to the field of the source
 being added: under **Link** for a link that is refused or can't be fetched, under **What to
@@ -2722,7 +2722,7 @@ lists it with the commands that send, edit or discard it. The owner can:
   command, through the owner's Work IQ account and its daily budget, whether Teams replies are
   on or off, and marks the question done. With `--text` (`{"text"}` in the API), the draft is
   edited first. A question asked by a peer, or logged without its Teams message, can't be sent:
-  the card's **Send** is disabled and says why.
+  the card's **Send** is `aria-disabled` and says why.
 - **Edit** it (`queue edit <id> --text "<answer>"`, `POST /api/standin/queue/{id}/edit` with
   `{"text"}`, or **Edit…** on the card). The answer changes before it is sent, at most 4000
   characters; its sources stay. **Edit…** opens a dialog that quotes the question, where

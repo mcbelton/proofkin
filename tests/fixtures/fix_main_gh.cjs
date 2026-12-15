@@ -5,8 +5,11 @@
 // `state.rerun[id]` says. With `state.rerun_first[id]`, another agent re-runs them a moment
 // before the boss does: that attempt runs, so GitHub refuses the boss's (HTTP 403 "This
 // workflow is already running"), as it refuses any re-run of a run that runs.
-// `state.compare["A...B"]` are the commits between two commits; `state.permissions[login]` what
-// an account may do there (an account it doesn't name is unknown: 404). Every API call is
+// `state.compare["A...B"]` are the commits between two commits, B ahead of A (or
+// `{ status, commits }` for another status); `state.permissions[login]` what
+// an account may do there (an account it doesn't name is unknown: 404). With `state.runs_later`
+// (`{ after, runs }`), `runs` join `state.runs` once `after` lists of a workflow's runs were
+// read. Every API call is
 // logged to calls.jsonl, comments also to `state.comments`: each with its id, issue, body,
 // author (`state.login`, else alice, the account the agents share) and dates, which a test may
 // set. With `state.comment_first[number]` (`{ author, body }`), another agent comments on issue
@@ -15,7 +18,8 @@
 // miss the comments whose ids `hide` names, as GitHub's lists may lag behind a comment just
 // posted. With `state.fail["METHOD endpoint"]` (`{ status, message, done }`), the next such call
 // fails with HTTP `status` saying `message`; with `done`, GitHub carried it out first, as when a
-// gateway loses its answer.
+// gateway loses its answer. `state.jobs[run]` are a run's jobs, and `state.logs[job]` the log
+// `gh run view --job` gives of a job's failed steps (none: it fails).
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -24,9 +28,24 @@ if (args[0] === "auth" && args[1] === "token") {
   console.log("fake-token");
   process.exit(0);
 }
-if (args[0] !== "api") throw new Error(`Unexpected arguments: ${args}`);
+if (args[0] !== "api" && !(args[0] === "run" && args[1] === "view")) {
+  throw new Error(`Unexpected arguments: ${args}`);
+}
 const statePath = path.join(__dirname, "state.json");
 const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+if (args[0] === "run") {
+  // `gh run view --repo github.com/acme/app --job ID --log-failed`: job ID's failed steps' log.
+  const job = args[args.indexOf("--job") + 1];
+  fs.appendFileSync(path.join(__dirname, "calls.jsonl"),
+    JSON.stringify({ method: "LOG", endpoint: `jobs/${job}`, body: null }) + String.fromCharCode(10));
+  const log = (state.logs ?? {})[job];
+  if (log === undefined) {
+    fs.writeSync(2, "failed to get run log: HTTP 404: Not Found");
+    process.exit(1);
+  }
+  process.stdout.write(log);
+  process.exit(0);
+}
 const at = args.indexOf("--method");
 const method = at >= 0 ? args[at + 1] : "GET";
 const endpoint = args.find((arg) => arg.startsWith("repos/")) ?? "";
@@ -125,6 +144,11 @@ if (rest[0] === "issues") {
   const issue = issueOf(rest[1]);
   if (!issue) refuse(404, "Not Found");
   if (rest.length === 2 && method === "GET") reply(issueJson(issue));
+  if (rest.length === 2 && method === "PATCH") {
+    if (body.state) issue.state = body.state;
+    save();
+    reply(issueJson(issue));
+  }
   if (rest[2] === "comments" && method === "GET") {
     const perPage = Number(params.get("per_page") ?? 30);
     const page = Number(params.get("page") ?? 1);
@@ -176,6 +200,11 @@ if (rest[0] === "actions" && rest[1] === "runs") {
     if (!attempt) refuse(404, "Not Found");
     reply(runJson({ ...run, ...attempt }));
   }
+  if (rest[3] === "jobs" && rest.length === 4 && method === "GET") {
+    const jobs = (state.jobs ?? {})[run.id];
+    if (!jobs) refuse(404, "Not Found");
+    reply({ total_count: jobs.length, jobs });
+  }
   if (rest[3] === "rerun-failed-jobs" && method === "POST") {
     if ((state.rerun_first ?? {})[run.id]) {
       delete state.rerun_first[run.id];
@@ -190,6 +219,16 @@ if (rest[0] === "actions" && rest[1] === "runs") {
   }
 }
 if (rest[0] === "actions" && rest[1] === "workflows" && rest[3] === "runs" && method === "GET") {
+  const later = state.runs_later;
+  if (later) {
+    if (later.after <= 0) {
+      state.runs.push(...later.runs);
+      delete state.runs_later;
+    } else {
+      later.after -= 1;
+    }
+    save();
+  }
   const runs = state.runs
     .filter((run) => run.workflow_id === Number(rest[2]))
     .filter((run) => run.head_branch === params.get("branch"))
@@ -201,7 +240,10 @@ if (rest[0] === "actions" && rest[1] === "workflows" && rest[3] === "runs" && me
 if (rest[0] === "compare" && method === "GET") {
   const compared = (state.compare ?? {})[rest.slice(1).join("/")];
   if (!compared) refuse(404, "Not Found");
-  reply({ commits: compared.map((message) => ({ commit: { message } })) });
+  const { status, commits } = Array.isArray(compared)
+    ? { status: "ahead", commits: compared }
+    : compared;
+  reply({ status, commits: commits.map((message) => ({ commit: { message } })) });
 }
 if (rest[0] === "collaborators" && rest[2] === "permission" && method === "GET") {
   const permission = (state.permissions ?? {})[decodeURIComponent(rest[1])];

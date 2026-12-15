@@ -253,6 +253,64 @@ async fn download(api: &str, slug: &str, id: u64, token: &str, limit: u64) -> Re
     crate::upgrade::read_bounded(answer, usize::try_from(limit)?).await
 }
 
+/// The zip of artifact `name` of run `run` of repository `slug`, read with `creds` from the
+/// REST API of their host, of at most `limit` bytes: none when GitHub lists no such artifact
+/// for the run. One that expired, or is bigger, fails. Fix main first reads the UX check's
+/// report so (#2617).
+pub(crate) async fn named_zip(
+    creds: &GithubCredentials,
+    slug: &str,
+    run: u64,
+    name: &str,
+    limit: u64,
+) -> Result<Option<Vec<u8>>> {
+    #[derive(Deserialize)]
+    struct Listed {
+        id: u64,
+        name: String,
+        size_in_bytes: u64,
+        #[serde(default)]
+        expired: bool,
+    }
+    let endpoint = format!("repos/{slug}/actions/runs/{run}/artifacts?per_page=100");
+    let listing = GhApi::new(creds.clone())
+        .rest("GET", &endpoint, None)
+        .await?;
+    let listed = Vec::<Listed>::deserialize(&listing["artifacts"])
+        .context("GitHub's list of the run's artifacts couldn't be read")?;
+    let Some(artifact) = listed.into_iter().find(|artifact| artifact.name == name) else {
+        return Ok(None);
+    };
+    ensure!(!artifact.expired, "it expired");
+    ensure!(
+        artifact.size_in_bytes <= limit,
+        "it is {}, more than the {} read",
+        size(artifact.size_in_bytes),
+        size(limit)
+    );
+    let api = crate::account_proof::api_base(&creds.host);
+    let downloading = download(&api, slug, artifact.id, &creds.token, limit);
+    tokio::time::timeout(DOWNLOAD_WAIT, downloading)
+        .await
+        .context("its download took too long")?
+        .map(Some)
+}
+
+/// Text file `path` of an artifact's zip `bytes`, of at most [`FILE_MAX_BYTES`], redacted:
+/// none when the zip has no such file. A zip it can't read, or a bigger file, fails.
+pub(crate) fn zip_text(bytes: &[u8], path: &str) -> Result<Option<String>> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).context("not a zip")?;
+    let Ok(entry) = zip.by_name(path) else {
+        return Ok(None);
+    };
+    let data = read_capped(entry, FILE_MAX_BYTES)
+        .context("unreadable")?
+        .with_context(|| format!("{path} is more than {}", size(FILE_MAX_BYTES)))?;
+    Ok(Some(
+        crate::redact::redact(&String::from_utf8_lossy(&data)).0,
+    ))
+}
+
 impl Artifacts {
     /// What the round skipped, each as the prompt says it after "Skipped".
     pub(super) fn skipped(&self) -> &[String] {

@@ -20,8 +20,10 @@
 //! - **Triage.** An issue a workflow opened about a failed run (its author is a bot and its text
 //!   names the run) is triaged, and so is a person's issue that names a run of the repository
 //!   that failed on its default branch. An attempt of the run later than the one it failed on
-//!   answers it, whoever started it: the boss re-runs nothing, and waits while it runs. Else a
-//!   newer run of that workflow on the same branch that passed answers it; else the boss
+//!   answers it, whoever started it: the boss re-runs nothing, and waits while it runs. Else
+//!   main having recovered answers it: the newest completed run of that workflow on a commit
+//!   that comes after the failing one passed (see [`recovered`]). Else a newer run of that
+//!   workflow on the same commit, or an earlier one, that passed answers it; else the boss
 //!   re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and waits for the result.
 //!   GitHub refusing that re-run because another already runs (HTTP 403, "This workflow is
 //!   already running") is no verdict: the boss waits for that one. Nor is a failure that may
@@ -33,7 +35,12 @@
 //!   **real** break: the boss drafts an urgent plan that names the failing tests, the failing
 //!   commit, the last commit main passed on and the pull requests merged between; its first step
 //!   finds the merge that broke main by testing the merges in that range, then it fixes the
-//!   break forward.
+//!   break forward. Before it calls a failure real, and again right before it drafts that plan,
+//!   the boss reads main again: recovered since, it closes the issue as **recovered**, naming
+//!   the run that passed and its commit, drafts no plan and holds no merge. The boss puts the
+//!   run's evidence in that step's text, as steps can't run `gh`: the failing jobs, the ends of
+//!   their logs and the UX check's failing screens, each part it couldn't read named as missing
+//!   (see [`evidence`]).
 //!   A person's issue that names no failed run on the default branch skips the triage: it is
 //!   **urgent** work, its plan is urgent, and it holds no merge, since `P0` also means a release
 //!   or the boss is blocked.
@@ -75,12 +82,15 @@ use crate::audit::{AuditLog, FixMainEvent, FixMainRecord};
 use crate::plan::{NamedIssue, Plan, Priority, Track};
 use crate::profile::Profile;
 
+mod evidence;
 mod github;
 pub mod hold;
+mod recovered;
 pub mod revert;
 mod takers;
 
 use github::{Github, OpenIssue, Rerun, Run};
+use recovered::{MainNow, recovered_answer};
 use takers::Claim;
 pub use takers::TakenByOther;
 
@@ -107,6 +117,8 @@ pub const VIA: &str = "Fix main first";
 /// How the comment that says the triage found an issue real starts: an agent the issue was
 /// left to reads it (see [`takers`]).
 const REAL: &str = "**Real**: ";
+/// How the comment that closes an issue whose failure main recovered from starts.
+const RECOVERED: &str = "**Recovered**: ";
 /// The most failing tests and merged pull requests a plan's goal names, and the most characters
 /// of failing tests, which keeps the goal within [`crate::plan_draft::MAX_GOAL`].
 const MAX_TESTS: usize = 20;
@@ -177,6 +189,10 @@ pub enum Verdict {
     /// A person's issue that names no failed run on the default branch: urgent work without a
     /// triage, which holds no merge, since `P0` also means a release or the boss is blocked.
     Urgent,
+    /// Main recovered before the boss drafted a plan: the newest run of the failed run's
+    /// workflow on the default branch, on a later commit, passed (see [`recovered`]). The boss
+    /// closed the issue; it gets no plan and holds no merge.
+    Recovered,
 }
 
 /// What a plan for a broken main names (all checked as they come from GitHub: test ids, commit
@@ -865,10 +881,19 @@ impl Intake<'_> {
                 }
                 self.plan(repo, number).await
             }
+            // Closed as main recovered: nothing is left to do.
+            Verdict::Recovered => Ok(()),
             Verdict::Real | Verdict::Urgent if !taken.open => Ok(()),
             // Urgent work, not a break of main: a plan of its own.
             Verdict::Urgent => self.plan(repo, number).await,
             Verdict::Real => {
+                // Main may have recovered since the triage (#2617): read it again first.
+                if !self.still_failing(repo, number).await? {
+                    return Ok(());
+                }
+                let Some(taken) = self.taken(repo, number) else {
+                    return Ok(());
+                };
                 if self.join(repo, number, &taken).await? {
                     return Ok(());
                 }
@@ -880,10 +905,11 @@ impl Intake<'_> {
     /// Triages issue `number`, a workflow's or a person's about a run that failed on the
     /// default branch. An attempt of the run later than the one it failed on answers it,
     /// whoever started it (this agent, another or a person): once it ends, passed is flaky and
-    /// failed is real; while it runs, the boss waits. Else a newer run of its workflow that
-    /// passed answers it; else the run's failed jobs are re-run once, and the re-run answers
-    /// it. GitHub refusing that re-run because one already runs is no verdict: that one
-    /// answers.
+    /// failed is real; while it runs, the boss waits. Else main having recovered answers it (see
+    /// [`recovered`]), or a newer run of its workflow that passed on its commit or an earlier
+    /// one; else the run's failed jobs are re-run once, and the re-run answers it. GitHub
+    /// refusing that re-run because one already runs is no verdict: that one answers. Before it
+    /// calls the failure real, it reads main again: recovered since, the issue is recovered.
     async fn triage(&mut self, repo: &str, number: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -899,6 +925,8 @@ impl Intake<'_> {
             Some(attempt) => Some(attempt),
             None => self.failed_attempt(repo, &run).await?,
         };
+        // What main says now, once read (see [`Intake::main_now`]).
+        let mut now: Option<MainNow> = None;
         let found = match failed {
             Some(attempt) if run.attempt > attempt => {
                 if !run.completed() && taken.rerun.is_none() {
@@ -909,8 +937,10 @@ impl Intake<'_> {
             // Its failed jobs were re-run, and GitHub doesn't show that attempt yet.
             _ if taken.rerun.is_some() => None,
             _ => {
-                let runs = self.gh.runs_like(repo, &run).await?;
-                if let Some(newer) = runs.iter().find(|r| r.id > run.id && r.passed()) {
+                let read = now.insert(self.main_now(repo, &run).await?);
+                if let Some(passed) = read.recovered() {
+                    Some((Verdict::Recovered, recovered_answer(&run, passed)))
+                } else if let Some(newer) = &read.passed_again {
                     Some((
                         Verdict::Flaky,
                         format!(
@@ -927,15 +957,32 @@ impl Intake<'_> {
                 }
             }
         };
-        let Some((verdict, answer)) = found else {
+        let Some((mut verdict, mut answer)) = found else {
             return Ok(());
         };
         let mut facts = taken.facts.clone().unwrap_or_default();
         facts.run = Some(run.id);
         facts.run_url = Some(run.url.clone());
         facts.commit = commit(&run.head_sha);
-        if verdict == Verdict::Real {
-            self.read_break(repo, &run, &mut facts).await;
+        if verdict == Verdict::Real && now.is_none() {
+            now = Some(self.main_now(repo, &run).await?);
+        }
+        if let Some(read) = now.as_ref().filter(|_| verdict == Verdict::Real) {
+            // Before calling it real, whoever re-ran it: main may have recovered since (#2617).
+            match read.recovered() {
+                Some(passed) => {
+                    verdict = Verdict::Recovered;
+                    answer = recovered_answer(&run, passed);
+                }
+                None => self.read_break(repo, read, &mut facts).await,
+            }
+        }
+        if verdict == Verdict::Recovered {
+            // The last pass is the run that shows main recovered.
+            facts.passed = now
+                .as_ref()
+                .and_then(MainNow::recovered)
+                .and_then(|passed| commit(&passed.head_sha));
         }
         self.change(repo, number, |t| {
             t.verdict = Some(verdict);
@@ -1026,27 +1073,16 @@ impl Intake<'_> {
         Ok(())
     }
 
-    /// The last commit `run`'s workflow passed on before it, and the pull requests merged
-    /// between, into `facts`; what couldn't be read is said in the feed.
-    async fn read_break(&mut self, repo: &str, run: &Run, facts: &mut Break) {
-        let runs = match self.gh.runs_like(repo, run).await {
-            Ok(runs) => runs,
-            Err(e) => {
-                self.boss.tell(
-                    "warn",
-                    &format!(
-                        "Fix main first: couldn't read the runs of {repo}'s {}: {e:#}",
-                        run.workflow
-                    ),
-                );
-                return;
-            }
-        };
-        let Some(passed) = runs
-            .iter()
-            .find(|r| r.id < run.id && r.passed())
-            .and_then(|r| commit(&r.head_sha))
-        else {
+    /// What `now` says of main's break into `facts`: the run main fails on and its commit, the
+    /// last pass (the newest run of the workflow that passed before it, see [`MainNow`]), and the
+    /// pull requests merged between; what couldn't be read is said in the feed.
+    async fn read_break(&mut self, repo: &str, now: &MainNow, facts: &mut Break) {
+        facts.run = Some(now.failed.id);
+        facts.run_url = Some(now.failed.url.clone());
+        facts.commit = commit(&now.failed.head_sha);
+        facts.passed = None;
+        facts.pulls = Vec::new();
+        let Some(passed) = now.last_pass.as_ref().and_then(|r| commit(&r.head_sha)) else {
             return;
         };
         if let Some(failed) = &facts.commit {
@@ -1067,7 +1103,8 @@ impl Intake<'_> {
     }
 
     /// Says what the triage of issue `number` found: on the issue, in the feed and in the
-    /// audit log, while this agent still holds the issue (see [`Intake::still_holds`]).
+    /// audit log, while this agent still holds the issue (see [`Intake::still_holds`]). A
+    /// recovered issue is closed first.
     async fn tell_verdict(&mut self, repo: &str, number: u64, verdict: Verdict) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -1094,10 +1131,24 @@ impl Intake<'_> {
             ),
             // Said as it was taken (see [`will_do`]).
             Verdict::Urgent => return self.change(repo, number, |t| t.told = true),
+            Verdict::Recovered => (
+                format!(
+                    "{RECOVERED}{answer}. Main has recovered, so the boss closes this issue as \
+                     recovered: it drafts no plan and holds no merge."
+                ),
+                format!(
+                    "Fix main first: main of {repo} has recovered, so the boss closed \
+                     {repo}#{number}, drafting no plan and holding no merge: {answer}"
+                ),
+                FixMainEvent::Recovered,
+            ),
         };
         // Another agent's take may have come first, listed late: that one tells.
         if !self.still_holds(repo, number).await? {
             return Ok(());
+        }
+        if verdict == Verdict::Recovered {
+            self.close_recovered(repo, number).await?;
         }
         self.gh.comment(repo, number, &body).await?;
         self.change(repo, number, |t| t.told = true)?;
@@ -1210,9 +1261,28 @@ impl Intake<'_> {
             ..crate::plan_draft::Ask::default()
         };
         let text = match self.boss.draft(ask).await {
-            Ok(text) => crate::plan::with_priority(&text, priority),
+            Ok(text) => crate::plan::with_priority(&diagnosis_unapplied(&text), priority),
             Err(e) => return self.failed(repo, number, "draft its plan", &e),
         };
+        let text = match (taken.verdict, taken.facts.as_ref().and_then(|f| f.run)) {
+            (Some(Verdict::Real), Some(run)) => {
+                let ux = evidence::ux_check(&taken.title);
+                let found = evidence::gather(self.gh, repo, run, ux).await;
+                evidence::insert(&text, &found).unwrap_or_else(|| {
+                    self.boss.tell(
+                        "warn",
+                        &format!(
+                            "Fix main first: the plan for {repo}#{number} starts without the \
+                             evidence of run {run}: the boss couldn't put it under a step of the \
+                             drafted plan"
+                        ),
+                    );
+                    text
+                })
+            }
+            _ => text,
+        };
+        let text = crate::plan::with_priority(&text, priority);
         if !self.still_holds(repo, number).await? {
             return Ok(());
         }
@@ -1443,6 +1513,7 @@ fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
         (None, None) => "on main".to_owned(),
     };
     match taken.verdict? {
+        Verdict::Recovered => None,
         Verdict::Flaky => Some((
             format!(
                 "Make the failing tests of issue {issue} deterministic. They failed on main \
@@ -1488,7 +1559,9 @@ fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
                      The plan's first step finds which merge broke main: it tests the merges in \
                      that range, running the failing tests at each (halving the range when there \
                      are many), and says which pull request broke it and why, ending its result \
-                     with the line `{}#N`, N that pull request's number. Then the plan \
+                     with the line `{}#N`, N that pull request's number. Name that step find. \
+                     Steps can't run gh: the boss adds the failing jobs, the ends of their logs \
+                     and, for the UX check, its failing screens to find's text. Then the plan \
                      fixes the break forward, on main, in a pull request. Don't revert a pull \
                      request: a revert is the owner's to decide. {closes} {comments}",
                     facts.commit.as_deref().unwrap_or("not known"),
@@ -1498,6 +1571,87 @@ fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
             ))
         }
     }
+}
+
+/// Drafted plan `text` with its report-only steps, such as a diagnosis told to change no files,
+/// left out of every `apply=` (#2615): a step after one keeps its `after`, so it gets the
+/// diagnosis's result, but builds on no patch the diagnosis never makes, which would fail the
+/// run. A later step keeps `apply=` on the repair whose change it needs. The text as drafted
+/// when it doesn't parse, applies no report-only step, or wouldn't parse after the change.
+fn diagnosis_unapplied(text: &str) -> String {
+    let Ok(plan) = crate::plan::Plan::parse(text) else {
+        return text.to_owned();
+    };
+    let reports: BTreeSet<&str> = plan
+        .steps
+        .iter()
+        .filter(|step| crate::plan::reports_only(step))
+        .map(|step| step.id.as_str())
+        .collect();
+    let applying = |id: &str| {
+        plan.steps
+            .iter()
+            .find(|step| step.id == id && step.apply.iter().any(|a| reports.contains(a.as_str())))
+    };
+    let mut changed = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let step = line
+            .split_whitespace()
+            .next()
+            .filter(|_| !line.starts_with(char::is_whitespace))
+            .and_then(applying);
+        let Some(step) = step else {
+            lines.push(line.to_owned());
+            continue;
+        };
+        // The step's `apply=` option: the first word that names what it parsed to.
+        let mut at = 0;
+        let mut option = None;
+        for word in line.split_whitespace() {
+            let start = at + line[at..].find(word).unwrap_or(0);
+            at = start + word.len();
+            let named = word.strip_prefix("apply=").is_some_and(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .eq(step.apply.iter().map(String::as_str))
+            });
+            if named {
+                option = Some((start, at));
+                break;
+            }
+        }
+        let Some((start, end)) = option else {
+            lines.push(line.to_owned());
+            continue;
+        };
+        let kept: Vec<&str> = step
+            .apply
+            .iter()
+            .map(String::as_str)
+            .filter(|a| !reports.contains(a))
+            .collect();
+        let rewritten = if kept.is_empty() {
+            format!("{}{}", line[..start].trim_end(), &line[end..])
+        } else {
+            format!("{}apply={}{}", &line[..start], kept.join(","), &line[end..])
+        };
+        lines.push(rewritten);
+        changed = true;
+    }
+    if !changed {
+        return text.to_owned();
+    }
+    let mut written = lines.join("\n");
+    if text.ends_with('\n') {
+        written.push('\n');
+    }
+    if crate::plan::Plan::parse(&written).is_err() {
+        return text.to_owned();
+    }
+    written
 }
 
 #[cfg(test)]
@@ -1535,5 +1689,84 @@ mod tests {
         ] {
             assert!(!refused(&passing), "{passing}");
         }
+    }
+
+    /// A Fix main first draft whose `find` step only diagnoses (it changes no files), as plan
+    /// 2193 of #2615 was drafted: `fix` applies its work, so the run failed when `find` made none.
+    const DRAFTED: &str = "// Fix main of acme/app first\n\
+        kind: bug\n\
+        find #dev:app effort=high Find which merge broke main: test the merges between abc1234 \
+        and def5678, running the failing tests at each. Diagnose the failure and change no \
+        files. End with the line `Broke main: #N`.\n\
+        fix after find #dev:app apply=find verify=test issue=#7 Fix the break forward, on main, \
+        as find's result says.\n\
+        \x20 Run the failing tests again before you finish.\n\
+        review after fix #dev:app apply=fix verify=test Review the fix against the goal, and fix \
+        what it finds\n\
+        ship after review pr #dev:app\n";
+
+    fn step<'a>(plan: &'a crate::plan::Plan, id: &str) -> &'a crate::plan::Step {
+        plan.steps.iter().find(|s| s.id == id).unwrap()
+    }
+
+    /// #2615: the repair runs after the read-only diagnosis, so it gets its result, but applies
+    /// none of its work; the rest of each line stays as drafted.
+    #[test]
+    fn a_fix_after_a_report_only_diagnosis_runs_after_it_without_applying_it() {
+        let text = diagnosis_unapplied(DRAFTED);
+        let fix = text.lines().find(|l| l.starts_with("fix ")).unwrap();
+        assert_eq!(
+            fix,
+            "fix after find #dev:app verify=test issue=#7 Fix the break forward, on main, as \
+             find's result says."
+        );
+        assert!(text.contains("\n  Run the failing tests again before you finish.\n"));
+        let plan = crate::plan::Plan::parse(&text).unwrap();
+        assert_eq!(step(&plan, "fix").after, ["find"]);
+        assert!(plan.steps.iter().all(|s| !s.apply.contains(&"find".into())));
+        let find = DRAFTED.lines().find(|l| l.starts_with("find ")).unwrap();
+        assert!(text.contains(find), "find's text stays as drafted");
+        // A diagnosis that changes files makes the work the fix builds on: that stays applied.
+        let editing = DRAFTED.replace("Diagnose the failure and change no files.", "Fix it.");
+        assert_eq!(diagnosis_unapplied(&editing), editing);
+    }
+
+    /// #2615: the review still applies the fix, and the pull request opens the review's branch,
+    /// which carries the fix's patch, never the diagnosis's. A review that only reports keeps
+    /// its `apply=` too (#2531's handling).
+    #[test]
+    fn the_review_and_pull_request_after_the_fix_still_carry_its_patch() {
+        let plan = crate::plan::Plan::parse(&diagnosis_unapplied(DRAFTED)).unwrap();
+        assert_eq!(step(&plan, "review").apply, ["fix"]);
+        let ship = step(&plan, "ship");
+        let sources: Vec<&str> = crate::plan::pr_branch_sources(&plan, ship)
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(sources, ["review"]);
+        assert!(
+            crate::plan::pr_sources(&plan, ship)
+                .iter()
+                .all(|s| s.id != "find"),
+            "the diagnosis makes no work for the pull request"
+        );
+        let reporting = DRAFTED.replace(
+            "Review the fix against the goal, and fix what it finds",
+            "Review the fix and change nothing",
+        );
+        let plan = crate::plan::Plan::parse(&diagnosis_unapplied(&reporting)).unwrap();
+        assert_eq!(step(&plan, "review").apply, ["fix"]);
+    }
+
+    /// #2615: the drafted plan without `apply=find` passes the plan check: the pull request
+    /// step sees one branch with all the work, the review's, not the diagnosis's beside it.
+    #[test]
+    fn a_draft_that_no_longer_applies_its_diagnosis_passes_the_plan_check() {
+        let text = diagnosis_unapplied(DRAFTED);
+        assert_ne!(text, DRAFTED);
+        if let Err(e) = crate::plan::Plan::parse(&text) {
+            panic!("{e:#}\n{text}");
+        }
+        assert!(text.ends_with('\n'));
     }
 }

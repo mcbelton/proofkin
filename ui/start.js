@@ -199,9 +199,9 @@ function startProviderAction(data) {
 
 async function startSignInCopilot(pick, button, error) {
   const [user, host] = pick.value.split("@");
+  if (buttonBusy(button)) return;
   error.textContent = "";
-  button.disabled = true;
-  button.textContent = "Signing in…";
+  const restore = markBusy(button, "Signing in…");
   try {
     const res = await api("/api/sign-in/copilot", { method: "POST", body: JSON.stringify({ user, host }) });
     toast(`Signed in to Copilot as ${res.account}`);
@@ -209,8 +209,7 @@ async function startSignInCopilot(pick, button, error) {
     startFocusNext();
   } catch (err) {
     error.textContent = err.message;
-    button.disabled = false;
-    button.textContent = "Sign in to Copilot";
+    restore();
   }
 }
 
@@ -247,18 +246,16 @@ async function startOpenGithub(button) {
 }
 
 async function startGrant(scopes, button, error) {
-  const label = button.textContent;
+  if (buttonBusy(button)) return;
   error.textContent = "";
-  button.disabled = true;
-  button.textContent = "Asking GitHub…";
+  const restore = markBusy(button, "Asking GitHub…");
   try {
     const res = await api("/api/github/grant", { method: "POST", body: JSON.stringify({ scopes }) });
     showGhFlow(res.flow);
   } catch (err) {
     error.textContent = err.message;
   } finally {
-    button.disabled = false;
-    button.textContent = label;
+    restore();
   }
 }
 
@@ -396,9 +393,9 @@ async function startSearch() {
 async function startLink(button, error) {
   const folder = startPage.kind === "folder";
   const checks = $("#start-checks").value.split("\n");
+  if (buttonBusy(button)) return;
   error.textContent = "";
-  button.disabled = true;
-  button.textContent = folder ? "Sharing…" : "Cloning…";
+  const restore = markBusy(button, folder ? "Sharing…" : "Cloning…");
   try {
     const res = folder
       ? await api("/api/start/folder", {
@@ -415,8 +412,7 @@ async function startLink(button, error) {
     startFocusNext();
   } catch (err) {
     error.textContent = err.message;
-    button.disabled = false;
-    button.textContent = folder ? "Share folder" : "Link repository";
+    restore();
   }
 }
 
@@ -455,9 +451,9 @@ function startMachineAction(data) {
 }
 
 async function startChooseHere(here, button, error) {
+  if (buttonBusy(button)) return;
   error.textContent = "";
-  button.disabled = true;
-  button.textContent = "Saving…";
+  const restore = markBusy(button, "Saving…");
   try {
     startPage.data = await api("/api/start/machine", { method: "PUT", body: JSON.stringify({ here }) });
     startRender();
@@ -465,8 +461,7 @@ async function startChooseHere(here, button, error) {
     else $("#start-here")?.focus();
   } catch (err) {
     error.textContent = err.message;
-    button.disabled = false;
-    button.textContent = here ? "Run work on this machine" : "Stop running work here";
+    restore();
   }
 }
 

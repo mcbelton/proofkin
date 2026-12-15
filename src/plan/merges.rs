@@ -64,6 +64,9 @@ pub(super) struct Merges {
     /// A ready pull request is held while its repository's main is failing (#1879): the plan
     /// then looks every [`merge_queue::POLL`], to go on once the issue closes.
     main_waiting: bool,
+    /// Whether every merge was held (#1125) as the plan last looked: the clock of a step whose
+    /// pull request is ready then leaves that time out of its timeout (#2607).
+    frozen: bool,
     /// Requested once the plan ends: a batch it builds or tests is given up (#1174).
     leading: RunCancellation,
     /// The project of several repositories the plan is in (`project:`), read once it has a
@@ -580,6 +583,19 @@ impl Merges {
         self.pulls.values().any(|pull| pull.queued.is_some())
     }
 
+    /// Whether every merge is held (#1125, #2607): as [`Self::start_ready`] last read it for
+    /// the pull requests the boss merges for the plan, else, for those it only watches, as the
+    /// owner's profile says now.
+    pub(super) fn frozen(&self, ctx: &RunContext) -> bool {
+        if !self.pulls.is_empty() {
+            return self.frozen;
+        }
+        ctx.owner_profile
+            .as_ref()
+            .and_then(|profile| profile.reload().ok())
+            .is_some_and(|profile| profile.config.plan_merge_freeze.is_some())
+    }
+
     /// Whether the plan looks at the merge queues and the profile's merge freeze every
     /// [`merge_queue::POLL`]: a ready pull request waits in a queue, or for every merge to
     /// be released, or for its repository's main to pass, or a step ended while a batch merged
@@ -667,6 +683,7 @@ impl Merges {
             .reload()
             .ok()
             .and_then(|p| p.config.plan_merge_freeze);
+        self.frozen = freeze.is_some();
         let approved = approved_signoffs(plan, states);
         for (id, pull) in &mut self.pulls {
             let signoffs = holding_signoffs(plan, &approved, id);

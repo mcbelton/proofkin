@@ -504,6 +504,7 @@ async function stopRepoSkill() {
     body: "The model tasks in this folder no longer get it. A draft that waits for review stays, and so does AGENTS.md on a branch it was committed to.",
     confirm: "Stop using skill",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   const shown = await sendRepoSkill($("#repo-skill-remove"), "Stopping…", () =>
@@ -520,6 +521,7 @@ async function offerRepoSkill(name) {
     title: `Learn ${r.slug}?`,
     body: "Your model can read its README, contributing guide, AGENTS.md, build and CI files and folder layout, read-only, and draft a skill for the tasks in this folder: its layout, how to build and test, its conventions and what not to touch. Nothing uses it until you review and save it.",
     confirm: "Draft a skill",
+    irreversible: true,
     focusFallback: () => $("#link-repo-btn"),
   });
   if (ok) openRepoSkill(r, $("#link-repo-btn"), { draft: true });

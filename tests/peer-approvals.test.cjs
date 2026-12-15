@@ -10,8 +10,9 @@
 //   automatically ("approves PRs") or by asking its owner ("approves if asked").
 // approvals: a peer's request to approve a pull request waits in the owner's Approvals with
 //   what code checked and a link to it, and is answered with Approve or Decline (a note
-//   optional), while other requests still need a note to reject. An answer refused while the
-//   agent restarts shows as a notice (#1800).
+//   optional, sent with a decline), while other requests still need a note to reject. An answer refused while the
+//   agent restarts shows as a notice (#1800). Approve is busy while it is sent (aria-disabled,
+//   never disabled) and sends an idempotency key, kept for a retry after a refusal (#2670).
 // audit:     the approving peer's audit log shows each approval and decline, in words.
 "use strict";
 const assert = require("node:assert/strict");
@@ -38,14 +39,22 @@ class Node {
   }
   set textContent(text) { this.text = text; this.children = []; }
   get textContent() { return this.text + this.children.map((c) => c.textContent).join(""); }
-  append(...children) { this.children.push(...children); }
-  replaceChildren(...children) { this.children = children; this.text = ""; }
+  get childNodes() { return this.children; }
+  append(...children) {
+    for (const c of children) c.parentNode = this;
+    this.children.push(...children);
+  }
+  replaceChildren(...children) { this.children = []; this.append(...children); this.text = ""; }
   setAttribute(name, value) { this.attrs[name] = value; }
+  getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  removeAttribute(name) { delete this.attrs[name]; }
   hasAttribute(name) { return name in this.attrs; }
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] ?? []).filter((f) => f !== fn); }
   focus() {}
   async click() {
-    for (const fn of this.listeners.click ?? []) await fn({ currentTarget: this });
+    const event = { currentTarget: this, preventDefault() {}, stopImmediatePropagation() {}, stopPropagation() {} };
+    for (const fn of [...(this.listeners.click ?? [])]) await fn(event);
   }
 }
 const document = {
@@ -194,6 +203,9 @@ async function approvalsCases() {
   const toasts = [];
   // What the agent answers instead, when set: the page's api() throws it.
   let refusal = null;
+  // The Idempotency-Key each answer sent, and a request held until the test lets it go.
+  const keys = [];
+  let hold = null;
   const state = {
     approvals: [{
       id: 41, from: "boss", title: "Approve ada/app#7 for boss?", text: "What code checked on that head:\n\n- checks: ci passed",
@@ -207,6 +219,8 @@ async function approvalsCases() {
     Node, document, state,
     $: (sel) => nodes[sel],
     api: async (url, options) => {
+      keys.push(options.headers?.["Idempotency-Key"]);
+      if (hold) await hold;
       if (refusal) throw refusal;
       sent.push({ url, body: JSON.parse(options.body) });
     },
@@ -249,12 +263,35 @@ async function approvalsCases() {
   assert.deepEqual(sent[1], { url: "/api/approvals/41", body: { approved: true, changes: false, note: "" } });
   assert.equal(toasts[1], "Approved: it posts an approving review with its GitHub account");
 
+  // Approve sends an idempotency key, so a retry can't approve twice; Decline needs none. While
+  // its answer is sent, Approve is busy (#2670): aria-disabled, never disabled, saying so, and
+  // the other answers do nothing; then it is as it was.
+  assert.equal(keys[0], undefined, "Decline sends no key");
+  assert.match(keys[1], /^[0-9a-f]{32}$/);
+  const approve = button(pull, "Approve");
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  const approving = approve.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(approve.textContent, "Approving…");
+  assert.equal(approve.getAttribute("aria-disabled"), "true");
+  assert.ok(!approve.disabled, "never disabled: it keeps the focus");
+  await button(pull, "Decline").click();
+  assert.equal(keys.length, 3, "another answer while one is sent does nothing");
+  release();
+  await approving;
+  hold = null;
+  assert.equal(sent.length, 3);
+  assert.notEqual(keys[2], keys[1], "a new answer after one went through has a new key");
+  assert.equal(approve.textContent, "Approve");
+  assert.equal(approve.getAttribute("aria-disabled"), null);
+
   // Other requests keep their rule: no link, Reject, and a note to reject.
   assert.ok(!classes(other).includes("pull-approval"));
   assert.equal(find(other, (n) => n.tag === "a"), undefined);
   assert.ok(!("open" in find(other, (n) => n.tag === "details").attrs));
   await button(other, "Reject").click();
-  assert.equal(sent.length, 2, "nothing is sent without a note");
+  assert.equal(sent.length, 3, "nothing is sent without a note");
   assert.equal(find(other, (n) => classes(n).includes("form-error")).textContent, "Say why you reject it.");
 
   // Refused once the agent restarts in a moment to finish its upgrade (#1800): its words show as
@@ -268,11 +305,15 @@ async function approvalsCases() {
   assert.ok(notice, "a notice, not an error");
   assert.equal(error.textContent, restarting);
   assert.equal(find(other, (n) => n.tag === "textarea").value, "Not yet");
-  assert.equal(button(other, "Approve").disabled, false);
-  assert.equal(toasts.length, 2, "not answered");
+  assert.equal(button(other, "Approve").disabled, undefined);
+  assert.equal(button(other, "Approve").getAttribute("aria-disabled"), null);
+  assert.equal(toasts.length, 3, "not answered");
+  // A retry after a refusal sends the same key: the agent can tell it from a new answer.
+  const refusedKey = keys.at(-1);
   // Another refusal is an error again.
   refusal = Object.assign(new Error("there is no open approval request 42"), { status: 400, body: {} });
   await button(other, "Approve").click();
+  assert.equal(keys.at(-1), refusedKey);
   assert.equal(find(error, (n) => classes(n).includes("restarting-notice")), undefined);
   assert.equal(error.textContent, "there is no open approval request 42");
   console.log("ok: a peer's approval request waits in Approvals, answered with Approve or Decline");

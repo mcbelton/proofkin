@@ -50,6 +50,9 @@
 //! `priority: urgent|high|normal|low` says how much the plan's work matters (normal without
 //! it): where its work waits for room, the boss starts the higher first (see [`priority`]).
 //!
+//! `supersedes: #N, owner/repo#N` names the pull requests the plan takes over (#2529): the
+//! plan waits for none of them, even where its folders' conventions wait on overlapping work.
+//!
 //! A repository keeps its plan conventions with its code (see [`conventions`]): the plan
 //! drafter applies them to the plans it drafts for the repository's folders, the plan check
 //! warns where a plan departs from them, and the boss gives its folders' pull request steps
@@ -109,6 +112,7 @@ mod routing;
 mod running;
 mod sharing;
 mod step_clock;
+mod superseded;
 #[cfg(test)]
 mod testing;
 pub mod waits;
@@ -141,7 +145,7 @@ pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
 pub use review_fixes::FIX_ROUNDS;
-pub(crate) use review_fixes::{changes_nothing, findings};
+pub(crate) use review_fixes::{changes_nothing, findings, reports_only};
 pub(crate) use rework::applied_only;
 pub use rework::{Found, Rework};
 pub(crate) use routing::check_resume_members;
@@ -1003,6 +1007,12 @@ pub struct Plan {
     /// the plan check's **Run without waiting** sets it. It has no other `wait:` line.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait_off: bool,
+    /// The pull requests the plan takes over (`supersedes: #N, owner/repo#N`, #2529): a bare
+    /// `#N` is in the repository of its steps' folders. They make no wait: the overlap waits
+    /// its folders' plan conventions add leave them out, and the plan can't wait for one, since
+    /// each closes only once the plan's own pull request merges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<NamedIssue>,
     /// How much its work matters (`priority:`, #1839); none: normal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<Priority>,
@@ -1012,6 +1022,12 @@ impl Plan {
     /// Its priority: as its `priority:` line says, else normal.
     pub fn priority(&self) -> Priority {
         self.priority.unwrap_or_default()
+    }
+
+    /// Whether the plan takes over (`supersedes:`) pull request `number` of `repo`
+    /// (`owner/repo`), a repository its steps' folders are in.
+    pub fn supersedes_pull(&self, repo: &str, number: u64) -> bool {
+        waits::supersedes(&self.supersedes, repo, number)
     }
 
     /// The plan as it is sent: each step's `skill=` instructions and `context=`

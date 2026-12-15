@@ -597,6 +597,16 @@ fn a_rerun_that_fails_again_gives_an_urgent_plan_naming_the_tests_commits_and_me
             let home = tempfile::tempdir().unwrap();
             let profile = boss(home.path());
             seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            change_state(gh, |state| {
+                state["jobs"] = json!({ "100": [
+                    { "id": 501, "name": "test", "conclusion": "failure" },
+                    { "id": 502, "name": "image", "conclusion": "success" },
+                ] });
+                state["logs"] = json!({
+                    "501": "test\tRun tests\trunning 2 tests\n\
+                            test\tRun tests\tthread 'a_peer_reconnects' panicked: timed out\n",
+                });
+            });
 
             let fake = FakeBoss::default();
             fix_main::look(&profile, &fake).await.unwrap();
@@ -627,6 +637,7 @@ fn a_rerun_that_fails_again_gives_an_urgent_plan_naming_the_tests_commits_and_me
                 "The pull requests merged between: #41, #42.",
                 "The plan's first step finds which merge broke main: it tests the merges in \
                  that range",
+                "Name that step find. Steps can't run gh: the boss adds the failing jobs",
                 "Then the plan fixes the break forward",
                 "Put issue=acme/app#7 on the step that makes the fix",
             ] {
@@ -634,6 +645,15 @@ fn a_rerun_that_fails_again_gives_an_urgent_plan_naming_the_tests_commits_and_me
             }
             let plan = Plan::parse(&fake.started()[0]).unwrap();
             assert_eq!(plan.priority, Some(Priority::Urgent));
+            let fix = &plan.steps.iter().find(|s| s.id == "fix").unwrap().prompt;
+            for words in [
+                "Failing jobs of run 100: `test`.",
+                "thread 'a_peer_reconnects' panicked: timed out",
+            ] {
+                assert!(fix.contains(words), "{words:?} in {fix}");
+            }
+            assert!(!fix.contains("`image`"), "{fix}");
+            assert!(!fix.contains("Missing"), "{fix}");
             assert!(fake.said("Fix main first: started plan 41 at priority urgent for acme/app#7"));
             let kept = State::load(&profile).unwrap();
             assert_eq!(kept.failing("acme/app"), Some(7));
@@ -2195,6 +2215,222 @@ fn a_persons_p0_issue_naming_a_run_re_run_since_is_triaged_from_that_attempt() {
             assert_eq!(
                 kept.repos["acme/app"].issues[&9].verdict,
                 Some(Verdict::Flaky)
+            );
+        },
+    );
+}
+
+/// The commit after [`BAD`] that main passed on once more, in issue #2617's tests.
+const NEWER: &str = "3333333333333333333333333333333333333333";
+
+/// What issue #7's comment says when run 110, on [`NEWER`], shows main recovered from run 100
+/// at its attempt `attempt`.
+fn recovered_comment(attempt: u32) -> String {
+    format!(
+        "**Recovered**: [run 100](https://github.com/acme/app/actions/runs/100) failed on commit \
+         badbadbadbad (attempt {attempt}), but a newer run of the ci workflow on main, \
+         [run 110](https://github.com/acme/app/actions/runs/110), passed on commit 333333333333, \
+         which comes after it. Main has recovered, so the boss closes this issue as recovered: it \
+         drafts no plan and holds no merge."
+    )
+}
+
+/// Run `id` of ci on main, at its attempt 1, on `sha`, that ended with `conclusion`.
+fn ci_run(id: u64, sha: &str, conclusion: &str) -> Value {
+    json!({
+        "id": id, "workflow_id": 5, "name": "ci", "head_branch": "main", "head_sha": sha,
+        "status": "completed", "conclusion": conclusion, "run_attempt": 1,
+    })
+}
+
+/// Run 110 of ci passed on [`NEWER`], which comes after [`BAD`].
+fn main_passed_again(state: &mut Value) {
+    state["runs"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, ci_run(110, NEWER, "success"));
+    state["compare"][format!("{BAD}...{NEWER}")] = json!(["Fix the parser"]);
+}
+
+/// Whether issue `number` is open or closed.
+fn issue_state(gh: &Path, number: u64) -> String {
+    let state = state(gh);
+    let issue = state["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["number"] == number)
+        .unwrap()
+        .clone();
+    issue["state"].as_str().unwrap_or("open").to_owned()
+}
+
+/// Issue #2617, as on #2610: when the boss takes issue #7, run 100 failed on BAD, and run 110 on
+/// NEWER, a later commit, has passed since. Whether run 100 is at attempt 1 or another agent or
+/// a person re-ran it and attempt 2 failed too, main has recovered: the boss re-runs nothing,
+/// closes the issue as recovered, naming run 110, its link and its commit, drafts no plan and
+/// holds no merge.
+#[test]
+fn an_issue_taken_after_main_passed_on_a_later_commit_is_closed_as_recovered() {
+    with_fake_gh(
+        "an_issue_taken_after_main_passed_on_a_later_commit_is_closed_as_recovered",
+        async |gh| {
+            for attempt in [1, 2] {
+                let home = tempfile::tempdir().unwrap();
+                let profile = boss(home.path());
+                seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+                change_state(gh, main_passed_again);
+                if attempt == 2 {
+                    rerun_by_another(gh, "completed", Some("failure"));
+                }
+
+                let fake = FakeBoss::default();
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+                assert_eq!(reruns(gh), 0, "attempt {attempt}");
+                let said = comments(gh, 7);
+                assert_eq!(said.len(), 2, "{said:?}");
+                assert_eq!(said[1], recovered_comment(attempt));
+                assert_eq!(issue_state(gh, 7), "closed");
+                assert!(
+                    calls(gh).contains(&"PATCH repos/acme/app/issues/7".to_owned()),
+                    "{:?}",
+                    calls(gh)
+                );
+                assert!(
+                    fake.said(
+                        "Fix main first: main of acme/app has recovered, so the boss closed \
+                         acme/app#7"
+                    ),
+                    "{:?}",
+                    fake.feed()
+                );
+                assert!(fake.drafts().is_empty());
+                assert!(fake.started().is_empty());
+                assert_eq!(holding(&profile, "acme/app", &[]), None);
+                let kept = State::load(&profile).unwrap();
+                let taken = &kept.repos["acme/app"].issues[&7];
+                assert_eq!(taken.verdict, Some(Verdict::Recovered));
+                assert!(!taken.open);
+                assert_eq!(kept.failing("acme/app"), None);
+                assert_eq!(
+                    audited(&profile),
+                    [(FixMainEvent::Taken, 7), (FixMainEvent::Recovered, 7)]
+                );
+
+                // The next look leaves it as it is.
+                let looked = fix_main::look(&profile, &fake).await.unwrap();
+                assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+                assert_eq!(comments(gh, 7).len(), 2);
+                assert!(fake.drafts().is_empty());
+            }
+        },
+    );
+}
+
+/// Issue #2617: run 100's attempt 2, which another agent or a person started, failed, so the
+/// triage finds the break real. Run 110 on NEWER, a later commit, passes before the boss drafts
+/// the plan: the read of main right before the draft finds it recovered, and the boss closes
+/// the issue as recovered, drafting no plan and holding no merge.
+#[test]
+fn main_recovering_before_the_plan_is_drafted_closes_the_issue_with_no_plan() {
+    with_fake_gh(
+        "main_recovering_before_the_plan_is_drafted_closes_the_issue_with_no_plan",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            change_state(gh, |state| {
+                state["compare"][format!("{BAD}...{NEWER}")] = json!(["Fix the parser"]);
+                state["runs_later"] =
+                    json!({ "after": 1, "runs": [ci_run(110, NEWER, "success")] });
+            });
+
+            let fake = FakeBoss::default();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            assert_eq!(reruns(gh), 0);
+            let said = comments(gh, 7);
+            assert_eq!(said.len(), 3, "{said:?}");
+            assert!(said[1].starts_with(FAILED), "{said:?}");
+            assert_eq!(said[2], recovered_comment(2));
+            assert_eq!(issue_state(gh, 7), "closed");
+            assert!(fake.drafts().is_empty(), "{:?}", fake.drafts());
+            assert!(fake.started().is_empty());
+            assert_eq!(holding(&profile, "acme/app", &[]), None);
+            let kept = State::load(&profile).unwrap();
+            let taken = &kept.repos["acme/app"].issues[&7];
+            assert_eq!(taken.verdict, Some(Verdict::Recovered));
+            assert!(taken.plan.is_none());
+            assert_eq!(
+                audited(&profile),
+                [
+                    (FixMainEvent::Taken, 7),
+                    (FixMainEvent::Real, 7),
+                    (FixMainEvent::Recovered, 7),
+                ]
+            );
+        },
+    );
+}
+
+/// Issue #2617: after run 100 failed on BAD, run 105 passed on a later commit, and run 110 failed
+/// on NEWER, later still; run 120 still runs. Main is still failing, so the break is real: the
+/// newest run on a later commit failed, and one in progress says nothing. The urgent plan names
+/// run 105's commit as the last pass, the newest passing run, and NEWER as the failing commit,
+/// and the boss holds merges.
+#[test]
+fn a_newer_run_that_failed_or_still_runs_keeps_main_failing_and_the_last_pass_newest() {
+    const BETWEEN: &str = "4444444444444444444444444444444444444444";
+    with_fake_gh(
+        "a_newer_run_that_failed_or_still_runs_keeps_main_failing_and_the_last_pass_newest",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            rerun_by_another(gh, "completed", Some("failure"));
+            change_state(gh, |state| {
+                let mut running = ci_run(120, NEWER, "success");
+                running["status"] = json!("in_progress");
+                running["conclusion"] = Value::Null;
+                let runs = state["runs"].as_array_mut().unwrap();
+                runs.insert(0, ci_run(105, BETWEEN, "success"));
+                runs.insert(0, ci_run(110, NEWER, "failure"));
+                runs.insert(0, running);
+                state["compare"][format!("{BAD}...{NEWER}")] = json!(["Break the parser"]);
+                state["compare"][format!("{BAD}...{BETWEEN}")] = json!(["Speed up the parser"]);
+                state["compare"][format!("{BETWEEN}...{NEWER}")] =
+                    json!(["Merge pull request #43 from acme/break\n\nBreak the parser"]);
+            });
+
+            let fake = FakeBoss::default();
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+            let said = comments(gh, 7);
+            assert!(said[1].starts_with(FAILED), "{said:?}");
+            assert!(
+                !said.iter().any(|c| c.starts_with("**Recovered**")),
+                "{said:?}"
+            );
+            assert_eq!(issue_state(gh, 7), "open");
+            let drafts = fake.drafts();
+            assert_eq!(drafts.len(), 1);
+            let (goal, _) = &drafts[0];
+            for words in [
+                format!("The failing commit: {NEWER}."),
+                format!("The last commit main passed on: {BETWEEN}."),
+                "The pull requests merged between: #43.".to_owned(),
+            ] {
+                assert!(goal.contains(&words), "{words:?} in {goal}");
+            }
+            let plan = Plan::parse(&fake.started()[0]).unwrap();
+            assert_eq!(plan.priority, Some(Priority::Urgent));
+            assert_eq!(holding(&profile, "acme/app", &[]), Some(7));
+            let kept = State::load(&profile).unwrap();
+            assert_eq!(
+                kept.repos["acme/app"].issues[&7].verdict,
+                Some(Verdict::Real)
             );
         },
     );

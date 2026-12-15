@@ -53,6 +53,8 @@ const said = () => words(box);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const buttons = () => box.querySelectorAll("button[data-tunnel-action]").map((b) => b.getAttribute("data-tunnel-action"));
 const button = (name) => box.querySelector(`button[data-tunnel-action="${name}"]`);
+// A button busy while a request runs (#2670): aria-disabled, never disabled.
+const busy = (b) => b.getAttribute("aria-disabled") === "true" && !b.disabled;
 const commands = () => box.querySelectorAll(".tunnel-command code").map((c) => c.textContent);
 function confirmWith(yes) {
   const dialog = $("#confirm-dialog");
@@ -149,11 +151,12 @@ const healthy = {
   assert.deepEqual(requests.splice(0), ["POST /api/tunnel/setup", "GET /api/tunnel"]);
   assert.equal($("#tunnel-error").textContent, refusal);
   assert.ok(!button("setup").disabled, "it can be tried again");
-  // While it runs, every button is disabled and Set up says so; then the tunnel shows.
+  // While it runs, every button is busy, aria-disabled so that it keeps its focus (#2670), and
+  // Set up says so; then the tunnel shows.
   let run = held("setup");
   await tick();
   assert.equal(button("setup").textContent, "Setting up…");
-  assert.ok(button("setup").disabled);
+  assert.ok(busy(button("setup")));
   assert.equal($("#tunnel-error").textContent, "", "a new try clears the last error");
   run.release({ body: { ...base, tunnel } });
   await run.clicked;
@@ -173,7 +176,7 @@ const healthy = {
   run = held("start");
   await tick();
   assert.equal(button("start").textContent, "Starting…");
-  assert.ok(buttons().every((name) => button(name).disabled));
+  assert.ok(buttons().every((name) => busy(button(name))));
   run.release({ body: healthy });
   await run.clicked;
   assert.deepEqual(requests.splice(0), ["POST /api/tunnel/start"]);

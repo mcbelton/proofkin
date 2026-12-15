@@ -643,7 +643,7 @@ change, once.
   are on for the profile whose account it uses (`proofkin workiq changes on`), and Work IQ
   offers the kind's tool to the account, which the tenant's Work IQ MCP policy decides
   (Microsoft 365 admin center, Agents, Tools). A folder's `--changes` and the sign-off wait
-  don't apply: the click is the sign-off. Otherwise the button is disabled and the card says
+  don't apply: the click is the sign-off. Otherwise the button is `aria-disabled` and the card says
   what is missing and who can fix it: the sign-in and its fix; *Microsoft 365 changes are off
   for profile 'NAME': turn them on with `proofkin workiq changes on --profile NAME`*; or
   *Work IQ doesn't offer TOOL to your account: the tenant's Work IQ MCP policy blocks this

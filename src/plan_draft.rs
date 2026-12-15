@@ -944,6 +944,19 @@ const PRIORITY: &str = "## How much it matters\n\n\
     when it says the work can wait. Otherwise leave it out: the plan is normal, and its owner \
     can change its priority while it runs.";
 
+/// What the prompt asks of a plan that takes over pull requests (#2529): a `supersedes:` line
+/// naming each one the goal names, and no `wait:` for them, which would never end.
+const TAKE_OVER: &str = "## Pull requests the plan takes over\n\n\
+    When the goal or the issue says the plan takes over, supersedes, replaces or redoes open \
+    pull requests, such as a Dependabot or Renovate update whose CI fails, write a \
+    `supersedes:` line, with the `kind:` and `about:` lines before the claims and steps, naming \
+    each pull request the goal names, once: `#N` for one in the repository of the steps' \
+    folders, `owner/repo#N` for one in another, e.g. `supersedes: #2502, acme/app#2506`. Name \
+    no other pull request, and leave the line out when the goal takes over none. Never write a \
+    `wait:` line for one of them: each closes only once the plan's own pull request merges, so \
+    the wait would never end, and the plan check refuses it. A step can't read a pull request: \
+    say in the step's text what each one changes, as the goal and the issue give it.";
+
 /// An issue's text with its labels' names, as the drafter reads it.
 fn with_labels(text: &str, labels: &[String]) -> String {
     if labels.is_empty() {
@@ -1202,6 +1215,8 @@ pub fn prompt(request: &Request, available: &Available) -> String {
     text += DESCRIBE;
     text += "\n\n";
     text += PRIORITY;
+    text += "\n\n";
+    text += TAKE_OVER;
     text += "\n\n";
     text += STEP_FILES;
     text += "\n\n";
@@ -2751,6 +2766,61 @@ mod tests {
         assert_eq!(plan.kind, Some(crate::plan::Kind::Bug));
         let first = "Empty lines in a step's text go missing\n**What happens**\n";
         assert!(plan.about.unwrap().starts_with(first));
+    }
+
+    /// #2529: the plan language names the `supersedes:` line among the plan's settings, and the
+    /// drafter is told to write it when the goal takes over pull requests, naming each one the
+    /// goal names and never waiting for one. The line it shows checks out, and a wait for one
+    /// of its pull requests doesn't.
+    #[test]
+    fn the_drafter_writes_supersedes_naming_each_pull_request_a_take_over_goal_names() {
+        let f = fixture();
+        let asked = prompt(
+            &goal("Take over #2502 and acme/app#2506: redo both dependency updates"),
+            &f.available,
+        );
+        let format = asked.find(FORMAT).unwrap();
+        let take_over = asked.find(TAKE_OVER).unwrap();
+        let may_use = asked.find("## What you may use").unwrap();
+        assert!(format < take_over && take_over < may_use);
+        let setting = FORMAT
+            .lines()
+            .find(|l| l.starts_with("- `supersedes: #N, owner/repo#N`: "))
+            .expect("the plan language describes supersedes:");
+        for said in [
+            "the pull requests the plan takes over",
+            "each once, and several lines add up",
+            "`wait: overlapping` adds none for them",
+            "the plan has no `wait:` line for one",
+        ] {
+            assert!(setting.contains(said), "{said:?} in {setting}");
+        }
+        for said in [
+            "When the goal or the issue says the plan takes over, supersedes, replaces or redoes \
+             open pull requests",
+            "write a `supersedes:` line",
+            "naming each pull request the goal names, once",
+            "Name no other pull request, and leave the line out when the goal takes over none.",
+            "Never write a `wait:` line for one of them",
+            "say in the step's text what each one changes",
+        ] {
+            assert!(TAKE_OVER.contains(said), "{said:?}");
+        }
+        let example = "supersedes: #2502, acme/app#2506";
+        assert!(TAKE_OVER.contains(&format!("e.g. `{example}`")));
+        let plan = Plan::parse(&format!("{example}\nfix @alice:app Redo both updates")).unwrap();
+        assert_eq!(
+            plan.supersedes,
+            [
+                NamedIssue::Local(2502),
+                NamedIssue::Qualified {
+                    repo: "acme/app".into(),
+                    number: 2506,
+                },
+            ]
+        );
+        let waiting = format!("{example}\nwait: #2502\nfix @alice:app Redo both updates");
+        assert!(Plan::parse(&waiting).is_err());
     }
 
     #[tokio::test]

@@ -861,12 +861,14 @@ function standinSetupFinished(flow) {
 /// the flow as the agent answers it; none when refused, the refusal shown next to the field it
 /// names in the server's words, keeping what was typed, or for an earlier opening.
 async function standinSetupSave(step, body, button, busy, path = `/api/standin/setup/${step}`) {
+  if (buttonBusy(button)) return null;
   const form = $("#standin-setup-form");
   standinClearErrors(form);
   $("#standin-setup-error").textContent = "";
   const opening = standinSetup.opening;
   const skip = $("#standin-setup-skip");
-  skip.disabled = true;
+  // Skip is held while the step sends, keeping its focus (#2670).
+  const release = standinHoldButtons(skip === button ? [] : [skip]);
   let answer;
   try {
     answer = await standinBusy(button, busy, () =>
@@ -875,7 +877,7 @@ async function standinSetupSave(step, body, button, busy, path = `/api/standin/s
     if (opening === standinSetup.opening) standinShowError(form, err, "#standin-setup-error", standinSetupFields(step));
     return null;
   } finally {
-    skip.disabled = false;
+    release();
   }
   return opening === standinSetup.opening ? answer : null;
 }

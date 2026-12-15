@@ -4,8 +4,10 @@ let savingAutoResume = false;
 
 function renderAutoResume() {
   const btn = $("#plan-auto-resume");
-  btn.disabled = savingAutoResume || autoResumeEnabled === undefined;
-  btn.textContent = savingAutoResume ? "Saving…" : autoResumeEnabled === undefined ? "Loading…"
+  // Busy, it keeps its focus and says "Saving…" (busyButton, #2670).
+  btn.disabled = autoResumeEnabled === undefined;
+  if (buttonBusy(btn)) return;
+  btn.textContent = autoResumeEnabled === undefined ? "Loading…"
     : autoResumeEnabled ? "Turn off automatic resumes" : "Turn on automatic resumes";
 }
 
@@ -24,14 +26,17 @@ async function loadAutoResume() {
 }
 
 async function changeAutoResume() {
+  const button = $("#plan-auto-resume");
+  if (buttonBusy(button) || autoResumeEnabled === undefined) return;
   savingAutoResume = true;
   $("#plan-auto-resume-error").textContent = "";
-  renderAutoResume();
   try {
-    const { enabled } = await api("/api/plans/auto-resume", {
-      method: "PUT", body: JSON.stringify({ enabled: !autoResumeEnabled }),
+    await busyButton(button, "Saving…", async () => {
+      const { enabled } = await api("/api/plans/auto-resume", {
+        method: "PUT", body: JSON.stringify({ enabled: !autoResumeEnabled }),
+      });
+      autoResumeEnabled = enabled;
     });
-    autoResumeEnabled = enabled;
     renderTasks();
   } catch (err) {
     $("#plan-auto-resume-error").textContent = err.message;
@@ -46,8 +51,9 @@ let savingDelegate = false;
 
 function renderDelegateSetting() {
   const button = $("#plan-delegate");
-  button.disabled = savingDelegate || delegateSetting === undefined;
-  button.textContent = savingDelegate ? "Saving…" : delegateSetting === undefined ? "Loading…"
+  button.disabled = delegateSetting === undefined;
+  if (buttonBusy(button)) return;
+  button.textContent = delegateSetting === undefined ? "Loading…"
     : `Turn ${delegateSetting ? "off" : "on"} delegated sign-offs`;
 }
 
@@ -63,14 +69,17 @@ async function loadDelegateSetting() {
 }
 
 async function changeDelegateSetting() {
+  const button = $("#plan-delegate");
+  if (buttonBusy(button) || delegateSetting === undefined) return;
   savingDelegate = true;
   $("#plan-delegate-error").textContent = "";
-  renderDelegateSetting();
   try {
-    const { enabled } = await api("/api/plans/delegate", {
-      method: "PUT", body: JSON.stringify({ enabled: !delegateSetting }),
+    await busyButton(button, "Saving…", async () => {
+      const { enabled } = await api("/api/plans/delegate", {
+        method: "PUT", body: JSON.stringify({ enabled: !delegateSetting }),
+      });
+      delegateSetting = enabled;
     });
-    delegateSetting = enabled;
   } catch (err) {
     $("#plan-delegate-error").textContent = err.message;
   } finally {
@@ -85,11 +94,15 @@ let mergeMode;
 let savingMerge = false;
 
 /** Shows switch `#id` on or off (aria-checked) and its state line `#id-state`: `text`, else On
- * or Off; `busy` while it saves. It is disabled while it saves, loads or is `blocked`. */
+ * or Off; `busy` while it saves. It is aria-disabled, never disabled, while it saves, loads or
+ * is `blocked`, so that it keeps the focus (#2670): its change handler then does nothing. */
 function renderMergeSwitch(id, { on, saving, busy = "Saving…", blocked = false, text }) {
   const button = $(`#${id}`);
   if (!button) return;
-  button.disabled = saving || on === undefined || blocked;
+  if (saving || on === undefined || blocked) button.setAttribute("aria-disabled", "true");
+  else button.removeAttribute("aria-disabled");
+  if (saving) button.setAttribute("data-busy", "");
+  else button.removeAttribute("data-busy");
   button.setAttribute("aria-checked", String(Boolean(on)));
   const said = saving ? busy : on === undefined ? "Loading…" : text ?? (on ? "On" : "Off");
   const line = $(`#${id}-state`);
@@ -247,7 +260,7 @@ async function changeMergeFreezeSetting() {
   }
 }
 
-/** Releases of a step's merge hold under way, by `plan:step`: their buttons stay disabled and
+/** Releases of a step's merge hold under way, by `plan:step`: their buttons stay busy and
  * say so while the cards are drawn again. */
 const mergeReleases = new Set();
 let mergeHoldsError = "";
@@ -285,7 +298,7 @@ function mergeHoldRow(t) {
     el("button", {
       type: "button", class: "btn small", "data-release-hold": key,
       "aria-label": `${going ? "Releasing" : "Release"} the hold on ${mergeHoldName(t)}`,
-      disabled: going || undefined,
+      ...drawnBusy(going),
       onclick: () => releaseMergeHold(t, { inline: true }),
     }, going ? "Releasing…" : "Release…"));
 }
@@ -376,7 +389,7 @@ async function releaseMergeHold(t, { inline = false } = {}) {
     ? " All merges are held now too: it waits until you release them." : "";
   if (!(await confirmDialog({
     title: `Release the hold on ${mergeHoldName(t)}?`,
-    body: `The boss merges it as soon as it's ready: CI passed and sign-offs approved.${all}`,
+    body: `The boss merges it as soon as it's ready: CI passed and sign-offs approved.${all} Once it is merged it can't be held again; the step and its plan go on as they are.`,
     confirm: `Release hold on ${mergeHoldName(t)}`,
     irreversible: true,
     focusFallback: () => button() ?? (inline ? $("#plan-merge-holds-h") : holdButton()),
@@ -385,6 +398,8 @@ async function releaseMergeHold(t, { inline = false } = {}) {
   mergeReleases.add(key);
   if (inline) mergeHoldsError = "";
   renderTasks();
+  // Drawn again, busy: it keeps the focus (#2670).
+  button()?.focus();
   try {
     const path = `/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/release`;
     const result = await api(path, { method: "POST" });
@@ -449,13 +464,13 @@ function lessonsPullRow(p) {
       pull.asking || approving ? el("button", {
         type: "button", class: "btn small", "data-approve-lessons": p.name,
         "aria-label": approving ? `Approving the merge of ${name}` : `Approve merge of ${name}`,
-        disabled: acting ? true : undefined,
+        ...drawnBusy(acting),
         onclick: () => approveLessonsMerge(p),
       }, approving ? "Approving…" : "Approve merge…") : null,
       p.merge !== "off" || held ? el("button", {
         type: "button", class: "btn small", "data-hold-lessons": p.name,
         "aria-label": `${holdWord} ${name}`,
-        disabled: acting ? true : undefined,
+        ...drawnBusy(acting),
         onclick: () => holdLessonsPull(p, !held),
       }, holding ? `${holdWord}…` : held ? "Release…" : "Hold") : null));
 }
@@ -478,8 +493,9 @@ function renderLessonsPulls() {
 /** Does `act` ("approve", "hold" or "release") on lessons pull request `p` by `request` (its
  * path and options), after `ask` says yes: its button says so meanwhile, `done` goes in a
  * toast, and a refusal shows under the list in the agent's words. Focus goes back to the
- * button `mark` names, or to the list's heading once it is gone. */
-async function lessonsPullAct(p, act, { ask, request, done, mark }) {
+ * button `mark` names, or to the list's heading once it is gone. `key` names the request's
+ * idempotency key (requestKey), let go once it succeeds. */
+async function lessonsPullAct(p, act, { ask, request, done, mark, key = null }) {
   if (lessonsActing.has(p.name)) return;
   const button = () => document.querySelector(`[${mark}="${CSS.escape(p.name)}"]`);
   if (ask && !(await ask(() => button() ?? $("#lessons-pulls-h")))) return;
@@ -490,6 +506,7 @@ async function lessonsPullAct(p, act, { ask, request, done, mark }) {
   let refused = "";
   try {
     await api(...request);
+    if (key) requestKey(key, true);
     toast(done);
   } catch (err) {
     refused = err.message;
@@ -510,8 +527,11 @@ async function lessonsPullAct(p, act, { ask, request, done, mark }) {
 function approveLessonsMerge(p) {
   const name = `#${p.pull_request.number} of ${p.repository}`;
   const head = p.pull_request.asked ?? "";
+  // An idempotency key, the same for each try until one succeeds: a retry can't approve twice.
+  const key = `lessons-approve:${p.name}:${head}`;
   return lessonsPullAct(p, "approve", {
     mark: "data-approve-lessons",
+    key,
     ask: (focusFallback) => confirmDialog({
       title: `Approve the merge of lessons pull request ${name}?`,
       body: `The boss merges it at commit ${head.slice(0, 12)} if it is still ready there: its checks passed, nothing holds it and it changes only lessons. A lesson line that fails the lesson checks is removed first.`,
@@ -519,7 +539,9 @@ function approveLessonsMerge(p) {
       irreversible: true,
       focusFallback,
     }),
-    request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/approve`, { method: "POST", body: JSON.stringify({ head }) }],
+    request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/approve`, {
+      method: "POST", headers: { "Idempotency-Key": requestKey(key) }, body: JSON.stringify({ head }),
+    }],
     done: `Approved: the boss merges lessons pull request ${name} once it is still ready`,
   });
 }
@@ -544,7 +566,7 @@ function holdLessonsPull(p, held) {
 }
 
 /** Merge anyway (#1879), by `plan:step:issue`: the releases under way, whose buttons stay
- * disabled and say so while the cards are drawn again, and those done, until the boss's next
+ * busy and say so while the cards are drawn again, and those done, until the boss's next
  * word on the pull request. */
 const mergeAnyways = { going: new Set(), done: new Set() };
 
@@ -564,7 +586,7 @@ function mergeAnywayNode(t, planGoing) {
     type: "button", class: "btn small", "data-merge-anyway": key,
     title: "Asks first: the boss then merges it once it's ready, though main is failing",
     "aria-label": going ? `Releasing ${mergeHoldName(t)} to merge anyway` : `Merge ${mergeHoldName(t)} anyway`,
-    disabled: going || undefined,
+    ...drawnBusy(going),
     onclick: () => mergeAnyway(t),
   }, going ? "Releasing…" : "Merge anyway…");
 }
@@ -589,10 +611,14 @@ async function mergeAnyway(t) {
   if (mergeAnyways.going.has(key)) return;
   mergeAnyways.going.add(key);
   renderTasks();
+  button()?.focus();
   try {
+    // An idempotency key, the same for each try until one succeeds: a retry can't release it twice.
     const result = await api("/api/pr/merge-anyway", {
-      method: "POST", body: JSON.stringify({ pr: t.progress?.pull?.url ?? t.pull?.url }),
+      method: "POST", headers: { "Idempotency-Key": requestKey(`merge-anyway:${key}`) },
+      body: JSON.stringify({ pr: t.progress?.pull?.url ?? t.pull?.url }),
     });
+    requestKey(`merge-anyway:${key}`, true);
     mergeAnyways.done.add(key);
     if (result.message) toast(result.message);
   } catch (err) {
@@ -610,8 +636,9 @@ let savingCancelCi = false;
 
 function renderCancelCiSetting() {
   const button = $("#plan-cancel-ci");
-  button.disabled = savingCancelCi || cancelCiEnabled === undefined;
-  button.textContent = savingCancelCi ? "Saving…" : cancelCiEnabled === undefined ? "Loading…"
+  button.disabled = cancelCiEnabled === undefined;
+  if (buttonBusy(button)) return;
+  button.textContent = cancelCiEnabled === undefined ? "Loading…"
     : cancelCiEnabled ? "Leave CI running on conflicts" : "Cancel CI on conflicts";
 }
 
@@ -627,14 +654,17 @@ async function loadCancelCiSetting() {
 }
 
 async function changeCancelCiSetting() {
+  const button = $("#plan-cancel-ci");
+  if (buttonBusy(button) || cancelCiEnabled === undefined) return;
   savingCancelCi = true;
   $("#plan-cancel-ci-error").textContent = "";
-  renderCancelCiSetting();
   try {
-    const { enabled } = await api("/api/plans/cancel-ci-on-conflict", {
-      method: "PUT", body: JSON.stringify({ enabled: !cancelCiEnabled }),
+    await busyButton(button, "Saving…", async () => {
+      const { enabled } = await api("/api/plans/cancel-ci-on-conflict", {
+        method: "PUT", body: JSON.stringify({ enabled: !cancelCiEnabled }),
+      });
+      cancelCiEnabled = enabled;
     });
-    cancelCiEnabled = enabled;
   } catch (err) {
     $("#plan-cancel-ci-error").textContent = err.message;
   } finally {
@@ -656,13 +686,15 @@ let checksMode;
 let savingChecks = false;
 
 function renderChecksSetting() {
+  // A busy button (busyButton) keeps its focus: it is drawn again once its save has ended.
+  if (buttonBusy($("#plan-checks"))) return;
   const place = CHECKS_PLACES.find((p) => p.mode === checksMode);
-  const label = savingChecks ? "Saving…" : place ? `CI's checks: ${place.short}` : "Loading…";
+  const label = place ? `CI's checks: ${place.short}` : "Loading…";
   $("#plan-checks-control").replaceChildren(menuButton({
     id: "plan-checks", label,
     ariaLabel: `${label}. Where steps run the checks a folder's pull request CI also runs`,
     title: "Where steps run the checks a folder's pull request CI also runs",
-    disabled: savingChecks || !place,
+    disabled: !place,
     items: CHECKS_PLACES.map((p) => ({
       text: p.text, hint: p.hint, checked: p.mode === checksMode,
       onclick: () => p.mode === checksMode ? undefined : changeChecksSetting(p.mode),
@@ -682,13 +714,18 @@ async function loadChecksSetting() {
 }
 
 async function changeChecksSetting(mode) {
+  const button = $("#plan-checks");
+  if (!button || buttonBusy(button)) return;
   savingChecks = true;
   $("#plan-checks-error").textContent = "";
-  renderChecksSetting();
+  // Its name starts with what it shows, "Saving…" too.
+  button.setAttribute("aria-label", "Saving…. Where steps run the checks a folder's pull request CI also runs");
   try {
-    ({ mode: checksMode } = await api("/api/plans/checks", {
-      method: "PUT", body: JSON.stringify({ mode }),
-    }));
+    await busyButton(button, "Saving…", async () => {
+      ({ mode: checksMode } = await api("/api/plans/checks", {
+        method: "PUT", body: JSON.stringify({ mode }),
+      }));
+    });
   } catch (err) {
     $("#plan-checks-error").textContent = err.message;
   } finally {
@@ -706,8 +743,9 @@ function upgradeToggle(name, label) {
 
   function render() {
     const button = $(selector);
-    button.disabled = saving || enabled === undefined;
-    button.textContent = saving ? "Saving…" : enabled === undefined ? "Loading…" : label(enabled);
+    button.disabled = enabled === undefined;
+    if (buttonBusy(button)) return;
+    button.textContent = enabled === undefined ? "Loading…" : label(enabled);
   }
 
   return {
@@ -723,12 +761,15 @@ function upgradeToggle(name, label) {
       render();
     },
     async change() {
+      const button = $(selector);
+      if (buttonBusy(button) || enabled === undefined) return;
       saving = true;
       $(`${selector}-error`).textContent = "";
-      render();
       try {
-        const setting = await api(path, { method: "PUT", body: JSON.stringify({ enabled: !enabled }) });
-        enabled = setting.enabled;
+        await busyButton(button, "Saving…", async () => {
+          const setting = await api(path, { method: "PUT", body: JSON.stringify({ enabled: !enabled }) });
+          enabled = setting.enabled;
+        });
       } catch (err) {
         $(`${selector}-error`).textContent = err.message;
       } finally {
@@ -785,9 +826,9 @@ function keepAwakeText({ status, plans, peer_tasks }) {
 
 function renderKeepAwakeButton(button) {
   const onBattery = keepAwake?.mode === "always";
-  button.disabled = savingKeepAwake || onBattery;
-  button.textContent = savingKeepAwake ? "Saving…"
-    : onBattery ? "Keep awake on battery is on" : "Keep awake on battery";
+  button.disabled = onBattery;
+  if (buttonBusy(button)) return;
+  button.textContent = onBattery ? "Keep awake on battery is on" : "Keep awake on battery";
 }
 
 function keepAwakeAction() {
@@ -798,7 +839,7 @@ function keepAwakeAction() {
       if (savingKeepAwake || keepAwake?.mode === "always") return;
       error.textContent = "";
       try {
-        await saveKeepAwake("always");
+        await saveKeepAwake("always", button);
       } catch (err) {
         error.textContent = err.message;
       }
@@ -814,8 +855,11 @@ function renderKeepAwakeControls() {
   const unchanged = select.disabled || select.value === keepAwake.mode;
   $("#plan-keep-awake-cancel").disabled = unchanged;
   const save = $("#plan-keep-awake-save");
-  save.disabled = unchanged;
-  save.textContent = savingKeepAwake ? "Saving…" : "Save";
+  // Busy, Save keeps its focus and says "Saving…" (busyButton, #2670).
+  if (!buttonBusy(save)) {
+    save.disabled = unchanged;
+    save.textContent = "Save";
+  }
   for (const button of document.querySelectorAll("#feed .keep-awake-action")) {
     renderKeepAwakeButton(button);
   }
@@ -847,21 +891,24 @@ async function changeKeepAwake(event) {
   const error = $("#plan-keep-awake-error");
   error.textContent = "";
   try {
-    await saveKeepAwake(mode);
+    await saveKeepAwake(mode, $("#plan-keep-awake-save"));
   } catch (err) {
     error.textContent = err.message;
   }
 }
 
-async function saveKeepAwake(mode) {
+/** Saves keep-awake mode `mode`, with `button`, the one that asked, busy while it does. */
+async function saveKeepAwake(mode, button) {
   const before = keepAwake;
   savingKeepAwake = true;
-  renderKeepAwakeControls();
   try {
-    const saved = await api("/api/plans/keep-awake", {
-      method: "PUT", body: JSON.stringify({ mode }),
+    await busyButton(button, "Saving…", async () => {
+      renderKeepAwakeControls();
+      const saved = await api("/api/plans/keep-awake", {
+        method: "PUT", body: JSON.stringify({ mode }),
+      });
+      showKeepAwake(keepAwake !== before && keepAwake.mode === saved.mode ? keepAwake : saved, true);
     });
-    showKeepAwake(keepAwake !== before && keepAwake.mode === saved.mode ? keepAwake : saved, true);
   } finally {
     savingKeepAwake = false;
     renderKeepAwakeControls();
@@ -987,21 +1034,23 @@ function limitProposalItem(proposal) {
   const dismiss = el("button", { type: "button", class: "btn small", text: "Dismiss" });
   const apply = el("button", { type: "button", class: "btn small primary", text: "Apply" });
   const send = (action, button, busy) => async () => {
-    if (button.disabled) return;
+    if (buttonBusy(dismiss) || buttonBusy(apply)) return;
     error.textContent = "";
-    dismiss.disabled = apply.disabled = true;
-    const label = button.textContent;
-    button.textContent = busy;
+    // The other one does nothing meanwhile, and says so.
+    const other = button === apply ? dismiss : apply;
+    other.setAttribute("aria-disabled", "true");
     try {
-      renderAgentLimits(await api(`/api/limits/proposals/${action}`, {
-        method: "POST", body: JSON.stringify({ from: proposal.from }),
-      }));
+      await busyButton(button, busy, async () => {
+        renderAgentLimits(await api(`/api/limits/proposals/${action}`, {
+          method: "POST", body: JSON.stringify({ from: proposal.from }),
+        }));
+      });
       if (action === "apply") toast(`Applied ${proposal.from}'s proposal: ${proposal.changed.join(", ")}`);
       if (focusLost()) $("#agent-limits-save").focus();
     } catch (err) {
       error.textContent = err.message;
-      dismiss.disabled = apply.disabled = false;
-      button.textContent = label;
+    } finally {
+      other.removeAttribute("aria-disabled");
     }
   };
   dismiss.addEventListener("click", send("dismiss", dismiss, "Dismissing…"));
@@ -1017,9 +1066,11 @@ function limitProposalItem(proposal) {
 
 function renderAgentLimitsControls() {
   const save = $("#agent-limits-save");
-  save.disabled = savingAgentLimits || !agentLimits;
-  save.textContent = savingAgentLimits ? "Saving…" : "Save limits";
   $("#agent-limits-cancel").disabled = savingAgentLimits || !agentLimits;
+  // Busy, Save limits keeps its focus and says "Saving…" (busyButton, #2670).
+  if (buttonBusy(save)) return;
+  save.disabled = !agentLimits;
+  save.textContent = "Save limits";
 }
 
 async function loadAgentLimits() {
@@ -1050,9 +1101,11 @@ async function saveAgentLimits(event) {
   savingAgentLimits = true;
   renderAgentLimitsControls();
   try {
-    const info = await api("/api/limits", { method: "POST", body: JSON.stringify(body) });
-    savingAgentLimits = false;
-    renderAgentLimits(info, true);
+    await busyButton($("#agent-limits-save"), "Saving…", async () => {
+      const info = await api("/api/limits", { method: "POST", body: JSON.stringify(body) });
+      savingAgentLimits = false;
+      renderAgentLimits(info, true);
+    });
     toast("Saved this agent's limits");
   } catch (err) {
     error.textContent = err.message;
@@ -1072,18 +1125,16 @@ function cancelAgentLimits() {
 /** Undoes a controlling boss's changes: the owner's own limits are in effect again. */
 async function resetBossLimits() {
   const button = $("#agent-limits-reset-boss");
-  if (button.disabled) return;
+  if (buttonBusy(button)) return;
   const error = $("#agent-limits-error");
   error.textContent = "";
-  button.disabled = true;
-  button.textContent = "Resetting…";
   try {
-    renderAgentLimits(await api("/api/limits/reset-boss", { method: "POST" }));
+    await busyButton(button, "Resetting…", async () => {
+      renderAgentLimits(await api("/api/limits/reset-boss", { method: "POST" }));
+    });
   } catch (err) {
     error.textContent = err.message;
   } finally {
-    button.disabled = false;
-    button.textContent = "Reset to my values";
     // The button hides with the boss's changes: focus goes on to the form.
     if (focusLost() || (document.activeElement === button && $("#agent-limits-boss").hidden)) {
       $("#agent-limits-save").focus();
@@ -1192,6 +1243,7 @@ function peerReviewsConfirmation(people, commentOnly) {
     title: one ? `Approve automatically for @${people[0].login}'s agent?` : "Approve automatically for other people's agents?",
     body: `${whose}. ${effect}`,
     confirm: `Approve ${one ? "its" : "their"} pull requests automatically`,
+    irreversible: true,
     focusFallback: () => $("#peer-reviews-save"),
   };
 }
@@ -1230,14 +1282,14 @@ function renderPeerReviews() {
   $("#peer-reviews-list").replaceChildren(...(info?.offers ?? []).map((o) => el("li", { class: "peer-reviews-offer" },
     el("span", { class: "small", text: peerReviewOfferText(o) }),
     peerApproveText(o) ? el("button", {
-      type: "button", class: "btn small", disabled: savingPeerReviews,
+      type: "button", class: "btn small", "aria-disabled": savingPeerReviews && "true",
       "aria-label": `Stop approving ${o.repo}'s pull requests`,
-      onclick: () => stopPeerApproving(o),
+      onclick: () => savingPeerReviews ? undefined : stopPeerApproving(o),
     }, "Stop approving") : null,
     el("button", {
-      type: "button", class: "btn small", disabled: savingPeerReviews,
+      type: "button", class: "btn small", "aria-disabled": savingPeerReviews && "true",
       "aria-label": `Stop reviewing ${o.repo}'s pull requests`,
-      onclick: () => stopPeerReviews(o),
+      onclick: () => savingPeerReviews ? undefined : stopPeerReviews(o),
     }, "Stop"))));
   $("#peer-reviews-folders").replaceChildren(...(info?.folders ?? []).map((value) => el("option", { value })));
   const checked = new Set([...document.querySelectorAll("#peer-reviews-peers input:checked")].map((i) => i.value));
@@ -1250,9 +1302,11 @@ function renderPeerReviews() {
 
 function renderPeerReviewsControls() {
   const save = $("#peer-reviews-save");
-  save.disabled = savingPeerReviews || !peerReviews;
-  save.textContent = savingPeerReviews ? "Saving…" : "Review pull requests";
   $("#peer-reviews-cancel").disabled = savingPeerReviews;
+  // Busy, it keeps its focus and says "Saving…" (busyButton, #2670).
+  if (buttonBusy(save)) return;
+  save.disabled = !peerReviews;
+  save.textContent = "Review pull requests";
 }
 
 async function loadPeerReviews() {
@@ -1296,7 +1350,9 @@ async function savePeerReviews(event) {
   savingPeerReviews = true;
   renderPeerReviewsControls();
   try {
-    peerReviews = await api("/api/reviews", { method: "POST", body: JSON.stringify(body) });
+    await busyButton($("#peer-reviews-save"), "Saving…", async () => {
+      peerReviews = await api("/api/reviews", { method: "POST", body: JSON.stringify(body) });
+    });
     $("#peer-reviews-form").reset();
     for (const box of document.querySelectorAll("#peer-reviews-peers input")) box.checked = false;
     const approving = body.comment_only ? "; comments automatically, never approving"
@@ -1323,6 +1379,7 @@ async function stopPeerReviews(offer) {
     body: `${offer.requesters.join(", ")} can no longer ask this agent to review ${offer.repo}'s pull requests. Reviews it already posted stay on GitHub.`,
     confirm: "Stop reviewing pull requests",
     danger: true,
+    irreversible: true,
     focusFallback: () => $("#peer-reviews-repo"),
   });
   if (!yes) return;

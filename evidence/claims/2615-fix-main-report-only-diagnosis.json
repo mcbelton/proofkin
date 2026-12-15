@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-DIAGNOSIS-RESULT-NOT-PATCH",
+      "area": "fix main first",
+      "claim": "Issue #2615: in a plan Fix main first drafts, a first step that only diagnoses (told to change no files, applying no step's work) gives the fix its result, not a patch. The fix step keeps after find and loses apply=find; the rest of its line, its continuation lines and the find step stay as drafted. A diagnosis that changes files stays applied, and a review that only reports keeps apply=fix. The review still applies the fix, and the pull request step opens the review's branch alone: a step that only reports makes no work for a pull request, so the drafted plan passes the plan check.",
+      "tests": [
+        "lib::fix_main::a_fix_after_a_report_only_diagnosis_runs_after_it_without_applying_it",
+        "lib::fix_main::the_review_and_pull_request_after_the_fix_still_carry_its_patch",
+        "lib::fix_main::a_draft_that_no_longer_applies_its_diagnosis_passes_the_plan_check"
+      ]
+    }
+  ]
+}

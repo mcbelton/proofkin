@@ -80,12 +80,13 @@ function renderSchedules(schedules) {
     ? paneSectionShow("schedules", schedules, () => renderSchedules(state.schedules)) : schedules;
   if (schedules.length && !shown.length) list.append(paneSectionNone());
   const act = async (button, path, init, done) => {
-    button.disabled = true;
+    if (buttonBusy(button)) return;
+    const restore = markBusy(button);
     try {
       renderSchedules((await api(path, init)).schedules);
       if (done) toast(done);
     } catch (err) {
-      button.disabled = false;
+      restore();
       toast(err.message, "error");
     }
   };
@@ -282,7 +283,8 @@ async function submitSchedule(e) {
     return;
   }
   const button = $("#schedule-submit");
-  button.disabled = true;
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Saving…");
   try {
     const editing = scheduleEditing;
     let res;
@@ -304,7 +306,7 @@ async function submitSchedule(e) {
   } catch (err) {
     error.textContent = err.message;
   } finally {
-    button.disabled = false;
+    restore();
   }
 }
 
@@ -597,8 +599,8 @@ function perfAnalysisNode(runId, report) {
         error.textContent = "Choose the fixes to file.";
         return;
       }
-      button.disabled = true;
-      button.textContent = "Filing…";
+      if (buttonBusy(button)) return;
+      const restore = markBusy(button, "Filing…");
       try {
         const res = await api(`/api/runs/${encodeURIComponent(runId)}/perf/issues`, {
           method: "POST", body: JSON.stringify({ report: report.index, fixes }),
@@ -614,7 +616,7 @@ function perfAnalysisNode(runId, report) {
       } catch (err) {
         error.textContent = err.message;
       } finally {
-        button.textContent = "File issues";
+        restore();
         button.disabled = !boxes.some((b) => !b.disabled);
       }
     },
@@ -684,7 +686,8 @@ async function renderRunPerf(id, count) {
 
 /** Saves a screenshot, trace or video an e2e check kept with run `runId`. */
 async function downloadE2eFile(runId, file, button) {
-  button.disabled = true;
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button);
   try {
     if (authLost) throw new Error(SESSION_ENDED);
     const res = await limitedFetch(`/api/runs/${encodeURIComponent(runId)}/e2e/${encodeURIComponent(file.sha256)}`,
@@ -704,14 +707,15 @@ async function downloadE2eFile(runId, file, button) {
   } catch (err) {
     toast(err.message, "error");
   } finally {
-    button.disabled = false;
+    restore();
   }
 }
 
 /** Saves run `id`'s run.json: anyone can re-check its signatures with
  * `proofkin runs verify --file`, without trusting this agent. */
 async function downloadRun(id, button) {
-  button.disabled = true;
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button);
   try {
     if (authLost) throw new Error(SESSION_ENDED);
     const res = await limitedFetch(`/api/runs/${encodeURIComponent(id)}/file`, { headers: { Authorization: `Bearer ${token}` } });
@@ -730,7 +734,7 @@ async function downloadRun(id, button) {
   } catch (err) {
     toast(err.message, "error");
   } finally {
-    button.disabled = false;
+    restore();
   }
 }
 
@@ -841,7 +845,8 @@ async function submitPull(e) {
     return;
   }
   const button = $("#pull-submit");
-  button.disabled = true;
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Opening…");
   try {
     const res = await api(`/api/runs/${encodeURIComponent(runId)}/pull-request`, {
       method: "POST",
@@ -854,7 +859,7 @@ async function submitPull(e) {
   } catch (err) {
     $("#pull-error").textContent = err.message;
   } finally {
-    button.disabled = false;
+    restore();
   }
 }
 

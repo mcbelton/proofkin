@@ -366,7 +366,8 @@ from, what it covers, whether it practices or is live, where it takes requests, 
 their policies, when `auto` acts, its follow, instructions, skills, tools and budget, a
 built-in handler's own settings, its **Rule of Two** (see below), and **Change…**, **Turn off**
 (or **Turn on**) and **Remove**,
-which asks first. Under them, **What it follows now** lists the handler's follows that still
+which runs at once and offers **Undo** on the handler's card for ten minutes (its follows that
+stopped meanwhile stay stopped). Under them, **What it follows now** lists the handler's follows that still
 follow, each with where it stands, its runs and looks, when it looks next and its deadline:
 **Extend…** gives one more hours or runs, within the follow's limits (its fields carry them as
 `min` and `max` and say so as you type), and **Stop** ends it once you confirm, which takes it
@@ -1354,7 +1355,9 @@ bound. Change it with the handler's follow ([Follows](#follows)).
 ### The web UI's API
 
 The web UI's API manages handlers: `GET` and `POST /api/inbox/actions`, and `PUT` and
-`DELETE /api/inbox/actions/{kind}`. Like the rest of the Inbox, it answers your own session
+`DELETE /api/inbox/actions/{kind}`, which answers how long the removal can be undone (`undo_ms`,
+ten minutes): `POST /api/inbox/actions/{kind}/restore` puts the handler back where it was, after
+the same checks as adding one, once; after the window it answers 404. Like the rest of the Inbox, it answers your own session
 only. A wrong field is refused, named, and changes nothing: one of a handler's `follow`,
 `budget` or `settings` is named with its own, such as `follow.every_mins`,
 `budget.looks_per_day` or `settings.max_lines` (`{"error": "...", "field":

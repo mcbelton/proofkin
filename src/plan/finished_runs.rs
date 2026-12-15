@@ -84,6 +84,7 @@ fn plan_of(run: &crate::runs::RunRecord) -> Plan {
         checks: None,
         waits: Vec::new(),
         wait_off: false,
+        supersedes: Vec::new(),
         priority: None,
     }
 }
@@ -227,6 +228,7 @@ pub fn run_pull_request(
         requester_github: recipients.github.clone(),
         copilot_review: false,
         work_item: None,
+        supersedes: Vec::new(),
     };
     Ok((work, ask))
 }

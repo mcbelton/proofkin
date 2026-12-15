@@ -45,6 +45,9 @@ class Node {
     this.parent = null;
   }
   setAttribute(name, value) { this.attrs[name] = value; }
+  getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  hasAttribute(name) { return name in this.attrs; }
+  removeAttribute(name) { delete this.attrs[name]; }
   addEventListener(type, listener) { this.listeners[type] = listener; }
   click() { this.listeners.click?.({ currentTarget: this, preventDefault() {} }); }
   querySelector(tag) {
@@ -70,6 +73,8 @@ const $ = (selector) => {
   return nodes.get(selector);
 };
 $("#send-btn").append(sendLabel);
+// Busy, Send says so and stays enabled, so that it keeps the focus (#2670).
+const sendBusy = () => $("#send-btn").getAttribute("aria-disabled") === "true" && !$("#send-btn").disabled;
 $("#ask-feed").hidden = true;
 $("#chat-lookup").checked = true; // Work IQ must not honor the model responder's lookup checkbox.
 const state = {
@@ -143,7 +148,7 @@ Object.assign(page, {
     // The question is already shown and the box cleared while the request is sent.
     assert.equal($("#chat-input").value, "");
     assert.equal(sendLabel.textContent, "Asking…");
-    assert($("#send-btn").disabled);
+    assert(sendBusy(), "busy, Send stays focusable (#2670)");
     const body = JSON.parse(request.body);
     posted.push(body);
     // Kept in the conversation it goes on in, or in a new one.
@@ -214,7 +219,7 @@ async function check() {
   assert.equal(button("Stop").disabled, true); // Until the server names the task.
   // Named with what it says first (WCAG 2.5.3).
   assert.equal(button("Stop").attrs["aria-label"], "Stop this question");
-  assert($("#send-btn").disabled && sendLabel.textContent === "Asking…");
+  assert(sendBusy() && sendLabel.textContent === "Asking…");
   // Not kept yet: the agent names the conversation it keeps the question in.
   assert.equal(chat.thread.id, null);
   answer(running(first));
@@ -236,7 +241,7 @@ async function check() {
   // An answer offers Quote in question, to bring it along to whoever is asked next (#2061).
   assert.deepEqual(buttons($("#ask-feed")).map((b) => b.textContent), ["Quote in question"]);
   assert.equal(chat.thread.id, "c1");
-  assert(!$("#send-btn").disabled && sendLabel.textContent === "Ask Microsoft 365");
+  assert(!sendBusy() && !$("#send-btn").disabled && sendLabel.textContent === "Ask Microsoft 365");
   const card = page.taskNode(state.tasks[0]);
   assert.match(card.textContent, /The launch moved to May.*Launch plan/);
   const links = (node) => node.tag === "a" ? [node.attrs.href] : node.children.flatMap(links);
@@ -265,7 +270,7 @@ async function check() {
   assert.match(feed(), /The launch moved to May.*The source file confirms May.*Slowly: who moved it\?/);
   assert(feed().includes("Stopped by you before Microsoft 365 answered."), feed());
   assert.equal(chat.thread.id, "c1");
-  assert(!$("#send-btn").disabled);
+  assert(!sendBusy() && !$("#send-btn").disabled);
 
   // Try again asks once more, named as it says, what it does in its tooltip: the stopped turn
   // stays, as the conversation keeps it. Past the limit, the new turn says it took too long.
@@ -291,7 +296,7 @@ async function check() {
   assert.match(feed(), /The launch moved to May.*The source file confirms May.*Stopped by you before Microsoft 365 answered\..*took too long/);
   assert(feed().includes("Slowly: who moved it?Sales (Work IQ)Asking Sales… 1sSearching your mail"), feed());
   assert.equal(button("Stop").disabled, false);
-  assert($("#send-btn").disabled);
+  assert(sendBusy());
   page.upsertTask({ ...slow, id: 902, status: "cancelled", output: "Stopped by you before Microsoft 365 answered." });
 
   // New conversation: the next question starts another, and the agent keeps it apart.
