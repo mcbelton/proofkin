@@ -112,7 +112,7 @@ mod routing;
 mod running;
 mod sharing;
 mod step_clock;
-mod superseded;
+pub(crate) mod superseded;
 #[cfg(test)]
 mod testing;
 pub mod waits;

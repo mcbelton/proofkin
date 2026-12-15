@@ -948,10 +948,11 @@ pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// Records `origin`, what happened to `repo`'s development lessons, which `by` did, in
-/// `profile`'s audit, with the SHA-256 and length of the text it is about (a lessons pull
-/// request's skill file, a rejected lesson's line; none for a switch change), not the text.
-pub(super) fn audit(profile: &Profile, repo: &Repo, by: &By, about: &str, origin: String) {
+/// Records `origin`, what happened to `repo`'s development lessons or its other merge settings
+/// (see [`super::set_deps`]), which `by` did, in `profile`'s audit, with the SHA-256 and length
+/// of the text it is about (a lessons pull request's skill file, a rejected lesson's line, a
+/// pull request's title; none for a switch change), not the text.
+pub(crate) fn audit(profile: &Profile, repo: &Repo, by: &By, about: &str, origin: String) {
     let provider = crate::plan_draft::provider_for(profile, None).unwrap_or(Provider::Copilot);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

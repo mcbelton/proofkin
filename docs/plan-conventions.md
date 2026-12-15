@@ -407,6 +407,15 @@ for a peer, and only on GitHub: on Azure Repos `#N` names a work item, so the de
 doesn't name them either. A peer before v0.56.19 opens the pull request without the line,
 and the step's card says so; the boss still closes them.
 
+The boss can also write such plans for a linked GitHub repository's Dependabot and Renovate
+pull requests: turn it on per repository in Settings › Merging or with
+`proofkin repo deps on --repo R`, and it takes over, every half hour, each whose CI fails;
+`proofkin repo deps take N --repo R` takes one over now. The plan's first step that runs a
+model gets the pull request's failing jobs and the ends of their logs in its text. A major
+version update waits for its owner. One whose CI passes needs no plan: the boss merges it
+once its diff changes only the packages it names. See
+[Dependency bots' pull requests](../README.md#dependency-bots-pull-requests).
+
 ## Labels for pull requests
 
 `pr_labels: windows` labels the pull request of every pull request step in the repository's

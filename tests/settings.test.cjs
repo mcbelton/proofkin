@@ -55,6 +55,12 @@
 //   linked, with who merges it and why it waits; Approve merge… shows only where the boss asks,
 //   asks first, says "Approving…" meanwhile, and shows a refusal under the list in the agent's
 //   words; Hold holds one at once and Release… asks first; the empty list says none is open.
+// deps:     the Merging card's Dependabot and Renovate pull requests (#2529): a switch for each
+//   linked GitHub repository (none for Azure Repos), off unless the agent says it is on, that
+//   turns it on or off through PUT /api/repos/{name}/deps, busy while it saves and keeping the
+//   focus; the bot pull requests the boss handled, linked, with what it did; Take over… on one
+//   that waits for its owner (a major version update) or couldn't be taken over asks first,
+//   then takes it over, busy meanwhile; a refusal shows under the list in the agent's words.
 // dialogs:  the confirm dialog (#2565) is an alertdialog with no title or button words of its
 //   own, and a confirmation without its own title or action label throws; an irreversible one
 //   starts on Cancel, any other on its action. A form dialog changed since it opened asks
@@ -73,9 +79,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
-const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
+const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "dialogs", "busy", "workers"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "deps", "dialogs", "busy", "workers"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -390,7 +396,7 @@ const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id)
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
 for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "inbox.js", "settings.js"]) run(read(file), file);
-const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadLessonsPulls, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
+const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadLessonsPulls, loadDepsPulls, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
 
 // ---------- helpers ----------
 const clean = (text) => text.replace(/\s+/g, " ").trim();
@@ -2007,6 +2013,183 @@ async function lessonsCases() {
   confirmWith(true);
 }
 
+// ---------- dependency bots' pull requests ----------
+async function depsCases() {
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/github");
+  const list = $("#deps-repos");
+  assert.ok($('[data-setting="merge"]').contains(list), "the list is on the Merging card");
+  assert.equal(list.getAttribute("aria-labelledby"), "deps-repos-h");
+  assert.equal(words($("#deps-repos-h")), "Dependabot and Renovate pull requests");
+  assert.equal(list.getAttribute("aria-describedby"), "deps-repos-hint");
+  assert.match($("#deps-repos-hint").className, /\bmuted\b.*\bsmall\b/);
+  assert.match(words($("#deps-repos-hint")), /^Off by default, for each linked GitHub repository\./);
+  assert.match(words($("#deps-repos-hint")), /A major version update waits for you: Take over… starts its plan now\.$/);
+  assert.equal($("#deps-repos-error").getAttribute("role"), "alert");
+  // The page loads them with the card's settings, again when the agent says they changed, and
+  // draws them again when the linked repositories change.
+  assert.ok(app.includes("loadLessonsPulls(), loadDepsPulls(),"), "app.js loads them");
+  assert.ok(app.includes('msg.type === "deps") loadDepsPulls();'), "and again when they change");
+  assert.match(functions.get("loadGithub"), /github = await api\("\/api\/github"\);\s*\/\/[^\n]*\n\s*renderDepsRepos\(\);/);
+  // Settings' search finds the card by the bots' names.
+  assert.deepEqual(plain(S.settingsFind("dependabot")), ["merge"]);
+  assert.deepEqual(plain(S.settingsFind("renovate")), ["merge"]);
+
+  // Two linked GitHub repositories and one on Azure Repos, whose bots the boss doesn't take over;
+  // the agent names site, which is on, with three bot pull requests it handled. app is off.
+  sandbox.github = {
+    account: { user: "ada", host: "github.com" },
+    repos: [
+      { name: "app", slug: "ada/app", host: "github.com" },
+      { name: "infra", slug: "contoso/ops/infra", host: "dev.azure.com" },
+      { name: "site", slug: "ada/site", host: "github.com" },
+    ],
+  };
+  const at = Date.UTC(2026, 11, 14, 9);
+  const bump = (number, bot, more) => ({ number, bot, url: `https://github.com/ada/site/pull/${number}`, ...more });
+  const site = {
+    name: "site", repository: "ada/site", on: true, pulls: [
+      bump(5, "Dependabot", { title: "Bump serde from 1.0.1 to 1.0.2", state: "failed", why: "the drafted plan doesn't check out", at_ms: at }),
+      bump(9, "Renovate", { title: "Update rust crate tokio to v1.41", state: "taken", plan: 31, run: "run-31", at_ms: at }),
+      bump(12, "Dependabot", { title: "Bump tokio from 1.40.0 to 2.0.0", state: "waiting", why: "it updates tokio from 1.40.0 to 2.0.0, a major version" }),
+      bump(14, "Dependabot", { title: "Bump log from 0.4.1 to 0.4.2", state: "held", head: "b".repeat(40), why: "the boss's review of its diff holds it: it has commits by `mallory`, beyond Dependabot's" }),
+      bump(15, "Dependabot", { title: "Bump rand from 0.8.0 to 0.8.1", state: "merged", head: "a".repeat(40), at_ms: at }),
+    ],
+  };
+  let repos = [site];
+  answer("GET /api/deps/pulls", () => ({ repos }));
+  await S.loadDepsPulls();
+  const rows = () => list.querySelectorAll("li.deps-repo");
+  const switchOf = (name) => list.querySelector(`[data-deps-switch="${name}"]`);
+  assert.deepEqual(rows().map((r) => words(r.querySelector(".merge-switch"))),
+    ["Take over ada/app's bot pull requests", "Take over ada/site's bot pull requests"], "none for Azure Repos");
+  for (const [name, on, said] of [["app", false, "Off"], ["site", true, "On: failing ones are taken over and passing ones merged after a review; major version updates wait for you"]]) {
+    const button = switchOf(name);
+    assert.equal(button.getAttribute("role"), "switch");
+    assert.equal(button.getAttribute("aria-checked"), String(on));
+    const [state, hint] = button.getAttribute("aria-describedby").split(" ");
+    assert.equal(hint, "deps-repos-hint");
+    assert.equal(words($(`#${state}`)), said, `${name}'s switch says what it is`);
+  }
+  // site's bot pull requests: each linked, with its bot, its title and what the boss did, and
+  // Take over… on the one that waits for its owner and the one it couldn't take over.
+  const pulls = () => rows()[1].querySelectorAll("li.merge-hold");
+  assert.equal(rows()[1].querySelector("ul").getAttribute("aria-label"), "Bot pull requests of ada/site");
+  assert.deepEqual(pulls().map(words), [
+    `#5 · Dependabot · Bump serde from 1.0.1 to 1.0.2 Couldn't take it over: the drafted plan doesn't check out · ${new Date(at).toISOString()} · the boss tries again 6 hours later Take over…`,
+    `#9 · Renovate · Update rust crate tokio to v1.41 Taken over by plan 31 (run run-31) · ${new Date(at).toISOString()}`,
+    "#12 · Dependabot · Bump tokio from 1.40.0 to 2.0.0 Waits for you: it updates tokio from 1.40.0 to 2.0.0, a major version Take over…",
+    "#14 · Dependabot · Bump log from 0.4.1 to 0.4.2 Waits for you: the boss's review of its diff holds it: it has commits by `mallory`, beyond Dependabot's Take over…",
+    `#15 · Dependabot · Bump rand from 0.8.0 to 0.8.1 Merged by the boss at aaaaaaaaaaaa · ${new Date(at).toISOString()}`,
+  ]);
+  const link = pulls()[2].querySelector("a");
+  assert.equal(link.getAttribute("href"), "https://github.com/ada/site/pull/12");
+  assert.equal(link.getAttribute("aria-label"), "Dependabot's pull request #12 of ada/site (opens a new tab)");
+  const take = (number) => list.querySelector(`[data-take-deps="site:${number}"]`);
+  assert.equal(take(9), null, "one taken over isn't taken again");
+  assert.equal(take(15), null, "nor one the boss merged");
+  assert.equal(take(12).getAttribute("aria-label"), "Take over #12 of ada/site");
+
+  // The switch turns app on, saying "Saving…" meanwhile: aria-disabled, never disabled, it keeps
+  // the focus (#2670) and another click sends nothing.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  sandbox.api = async (p, options) => {
+    if (options?.method === "PUT") await gate;
+    return api(p, options);
+  };
+  answer("PUT /api/repos/app/deps", (body) => ({ name: "app", repository: "ada/app", on: body.on, pulls: [] }));
+  switchOf("app").focus();
+  const turning = writes(() => fire(switchOf("app"), "click"));
+  await tick();
+  assert.ok(busy(switchOf("app")));
+  assert.equal(document.activeElement, switchOf("app"), "it keeps the focus while it saves");
+  assert.equal(words($("#deps-state-app")), "Saving…");
+  await fire(switchOf("app"), "click");
+  release();
+  assert.deepEqual(await turning, [{ method: "PUT", path: "/api/repos/app/deps", body: { on: true } }], "one request");
+  sandbox.api = api;
+  assert.equal(switchOf("app").getAttribute("aria-checked"), "true");
+  assert.ok(!busy(switchOf("app")));
+  assert.equal(words($("#deps-state-app")), "On: failing ones are taken over and passing ones merged after a review; major version updates wait for you");
+  assert.equal(document.activeElement, switchOf("app"));
+  // Turned off again, it says so.
+  assert.deepEqual(await writes(() => fire(switchOf("app"), "click")),
+    [{ method: "PUT", path: "/api/repos/app/deps", body: { on: false } }]);
+  assert.equal(switchOf("app").getAttribute("aria-checked"), "false");
+  assert.equal(words($("#deps-state-app")), "Off");
+  // A refusal shows under the list in the agent's words, and the switch stays as it was.
+  answer("PUT /api/repos/app/deps", () => {
+    throw new Error("profile 'boss' is busy");
+  });
+  await fire(switchOf("app"), "click");
+  assert.equal(words($("#deps-repos-error")), "profile 'boss' is busy");
+  assert.equal(switchOf("app").getAttribute("aria-checked"), "false");
+
+  // Take over… asks first, saying the major version it updates; Cancel takes nothing over.
+  take(12).focus();
+  const cancelled = writes(() => fire(take(12), "click"));
+  await tick();
+  assert.equal(words($("#confirm-h")), "Take over Dependabot's pull request #12 of ada/site?");
+  assert.match(words($("#confirm-body")), /^Your model drafts a plan that redoes its update in a pull request of its own and fixes what it breaks, and the boss starts it\./);
+  assert.match(words($("#confirm-body")), /once it merges, Dependabot closes its own\. It waits for you: it updates tokio from 1\.40\.0 to 2\.0\.0, a major version\.$/);
+  assert.equal(words($("#confirm-ok")), "Take over #12");
+  confirmWith(false);
+  assert.deepEqual(await cancelled, [], "Cancel takes nothing over");
+  assert.equal(document.activeElement, take(12));
+
+  // Confirmed, it takes that one over, saying "Taking over…" meanwhile; the boss's words go in
+  // a toast and the list shows it taken over, without the button.
+  let done;
+  const drafting = new Promise((resolve) => { done = resolve; });
+  sandbox.api = async (p, options) => {
+    if (options?.method === "POST") await drafting;
+    return api(p, options);
+  };
+  answer("POST /api/repos/site/deps/take", (body) => {
+    repos = [{ ...site, pulls: site.pulls.map((p) => (p.number === body.pull ? { ...p, state: "taken", plan: 32, run: "run-32", at_ms: at } : p)) }];
+    return { message: "Took over Dependabot's pull request ada/site#12: plan 32 (run run-32) redoes its update in its own pull request, which supersedes it", plan: 32, run: "run-32" };
+  });
+  const taking = writes(() => fire(take(12), "click"));
+  await tick();
+  confirmWith(true);
+  await tick();
+  assert.equal(words(take(12)), "Taking over…");
+  assert.ok(busy(take(12)));
+  assert.equal(take(12).getAttribute("aria-label"), "Taking over #12 of ada/site");
+  assert.equal(document.activeElement, take(12), "it keeps the focus while it takes it over");
+  assert.equal(words($("#deps-repos-error")), "", "the last refusal is gone");
+  await fire(take(12), "click");
+  assert.ok(!$("#confirm-dialog").open, "a click while busy asks nothing");
+  done();
+  assert.deepEqual(await taking, [{ method: "POST", path: "/api/repos/site/deps/take", body: { pull: 12 } }]);
+  sandbox.api = api;
+  assert.equal(toasts.at(-1).text, "Took over Dependabot's pull request ada/site#12: plan 32 (run run-32) redoes its update in its own pull request, which supersedes it");
+  assert.equal(take(12), null);
+  assert.match(words(pulls()[2]), /Taken over by plan 32 \(run run-32\)/);
+  assert.equal(document.activeElement, $("#deps-repos-h"));
+
+  // A refusal shows under the list in the agent's words, and the button is back.
+  answer("POST /api/repos/site/deps/take", () => {
+    throw new Error("ada/site#5 isn't open");
+  });
+  const refused = writes(() => fire(take(5), "click"));
+  await tick();
+  assert.doesNotMatch(words($("#confirm-body")), /It waits for you/);
+  confirmWith(true);
+  assert.deepEqual(await refused, [{ method: "POST", path: "/api/repos/site/deps/take", body: { pull: 5 } }]);
+  assert.equal(words($("#deps-repos-error")), "ada/site#5 isn't open");
+  assert.equal(words(take(5)), "Take over…");
+  assert.equal(document.activeElement, take(5));
+
+  // With no linked GitHub repository, it says where to link one.
+  sandbox.github = { account: { user: "ada", host: "github.com" }, repos: [{ name: "infra", slug: "contoso/ops/infra", host: "dev.azure.com" }] };
+  repos = [];
+  await S.loadDepsPulls();
+  assert.equal(words(list), "No linked GitHub repository yet: link one on the GitHub card.");
+}
+
 // ---------- digital workers ----------
 async function workersCases() {
   // A worker, running: its Delete asks first, as deleting it can't be undone and reaches its key,
@@ -2282,7 +2465,7 @@ const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
-  lessons: lessonsCases, dialogs: dialogsCases, busy: busyCases, workers: workersCases,
+  lessons: lessonsCases, deps: depsCases, dialogs: dialogsCases, busy: busyCases, workers: workersCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),
