@@ -73,7 +73,7 @@ async function loadState() {
   syncAskTurns();
   renderApprovals();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadLessonsPulls(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadLessonsPulls(), loadDepsPulls(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     loadChats(), loadChatSettings(), loadChatMemory(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
@@ -291,6 +291,7 @@ function applyEvent(msg) {
   }
   else if (msg.type === "ops") loadOps().catch((err) => toast(err.message, "error"));
   else if (msg.type === "lessons") loadLessonsPulls();
+  else if (msg.type === "deps") loadDepsPulls();
   else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
   else if (msg.type === "invites") loadInvites();
   else if (msg.type === "factory") onFactoryEvent(msg);

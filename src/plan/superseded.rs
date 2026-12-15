@@ -28,7 +28,7 @@ pub(crate) struct Seen {
 /// The dependency bot that opened a pull request by `author`, if one did: it closes its own
 /// once what it updates is on the base branch, and one closed for it is taken as the update
 /// declined, so the boss only comments on it.
-fn bot(author: &str) -> Option<&'static str> {
+pub(crate) fn bot(author: &str) -> Option<&'static str> {
     let login = author.trim_end_matches("[bot]");
     [("dependabot", "Dependabot"), ("renovate", "Renovate")]
         .into_iter()

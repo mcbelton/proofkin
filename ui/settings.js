@@ -204,8 +204,8 @@ const SETTINGS = [
   },
   {
     id: "merge", section: "github", name: "Merging",
-    what: "Whether the boss merges your plans' pull requests, one at a time or as soon as CI passes, holding them all for a release, and the pull requests held one by one.",
-    words: "merge automatic merges pull request pr merge queue one at a time strict order main ci hold all merges held release freeze thaw 1093 1125 1198",
+    what: "Whether the boss merges your plans' pull requests, one at a time or as soon as CI passes, holding them all for a release, the pull requests held one by one, and, for each linked GitHub repository, whether it takes over Dependabot and Renovate pull requests whose CI fails.",
+    words: "merge automatic merges pull request pr merge queue one at a time strict order main ci hold all merges held release freeze thaw dependabot renovate dependency bot dependencies updates take over supersedes 1093 1125 1198 2529",
     value: ({ merge, mergeQueue, mergeFreeze }) => {
       if (merge === undefined) return null;
       const how = merge !== "auto" ? "Off"

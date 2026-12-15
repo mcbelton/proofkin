@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "DEPS-BOT-IDENTITY",
+      "area": "repositories",
+      "claim": "Issue #2529: the boss takes over or merges only a pull request that a GitHub App's bot account named Dependabot or Renovate opened (its author a Bot in GitHub's GraphQL answer) from a branch of the repository itself. A user who registered the login renovate, and a pull request from a fork, are refused by proofkin repo deps take and left alone by a look, which neither drafts, merges nor records them.",
+      "tests": [
+        "lib::repo_deps::a_user_named_like_a_bot_and_a_forks_pull_request_are_refused"
+      ]
+    },
+    {
+      "id": "DEPS-VERIFIED-COMMITS",
+      "area": "repositories",
+      "claim": "Issue #2529: the diff review takes a commit as the bot's only when GitHub links its author to the bot's App account (dependabot[bot] or renovate[bot]) and verifies its signature as GitHub's own (web-flow) or the bot's. An unsigned commit, one another account signed, one whose author is a user named like the bot, and one whose author GitHub links to no account hold the pull request for its owner.",
+      "tests": [
+        "lib::repo_deps::review::the_review_holds_commits_github_doesnt_verify_as_the_bots"
+      ]
+    },
+    {
+      "id": "DEPS-PINNED-ACTIONS",
+      "area": "repositories",
+      "claim": "Issue #2529: a workflow's uses: reference that a bot's pull request pins to a full commit id passes the diff review only when that commit is the one the named version's tag (vX or X) names in the action's repository, through annotated tags; its version comment proves nothing. A commit that isn't the tag's, or a version with no tag, holds the pull request for its owner, saying which.",
+      "tests": [
+        "lib::repo_deps::review::a_pinned_commit_that_isnt_the_versions_tag_is_held"
+      ]
+    },
+    {
+      "id": "DEPS-BREAKING-ZERO",
+      "area": "repositories",
+      "claim": "Issue #2529: the boss merges a bot's passing pull request on its own only when each update keeps the version's first non-zero number and those before it, as Cargo's and npm's caret ranges do: lopdf 0.38.0 to 0.42.0 or 0.0.3 to 0.0.4 waits for its owner, saying why, while 0.38.0 to 0.38.1 is merged.",
+      "tests": [
+        "lib::repo_deps::a_green_update_cargo_counts_as_breaking_waits_for_its_owner"
+      ]
+    },
+    {
+      "id": "DEPS-STRICT-QUEUE",
+      "area": "repositories",
+      "claim": "Issue #2529: under the strict merge queue, the default, the boss merges a bot's passing pull request only once its head holds the base branch's current commit; one behind it isn't merged, and its bot is asked to rebase it once for that head, which the feed says and the record keeps. With the merge queue off it merges.",
+      "tests": [
+        "lib::repo_deps::under_the_strict_queue_a_bot_pull_request_behind_its_base_is_rebased_first"
+      ]
+    }
+  ]
+}

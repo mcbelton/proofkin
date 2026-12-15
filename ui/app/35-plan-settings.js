@@ -565,6 +565,177 @@ function holdLessonsPull(p, held) {
   });
 }
 
+// Dependency bots' pull requests (#2529): for each linked GitHub repository, the switch that lets
+// the boss take over its Dependabot and Renovate pull requests whose CI fails and merge those
+// whose CI passes after a review, and what it did with each, as /api/deps/pulls says (undefined
+// while it loads). It names only the repositories
+// that are on or have pull requests it handled: the other linked ones are off, with none. The
+// switches saving now, by folder, and the take-overs under way, by `folder:number`.
+let depsRepos;
+let depsReposError = "";
+const depsSwitching = new Set();
+const depsTaking = new Set();
+
+/** Whether repositories on `host` are on GitHub, the only host whose bots' pull requests the
+ * boss takes over: any host but Azure Repos', as the agent tells them apart. */
+function depsOnGithub(host) {
+  const h = String(host ?? "").trim().toLowerCase();
+  return !(h === "dev.azure.com" || h === "ssh.dev.azure.com" || h.endsWith(".visualstudio.com"));
+}
+
+async function loadDepsPulls() {
+  try {
+    const { repos } = await api("/api/deps/pulls");
+    depsRepos = repos ?? [];
+    depsReposError = "";
+  } catch (err) {
+    depsReposError = err.message;
+  }
+  renderDepsRepos();
+}
+
+/** The repositories the Merging card lists for dependency bots: each linked GitHub repository,
+ * in the GitHub card's order, as the agent says of it, else off with none handled; then any
+ * other the agent names. */
+function depsRows() {
+  const said = new Map((depsRepos ?? []).map((r) => [r.name, r]));
+  const rows = (github?.repos ?? []).filter((r) => r.name && depsOnGithub(r.host))
+    .map((r) => said.get(r.name) ?? { name: r.name, repository: r.slug, on: false, pulls: [] });
+  const listed = new Set(rows.map((r) => r.name));
+  return [...rows, ...(depsRepos ?? []).filter((r) => !listed.has(r.name))];
+}
+
+/** What the boss did with bot pull request `p` of a repository whose switch is `on`. */
+function depsPullSaid(p, on) {
+  if (p.state === "waiting" || p.state === "held") return `Waits for you: ${p.why}`;
+  if (p.state === "taking") return `Drafting the plan that takes it over, since ${stamp(p.at_ms)}`;
+  if (p.state === "taken") return `Taken over by plan ${p.plan} (run ${p.run}) · ${stamp(p.at_ms)}`;
+  if (p.state === "failed") {
+    return `Couldn't take it over: ${p.why} · ${stamp(p.at_ms)}${on ? " · the boss tries again 6 hours later" : ""}`;
+  }
+  if (p.state === "merged") return `Merged by the boss at ${String(p.head).slice(0, 12)} · ${stamp(p.at_ms)}`;
+  if (p.state === "queued") return `In GitHub's merge queue at ${String(p.head).slice(0, 12)}, added by the boss · ${stamp(p.at_ms)}`;
+  if (p.state === "rebasing") return `Behind its base branch at ${String(p.head).slice(0, 12)}: the boss asked ${p.bot} to rebase it · ${stamp(p.at_ms)}`;
+  return "";
+}
+
+/** Bot pull request `p` of repository `r`: linked, with its bot and title, what the boss did
+ * with it, and Take over… when it waits for its owner or couldn't be taken over. */
+function depsPullRow(r, p) {
+  const key = `${r.name}:${p.number}`;
+  const name = `#${p.number} of ${r.repository}`;
+  const taking = depsTaking.has(key);
+  const offer = taking || p.state === "waiting" || p.state === "held" || p.state === "failed";
+  return el("li", { class: "merge-hold" },
+    el("p", {}, externalLink(p.url, `#${p.number}`, `${p.bot}'s pull request ${name}`), ` · ${p.bot} · ${p.title}`),
+    el("p", { class: "muted small", text: depsPullSaid(p, r.on) }),
+    offer ? el("button", {
+      type: "button", class: "btn small", "data-take-deps": key,
+      "aria-label": taking ? `Taking over ${name}` : `Take over ${name}`,
+      ...drawnBusy(taking),
+      onclick: () => takeDepsPull(r, p),
+    }, taking ? "Taking over…" : "Take over…") : null);
+}
+
+/** Linked repository `r` in the Merging card: its switch, which says whether it is on, and the
+ * bot pull requests the boss handled. */
+function depsRepoRow(r) {
+  const saving = depsSwitching.has(r.name);
+  const stateId = `deps-state-${r.name}`;
+  return el("li", { class: "deps-repo" },
+    el("button", {
+      type: "button", role: "switch", class: "merge-switch", "data-deps-switch": r.name,
+      "aria-checked": String(Boolean(r.on)), "aria-describedby": `${stateId} deps-repos-hint`,
+      ...drawnBusy(saving),
+      onclick: () => switchDeps(r),
+    }, `Take over ${r.repository}'s bot pull requests`),
+    el("p", {
+      class: "small merge-state", id: stateId,
+      text: saving ? "Saving…" : r.on ? "On: failing ones are taken over and passing ones merged after a review; major version updates wait for you" : "Off",
+    }),
+    r.pulls?.length
+      ? el("ul", { class: "merge-holds", "aria-label": `Bot pull requests of ${r.repository}` }, ...r.pulls.map((p) => depsPullRow(r, p)))
+      : null);
+}
+
+function renderDepsRepos() {
+  const list = $("#deps-repos");
+  if (!list) return;
+  // The control that has focus keeps it when the list is drawn again.
+  const focused = document.activeElement?.closest?.("[data-deps-switch], [data-take-deps]");
+  const mark = focused && list.contains(focused)
+    ? (focused.hasAttribute("data-deps-switch") ? "data-deps-switch" : "data-take-deps") : null;
+  const key = mark ? focused.getAttribute(mark) : null;
+  const rows = depsRows();
+  list.replaceChildren(...(rows.length ? rows.map(depsRepoRow)
+    : depsRepos === undefined && !depsReposError ? [el("li", { class: "muted small", text: "Loading…" })]
+    : [el("li", { class: "muted small", text: "No linked GitHub repository yet: link one on the GitHub card." })]));
+  if (key) list.querySelector(`[${mark}="${CSS.escape(key)}"]`)?.focus();
+  $("#deps-repos-error").textContent = depsReposError;
+}
+
+/** Turns taking over repository `r`'s bot pull requests on or off: its switch says "Saving…"
+ * meanwhile, and a refusal shows under the list in the agent's words. */
+async function switchDeps(r) {
+  if (depsSwitching.has(r.name)) return;
+  depsSwitching.add(r.name);
+  depsReposError = "";
+  renderDepsRepos();
+  try {
+    const saved = await api(`/api/repos/${encodeURIComponent(r.name)}/deps`, {
+      method: "PUT", body: JSON.stringify({ on: !r.on }),
+    });
+    depsRepos = [...(depsRepos ?? []).filter((d) => d.name !== saved.name), saved];
+  } catch (err) {
+    depsReposError = err.message;
+  } finally {
+    depsSwitching.delete(r.name);
+    renderDepsRepos();
+  }
+}
+
+/** Takes over bot pull request `p` of repository `r` after asking: the boss drafts and starts
+ * the plan that supersedes it, a major version update too. Its button says "Taking over…"
+ * meanwhile; what the boss did goes in a toast, and a refusal under the list in the agent's
+ * words. */
+async function takeDepsPull(r, p) {
+  const key = `${r.name}:${p.number}`;
+  if (depsTaking.has(key)) return;
+  const name = `#${p.number} of ${r.repository}`;
+  const button = () => document.querySelector(`[data-take-deps="${CSS.escape(key)}"]`);
+  const waits = p.state === "waiting" ? ` It waits for you: ${p.why}.` : "";
+  if (!(await confirmDialog({
+    title: `Take over ${p.bot}'s pull request ${name}?`,
+    body: `Your model drafts a plan that redoes its update in a pull request of its own and fixes what it breaks, and the boss starts it. That pull request supersedes ${name}: once it merges, ${p.bot} closes its own.${waits}`,
+    confirm: `Take over #${p.number}`,
+    irreversible: true,
+    focusFallback: () => button() ?? $("#deps-repos-h"),
+  }))) return;
+  if (depsTaking.has(key)) return;
+  depsTaking.add(key);
+  depsReposError = "";
+  renderDepsRepos();
+  // Drawn again, busy: it keeps the focus (#2670).
+  button()?.focus();
+  let refused = "";
+  try {
+    const result = await api(`/api/repos/${encodeURIComponent(r.name)}/deps/take`, {
+      method: "POST", body: JSON.stringify({ pull: p.number }),
+    });
+    toast(result.message ?? `Took over ${name}`);
+  } catch (err) {
+    refused = err.message;
+  } finally {
+    depsTaking.delete(key);
+    await loadDepsPulls();
+    if (refused) {
+      depsReposError = refused;
+      renderDepsRepos();
+    }
+    (button() ?? $("#deps-repos-h"))?.focus();
+  }
+}
+
 /** Merge anyway (#1879), by `plan:step:issue`: the releases under way, whose buttons stay
  * busy and say so while the cards are drawn again, and those done, until the boss's next
  * word on the pull request. */

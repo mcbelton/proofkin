@@ -1232,6 +1232,10 @@
             <p class="muted small" id="lessons-pulls-hint">Each linked repository's open pull request of development lessons, and why it waits. Who merges it is set in its repository's Lessons, on the GitHub card.</p>
             <ul class="merge-holds" id="lessons-pulls" aria-labelledby="lessons-pulls-h" aria-describedby="lessons-pulls-hint"></ul>
             <p class="form-error" id="lessons-pulls-error" role="alert"></p>
+            <h4 class="merge-holds-h" id="deps-repos-h" tabindex="-1">Dependabot and Renovate pull requests</h4>
+            <p class="muted small" id="deps-repos-hint">Off by default, for each linked GitHub repository. On: every half hour the boss takes over each of its Dependabot and Renovate pull requests whose CI fails. Your model drafts a plan that redoes the update in a pull request of its own and fixes what it breaks, and that pull request supersedes the bot's. Those whose CI passes it merges as it merges its own, once their diff changes only the packages they name; one that changes more waits for you. A major version update waits for you: Take over… starts its plan now.</p>
+            <ul class="merge-holds" id="deps-repos" aria-labelledby="deps-repos-h" aria-describedby="deps-repos-hint"></ul>
+            <p class="form-error" id="deps-repos-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-cancel-ci-h" data-setting="cancel-ci">
             <div class="card-head"><h3 id="setting-cancel-ci-h">Cancel CI on conflicts</h3></div>
