@@ -884,7 +884,7 @@ mod tests {
                 at: NOW + 60,
             };
             assert_eq!(request.back.as_ref(), Some(&back), "{ask:?}");
-            let shown = crate::inbox::view::request_json(request, false);
+            let shown = crate::inbox::view::request_json(request, false, None);
             let at_ms = (NOW + 60) * 1000;
             let json = serde_json::json!({ "by": "Bob", "kind": ask, "at_ms": at_ms });
             assert_eq!(shown["back"], json);

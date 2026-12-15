@@ -686,6 +686,7 @@ mod tests {
             triage: None,
             grades: Vec::new(),
             held: None,
+            back: None,
         };
         let json = request_json(&request, false, domain);
         let from = json["from"].as_str().unwrap();
@@ -744,6 +745,7 @@ mod tests {
             }),
             grades: Vec::new(),
             held: None,
+            back: None,
         };
         let json = request_json(&request, false, None);
         let shown = [
