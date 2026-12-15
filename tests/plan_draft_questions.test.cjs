@@ -8,8 +8,15 @@
 //   field to answer each; Draft plan sends what the owner answered with the plan and any What
 //   should change? note, and asks nothing before it changes the plan; the questions a redraft
 //   leaves open show again, and once none is left the plan shows as before; what was answered
-//   stays through a refusal, and while the editor closes and opens on the same plan, but
-//   another plan, or none, drops the questions;
+//   stays through a refusal, and another plan, or none, drops the questions; every draft sends
+//   the answers of the session's earlier rounds again (#2728), folded under "Your earlier
+//   answers (N)";
+// - `session` (#2728): after two rounds of questions, the second redraft carries every answer,
+//   the earlier ones in `earlier_answers`, oldest first, a question asked again once with its
+//   latest answer; closing the editor ends the drafting session, so the next one carries no
+//   earlier answers, and no answer was ever written to the browser's storage or cookies; a
+//   `// decision:` line a redraft dropped, in that session or after the editor opens again,
+//   shows as the draft's problem in the editor's check, until the plan has it again;
 // - `none`: a draft that asks nothing, or an agent that answers no list, leaves Describe as it
 //   was: no questions, no answers in the next request, the plan shown in the view it is edited
 //   in, and Replace the plan in the editor? asked before a draft without a note replaces it.
@@ -66,7 +73,7 @@ const OPTIONS = { providers: [{ provider: "copilot", model: "planner-1" }], trac
 function describeView() {
   mount(index, "form", 'class="plan-describe" id="plan-describe"');
   for (const [tag, id] of [["textarea", "plan-editor-text"], ["textarea", "composer-input"], ["section", "plan-editor-page"],
-    ["h1", "plan-editor-h"], ["p", "plan-editor-what"], ["p", "plan-editor-error"]]) {
+    ["h1", "plan-editor-h"], ["p", "plan-editor-what"], ["p", "plan-editor-error"], ["div", "plan-editor-check"]]) {
     const node = document.createElement(tag);
     node.setAttribute("id", id);
     body.append(node);
@@ -82,7 +89,9 @@ function describeView() {
       return newEvent(type);
     },
   }, ...["let tracker = null;", "let planDrafting", "let draftListState", "let draftTree"].map(statement),
-  slice('$("#plan-describe").addEventListener("submit"', '$("#plan-draft-cancel")'));
+  slice('$("#plan-describe").addEventListener("submit"', '$("#plan-draft-cancel")'),
+  // However the editor's page closes, as the page wires it.
+  slice('$("#plan-editor-page").addEventListener("close"', '$("#plan-editor-run").addEventListener'));
   Object.assign(sandbox, {
     api: async (url, options = {}) => {
       const request = { at: `${options.method ?? "GET"} ${url}`, body: options.body ? JSON.parse(options.body) : null };
@@ -98,9 +107,11 @@ function describeView() {
     },
     draftModelPicker: { selected: () => ({ model: "planner-1", effort: null }) },
     renderPlanDraftModels() {}, syncPlanDraftImages() {}, planDraftImages: () => null, showPlanHint() {},
+    renderPlanExplain() {}, schedulePlanCheck() {},
     planBuilder: {
       view: () => "text",
       reset() {},
+      active: () => false,
       // As the editor's own does: Describe takes the focus unless the page's heading gets it.
       setView: (view, { focus = true } = {}) => {
         page.views.push(view);
@@ -126,6 +137,14 @@ const questionsShown = () => (shown(box()) ? fields().map((field) => {
 }) : []);
 /// Presses Draft plan, and waits for the answer to be shown.
 const draft = () => fire($("#plan-describe"), "submit");
+/// The session's earlier answers as Describe shows them: the fold's summary, and each question
+/// with its answer; none while they don't show.
+const earlierShown = () => {
+  const fold = $("#plan-draft-earlier");
+  if (!shown(fold)) return [];
+  return [$("#plan-draft-earlier-summary").textContent,
+    $("#plan-draft-earlier-list").querySelectorAll("li").map((li) => li.querySelectorAll("p").map((p) => p.textContent))];
+};
 
 // ---------- the questions a draft leaves open, and the answers sent with the redraft ----------
 async function questionsCases() {
@@ -186,47 +205,50 @@ async function questionsCases() {
   assert.deepEqual(questionsShown(), [[QUESTIONS[1], "No: open orders only"]]);
   assert.equal(editor().value, REVIEWED);
 
-  // Answers alone say what should change: the plan goes with them and no note. The redraft
-  // settles everything: the questions go, and the plan shows in the view it is edited in.
+  // Answers alone say what should change: the plan goes with them and no note, and the answer
+  // of the round before goes again as an earlier answer. The redraft settles everything: the
+  // questions go, and the plan shows in the view it is edited in; both answers show folded
+  // under Your earlier answers.
   page.answer = () => ({ body: drafted(OPEN_ONLY, []) });
   await draft();
   assert.deepEqual(requests.at(-1).body, {
     goal: GOAL, provider: "copilot", model: "planner-1", plan: REVIEWED.trim(),
     answers: [{ question: QUESTIONS[1], answer: "No: open orders only" }],
+    earlier_answers: [{ question: QUESTIONS[0], answer: "w3, which has the docs folder" }],
   });
   assert.deepEqual(asked, []);
   assert.equal(editor().value, OPEN_ONLY);
   assert.deepEqual([shown(box()), fields().length], [false, 0]);
   assert.deepEqual(views, ["text"]);
   assert.equal(toasts.at(-1), "Drafted in 1 try: review the plan, then run it");
+  const EARLIER = [
+    { question: QUESTIONS[0], answer: "w3, which has the docs folder" },
+    { question: QUESTIONS[1], answer: "No: open orders only" },
+  ];
+  assert.deepEqual(earlierShown(), ["Your earlier answers (2)", EARLIER.map((a) => [a.question, a.answer])]);
 
-  // A new draft, from the goal, in place of the plan (asked first, as before), asks both again.
-  // The editor closes, the plan going back to the Plan box, and Draft with a model… opens its
-  // page again on the same plan, the page's heading focused: the questions are still there,
-  // with what was answered; chosen again, Describe focuses the first one not answered yet.
+  // A new draft, from the goal, in place of the plan (asked first, as before), asks both again,
+  // and still carries the session's earlier answers. Describe chosen again focuses the first
+  // question not answered yet.
   page.answer = () => ({ body: drafted(PLAN, QUESTIONS) });
   await draft();
   assert.deepEqual(asked, ["Replace the plan in the editor?"]);
   assert.equal(requests.at(-1).body.plan, undefined);
+  assert.deepEqual(requests.at(-1).body.earlier_answers, EARLIER);
   fields()[1].value = "Yes, all of them";
-  $("#composer-input").value = editor().value;
   page.answer = () => ({ body: OPTIONS });
-  sandbox.openPlanDraft();
-  await tick();
-  assert.equal(views.at(-1), "describe");
-  assert.deepEqual(questionsShown(), [[QUESTIONS[0], ""], [QUESTIONS[1], "Yes, all of them"]]);
-  assert.equal(document.activeElement, $("#plan-editor-h"));
   await sandbox.showPlanDescribe();
   assert.equal(document.activeElement, fields()[0]);
 
-  // With the editor emptied, they don't show, and no answer goes with a new draft.
+  // With the editor emptied, the questions don't show, and no answer of theirs goes with a new
+  // draft: only the session's earlier ones.
   editor().value = "";
   await sandbox.showPlanDescribe();
   assert.equal(shown(box()), false);
   assert.equal(document.activeElement, $("#plan-draft-goal"));
   page.answer = () => ({ body: drafted(PLAN, QUESTIONS) });
   await draft();
-  assert.deepEqual(requests.at(-1).body, { goal: GOAL, provider: "copilot", model: "planner-1" });
+  assert.deepEqual(requests.at(-1).body, { goal: GOAL, provider: "copilot", model: "planner-1", earlier_answers: EARLIER });
   assert.deepEqual(questionsShown(), QUESTIONS.map((q) => [q, ""]));
 
   // Another plan in the Plan box (a playbook, a plan typed there) when the editor opens again:
@@ -238,6 +260,127 @@ async function questionsCases() {
   assert.equal(editor().value, "other @w1:app Do something else");
   assert.deepEqual([shown(box()), fields().length], [false, 0]);
   assert.equal(document.activeElement, $("#plan-editor-h"));
+}
+
+// ---------- one drafting session: every answer, until the editor closes (#2728) ----------
+async function sessionCases() {
+  const page = describeView();
+  const { sandbox, requests } = page;
+  // The browser's storage and cookies, each write kept: no answer ever goes there.
+  const written = [];
+  const storage = (name) => {
+    const items = new Map();
+    return {
+      getItem: (key) => (items.has(key) ? items.get(key) : null),
+      setItem: (key, value) => {
+        written.push(`${name} ${key}=${value}`);
+        items.set(key, String(value));
+      },
+      removeItem: (key) => items.delete(key),
+      key: (at) => [...items.keys()][at] ?? null,
+      get length() {
+        return items.size;
+      },
+    };
+  };
+  Object.assign(sandbox, { localStorage: storage("localStorage"), sessionStorage: storage("sessionStorage") });
+  Object.defineProperty(document, "cookie", {
+    configurable: true, get: () => "", set: (value) => written.push(`cookie ${value}`),
+  });
+  const ANSWERS = ["w3, which has the docs folder", "No: open orders only", "Yes, with a header row", "Yes, archived ones too"];
+  const HEADER = "Should the CSV start with a header row?";
+  const DECISION = "// decision: w3 writes the docs";
+  const DECIDED = `${DECISION}\n${REVIEWED}`;
+  // The draft's problem for the `// decision:` line it dropped, as the agent answers it, which
+  // the check of the plan's text alone can't find.
+  const DROPPED = {
+    step: null, code: "dropped_decision", error: true, details: [DECISION],
+    message: "The redraft dropped the owner's decision \"w3 writes the docs\": put its line back, or draft again",
+  };
+  const ask = { goal: GOAL, provider: "copilot", model: "planner-1" };
+  try {
+    // Draft with a model… opens the editor's page on an empty Plan box: no earlier answers.
+    page.answer = () => ({ body: OPTIONS });
+    sandbox.openPlanDraft();
+    await tick();
+    assert.ok(shown($("#plan-editor-page")));
+    assert.deepEqual(earlierShown(), []);
+    $("#plan-draft-goal").value = GOAL;
+    page.answer = () => ({ body: drafted(PLAN, QUESTIONS) });
+    await draft();
+    assert.deepEqual(requests.at(-1).body, ask);
+
+    // Round 1's questions answered: the redraft carries both, asks one more, and asks the
+    // second again. Both show folded under Your earlier answers, below them.
+    fields()[0].value = ANSWERS[0];
+    fields()[1].value = ANSWERS[1];
+    page.answer = () => ({ body: drafted(DECIDED, [HEADER, QUESTIONS[1]]) });
+    await draft();
+    const first = QUESTIONS.map((question, at) => ({ question, answer: ANSWERS[at] }));
+    assert.deepEqual(requests.at(-1).body, { ...ask, plan: PLAN.trim(), answers: first });
+    assert.deepEqual(questionsShown(), [[HEADER, ""], [QUESTIONS[1], ""]]);
+    assert.deepEqual(earlierShown(), ["Your earlier answers (2)", first.map((a) => [a.question, a.answer])]);
+    assert.equal($("#plan-draft-earlier").hasAttribute("open"), false, "folded");
+
+    // Round 2's questions answered: the second redraft carries every answer of the session,
+    // those on show in `answers` and round 1's in `earlier_answers`, oldest first. The question
+    // answered again shows once after it, with its new answer.
+    fields()[0].value = ANSWERS[2];
+    fields()[1].value = ANSWERS[3];
+    // The draft's check found a problem too, which the check of the plan's text finds, or not,
+    // itself: the editor shows that one as the check says now.
+    const fixed = { step: "docs", error: true, message: "w2 isn't connected" };
+    page.answer = () => ({ body: { ...drafted(OPEN_ONLY, []), problems: [fixed, DROPPED] } });
+    await draft();
+    const second = [{ question: HEADER, answer: ANSWERS[2] }, { question: QUESTIONS[1], answer: ANSWERS[3] }];
+    assert.deepEqual(requests.at(-1).body, { ...ask, plan: DECIDED.trim(), answers: second, earlier_answers: first });
+    assert.deepEqual(earlierShown(), ["Your earlier answers (3)", [first[0], ...second].map((a) => [a.question, a.answer])]);
+
+    // That redraft dropped round 1's `// decision:` line: the editor's check, before Run plan,
+    // shows the draft's problem for it with its own, until the plan has the line again.
+    page.answer = (request) => {
+      assert.equal(request.at, "POST /api/plans/check");
+      return { body: { ok: true, problems: [], steps: 4, claims: 0 } };
+    };
+    // The check's line, and each problem as it reads: its kind and its message.
+    const checked = async () => {
+      await sandbox.checkPlan(editor().value, $("#plan-editor-check"), editor());
+      const box = $("#plan-editor-check");
+      const items = box.querySelector("ul")?.children ?? [];
+      return [box.querySelector("p").textContent, items.map((li) => li.childNodes.slice(0, 2).map((n) => n.textContent).join(""))];
+    };
+    assert.deepEqual(await checked(), ["Can't run yet:", [`Error: ${DROPPED.message}`]]);
+    editor().value = `${editor().value}\n  ${DECISION}\n`;
+    assert.deepEqual(await checked(), ["✓ Ready to run: 4 steps, 0 claims", []]);
+
+    // The editor closes: the session ends, its answers and questions forgotten, the plan back in
+    // the Plan box.
+    sandbox.planEditorLeave();
+    assert.equal(shown($("#plan-editor-page")), false);
+    assert.equal($("#composer-input").value, editor().value);
+    assert.deepEqual([earlierShown(), questionsShown()], [[], []]);
+
+    // Opened again, a redraft carries no earlier answers, only the plan with its `// decision:`
+    // line; one that drops the line still shows the problem in the editor's check.
+    page.answer = () => ({ body: OPTIONS });
+    sandbox.openPlanDraft();
+    await tick();
+    assert.deepEqual(earlierShown(), []);
+    const reopened = editor().value;
+    assert.ok(reopened.includes(DECISION));
+    $("#plan-draft-note").value = "Add a review by #qa";
+    page.answer = () => ({ body: { ...drafted(REVIEWED, []), problems: [DROPPED] } });
+    await draft();
+    assert.deepEqual(requests.at(-1).body, { ...ask, plan: reopened.trim(), note: "Add a review by #qa" });
+    page.answer = () => ({ body: { ok: true, problems: [], steps: 4, claims: 0 } });
+    assert.deepEqual(await checked(), ["Can't run yet:", [`Error: ${DROPPED.message}`]]);
+
+    // The editor kept its work in the browser's storage all along, but never an answer.
+    assert.ok(written.some((w) => w.startsWith("localStorage p2pagents-plan-draft=")));
+    for (const answer of ANSWERS) assert.ok(!written.some((w) => w.includes(answer)), `${answer} was never stored`);
+  } finally {
+    delete document.cookie;
+  }
 }
 
 // ---------- no questions: Describe as before ----------
@@ -372,7 +515,7 @@ async function runCases() {
   assert.equal(requests.length, 3);
 }
 
-const sections = { questions: questionsCases, none: noneCases, run: runCases };
+const sections = { questions: questionsCases, session: sessionCases, none: noneCases, run: runCases };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 (async () => {
   for (const name of chosen) {

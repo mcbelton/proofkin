@@ -37,6 +37,12 @@ pub(super) fn check(answers: &[Answer]) -> Result<()> {
     if answers.len() > MAX_ANSWERS {
         bail!("at most {MAX_ANSWERS} answers go with a draft: answer the questions that matter");
     }
+    each(answers)
+}
+
+/// Why one of `answers` can't be taken, if one can't: an answer without the question it answers,
+/// or one too long.
+pub(super) fn each(answers: &[Answer]) -> Result<()> {
     for one in answers {
         if one.question.trim().is_empty() && !one.answer.trim().is_empty() {
             bail!("an answer needs the question it answers");
