@@ -13,6 +13,9 @@
 //!   decline it (see [`decline`]).
 //! - `auto`: the change is made at once, within the handler's limits; where they don't let it,
 //!   it asks instead, saying why:
+//!   - the Rule of Two (#2668): a handler that reads text someone untrusted wrote, reaches
+//!     private data and changes things outside Proofkin on its own asks for every change, its
+//!     follows' too, naming the rule, its three legs and how to drop each (see [`RuleOfTwo`]);
 //!   - approving stays the owner's, since an approval is in their name: approving is made on
 //!     its own only in a repository the owner opted in, and only while automatic approvals
 //!     aren't forbidden (`proofkin share approve-auto`, `PROOFKIN_APPROVE_AUTO` and the managed
@@ -48,6 +51,7 @@ use super::act::{self, Acting, Action, Change, Made};
 use super::assigned_work::through;
 use super::engine::Tools;
 use super::handlers::{ActionKind, AutoWhen, Budget, Handler, Handlers, Policy};
+use super::rule_of_two::RuleOfTwo;
 use super::runs::{
     Acted, Ended, Graded, MAX_PLAN_CHARS, MAX_TITLE_CHARS, Proposal, Run, Runs, SignedOff, Status,
     redacted_at,
@@ -306,14 +310,18 @@ async fn act_on(
     finish(profile, tools, run, at, &change, Policy::Auto, made).map(Some)
 }
 
-/// Why `auto` asks instead for `proposal` of `handler` now, if it does: approving, by
-/// [`approving_asks`]; then, unless the handler acts always, the owner isn't away.
+/// Why `auto` asks instead for `proposal` of `handler` now, if it does: by the Rule of Two
+/// (see [`RuleOfTwo`]); approving, by [`approving_asks`]; then, unless the handler acts always,
+/// the owner isn't away.
 fn asks_instead(
     profile: &Profile,
     tools: &Tools<'_>,
     handler: &Handler,
     proposal: &Proposal,
 ) -> Option<String> {
+    if let Some(why) = RuleOfTwo::of(handler).why() {
+        return Some(why);
+    }
     if proposal.action == ActionKind::Approve
         && let Some(why) = approving_asks(profile, tools.env, handler, proposal.repo.as_deref())
     {

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-RULE-OF-TWO-PLAN-OUTSIDE",
+      "area": "inbox",
+      "claim": "An ordinary Inbox handler's plan at auto counts as the outside leg of the Rule of Two (#2668), as any other action does, since nothing holds the plan it starts to Proofkin alone: with Teams and Work IQ and its plan as its only action at auto, auto acts as ask, and the way to drop the leg is Plan → Practice.",
+      "tests": [
+        "lib::inbox::actions::rule_of_two::a_plan_at_auto_is_outside_proofkin"
+      ]
+    }
+  ]
+}

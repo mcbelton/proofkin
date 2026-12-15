@@ -7,12 +7,16 @@
 //! requests. A message with the owner on its Cc line only is marked so (see
 //! [`crate::inbox::Arrived::cc_only`]). The checkpoint is the newest message read; the first
 //! look starts from then.
+//!
+//! Mail from the organization asks the owner directly (see [`Ask`]) when it @mentions them, as
+//! Outlook writes a mention in its HTML body, or when it is to them alone; other mail, and
+//! notification mail, is chatter.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Look, MAX_PAGES, Meter, Stop, fetch, millis, secs, text_of};
-use crate::inbox::{Arrived, Sender};
+use crate::inbox::{Arrived, Ask, Sender};
 use crate::profile::Profile;
 use crate::standin::chats::{next_link, values};
 use crate::workiq::changes::html_text;
@@ -168,6 +172,9 @@ fn mail(message: &Value, domain: Option<&str>, owner: Option<&str>, at: i64) -> 
     let link = Some(text_of(message, "webLink"))
         .filter(|link| link.starts_with("https://"))
         .map(str::to_owned);
+    let ask = owner
+        .filter(|_| !notification(address))
+        .and_then(|owner| asks(message, html.then_some(content), owner));
     Some(Arrived {
         id: id.to_owned(),
         at: secs(at),
@@ -186,6 +193,39 @@ fn mail(message: &Value, domain: Option<&str>, owner: Option<&str>, at: i64) -> 
             !recipient(message, "toRecipients", owner) && recipient(message, "ccRecipients", owner)
         }),
         answered: false,
+        ask,
+    })
+}
+
+/// How `message` asks `owner` directly, if it does (see [`Ask`]): its HTML body `html`
+/// @mentions them as Outlook writes a mention (a link to their address whose ID starts with
+/// `OWAAM`), or it is to them alone, with no one else on its To or Cc line.
+fn asks(message: &Value, html: Option<&str>, owner: &str) -> Option<Ask> {
+    if html.is_some_and(|html| mentioned(html, owner)) {
+        return Some(Ask::Mention);
+    }
+    let addresses = |key: &str| {
+        message
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let alone = addresses("toRecipients") == 1
+        && addresses("ccRecipients") == 0
+        && recipient(message, "toRecipients", owner);
+    alone.then_some(Ask::DirectMessage)
+}
+
+/// Whether the HTML body `html` has an Outlook @mention of `owner`: an `a` tag whose ID starts
+/// with `OWAAM` and whose link is `mailto:` their address.
+fn mentioned(html: &str, owner: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mailto = format!("mailto:{}", owner.trim().to_ascii_lowercase());
+    let links = [format!("\"{mailto}\""), format!("'{mailto}'")];
+    lower.split("<a ").skip(1).any(|tag| {
+        let tag = tag.split('>').next().unwrap_or_default();
+        (tag.contains("id=\"owaam") || tag.contains("id='owaam"))
+            && links.iter().any(|link| tag.contains(link.as_str()))
     })
 }
 

@@ -610,14 +610,13 @@ risk is a queue that hides what matters or looks emptier than it is.
   #widgets", "Review requested") and an outcome chip ("practice draft", "auto – done
   09:41"), both words, both filterable. Why: the owner decides faster, and checks what a
   handler did without opening it.
-- **Snooze before Ignore, and let an ignored request return on a new direct ask.** *Proposed
-  for the second half:* a request the owner ignored comes back when someone asks them
-  directly again (a new @mention or a new review request), and says so; ordinary chatter
-  doesn't bring it back. Today an ignored request stays ignored until retriage
-  ([docs/inbox.md](inbox.md#requests)), and that stays the rule until the owner decides.
-  *To follow:* **Snooze**. Either way, **Undo** stays inline on the row that was ignored or
-  snoozed, not in a toast alone. Why: most of what the owner puts off they mean to come back
-  to, and Ignore is for good.
+- **Snooze before Ignore, and let an ignored request return on a new direct ask.** A
+  request the owner ignored comes back when someone asks them directly again (a new
+  @mention, a new review request, a new 1:1 message about it or a new assignment), is
+  triaged again, and says so ("Back: Bob asked you again, 09:41"); ordinary chatter doesn't
+  bring it back ([docs/inbox.md](inbox.md#requests)). *To follow:* **Snooze**. Either way,
+  **Undo** stays inline on the row that was ignored or snoozed, not in a toast alone. Why:
+  most of what the owner puts off they mean to come back to, and Ignore is for good.
 - **Bulk actions act only on rows that are both selected and visible, and say how many.**
   "Ignore 4 requests"; "4 of 12 shown selected · 3 hidden by filters". A filter that hides
   a selected row deselects it. A list of rows with buttons in them is a list, not an ARIA
@@ -1016,14 +1015,13 @@ the owner. These rules assume the text is hostile and the owner is hurried.
   a timed **Undo** for as long as undoing is still possible, and only the unrecoverable keeps
   a confirm. Principle 3's "destructive actions ask first" stays the rule until the owner
   decides. Why: a confirm that appears for everything is clicked through for everything.
-- **The Rule of Two for `auto`.** *Proposed:* an action may run alone (`auto`) only if it
-  has at most two of these three: it reads input someone untrusted wrote, it reaches private
-  data or systems, it changes state or speaks outside Proofkin. A handler that reads a Teams
-  message, with Work IQ access, and posts in the owner's name has all three, so its `auto`
-  asks instead, saying which leg to remove. Today [docs/inbox.md](inbox.md#policies) lets
-  `auto` act alone, within the handler's limits and the away rule, where the owner opts in,
-  and that stays the rule until the owner decides. Why: with all three, one message from a
-  stranger can make Proofkin leak data or act in the owner's name.
+- **The Rule of Two for `auto`.** An action may run alone (`auto`) only if its handler has at
+  most two of these three: it reads input someone untrusted wrote, it reaches private data or
+  systems, it changes state or speaks outside Proofkin. A handler that reads a Teams message,
+  with Work IQ access, and posts in the owner's name has all three, so its `auto` asks
+  instead, saying which leg to remove (see [docs/inbox.md](inbox.md#the-rule-of-two)). Why:
+  with all three, one message from a stranger can make Proofkin leak data or act in the
+  owner's name.
 - **An approval is bound to what the owner saw.** The Inbox's sign-off names the change's
   SHA-256 and is refused for another (see [docs/inbox.md](inbox.md#policies)); *to follow:*
   the page says so where the owner signs off ("Approves exactly this text, from 09:41"), and
@@ -1049,13 +1047,11 @@ the owner. These rules assume the text is hostile and the owner is hurried.
 ## Proposed rules
 
 The research behind [#2565](https://github.com/mcbelton/proofkin/issues/2565) disagrees with
-current design in five places. Each is written above as **proposed**, changes no behaviour,
+current design in three places. Each is written above as **proposed**, changes no behaviour,
 and leaves the rule it would replace in force until the owner decides:
 
 | Proposed | Rule that stays for now |
 | --- | --- |
-| The [Rule of Two](#security-sensitive-ux) for `auto` | [docs/inbox.md](inbox.md#policies): `auto` acts alone, within a handler's limits, where the owner opts in |
-| An [ignored request returns](#inbox-and-triage) on a new direct ask | [docs/inbox.md](inbox.md#requests): an ignored request stays ignored until retriage |
 | `aria-disabled`, with focus kept, on a busy button and an incomplete form's primary action ([Live data](#live-data), [Forms](#forms)) | [Buttons](#components): the button is disabled while a request runs and says so |
 | The full-size plan editor [as a page of its own](#forms) | [Layout](#layout): a dedicated full-size editor dialog |
 | [Friction tiered by recoverability](#security-sensitive-ux): a timed **Undo** for what can be undone | Principle 3: destructive actions ask first, and a release that leads to a merge asks too |
