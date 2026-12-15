@@ -291,6 +291,25 @@ async function reaches(locator, state) {
   }
 }
 
+/** Whether `locator` has the focus within SETTLE. A dialog's close event, where the page moves
+ * the focus on, comes a task after it hides, while the browser's own focus is on its opener. */
+async function gets(locator) {
+  try {
+    await locator.evaluate((node, timeout) => new Promise((resolve, reject) => {
+      const until = Date.now() + timeout;
+      const check = () => {
+        if (node === document.activeElement) resolve();
+        else if (Date.now() > until) reject(new Error("not focused"));
+        else setTimeout(check, 20);
+      };
+      check();
+    }), SETTLE);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Rule 9 on dialog `id`, which `open` opens: unchanged, Escape and its Cancel close it at once;
  * changed, each asks "Discard …?" with Keep editing focused, Keep editing keeps the edit and
  * goes back to it, and Discard closes it. The failures, or a reason it was skipped. */
@@ -353,7 +372,7 @@ async function dirtyDismissal(page, id, open) {
     if (!(await dialog.isVisible())) fail("Keep editing closes it");
     else {
       if ((await field.inputValue()) !== kept) fail("Keep editing loses what was typed");
-      if (!(await field.evaluate((f) => f === document.activeElement))) fail("Keep editing doesn't go back to the changed field");
+      if (!(await gets(field))) fail("Keep editing doesn't go back to the changed field");
     }
   }
   // Its Cancel asks too, and Discard closes it.

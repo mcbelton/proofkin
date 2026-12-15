@@ -76,6 +76,15 @@ its pull request, plan and step, the same lines and its merge method. There is n
 button: the boss never bypasses the rules, and you can bypass them on GitHub or Azure DevOps
 yourself.
 
+**Settings › Merging** also has, for each linked GitHub repository, a switch for the boss
+taking over its Dependabot and Renovate pull requests, off by default, with the bot pull
+requests it handled under it (the same as `proofkin repo deps`). It keeps that setting with
+the repository's merge settings and leaves them as they were. With it on, the boss merges a
+bot pull request whose CI passes once its diff passes a review, by the same rules as a plan's
+pull request: it never bypasses them, it uses the merge queue when they require one, and it
+waits while merges are frozen or main is failing. See
+[Dependency bots' pull requests](../README.md#dependency-bots-pull-requests).
+
 ## Conversations
 
 A step's review round addresses the review threads of the people it acts on. It replies to

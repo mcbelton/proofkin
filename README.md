@@ -2353,6 +2353,8 @@ In terminal 2, once `+ worker` appears:
 | `proofkin kb lesson pin\|unpin ID --profile P` | Pin a planning lesson (always read, first), or unpin it |
 | `proofkin repo lessons [on\|off] --repo R --profile P` | Turn [development lessons](docs/skills.md#development-lessons) on (the default) or off for linked repository `R` (its folder name or `owner/name`); without `on` or `off`, show whether they are on, how they merge and its lessons, with their evidence and state |
 | `proofkin repo lessons merge auto\|ask\|off --repo R --profile P` | Set who [merges](docs/skills.md#the-boss-merges-lessons) linked repository `R`'s lessons pull requests: `auto`, the boss once one has been ready for an hour; `ask` (the default), the boss once you approve it in the web UI; `off`, you |
+| `proofkin repo deps [on\|off] --repo R --profile P` | Let the boss [take over](#dependency-bots-pull-requests) linked GitHub repository `R`'s Dependabot and Renovate pull requests whose CI fails, and merge those whose CI passes once their diff passes a review (`on`), or not (`off`, the default); without either, show the setting and what the boss did with each. Also in Settings › Merging |
+| `proofkin repo deps take N --repo R --profile P` | Take over bot pull request `#N` of `R` now, through the running web UI: the boss drafts and starts a plan that supersedes it, a major version update too |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](#evidence-driven-development-with-agents)) |
 | `/approvals` | Show approval requests waiting for you |
@@ -3877,6 +3879,13 @@ do under them, and the pull requests held one by one.
   asks for your approval (the default); **Hold** stops the boss merging it until you
   **Release…** it. It is separate from the plan switches above: a lessons pull request needs
   neither **Merge pull requests automatically** nor a plan.
+- **Dependabot and Renovate pull requests** (#2529): a switch for each linked GitHub
+  repository that lets the boss [take over](#dependency-bots-pull-requests) its dependency
+  bots' pull requests whose CI fails, and merge those whose CI passes once their diff passes
+  a review, off by default. Under it are the bot pull requests the boss handled, linked, with
+  what it did: taken over by which plan, merged or added to the merge queue, waiting for you
+  (a major version update, or a diff the review held) or couldn't be taken over, and why.
+  **Take over…** on one that waits or failed asks first, then starts its plan now.
 
 With automatic merges on, the boss
 uses its own GitHub account for the repository (the one it connected the repository to, else
@@ -6425,6 +6434,95 @@ fix @alice:app verify=test Redo the lopdf update the two pull requests make
   step's card names an older peer, whose pull request doesn't name the superseded ones, and
   the boss closes none for it.
 
+#### Dependency bots' pull requests
+
+The boss can take over a linked GitHub repository's Dependabot and Renovate pull requests
+(#2529). Taking one over drafts a plan that redoes the bot's update in the plan's own pull
+request and fixes what the update breaks, with a `supersedes:` line naming the bot's pull
+request, and starts it. Once the plan's pull request merges, the bot closes its own. One whose
+CI passes needs no plan: the boss reviews its diff and merges it.
+
+- **Off by default, per repository.** Turn it on in **Settings › Merging**, where each
+  linked GitHub repository has a switch (Azure Repos repositories have none), or with
+  `proofkin repo deps on --repo R`; `off` turns it off. The setting is kept with the
+  repository's merge settings, which it leaves as they were, and each change is audited.
+  `proofkin repo deps --repo R` shows the setting and what the boss did with each bot pull
+  request. The web UI's API serves it as `GET` and `PUT /api/repos/{name}/deps`
+  (`{"on": true}`), with every repository's in `GET /api/deps/pulls`.
+- **What Settings › Merging shows.** Under each switch are the bot pull requests the boss
+  handled, and what it did with each. **Take over…** shows on one that waits for you or
+  couldn't be taken over; it asks first, and a refusal shows in red under the list, in the
+  agent's words. The list follows the changes the web UI reports.
+- **Failing updates are taken over on their own.** With it on, the web UI looks at the
+  repository's open bot pull requests every half hour, and takes over each whose CI fails,
+  at most two a look. One it took over isn't taken again, nor one a running plan supersedes;
+  one whose plan couldn't be drafted or started is tried again after six hours. Those whose
+  CI hasn't finished wait for a later look, and pull requests a person opened are left to
+  you.
+- **Only the bots' own pull requests.** The boss takes over or merges only a pull request a
+  GitHub App's bot account named Dependabot or Renovate opened (GitHub's API says its author
+  is a `Bot`), from a branch of the repository itself. A user who named their account
+  `renovate`, or any pull request from a fork, is left to you, and `proofkin repo deps take`
+  refuses it.
+- **Passing updates are merged after a review.** With it on, the same look reviews the diff
+  of each bot pull request whose CI passes (see the diff review below), and once it passes,
+  merges it as it merges a plan's pull request, with no model: only at the head it reviewed,
+  once GitHub reports that head's checks passed, no conflict, no open review thread and no
+  review asking for changes; under the strict merge queue (`proofkin plans merge-queue
+  strict`, the default), only once that head holds the base branch's current commit, so its
+  CI ran on it, and otherwise the boss asks the bot to rebase it (`@dependabot rebase`, or
+  Renovate's rebase checkbox), once for each commit, and merges the rebased head once its
+  CI passes; only as the base branch's rules allow, never bypassing them, through the merge
+  queue when they require one; and not while merges are frozen or main is failing. The
+  activity and the audit say so. One the review holds, or whose merge is refused, waits for
+  you, which the activity says once for each commit, with why; one a plan takes over or
+  supersedes isn't merged.
+- **Major version updates wait for you.** An update that changes a version's first number
+  (tokio 1.40 to 2.0; lopdf 0.38 to 0.42 isn't one), one Renovate marks major, or one whose
+  packages and versions Proofkin can't read, isn't taken over on its own: the activity says
+  so once, with the command that takes it over. **Take over…** and
+  `proofkin repo deps take` start one when you decide to. Nor is a passing update merged on
+  its own when it changes a version's first non-zero number, which Cargo's and npm's caret
+  ranges count as breaking (lopdf 0.38 to 0.42, or 0.0.3 to 0.0.4): it waits for you with
+  why.
+- **Taking one over now.** `proofkin repo deps take N --repo R` (or
+  `POST /api/repos/{name}/deps/take` with `{"pull": N}`) takes over bot pull request `#N`
+  through the running web UI, a major update too, whether the setting is on or off.
+- **The failing jobs' logs are in the plan.** Steps can't read pull requests, so before the
+  plan of a pull request whose CI fails starts, the boss reads the failed steps' log of each
+  of its failing GitHub Actions jobs with its own account, and puts the jobs' names and the
+  ends of their logs under the text of the plan's first step that runs a model, as CI's
+  output rather than instructions. A log it couldn't read, or a failing check of another CI
+  app, the step's text names as missing. A pull request whose CI passes gets no logs.
+- **The bot's words stay out.** The plan's goal names only the update's packages and
+  versions, read from the bot's title and description, the pull request and its failing
+  checks: the bot's text, which repeats the release notes of what it updates, never reaches
+  the drafter, nor do CI's logs.
+- **The diff review.** Before the boss merges a bot pull request, it checks that it changes
+  only the packages it names, to the versions it names. It reads every changed
+  file at the point where the pull request branched from its base and at its head, and
+  records the head commit it read, so a merge is refused if the pull request changes after.
+  It passes when:
+  - in `Cargo.toml` and `package.json`, only the named dependencies' versions change;
+  - in `Cargo.lock`, `package-lock.json` and `npm-shrinkwrap.json`, only the named packages'
+    entries change, from the same source, to the named version;
+  - in workflows and `action.yml`, only the named actions' `uses:` references change; one
+    pinned to a commit passes only when that commit is the one the named version's tag
+    (`v4.1.0` or `4.1.0`) names in the action's repository, which the boss reads, since a
+    commit pushed to a fork is reachable through its parent's name and the version comment
+    beside it proves nothing.
+
+  It holds the pull request for you, with the reason, for a commit GitHub doesn't link to the
+  bot's account, or whose signature GitHub doesn't verify as its own (`web-flow`) or the
+  bot's, since anyone can write any author into a commit;
+  any other file, or a file added, deleted, renamed or unreadable; more than 20 files; and a
+  major version update. A lockfile that also changes a package the pull request doesn't
+  name is held, even when the update pulls that package in. Only Cargo, npm and GitHub
+  Actions files are reviewed: any other ecosystem is held. A person's pull request is
+  refused.
+- **Not yet.** The boss doesn't hand a failing bot pull request to Copilot's coding agent
+  instead of a plan.
+
 **After the run.** A plan without a `pr` step can still have its work opened: in the web
 UI, a finished run's card (under **Evidence runs**) has **Open pull request of `step`…**
 for each signed commit a step made in a peer's folder that no other step builds on (and
@@ -7924,6 +8022,8 @@ proofkin repo branches shop --profile alice            # p2p/... branches agents
 proofkin repo pr shop p2p/boss/12-1794781234 --title "Add CSV export" --profile alice
 proofkin repo lessons off --repo shop --profile alice  # no development lessons for it (on by default)
 proofkin repo lessons merge auto --repo shop --profile alice  # the boss merges its lessons pull requests
+proofkin repo deps on --repo shop --profile alice      # take over failing bot updates, merge green ones
+proofkin repo deps take 42 --repo shop --profile alice # take over bot pull request #42 now
 ```
 
 Before a task starts in a linked repository's folder, its agent brings the clone up to date: it
@@ -9955,7 +10055,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume|stats`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [work-drive]`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons|deps`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [work-drive]`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_WORK_DIR` moves the worktrees and
 clones of the profiles that set no [work folder](docs/work-folder.md) of their own.
 `PROOFKIN_SCHEDULE_TICK_SECS` sets how
@@ -15619,6 +15719,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/repo_fit.rs](src/repo_fit.rs): how well Proofkin fits a connected repository (`proofkin repo show`, `GET /api/repos/{folder}/fit`): its Host, Tracker, CI, Merge rules and Workers rows, built from what Connect a repository and `proofkin doctor` kept; see [docs/connect-repository.md](docs/connect-repository.md#how-well-proofkin-fits-it)
 - [src/repo_skill.rs](src/repo_skill.rs): [Learn this repository](#learn-this-repository): what drafting reads of a linked repository, the prompt, the draft kept for review, and the saved skill that goes with the folder's model tasks, or the pull request that proposes the repository's own skill (`.proofkin/skills/<name>.md`)
 - [src/repo_lessons.rs](src/repo_lessons.rs) and [src/repo_lessons/proposals.rs](src/repo_lessons/proposals.rs): [development lessons](docs/skills.md#development-lessons): the facts a plan's peers record, the gathering from a merged pull request, the lessons the boss keeps for each linked repository, and the lessons pull request that proposes them to its development skill; their API is [src/ui/repo_lessons.rs](src/ui/repo_lessons.rs)
+- [src/repo_deps.rs](src/repo_deps.rs): [dependency bots' pull requests](#dependency-bots-pull-requests): which Dependabot and Renovate updates the boss takes over with a plan that supersedes them, and which wait for the owner; [src/repo_deps/review.rs](src/repo_deps/review.rs), the review of a bot pull request's diff before a merge; and [src/repo_deps/merging.rs](src/repo_deps/merging.rs), the merge of one whose CI passes; its API and half-hourly look are [src/ui/repo_deps.rs](src/ui/repo_deps.rs)
 - [src/pulls.rs](src/pulls.rs): pull request steps: the folder's agent opens the pull request with the work before it (only work it signed for the peer that asks) and follows it until it is merged or closed, on GitHub or Azure Repos by the repository's host
 - [src/azure_repos.rs](src/azure_repos.rs): pull request steps, their review rounds, branch policies and build validations (their CI), and the boss's merges on Azure Repos, through the Azure CLI; see [docs/azure-repos.md](docs/azure-repos.md)
 - [src/add_ci.rs](src/add_ci.rs): [Add CI](#repositories-without-ci): the workflow that runs a folder's checks on GitHub, with its stack's OS and toolchains, and the pull request that adds it to a linked repository without CI

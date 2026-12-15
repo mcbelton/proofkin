@@ -21159,6 +21159,17 @@ fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_
     settings_cases("lessons");
 }
 
+/// Issue #2529: the Merging card has a switch for each linked GitHub repository (none for Azure
+/// Repos), off unless the agent says it is on, that turns taking over its Dependabot and
+/// Renovate pull requests on or off, busy while it saves; it lists the bot pull requests the
+/// boss handled with what it did, and Take over… on one that waits for its owner or couldn't be
+/// taken over asks first, then takes it over; a refusal shows under the list in the agent's
+/// words (tests/settings.test.cjs deps).
+#[test]
+fn the_merging_card_turns_taking_over_dependency_bot_pull_requests_on_per_repository() {
+    settings_cases("deps");
+}
+
 /// Issue #2670: a setting's button while it saves (automatic resumes, Pause, the CI's checks
 /// menu) is aria-disabled, not disabled, keeps its focus, even in the button drawn again, says
 /// "Saving…" (the menu named so too), sends nothing on a second click, and is as it was once

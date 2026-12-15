@@ -88,6 +88,7 @@ pub mod render;
 pub mod repo_access;
 pub mod repo_account;
 pub mod repo_connect;
+pub mod repo_deps;
 pub mod repo_fit;
 pub mod repo_lessons;
 pub mod repo_new;

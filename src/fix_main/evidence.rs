@@ -8,6 +8,9 @@
 //! runs a model. The logs are cut to their ends so that the plan stays within
 //! [`crate::plan_improve::MAX_PLAN`], and no failing job is left out. What it couldn't read, the
 //! step's text says is missing: that never fails the plan.
+//!
+//! The plan that takes over a dependency bot's failing pull request gets the logs of that pull
+//! request's failing jobs the same way ([`of_checks`], see [`crate::repo_deps`]).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -47,8 +50,11 @@ const MARGIN: usize = 2_000;
 
 /// What the boss read of a failed run for the plan that fixes it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Evidence {
+pub(crate) struct Evidence {
     pub(super) run: u64,
+    /// What the failing jobs are of when they aren't of run `run`'s: "pull request
+    /// acme/app#12".
+    pub(super) of: Option<String>,
     /// The failing jobs of its latest attempt.
     pub(super) jobs: Vec<JobLog>,
     /// The UX check's failing screens and their errors, from its `ux-summary` or `ux-report`
@@ -86,52 +92,20 @@ pub(super) async fn gather(gh: &Github, repo: &str, run: u64, ux_check: bool) ->
                      didn't list"
                 ));
             }
-            let failing: Vec<Job> = jobs.into_iter().filter(Job::failed).collect();
+            let failing: Vec<(String, u64)> = jobs
+                .into_iter()
+                .filter(Job::failed)
+                .map(|job| (job.name, job.id))
+                .collect();
             if failing.is_empty() {
                 found.missing.push(format!(
                     "the failing jobs: GitHub listed none of run {run}'s jobs as failed"
                 ));
             }
-            let reading = failing
-                .iter()
-                .take(MAX_LOGS)
-                .map(|job| gh.job_log(repo, job.id));
-            let logs = futures_util::future::join_all(reading).await;
-            let mut unread = Vec::new();
-            for (at, job) in failing.iter().enumerate() {
-                let name = plain(&job.name, NAME_CHARS);
-                let log = match logs.get(at) {
-                    Some(Ok(log)) => {
-                        let text = clean_log(&log.text);
-                        if text.trim().is_empty() {
-                            found
-                                .missing
-                                .push(format!("the log of job `{name}` (GitHub gave it empty)"));
-                            None
-                        } else {
-                            Some(text)
-                        }
-                    }
-                    Some(Err(e)) => {
-                        found
-                            .missing
-                            .push(format!("the log of job `{name}` ({})", why(e)));
-                        None
-                    }
-                    None => {
-                        unread.push(format!("`{name}`"));
-                        None
-                    }
-                };
-                found.jobs.push(JobLog { name, log });
-            }
-            if !unread.is_empty() {
-                found.missing.push(format!(
-                    "the logs of jobs {}: the boss reads the logs of {MAX_LOGS} failing jobs at \
-                     most",
-                    unread.join(", ")
-                ));
-            }
+            read_logs(&mut found, &failing, |job| async move {
+                gh.job_log(repo, job).await.map(|log| log.text)
+            })
+            .await;
         }
         Err(e) => found.missing.push(format!(
             "the failing jobs and their logs (GitHub didn't list run {run}'s jobs: {})",
@@ -143,6 +117,95 @@ pub(super) async fn gather(gh: &Github, repo: &str, run: u64, ux_check: bool) ->
     })
     .await;
     found
+}
+
+/// The evidence of the failing checks of `of`, a pull request ("pull request acme/app#12"),
+/// for the plan that takes it over (#2529): `checks` by name, each with its GitHub Actions
+/// job's id when it is a job of the pull request's repository, whose failed steps' log `read`
+/// reads as [`gather`] does. The log of a check without such a job is missing. It doesn't
+/// fail: what it couldn't read is missing.
+pub(crate) async fn of_checks<F, Fut>(
+    of: &str,
+    checks: &[(String, Option<u64>)],
+    read: F,
+) -> Evidence
+where
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
+    let mut found = Evidence {
+        of: Some(of.to_owned()),
+        ..Evidence::default()
+    };
+    let jobs: Vec<(String, u64)> = checks
+        .iter()
+        .filter_map(|(name, job)| Some((name.clone(), (*job)?)))
+        .collect();
+    let others: Vec<String> = checks
+        .iter()
+        .filter(|(_, job)| job.is_none())
+        .map(|(name, _)| format!("`{}`", plain(name, NAME_CHARS)))
+        .collect();
+    if checks.is_empty() {
+        found
+            .missing
+            .push(format!("the failing checks: GitHub named none of {of}'s"));
+    }
+    read_logs(&mut found, &jobs, read).await;
+    if !others.is_empty() {
+        found.missing.push(format!(
+            "the logs of checks {}: they aren't GitHub Actions jobs of the pull request's \
+             repository, whose logs alone the boss reads",
+            others.join(", ")
+        ));
+    }
+    found
+}
+
+/// Reads the failed steps' log of each of the failing jobs `failing`, by name and id, with
+/// `read`, into `found`: of [`MAX_LOGS`] of them at most. Every job is named; a log it couldn't
+/// read is missing.
+async fn read_logs<F, Fut>(found: &mut Evidence, failing: &[(String, u64)], read: F)
+where
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
+    let reading = failing.iter().take(MAX_LOGS).map(|(_, job)| read(*job));
+    let logs = futures_util::future::join_all(reading).await;
+    let mut unread = Vec::new();
+    for (at, (name, _)) in failing.iter().enumerate() {
+        let name = plain(name, NAME_CHARS);
+        let log = match logs.get(at) {
+            Some(Ok(log)) => {
+                let text = clean_log(log);
+                if text.trim().is_empty() {
+                    found
+                        .missing
+                        .push(format!("the log of job `{name}` (GitHub gave it empty)"));
+                    None
+                } else {
+                    Some(text)
+                }
+            }
+            Some(Err(e)) => {
+                found
+                    .missing
+                    .push(format!("the log of job `{name}` ({})", why(e)));
+                None
+            }
+            None => {
+                unread.push(format!("`{name}`"));
+                None
+            }
+        };
+        found.jobs.push(JobLog { name, log });
+    }
+    if !unread.is_empty() {
+        found.missing.push(format!(
+            "the logs of jobs {}: the boss reads the logs of {MAX_LOGS} failing jobs at most",
+            unread.join(", ")
+        ));
+    }
 }
 
 /// Reads the UX check's failing screens of run `found.run` into `found`, with `fetch`, which
@@ -216,13 +279,12 @@ impl Evidence {
                 .iter()
                 .map(|job| format!("`{}`", job.name))
                 .collect();
-            writeln!(
-                head,
-                "Failing jobs of run {}: {}.",
-                self.run,
-                names.join(", ")
-            )
-            .expect("writing to a String");
+            let of = match &self.of {
+                Some(of) => of.clone(),
+                None => format!("run {}", self.run),
+            };
+            writeln!(head, "Failing jobs of {of}: {}.", names.join(", "))
+                .expect("writing to a String");
         }
         let mut end = String::new();
         if let Some(ux) = &self.ux {
@@ -281,7 +343,7 @@ impl Evidence {
 /// the plan check could refuse and which a model may change in a repository's `.proofkin/`: in
 /// what would read so, each such path is marked as text (`‹src/x.rs›`). None when the plan
 /// doesn't parse, has no such step, or the evidence would change another step.
-pub(super) fn insert(plan: &str, evidence: &Evidence) -> Option<String> {
+pub(crate) fn insert(plan: &str, evidence: &Evidence) -> Option<String> {
     let drafted = Plan::parse(plan).ok()?;
     let step = finding_step(&drafted)?;
     // The lines under the step are indented: what that adds comes off the logs' room.

@@ -196,6 +196,30 @@ pub async fn repo_connect_member_in_running_ui(
     ))
 }
 
+/// Asks the boss to take over pull request `pull` of linked repository `name`, which Dependabot
+/// or Renovate opened, in the profile's running web UI (#2529): drafting its plan may take
+/// minutes. What it says, its error, or `None` if no web UI is running.
+pub async fn deps_take_in_running_ui(
+    profile: &Profile,
+    name: &str,
+    pull: u64,
+) -> Result<Option<String>> {
+    let path = format!("/api/repos/{}/deps/take", urlencoding_path(name));
+    let body = json!({ "pull": pull });
+    let timeout = Duration::from_secs(20 * 60);
+    let Some(result) =
+        ask_running_ui_json(profile, reqwest::Method::POST, &path, &body, timeout).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        result["message"]
+            .as_str()
+            .context("missing answer")?
+            .to_owned(),
+    ))
+}
+
 /// Sends `body` to `path` of the profile's running web UI with `method`, waiting at most
 /// `timeout`: what it answers, its error, or `None` if no web UI is running.
 async fn ask_running_ui_json(

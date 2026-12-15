@@ -2,6 +2,8 @@
 let github = null;
 async function loadGithub() {
   github = await api("/api/github");
+  // The Merging card lists each linked GitHub repository for its dependency bots (#2529).
+  renderDepsRepos();
   // The profile's account is the default for new repositories: Repository accounts says so.
   repoSettingsStale();
   const box = $("#github");
