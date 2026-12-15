@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "HOOK-SETUP-DETECT",
+      "area": "shared folders",
+      "claim": "Proofkin says which git hook setup a repository has, reading its files only (a working tree, or a commit's tree through git cat-file) and running none of them: pre-commit (.pre-commit-config.yaml), husky (hook files in .husky/), lefthook (lefthook.yml, .lefthook.yml and their other config names) and a core.hooksPath its clone's config sets that names a folder with hook files committed in the tree. A repository can have none of them or more than one. Scripts only in a clone's .git/hooks are no setup, nor is the .no-hooks folder Proofkin's own git commands name, or a hooks folder outside the repository. For each setup it says the tool it needs (pre-commit, lefthook, or Node for husky) and whether this machine has it on PATH, and for pre-commit whether pre-commit's cache has the hook environments its config needs; each one missing is reported with how to install it, and that hooks can be left out of verify: instead. Connect a repository's checks stage and proofkin doctor --profile say it for each folder.",
+      "tests": [
+        "lib::hook_setup::each_hook_setup_is_detected",
+        "lib::hook_setup::a_repository_with_no_hook_setup_has_none",
+        "lib::hook_setup::a_repository_can_have_two_hook_setups",
+        "lib::hook_setup::hook_scripts_only_in_git_hooks_are_no_setup",
+        "lib::hook_setup::proofkins_own_hooks_path_is_not_a_setup",
+        "lib::hook_setup::a_missing_hook_tool_or_environment_is_reported_with_its_hint"
+      ]
+    }
+  ]
+}

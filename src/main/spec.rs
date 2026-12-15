@@ -136,12 +136,12 @@ Open <out>/index.html in a browser. For PowerPoint, the decks are Marp Markdown:
 
 /// The built-in checks `part` names: a check (full or short name), a group or all.
 fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
-    use proofkin::spec::{BUILT_IN_CHECKS, CHANGED, DEPS};
+    use proofkin::spec::{BUILT_IN_CHECKS, CHANGED, DEPS, HOOKS};
     let read_only = || {
         BUILT_IN_CHECKS
             .iter()
             .copied()
-            .filter(|n| *n != DEPS && *n != CHANGED)
+            .filter(|n| *n != DEPS && *n != CHANGED && *n != HOOKS)
     };
     let group = |prefix: &str| -> Vec<&'static str> {
         read_only().filter(|n| n.starts_with(prefix)).collect()
@@ -191,6 +191,10 @@ fn spec_checks(part: &str, dir: &std::path::Path) -> Result<Vec<&'static str>> {
         DEPS => bail!("deps updates Cargo.lock in a plan step: add `deps` to `verify=`"),
         CHANGED => bail!(
             "changed runs the tests a plan step's change adds or edits: add `changed` to `verify=`"
+        ),
+        HOOKS => bail!(
+            "hooks runs the repository's git hooks on a plan step's changes: add `hooks` to \
+             `verify=`"
         ),
         short => {
             let found: Vec<&'static str> = read_only()

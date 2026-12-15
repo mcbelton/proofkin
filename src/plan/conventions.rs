@@ -19,7 +19,8 @@
 //! ```
 //!
 //! `squad:` is the squad the folder's steps run on, `checks:` where checks run (as a plan's
-//! `checks:` line), `verify:` the checks each model step there runs (`verify=`), `wait:
+//! `checks:` line), `verify:` the checks each model step there runs (`verify=`): the folder's
+//! own or built-in ones, such as `hooks`, which runs the repository's own git hooks; `wait:
 //! overlapping` makes a plan wait for the plans running here that have started and the open
 //! pull requests that change the same files (`wait:` lines), `shared:` the shared docs, as
 //! CODEOWNERS patterns (README.md and CHANGELOG.md without it), `steps:` how many steps a
@@ -2177,6 +2178,60 @@ mod tests {
         assert_eq!(
             linked.overlap_problems(&elsewhere, &[], &squads, overlaps),
             [overlap.problem()]
+        );
+    }
+
+    /// Issue #2523: plan conventions whose `verify:` names the built-in `hooks` give it to each
+    /// model step in the folder, with the step's own checks, and not to its sign-offs, its
+    /// pull request steps or steps in other folders; the plan they give departs from nothing.
+    #[test]
+    fn plan_conventions_with_verify_hooks_give_it_to_the_folders_model_steps() {
+        let linked = Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse("---\nverify: fmt, hooks\n---\n").unwrap(),
+                missing_docs: Vec::new(),
+            }],
+            ..Linked::default()
+        };
+        assert_eq!(linked.repos[0].conventions.verify, ["fmt", "hooks"]);
+        let squads = SquadStore::default();
+        let text = "fix @w1:app verify=fmt Fix it\n\
+                    review after fix @w1:app apply=fix Review it\n\
+                    ok after review approve @me Approve it\n\
+                    ship after ok pr @w1:app\n\
+                    web @w1:web Change the site";
+        let applied = linked.apply(text, "", &[], &squads, None).text;
+        let plan = Plan::parse(&applied).unwrap();
+        let checks = |id: &str| {
+            let step = plan.steps.iter().find(|s| s.id == id).unwrap();
+            let mut checks = step.checks.clone();
+            checks.sort();
+            checks
+        };
+        assert_eq!(checks("fix"), ["fmt", "hooks"], "{applied}");
+        assert_eq!(checks("review"), ["fmt", "hooks"], "{applied}");
+        for id in ["ok", "ship", "web"] {
+            assert!(checks(id).is_empty(), "{id}: {applied}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let departures = linked.departures(&plan, &[], &squads, &skills, PlanChecks::Local);
+        assert_eq!(departures, Vec::new());
+        let unapplied = Plan::parse(text).unwrap();
+        let departed = linked.departures(&unapplied, &[], &squads, &skills, PlanChecks::Local);
+        assert_eq!(
+            departed[0].fixes,
+            [Fix {
+                label: "Add verify=hooks".into(),
+                edits: vec![Edit::Add {
+                    step: "fix".into(),
+                    option: "verify=hooks".into(),
+                }],
+            }],
+            "{departed:#?}"
         );
     }
 

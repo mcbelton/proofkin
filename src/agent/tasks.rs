@@ -172,6 +172,16 @@ impl Inner {
         {
             bail!("folder '{}' on {}: {reason}", share.name, self.name);
         }
+        // And hooks, which runs the repository's own hook code.
+        if task
+            .checks
+            .iter()
+            .chain(&task.left_to_ci)
+            .any(|c| c == crate::spec::HOOKS)
+            && let Some(reason) = crate::shares::hooks_refusal(access)
+        {
+            bail!("folder '{}' on {}: {reason}", share.name, self.name);
+        }
         // Checks left to the pull request's CI run here when this worker doesn't leave them.
         let owner_checks: Vec<&String> = task
             .checks
@@ -1347,6 +1357,29 @@ impl Inner {
                         );
                     crate::changed_tests::run(workspace, start, timeout, &[], report).await
                 }
+                // The base branch's hooks, on a copy of the change since the commit it started
+                // from.
+                None if name.as_str() == crate::spec::HOOKS => {
+                    let root = baseline
+                        .as_ref()
+                        .map(|b| self.worktrees_dir.join(&b.share.name));
+                    let base = baseline
+                        .as_ref()
+                        .and_then(|b| b.start)
+                        .zip(root.as_ref())
+                        .map(|((commit, _), root)| crate::hooks_check::Base { commit, root });
+                    let message = baseline.as_ref().and_then(|b| b.message);
+                    crate::hooks_check::run(
+                        workspace,
+                        base,
+                        message,
+                        &self.name,
+                        timeout,
+                        &[],
+                        report,
+                    )
+                    .await
+                }
                 None => {
                     let mut result = run_built_in_reporting(name, workspace, timeout, report).await;
                     if name.as_str() == crate::perf::ANALYSIS {
@@ -2209,6 +2242,14 @@ Your task:
                         .as_ref()
                         .map(|(head, prefix)| (head.as_str(), prefix.as_path()))
                 });
+            let message = commit_message(
+                task,
+                task_id,
+                from,
+                &self.name,
+                prompt.provider,
+                model.as_deref(),
+            );
             let baseline = CheckBaseline {
                 share,
                 start,
@@ -2216,6 +2257,7 @@ Your task:
                 comparisons: &mut check_comparisons,
                 caused: None,
                 limit_from_history: false,
+                message: Some(&message),
             };
             let (checked, notes) = self
                 .run_task_checks_with(
@@ -2415,30 +2457,18 @@ Your task:
                 task_id,
                 Progress::new(Phase::Committing, "committing the work"),
             );
-            let (subject, own) = commit_subject(task);
-            let mut message = subject;
-            if let Some(own) = own {
-                message += &format!("\n\n{own}");
-            }
-            message += &format!(
-                "\n\nTask {task_id} from {from}, done by {} with Proofkin.",
-                self.name
-            );
-            // The issues it is for (checked: they come from the peer), as trailers a
-            // pull request from the branch closes them by; then the AI agent and the model
-            // that made the change (#1208).
-            let mut trailers: Vec<String> = task
-                .issues
-                .iter()
-                .filter(|r| crate::tracker::valid_ref(r))
-                .take(20)
-                .map(|r| format!("Refs: {r}"))
-                .collect();
-            trailers.extend(authorship::ai_trailers(prompt.provider, model.as_deref()));
-            message = authorship::with_trailers(&message, &trailers);
-            if stopped.is_some() {
-                message = unfinished_message(task, task_id, from, &self.name, "the task stopped");
-            }
+            let message = if stopped.is_some() {
+                unfinished_message(task, task_id, from, &self.name, "the task stopped")
+            } else {
+                commit_message(
+                    task,
+                    task_id,
+                    from,
+                    &self.name,
+                    prompt.provider,
+                    model.as_deref(),
+                )
+            };
             match wt.commit(&message).await {
                 Ok((mut commit, text)) => {
                     if stopped.is_some() {
@@ -2630,6 +2660,35 @@ async fn keep_unfinished_work(
         },
         Err(_) => String::new(),
     }
+}
+
+/// The message of the commit of `task`'s finished work, done by agent `name` for `from` with
+/// `provider`'s `model`. Check `hooks` gives it to the repository's commit-msg hooks.
+fn commit_message(
+    task: &LlmTask,
+    task_id: u64,
+    from: &str,
+    name: &str,
+    provider: Provider,
+    model: Option<&str>,
+) -> String {
+    let (subject, own) = commit_subject(task);
+    let mut message = subject;
+    if let Some(own) = own {
+        message += &format!("\n\n{own}");
+    }
+    message += &format!("\n\nTask {task_id} from {from}, done by {name} with Proofkin.");
+    // The issues it is for (checked: they come from the peer), as trailers a pull request from
+    // the branch closes them by; then the AI agent and the model that made the change (#1208).
+    let mut trailers: Vec<String> = task
+        .issues
+        .iter()
+        .filter(|r| crate::tracker::valid_ref(r))
+        .take(20)
+        .map(|r| format!("Refs: {r}"))
+        .collect();
+    trailers.extend(authorship::ai_trailers(provider, model));
+    authorship::with_trailers(&message, &trailers)
 }
 
 fn unfinished_message(task: &LlmTask, task_id: u64, from: &str, name: &str, why: &str) -> String {
