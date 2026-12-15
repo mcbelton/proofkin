@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-AZURE-REASSIGNED-BACK-ASKS",
+      "area": "inbox",
+      "claim": "An Azure Boards work item that was assigned to the owner at the last look and is again now asks them directly when its history (Azure Boards' updates, through az devops invoke, read only for such changed work items, at most 20 a project per look, each read in the audit log) shows its assignee changed since, as when it was reassigned to someone else and back between looks (#2669). One whose history since has only an ordinary edit, or whose last reassignment the owner made themselves, is chatter.",
+      "tests": [
+        "lib::inbox::sources::azure_boards_work_item_reassigned_back_between_looks_asks_again"
+      ]
+    }
+  ]
+}

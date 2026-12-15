@@ -5,7 +5,11 @@
 //! A request is triaged once, and again each time it changes: an item joins it, or one leaves
 //! it at the end of its retention (see [`Request::needs_triage`]). Triage that says it needs
 //! action makes it wait for the owner ([`State::Waiting`]): nothing acts on it. The owner can
-//! ignore it, which a later item doesn't undo, or have it triaged again. A handler's follow that
+//! ignore it, or have it triaged again. An ignored request stays ignored through chatter, but a
+//! new direct ask brings it back (#2669): an item that @mentions the owner, requests their
+//! review, writes to them alone or assigns them something (see [`super::Ask`]) makes it wait
+//! for them again, to be triaged again, and it says who asked (see [`Back`]). The owner can also
+//! stop ignoring it themselves (see [`Requests::unignore`]). A handler's follow that
 //! stops at its bounds hands its request over to the owner, and so does a built-in handler that
 //! declines one, such as a pull request too big to review (see [`Held`]).
 //!
@@ -18,7 +22,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{Item, Ref, Source, cut, redacted};
+use super::{Ask, Item, Ref, Source, cut, redacted};
 use crate::profile::Profile;
 
 /// The requests' file in the Inbox's folder.
@@ -158,6 +162,34 @@ pub struct Held {
     pub why: String,
 }
 
+/// What brought an ignored request back (#2669): a new direct ask (see [`Requests::add`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Back {
+    /// Who asked, by name, or by ID when their source gave no name.
+    pub by: String,
+    /// How they asked.
+    pub kind: Ask,
+    /// When, in seconds since the Unix epoch.
+    pub at: u64,
+}
+
+impl Back {
+    /// What brought `item` back, if it asks directly.
+    fn of(item: &Item) -> Option<Self> {
+        let kind = item.ask?;
+        let by = if item.sender.name.trim().is_empty() {
+            &item.sender.id
+        } else {
+            &item.sender.name
+        };
+        Some(Self {
+            by: by.clone(),
+            kind,
+            at: item.at,
+        })
+    }
+}
+
 /// Items about one thing, and what became of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -178,6 +210,10 @@ pub struct Request {
     /// Whether a handler handed it over to the owner, who has it now (see [`Held`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Held>,
+    /// What brought it back after the owner ignored it, until they ignore it again (see
+    /// [`Back`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back: Option<Back>,
 }
 
 impl Request {
@@ -329,7 +365,9 @@ impl Requests {
     /// nothing. Otherwise it joins the request that shares a ref with it, or starts one. An
     /// item that shares refs with several requests joins them into the oldest: they were
     /// about one thing. The merged request is ignored only if all of them were; else it is
-    /// triaged again.
+    /// triaged again. An item that asks the owner directly (see [`super::Ask`]) brings an
+    /// ignored request back: it waits for them, to be triaged again, and says who asked (see
+    /// [`Back`]). Other items leave it ignored.
     pub fn add(&mut self, item: Item) -> Added {
         if let Some(request) = self
             .requests
@@ -351,9 +389,11 @@ impl Requests {
                 triage: None,
                 grades: Vec::new(),
                 held: None,
+                back: None,
             });
             return Added::New(id);
         };
+        let back = Back::of(&item);
         let mut merged = Vec::new();
         for &at in rest.iter().rev() {
             merged.push(self.requests.remove(at));
@@ -366,6 +406,7 @@ impl Requests {
                 request.items.extend(other.items);
                 request.grades.extend(other.grades);
                 request.revision = request.revision.max(other.revision);
+                request.back = request.back.take().or(other.back);
             }
             request.grades.sort_by_key(|grade| grade.at);
             request.triage = None;
@@ -374,6 +415,12 @@ impl Requests {
             } else {
                 State::New
             };
+        }
+        if request.state == State::Ignored
+            && let Some(back) = back
+        {
+            request.state = State::Waiting;
+            request.back = Some(back);
         }
         request.items.push(item);
         request.changed();
@@ -431,9 +478,35 @@ impl Requests {
         Ok(())
     }
 
-    /// The owner ignores request `id`.
+    /// The owner ignores request `id`, until a new direct ask brings it back (see
+    /// [`Requests::add`]).
     pub fn ignore(&mut self, id: &str) -> Result<()> {
-        self.get_mut(id)?.state = State::Ignored;
+        let request = self.get_mut(id)?;
+        request.state = State::Ignored;
+        request.back = None;
+        Ok(())
+    }
+
+    /// The owner stops ignoring request `id`: it stands where it stood before, as its triage
+    /// and its handler say. One a handler handed over to them waits for them; one with a
+    /// triage of its revision waits if that triage said it needs action, or is triaged; any
+    /// other is triaged again. Fails for a request that isn't ignored.
+    pub fn unignore(&mut self, id: &str) -> Result<()> {
+        let request = self.get_mut(id)?;
+        if request.state != State::Ignored {
+            bail!("request {id} isn't ignored");
+        }
+        let current = request
+            .triage
+            .as_ref()
+            .filter(|triage| triage.revision == request.revision);
+        request.state = match (&request.held, current) {
+            (Some(_), _) => State::Waiting,
+            (None, Some(triage)) if triage.verdict == Verdict::Act => State::Waiting,
+            (None, Some(_)) => State::Triaged,
+            (None, None) => State::New,
+        };
+        request.back = None;
         Ok(())
     }
 
@@ -576,6 +649,7 @@ mod tests {
             account: None,
             cc_only: false,
             answered: false,
+            ask: None,
         };
         Item::keep(source, arrived, seen)
     }
@@ -772,6 +846,172 @@ mod tests {
         assert_eq!(request.state, State::New);
         assert!(request.needs_triage());
         assert!(requests.ignore("nope").is_err());
+    }
+
+    /// Each kind of direct ask brings an ignored request back (#2669): a new @mention, review
+    /// request, message to the owner alone or assignment makes it wait for them, to be
+    /// triaged again, and says who asked, how and when. Triage then decides where it stands;
+    /// ignoring it again forgets what brought it back.
+    #[test]
+    fn a_new_direct_ask_brings_an_ignored_request_back_to_be_triaged_again() {
+        let asks = [
+            Ask::Mention,
+            Ask::ReviewRequest,
+            Ask::DirectMessage,
+            Ask::Assignment,
+        ];
+        for ask in asks {
+            let mut requests = Requests::default();
+            let id = requests
+                .add(item(Source::Mail, "m1", "inbox", WIDGETS_PR, NOW))
+                .id()
+                .to_owned();
+            requests
+                .record_triage(&id, triage(Verdict::Act, 0))
+                .unwrap();
+            requests.ignore(&id).unwrap();
+
+            let mut asked = item(Source::Teams, "t1", "chat-7", WIDGETS_PR, NOW + 60);
+            asked.sender.name = "Bob".into();
+            asked.ask = Some(ask);
+            assert_eq!(requests.add(asked), Added::Joined(id.clone()));
+            let request = requests.get(&id).unwrap();
+            assert_eq!(request.state, State::Waiting, "{ask:?}");
+            assert!(request.needs_triage(), "{ask:?}");
+            let back = Back {
+                by: "Bob".into(),
+                kind: ask,
+                at: NOW + 60,
+            };
+            assert_eq!(request.back.as_ref(), Some(&back), "{ask:?}");
+            let shown = crate::inbox::view::request_json(request, false);
+            let at_ms = (NOW + 60) * 1000;
+            let json = serde_json::json!({ "by": "Bob", "kind": ask, "at_ms": at_ms });
+            assert_eq!(shown["back"], json);
+            let described = crate::inbox::view::describe(request, &chrono::Utc);
+            assert!(
+                described.contains("back: Bob asked you again") && described.contains(ask.words()),
+                "{described}"
+            );
+
+            requests
+                .record_triage(&id, triage(Verdict::Fyi, 1))
+                .unwrap();
+            let request = requests.get(&id).unwrap();
+            assert_eq!(request.state, State::Triaged, "{ask:?}");
+            assert!(!request.needs_triage());
+            requests.ignore(&id).unwrap();
+            assert_eq!(requests.get(&id).unwrap().back, None);
+        }
+
+        let mut requests = Requests::default();
+        let id = requests
+            .add(item(Source::Mail, "m1", "inbox", WIDGETS_PR, NOW))
+            .id()
+            .to_owned();
+        requests.ignore(&id).unwrap();
+        let mut nameless = item(Source::Github, "n1", "widgets", WIDGETS_PR, NOW + 1);
+        nameless.sender = Sender {
+            id: "bob-gh".into(),
+            name: String::new(),
+        };
+        nameless.ask = Some(Ask::ReviewRequest);
+        requests.add(nameless);
+        let back = requests.get(&id).unwrap().back.clone().unwrap();
+        assert_eq!(back.by, "bob-gh");
+    }
+
+    /// Chatter leaves an ignored request ignored (#2669): a comment, a reply or a message that
+    /// doesn't ask the owner joins it, untriaged. A direct ask that starts a request of its
+    /// own, or joins one that isn't ignored, says nothing came back.
+    #[test]
+    fn chatter_leaves_an_ignored_request_ignored() {
+        let mut requests = Requests::default();
+        let id = requests
+            .add(item(Source::Mail, "m1", "inbox", WIDGETS_PR, NOW))
+            .id()
+            .to_owned();
+        requests.ignore(&id).unwrap();
+        for (at, source) in [
+            Source::Teams,
+            Source::Github,
+            Source::AzureBoards,
+            Source::Mail,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chatter = item(source, &format!("c{at}"), "x", WIDGETS_PR, NOW + 1);
+            assert_eq!(requests.add(chatter), Added::Joined(id.clone()));
+        }
+        let request = requests.get(&id).unwrap();
+        assert_eq!(request.state, State::Ignored);
+        assert!(!request.needs_triage());
+        assert_eq!(request.back, None);
+
+        let mut fresh = item(Source::Teams, "t9", "chat-7", "AB#4521", NOW);
+        fresh.ask = Some(Ask::Mention);
+        let new = requests.add(fresh);
+        assert!(matches!(&new, Added::New(other) if *other != id));
+        let mut again = item(Source::Teams, "t10", "chat-7", "AB#4521", NOW + 1);
+        again.ask = Some(Ask::Mention);
+        requests.add(again);
+        let request = requests.get(new.id()).unwrap();
+        assert_eq!(request.state, State::New);
+        assert_eq!(request.back, None);
+    }
+
+    /// Stop ignoring puts a request back where it stood (#2669): one whose triage of its
+    /// revision said it needs action waits, one triaged as information is triaged, one a
+    /// handler handed over waits, and one with no current triage is triaged again. It fails
+    /// for a request that isn't ignored, or isn't there.
+    #[test]
+    fn stop_ignoring_puts_a_request_back_where_its_triage_put_it() {
+        let mut requests = Requests::default();
+        let add = |requests: &mut Requests, id: &str, text: &str| {
+            requests
+                .add(item(Source::Mail, id, "inbox", text, NOW))
+                .id()
+                .to_owned()
+        };
+        let act = add(&mut requests, "m1", WIDGETS_PR);
+        requests
+            .record_triage(&act, triage(Verdict::Act, 0))
+            .unwrap();
+        let fyi = add(&mut requests, "m2", "AB#4521");
+        requests
+            .record_triage(&fyi, triage(Verdict::Fyi, 0))
+            .unwrap();
+        let held = add(&mut requests, "m3", "AB#4522");
+        requests
+            .record_triage(&held, triage(Verdict::Fyi, 0))
+            .unwrap();
+        requests.hold(&held, "review", NOW, "too big").unwrap();
+        let stale = add(&mut requests, "m4", "AB#4523");
+        requests
+            .record_triage(&stale, triage(Verdict::Act, 0))
+            .unwrap();
+
+        assert!(requests.unignore(&act).is_err());
+        for id in [&act, &fyi, &held, &stale] {
+            requests.ignore(id).unwrap();
+        }
+        requests.add(item(Source::Teams, "t1", "chat-7", "AB#4523", NOW + 1));
+        for (id, state) in [
+            (&act, State::Waiting),
+            (&fyi, State::Triaged),
+            (&held, State::Waiting),
+            (&stale, State::New),
+        ] {
+            requests.unignore(id).unwrap();
+            let request = requests.get(id).unwrap();
+            assert_eq!(request.state, state, "{id}");
+            assert_eq!(request.back, None);
+        }
+        assert!(requests.get(&stale).unwrap().needs_triage());
+        let error = requests.unignore(&act).unwrap_err().to_string();
+        assert_eq!(error, format!("request {act} isn't ignored"));
+        assert!(requests.unignore("nope").is_err());
     }
 
     /// Retention removes the items kept longer ago than the retention period and the grades
