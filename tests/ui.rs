@@ -18746,8 +18746,9 @@ fn mentions_of_known_peers_are_chips_in_their_avatar_color_and_meet_wcag_aa() {
 }
 
 /// #N in a message links to issue N of the linked tracker's repository, opening a new tab
-/// and named for the issue; without a linked tracker, or with a repository name that isn't
-/// one, #N stays text, and messages redraw when the tracker is linked.
+/// and named for the issue (in a peer's message with its host, github.com, after it, #2624);
+/// without a linked tracker, or with a repository name that isn't one, #N stays text, and
+/// messages redraw when the tracker is linked.
 #[test]
 fn issue_numbers_in_chat_link_to_the_linked_trackers_issues() {
     chat_markdown_cases("issues");
@@ -19710,8 +19711,8 @@ fn task_text_shows_as_markdown_and_markup_stays_text() {
 /// Text from outside (a request, a peer's output) is drawn inert (#2624): an <img onerror>, a
 /// script and HTML comments stay text, a remote Markdown image is never loaded and shows as
 /// "image blocked: <host>", zero-width and bidi characters show as markers with their count,
-/// and a link shows its destination host. The cases (tests/markdown_inert.test.cjs) run in
-/// node, which loads ui/markdown.js as the page does.
+/// and a link, an issue's or pull request's #N too, shows its destination host. The cases
+/// (tests/markdown_inert.test.cjs) run in node, which loads ui/markdown.js as the page does.
 #[test]
 fn untrusted_markdown_blocks_remote_images_shows_link_hosts_and_reveals_hidden_characters() {
     let cases =

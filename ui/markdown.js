@@ -20,9 +20,9 @@
 // is always text: an <img onerror>, a <script> or an HTML comment shows as written and never
 // runs. A Markdown image ![alt](src) shows only from this page's own server (a path that starts
 // with one /) or a data:image address; any other image is never loaded, and shows as "image
-// blocked: <host>". With `untrusted: true` in refs, every web link also shows its destination
-// host after its text (so "[https://good.example](https://evil.example)" can't hide where it
-// goes), and every zero-width, other invisible and bidi (text direction) control character shows
+// blocked: <host>". With `untrusted: true` in refs, every web link, a #N one too, also shows its
+// destination host after its text (so "[https://good.example](https://evil.example)" can't hide
+// where it goes), and every zero-width, other invisible and bidi (text direction) control character shows
 // as a ⟨U+XXXX⟩ marker, with the count of them in the whole text in a note above it.
 "use strict";
 
@@ -125,10 +125,17 @@ function mdRefs(text, refs) {
       }
     } else if (issue && repo) {
       const pull = refs.pulls instanceof Set && refs.pulls.has(Number(issue));
-      node = mdEl("a", {
-        class: "md-issue", href: `https://github.com/${repo}/${pull ? "pull" : "issues"}/${issue}`, target: "_blank", rel: "noopener",
-        "aria-label": `${pull ? "Pull request" : "Issue"} #${issue} of ${repo} on GitHub (opens a new tab)`, text: `#${issue}`,
-      });
+      const href = `https://github.com/${repo}/${pull ? "pull" : "issues"}/${issue}`;
+      const kind = pull ? "Pull request" : "Issue";
+      const attrs = { class: "md-issue", href, target: "_blank", rel: "noopener" };
+      if (refs.untrusted) {
+        // As any link in text from outside, its host shows after its text (mdLink).
+        const host = mdHost(href);
+        node = mdEl("a", { ...attrs, "aria-label": `${kind} #${issue} (${host}) of ${repo} (opens a new tab)` },
+          `#${issue}`, mdEl("span", { class: "md-host", text: ` (${host})` }));
+      } else {
+        node = mdEl("a", { ...attrs, "aria-label": `${kind} #${issue} of ${repo} on GitHub (opens a new tab)`, text: `#${issue}` });
+      }
     }
     if (!node) continue;
     if (m.index > last) nodes.push(...mdShow(text.slice(last, m.index), refs));

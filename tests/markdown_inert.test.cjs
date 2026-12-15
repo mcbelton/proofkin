@@ -146,6 +146,21 @@ function linkHosts() {
   // Text Proofkin trusts (without untrusted) links as before.
   const [trusted] = named(page.renderMarkdown(cases[0][0]), "a");
   assert.equal(trusted.textContent, "https://good.example/login");
+  // An issue's #N and a pull request's, linked to GitHub, show their host too, each named for
+  // what it is; in text Proofkin trusts they show as #N.
+  const refs = { issues: "acme/app", pulls: vm.runInContext("new Set([7])", page) };
+  for (const context of [page, bare]) {
+    const md = context.renderMarkdown("Fixes #12, see #7.", { ...refs, pulls: vm.runInContext("new Set([7])", context), untrusted: true });
+    assert.deepEqual(named(md, "a").map((a) => [a.getAttribute("href"), a.textContent, a.getAttribute("aria-label")]), [
+      ["https://github.com/acme/app/issues/12", "#12 (github.com)", "Issue #12 (github.com) of acme/app (opens a new tab)"],
+      ["https://github.com/acme/app/pull/7", "#7 (github.com)", "Pull request #7 (github.com) of acme/app (opens a new tab)"],
+    ]);
+    for (const a of named(md, "a")) assert.deepEqual(classed(a, "md-host").map((s) => s.textContent), [" (github.com)"]);
+  }
+  assert.deepEqual(named(page.renderMarkdown("Fixes #12, see #7.", refs), "a").map((a) => [a.textContent, a.getAttribute("aria-label")]), [
+    ["#12", "Issue #12 of acme/app on GitHub (opens a new tab)"],
+    ["#7", "Pull request #7 of acme/app on GitHub (opens a new tab)"],
+  ]);
   console.log("ok: every link shows its destination host after its text");
 }
 

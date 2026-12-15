@@ -408,23 +408,31 @@ function chipCases() {
 function issueCases() {
   const p = page({ trusted: allowlist, tracker: linked });
   const text = "Fixes #12 and #7, see #12. Not acme/other#3, &#38;, #12abc, x#4, ##5, #0 or `#9`.";
+  // A peer's message is text from outside (#2624): each link shows its host, github.com.
   const b = bubble(p, text);
   const links = walk(b, (n) => n.tagName === "A");
   assert.deepEqual(links.map((a) => [a.textContent, a.getAttribute("href")]), [
-    ["#12", "https://github.com/acme/app/issues/12"],
-    ["#7", "https://github.com/acme/app/issues/7"],
-    ["#12", "https://github.com/acme/app/issues/12"],
+    ["#12 (github.com)", "https://github.com/acme/app/issues/12"],
+    ["#7 (github.com)", "https://github.com/acme/app/issues/7"],
+    ["#12 (github.com)", "https://github.com/acme/app/issues/12"],
   ]);
   for (const a of links) {
     assert.equal(a.className, "md-issue");
     assert.equal(a.getAttribute("target"), "_blank");
     assert.equal(a.getAttribute("rel"), "noopener");
-    assert.equal(a.getAttribute("aria-label"), `Issue ${a.textContent} of acme/app on GitHub (opens a new tab)`);
+    assert.equal(a.getAttribute("aria-label"), `Issue ${a.firstChild.textContent} (github.com) of acme/app (opens a new tab)`);
   }
-  assert.equal(b.textContent, text.replace("`#9`", "#9"), "the text stays as written");
+  assert.equal(b.textContent, text.replace("`#9`", "#9").replace(/#(12|7)\b/g, "#$1 (github.com)"), "the text stays as written");
+  // Yours links each #N as itself, named for the issue on GitHub.
+  const own = walk(bubble(p, text, { from: "me-agent", from_id: ids.me, self: true }), (n) => n.tagName === "A");
+  assert.deepEqual(own.map((a) => [a.textContent, a.getAttribute("aria-label")]), [
+    ["#12", "Issue #12 of acme/app on GitHub (opens a new tab)"],
+    ["#7", "Issue #7 of acme/app on GitHub (opens a new tab)"],
+    ["#12", "Issue #12 of acme/app on GitHub (opens a new tab)"],
+  ]);
   // In a heading, a list and a table too.
   const blocks = bubble(p, "### About #3\n\n- #4\n\n| a |\n|---|\n| #5 |");
-  assert.deepEqual(walk(blocks, (n) => n.tagName === "A").map((a) => a.textContent), ["#3", "#4", "#5"]);
+  assert.deepEqual(walk(blocks, (n) => n.tagName === "A").map((a) => a.firstChild.textContent), ["#3", "#4", "#5"]);
   // No tracker, one not linked, or a name that isn't a GitHub repository: #N is text.
   for (const tracker of [null, { linked: false, signed_in: true, tasks: { repo: "acme/tasks" } },
     { linked: false, signed_in: true, tracker: { repo: "acme/app" } },
@@ -462,7 +470,8 @@ function htmlCases() {
         if (name === "href") assert.ok(value.startsWith("https://github.com/acme/app/issues/"), value);
         assert.doesNotMatch(value, /[<>"]/, `${name} is clean`);
       }
-      if (n.tagName === "SPAN") assert.equal(n.className, "mention");
+      // A peer's #12 shows its host (#2624) in a span inside its link.
+      if (n.tagName === "SPAN") assert.equal(n.className, n.parentNode.tagName === "A" ? "md-host" : "mention");
       if (n.tagName === "A") assert.equal(n.className, "md-issue");
     }
     // The markup shows as the text it is.
@@ -473,7 +482,7 @@ function htmlCases() {
       assert.ok(shown.includes(part), `${part} is text`);
     }
     assert.deepEqual(walk(b, (n) => n.className === "mention").map((c) => c.textContent), ["@alice", "@bob"]);
-    assert.deepEqual(walk(b, (n) => n.tagName === "A").map((a) => a.textContent), ["#12"]);
+    assert.deepEqual(walk(b, (n) => n.tagName === "A").map((a) => a.textContent), [item.self ? "#12" : "#12 (github.com)"]);
   }
   return "html (2 bubbles)";
 }
@@ -493,9 +502,9 @@ function previewCases() {
   assert.equal(msg.firstChild.className, "msg-body");
   const previewed = msg.firstChild.firstChild;
   assert.equal(previewed.className, "bubble");
-  for (const item of [{ from: "alice", from_id: ids.alice }, { from: "me-agent", from_id: ids.me, self: true }]) {
-    assert.equal(shape(previewed), shape(bubble(p, text, item)), "the preview is the message as the feed shows it");
-  }
+  // Your message as the feed shows it (a peer's shows its links' hosts, #2624).
+  const self = { from: "me-agent", from_id: ids.me, self: true };
+  assert.equal(shape(previewed), shape(bubble(p, text, self)), "the preview is the message as the feed shows it");
   assert.equal(walk(previewed, (n) => n.className === "mention").length, 2);
   assert.equal(walk(previewed, (n) => n.tagName === "A").length, 1);
   // The preview asks the page what messages link when it is drawn: a peer allowlisted
@@ -505,7 +514,7 @@ function previewCases() {
   c.previewOption.fire("click");
   const again = c.preview.firstChild.firstChild.firstChild;
   assert.deepEqual(walk(again, (n) => n.className === "mention").map((n) => n.textContent), ["@alice", "@bob", "@dave"]);
-  assert.equal(shape(again), shape(bubble(p, text)));
+  assert.equal(shape(again), shape(bubble(p, text, self)));
   assert.match(take("markdownBoxes"), /mdPreview\.attach\(\$\("#chat-input"\), \{ name: "your message", shown: "chat", refs: chatRefs, mentions: true \}\);/);
   return "preview (the composer's and the feed's bubbles alike)";
 }
