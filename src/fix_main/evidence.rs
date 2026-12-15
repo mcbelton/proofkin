@@ -2,12 +2,12 @@
 //! run `gh` in their sandbox, so before the boss starts the plan, it reads with its own GitHub
 //! account what the failed run shows ([`gather`]): the names of its failing jobs, the end of each
 //! one's failed steps' log as a CI-fix round reads it ([`crate::pulls::ci::failed_job_log`]),
-//! and, for the UX check, the failing screens and their errors of the run's `ux-report`
-//! artifact. It puts them under the text of the step that finds the merge that broke main
-//! ([`insert`]): the step named `find`, else the plan's first step that runs a model. The logs
-//! are cut to their ends so that the plan stays within [`crate::plan_improve::MAX_PLAN`], and
-//! no failing job is left out. What it couldn't read, the step's text says is missing: that
-//! never fails the plan.
+//! and, for the UX check, the failing screens and their errors of the run's small `ux-summary`
+//! artifact, else of its `ux-report`. It puts them under the text of the step that finds the
+//! merge that broke main ([`insert`]): the step named `find`, else the plan's first step that
+//! runs a model. The logs are cut to their ends so that the plan stays within
+//! [`crate::plan_improve::MAX_PLAN`], and no failing job is left out. What it couldn't read, the
+//! step's text says is missing: that never fails the plan.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -22,12 +22,16 @@ use crate::plan::{Plan, Step};
 
 /// The step that finds the merge that broke main.
 const FIND: &str = "find";
-/// The UX check's report, the artifact its workflow uploads (see e2e/ux/summary-reporter.mjs),
-/// and the files of it read: its failures, else its summary.
+/// The UX check's artifacts that its workflow uploads (see e2e/ux/summary-reporter.mjs): its
+/// failures alone, and its whole report with them; and the files of either read: its
+/// failures, else its summary.
+const UX_FAILURES_ARTIFACT: &str = "ux-summary";
 const UX_REPORT: &str = "ux-report";
 const UX_FAILURES: &str = "failures.json";
 const UX_SUMMARY: &str = "summary.md";
-/// The largest `ux-report` zip read: it holds the screenshots too.
+/// The largest zip read of `ux-summary`, and of `ux-report`, which holds the screenshots and
+/// traces too: read only when `ux-summary` gave no failures, as in a run from before it.
+const UX_FAILURES_MAX_BYTES: u64 = 16 << 20;
 const UX_REPORT_MAX_BYTES: u64 = 100 << 20;
 /// The most failing jobs whose logs are read.
 const MAX_LOGS: usize = 8;
@@ -47,7 +51,8 @@ pub(super) struct Evidence {
     pub(super) run: u64,
     /// The failing jobs of its latest attempt.
     pub(super) jobs: Vec<JobLog>,
-    /// The UX check's failing screens and their errors, from its `ux-report` artifact.
+    /// The UX check's failing screens and their errors, from its `ux-summary` or `ux-report`
+    /// artifact.
     pub(super) ux: Option<String>,
     /// What it couldn't read, and why, each as "the log of job `test` (…)".
     pub(super) missing: Vec<String>,
@@ -65,8 +70,8 @@ pub(super) fn ux_check(title: &str) -> bool {
     title.to_ascii_lowercase().starts_with("ux check")
 }
 
-/// Reads the evidence of run `run` of `repo` with `gh`, whose `ux-report` artifact the UX check
-/// (`ux_check`) has. It doesn't fail: what it couldn't read is missing.
+/// Reads the evidence of run `run` of `repo` with `gh`, whose `ux-summary` and `ux-report`
+/// artifacts the UX check (`ux_check`) has. It doesn't fail: what it couldn't read is missing.
 pub(super) async fn gather(gh: &Github, repo: &str, run: u64, ux_check: bool) -> Evidence {
     let mut found = Evidence {
         run,
@@ -133,31 +138,67 @@ pub(super) async fn gather(gh: &Github, repo: &str, run: u64, ux_check: bool) ->
             why(&e)
         )),
     }
-    let screens = "the UX check's failing screens";
-    match gh
-        .artifact_zip(repo, run, UX_REPORT, UX_REPORT_MAX_BYTES)
-        .await
-    {
-        Ok(Some(zip)) => match ux_failures(&zip) {
-            Ok(Some(failures)) => found.ux = Some(failures),
-            Ok(None) => found.missing.push(format!(
-                "{screens}: run {run}'s {UX_REPORT} artifact has no failures nor summary"
-            )),
-            Err(e) => found.missing.push(format!(
-                "{screens} (run {run}'s {UX_REPORT} artifact couldn't be read: {})",
+    read_ux(&mut found, ux_check, |name, limit| {
+        gh.artifact_zip(repo, run, name, limit)
+    })
+    .await;
+    found
+}
+
+/// Reads the UX check's failing screens of run `found.run` into `found`, with `fetch`, which
+/// gives artifact `name`'s zip of at most `limit` bytes, none when the run has no such
+/// artifact: from `ux-summary`, else from `ux-report`. What it couldn't read is missing: for a
+/// run that isn't the UX check's (`ux_check`), only when it has one of them.
+async fn read_ux<F, Fut>(found: &mut Evidence, ux_check: bool, fetch: F)
+where
+    F: Fn(&'static str, u64) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Vec<u8>>>>,
+{
+    let run = found.run;
+    let mut why_not = Vec::new();
+    let mut absent = Vec::new();
+    let mut seen = false;
+    for (name, limit) in [
+        (UX_FAILURES_ARTIFACT, UX_FAILURES_MAX_BYTES),
+        (UX_REPORT, UX_REPORT_MAX_BYTES),
+    ] {
+        match fetch(name, limit).await {
+            Ok(Some(zip)) => {
+                seen = true;
+                match ux_failures(&zip) {
+                    Ok(Some(failures)) => {
+                        found.ux = Some(failures);
+                        return;
+                    }
+                    Ok(None) => why_not.push(format!(
+                        "run {run}'s {name} artifact has no failures nor summary"
+                    )),
+                    Err(e) => why_not.push(format!(
+                        "run {run}'s {name} artifact couldn't be read: {}",
+                        why(&e)
+                    )),
+                }
+            }
+            Ok(None) => absent.push(name),
+            Err(e) => why_not.push(format!(
+                "run {run}'s {name} artifact couldn't be read: {}",
                 why(&e)
             )),
-        },
-        Ok(None) if ux_check => found
-            .missing
-            .push(format!("{screens}: run {run} has no {UX_REPORT} artifact")),
-        Err(e) if ux_check => found.missing.push(format!(
-            "{screens} (run {run}'s {UX_REPORT} artifact couldn't be read: {})",
-            why(&e)
-        )),
-        _ => {}
+        }
     }
-    found
+    if !ux_check && !seen {
+        return;
+    }
+    if !absent.is_empty() {
+        why_not.push(format!(
+            "run {run} has no {} artifact",
+            absent.join(" nor ")
+        ));
+    }
+    found.missing.push(format!(
+        "the UX check's failing screens ({})",
+        why_not.join("; ")
+    ));
 }
 
 impl Evidence {
@@ -439,8 +480,8 @@ fn why(e: &anyhow::Error) -> String {
     plain(&format!("{e:#}"), LINE_CHARS)
 }
 
-/// The UX check's failing screens and their errors, from its `ux-report` artifact's zip `zip`:
-/// of its failures, else of its summary; none when it has neither.
+/// The UX check's failing screens and their errors, from its `ux-summary` or `ux-report`
+/// artifact's zip `zip`: of its failures, else of its summary; none when it has neither.
 fn ux_failures(zip: &[u8]) -> anyhow::Result<Option<String>> {
     let failures = crate::pulls::ci::zip_text(zip, UX_FAILURES)?;
     if let Some(failures) = failures
@@ -767,6 +808,96 @@ mod tests {
             None
         );
         assert!(ux_failures(b"not a zip").is_err());
+    }
+
+    /// Artifacts of a run, by name, size and zip, which fetch as [`crate::pulls::ci::named_zip`]
+    /// does: one over the limit fails without a download. Each fetch's name goes in `asked`.
+    fn fetching<'a>(
+        artifacts: &'a [(&'static str, u64, Vec<u8>)],
+        asked: &'a std::cell::RefCell<Vec<&'static str>>,
+    ) -> impl Fn(&'static str, u64) -> std::future::Ready<anyhow::Result<Option<Vec<u8>>>> + 'a
+    {
+        move |name, limit| {
+            asked.borrow_mut().push(name);
+            std::future::ready(match artifacts.iter().find(|(n, ..)| *n == name) {
+                None => Ok(None),
+                Some((_, size, _)) if *size > limit => Err(anyhow::anyhow!(
+                    "it is {size} bytes, more than the {limit} read"
+                )),
+                Some((.., zip)) => Ok(Some(zip.clone())),
+            })
+        }
+    }
+
+    /// A `ux-report` over its cap, as the 299,104,471-byte one of #2698's run, still gives the
+    /// `find` step the failing screen and its error, from the small `ux-summary`, without
+    /// downloading the report; a run with no `ux-summary` reads its `ux-report` within its
+    /// cap, and one with neither readable says why for each.
+    #[tokio::test]
+    async fn the_failing_screens_come_from_ux_summary_when_ux_report_is_too_big() {
+        let failures = json!({
+            "found": [{
+                "screen": "Plans", "rule": 2, "check": "target size", "element": "button.run",
+                "measurement": "16 x 16 px, 4 px from button.stop", "width": 390,
+                "theme": "light",
+            }],
+            "broken": [{ "title": "ux › Health opens", "error": "Timeout 30000ms exceeded" }],
+        })
+        .to_string();
+        let zip = zip_of(&[("failures.json", &failures), ("summary.md", "# UX check\n")]);
+        let too_big = 299_104_471;
+        assert!(too_big > UX_REPORT_MAX_BYTES);
+        let artifacts = [
+            (UX_FAILURES_ARTIFACT, zip.len() as u64, zip.clone()),
+            (UX_REPORT, too_big, Vec::new()),
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut found = Evidence {
+            run: 49_404_034_942,
+            jobs: vec![job("ux", Some("1 failed"))],
+            ..Evidence::default()
+        };
+        read_ux(&mut found, true, fetching(&artifacts, &asked)).await;
+        assert_eq!(*asked.borrow(), [UX_FAILURES_ARTIFACT]);
+        assert!(found.missing.is_empty(), "{:?}", found.missing);
+        let plan = Plan::parse(&insert(DRAFTED, &found).unwrap()).unwrap();
+        let find = &step(&plan, "find").prompt;
+        for words in [
+            "Screen Plans:\n- rule 2, target size: button.run: 16 x 16 px, 4 px from button.stop \
+             (at 390 px, light)",
+            "- ux › Health opens: Timeout 30000ms exceeded",
+        ] {
+            assert!(find.contains(words), "{words:?} in {find}");
+        }
+
+        // A run from before ux-summary: its ux-report, when within its cap.
+        let older = [(UX_REPORT, zip.len() as u64, zip.clone())];
+        asked.borrow_mut().clear();
+        let mut found = Evidence::default();
+        read_ux(&mut found, true, fetching(&older, &asked)).await;
+        assert_eq!(*asked.borrow(), [UX_FAILURES_ARTIFACT, UX_REPORT]);
+        assert!(found.ux.unwrap().contains("Screen Plans:"));
+
+        // No ux-summary and a ux-report over its cap: both are named as missing.
+        let mut found = Evidence {
+            run: 7,
+            ..Evidence::default()
+        };
+        read_ux(&mut found, true, fetching(&artifacts[1..], &asked)).await;
+        assert_eq!(found.ux, None);
+        assert_eq!(
+            found.missing,
+            [format!(
+                "the UX check's failing screens (run 7's ux-report artifact couldn't be read: it \
+                 is {too_big} bytes, more than the {UX_REPORT_MAX_BYTES} read; run 7 has no \
+                 ux-summary artifact)"
+            )]
+        );
+
+        // Another check's run with neither: nothing about the UX check.
+        let mut found = Evidence::default();
+        read_ux(&mut found, false, fetching(&[], &asked)).await;
+        assert!(found.missing.is_empty() && found.ux.is_none());
     }
 
     /// What couldn't be read, the step's text says is missing, and the plan still starts with

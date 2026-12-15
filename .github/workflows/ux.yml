@@ -96,6 +96,19 @@ jobs:
       - name: Run the UX check
         working-directory: e2e
         run: npx playwright test
+      # The failures alone, small, apart from the screenshots and traces: the boss reads them
+      # for the plan that fixes a break of main (src/fix_main/evidence.rs), as ux-report can
+      # run to hundreds of MiB.
+      - name: Upload the failures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ux-summary
+          path: |
+            e2e/ux-report/summary.md
+            e2e/ux-report/failures.json
+          retention-days: 14
+          if-no-files-found: warn
       - name: Upload the screenshots and the report
         if: always()
         uses: actions/upload-artifact@v7

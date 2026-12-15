@@ -4122,8 +4122,9 @@ the plan that fixes it, and holds other merges until main passes. The details:
     - **The evidence is in the `find` step's text.** Steps can't run `gh` in their sandbox, so
       the boss reads with its own GitHub account, and puts in that step's text, what the step
       can't fetch: the names of the failing jobs, the tail of each failing job's log (as a
-      CI-fix round gets it), and, when the UX check failed, the summary of its `ux-report`:
-      the failing screens and their errors. A part it can't read is named there as missing.
+      CI-fix round gets it), and, when the UX check failed, its failures from the small
+      `ux-summary` artifact (else from `ux-report`): the failing screens and their errors. A
+      part it can't read is named there as missing.
     - **The `fix` step builds on `find`'s result, not on a patch.** `find` only reports, so
       `fix` runs `after find` without `apply=find` and gets find's result. A later step, such
       as the review or the pull request, applies the repair's change.
@@ -11473,7 +11474,8 @@ and on manual dispatch. Failures on `main` or in the nightly run open or update 
 **UX check is failing on main**, labeled `P0`, and the next pass on `main` closes it with a
 comment linking that run and its commit. It lists every failure in the job's summary, and
 uploads the screenshots and the report as the `ux-report` artifact whether it passes or
-fails. The node tests and the evidence job don't run it.
+fails, and its failures alone (`summary.md` and `failures.json`) as the small `ux-summary`
+artifact. The node tests and the evidence job don't run it.
 
 To run it locally (Node 20 or later):
 

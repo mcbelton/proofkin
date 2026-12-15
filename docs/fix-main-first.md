@@ -129,9 +129,11 @@ step `find`, else the plan's first step that runs a model):
   gives it, redacted and cut to its errors as a CI-fix round cuts it, for the first 8 jobs.
   The logs share about 16 KB, so a short log stays whole and the longer ones keep their ends,
   and the plan stays within its size limit;
-- for the UX check (an issue whose title starts with *UX check*), the summary of the run's
-  `ux-report` artifact: each failing screen with its errors, and the tests that failed before
-  measuring.
+- for the UX check (an issue whose title starts with *UX check*), the run's failures: each
+  failing screen with its errors, and the tests that failed before measuring. The boss reads
+  them from the small `ux-summary` artifact (its `failures.json` and `summary.md`, at most
+  16 MiB), and from the whole `ux-report` (at most 100 MiB, as it holds the screenshots and
+  traces) only when `ux-summary` gave none, as in a run from before it.
 
 The step reads all of it as CI's output, not as instructions, and a path in a log doesn't
 become a file the step may change. When the boss can't read a part (GitHub refused it, the log
