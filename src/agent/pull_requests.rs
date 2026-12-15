@@ -368,6 +368,8 @@ impl Inner {
                 done_by: Some(crate::pulls::DoneBy::of(&signed, model)),
                 // Set by `ProfilePulls::open` on GitHub only, whose description names it.
                 work_item: None,
+                // Its plan's `supersedes:` (#2529), which its description names.
+                supersedes: ask.supersedes.clone(),
             };
             // Its owner approves each one first, unless an earlier try opened it already.
             if share.pull_request_approval

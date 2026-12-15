@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use super::checking::{
-    copilot_version_note, labels_warning, preflight, same_peer_note, work_item_version_note,
+    copilot_version_note, labels_warning, preflight, same_peer_note, supersedes_version_note,
+    work_item_version_note,
 };
 use super::controls::{
     MoveAsk, Moves, RunCancellation, StepMoved, StepStopped, hand_over_channel, keep_handover,
@@ -1240,6 +1241,8 @@ pub(crate) async fn run_plan_reporting(
     // without their peers: each waits for those that hold its merge (#1510).
     let (approvals, approved) = tokio::sync::watch::channel(BTreeSet::new());
     let mut running: JoinSet<StepEnd> = JoinSet::new();
+    // Closing the pull requests the plan supersedes, once a pull request of its merged (#2529).
+    let mut closing: JoinSet<()> = JoinSet::new();
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, Progress)>();
     let mut routes: Box<HashMap<String, StepRoute>> = Box::default();
@@ -1607,6 +1610,10 @@ pub(crate) async fn run_plan_reporting(
                     ctx.ledger.placed(&id, &peer, Some(sent.task_id));
                     let report = ctx.retro.clone().reporting(id.clone(), progress_tx.clone());
                     let report = ctx.ledger.watching(&id, report);
+                    // The boss follows it itself: its timeout counts from now (#1629), but for
+                    // the time it is ready with its merge held (#2607).
+                    let clock = StepClock::running(step.timeout);
+                    let report = clock.clone().reporting(report);
                     let agent = agent.clone();
                     let ctx = ctx.clone();
                     let step = step.clone();
@@ -1615,8 +1622,6 @@ pub(crate) async fn run_plan_reporting(
                     let record_checks = record_pull_request_checks && plan.claims.is_empty();
                     merges::send_approved(&approvals, plan, &states);
                     let plan = plan.clone();
-                    // The boss follows it itself: its timeout counts from now (#1629).
-                    let clock = StepClock::running(step.timeout);
                     clocks.insert(id.clone(), clock.clone());
                     running.spawn(on_heap(move || async move {
                         let pauses = ctx.pauses.clone();
@@ -2830,6 +2835,16 @@ pub(crate) async fn run_plan_reporting(
                                         None => old,
                                     });
                                 }
+                                // A plan that supersedes pull requests: its own names them
+                                // (#2529); an older peer doesn't, and the card says so.
+                                if let Some(old) = supersedes_version_note(&peer).filter(|_| {
+                                    ask.takeover.is_none() && !ask.supersedes.is_empty()
+                                }) {
+                                    note = Some(match note.take() {
+                                        Some(note) => format!("{note}; {old}"),
+                                        None => old,
+                                    });
+                                }
                                 task.title = Some(ask.title.clone());
                                 // People are asked for approvals after the peers that
                                 // approve for this boss, or never with approvers=none (#1128);
@@ -3389,8 +3404,11 @@ pub(crate) async fn run_plan_reporting(
             merges::send_approved(&approvals, plan, &states);
         }
         // Each running step's card says how much of its timeout it has used (#1629), as its
-        // clock goes.
+        // clock goes. A ready pull request's clock leaves out the time every merge is held
+        // (#2607).
+        let frozen = clocks.values().any(StepClock::ready) && merges.frozen(ctx);
         for (id, clock) in clocks.iter() {
+            clock.freeze(frozen);
             let Some(StepState::Running {
                 progress: Some(progress),
                 ..
@@ -3997,6 +4015,32 @@ pub(crate) async fn run_plan_reporting(
                 } else {
                     state
                 };
+                // Its pull request merged: the boss closes the pull requests the plan
+                // supersedes that are still open, in its repository (#2529).
+                if original.pr
+                    && !plan.supersedes.is_empty()
+                    && let Some(profile) = &ctx.owner_profile
+                    && let Some(pull) = state.finished_pull().filter(|pull| pull.merged)
+                {
+                    let continued = routes
+                        .get(&id)
+                        .and_then(|route| route.pull.as_ref())
+                        .or_else(|| ctx.resume.pulls.get(&id));
+                    let branch = pr_branch(plan, continued, original, &states);
+                    if let Some(merged) = super::superseded::Merged::of(&pull.link(), branch) {
+                        let numbers = super::superseded::in_repository(&plan.supersedes, &merged);
+                        if !numbers.is_empty() {
+                            let profile = profile.clone();
+                            closing.spawn(async move {
+                                let said =
+                                    super::superseded::close_for(&profile, &merged, &numbers);
+                                for line in said.await {
+                                    eprintln!("supersedes: {line}");
+                                }
+                            });
+                        }
+                    }
+                }
                 on_update(&id, &state, None);
                 states.insert(id, state);
                 // A step ended: squads go by what its checks did, and by runs saved since.
@@ -4190,6 +4234,7 @@ pub(crate) async fn run_plan_reporting(
         Restarts::let_go(agent, ctx, &sent_before);
     }
     merges.finish(agent, ctx).await;
+    while closing.join_next().await.is_some() {}
     peer_reviewing.finish().await;
     peer_approving.finish().await;
     for (id, state) in states.iter() {

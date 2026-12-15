@@ -16,13 +16,15 @@
 //! cancelled while its checks run. A step its timeout cancels while it merges or runs its
 //! checks, as its member says or its words show (a member that doesn't say it, only its words
 //! do, has that time counted), runs again once with twice its timeout (see
-//! [`TimeoutResumes`]).
+//! [`TimeoutResumes`]). Nor does the time a pull request step's pull request is ready while its
+//! merge is held (#2607), by its own hold or a hold of every merge: that time it waits for a
+//! person, and counts as waited, so a hold longer than its timeout doesn't cancel it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::protocol::{Phase, Progress, TimeoutUse};
+use crate::protocol::{Phase, Progress, TimeoutUse, Waiting};
 
 use super::parsing::{MAX_TIMEOUT, parse_timeout, timeout_text};
 
@@ -74,12 +76,26 @@ struct Clock {
     /// too.
     checking: bool,
     seems_checking: bool,
+    /// Whether what its member said last shows its pull request is ready to merge, and
+    /// whether its merge is held now by its own hold, or by a hold of every merge (#2607).
+    ready: bool,
+    hold: bool,
+    frozen: bool,
     /// The awake time that counted toward its timeout, the time it waited at its member, the
     /// time it merged that didn't count, and the time its checks ran, which counts apart.
     ran: Duration,
     waited: Duration,
     merged: Duration,
     checked: Duration,
+    /// The part of the time it waited that its pull request was ready and its merge held.
+    held: Duration,
+}
+
+impl Clock {
+    /// Whether its pull request is ready and its merge held: its time doesn't count (#2607).
+    fn held(&self) -> bool {
+        self.ready && (self.hold || self.frozen)
+    }
 }
 
 impl StepClock {
@@ -111,10 +127,26 @@ impl StepClock {
     }
 
     /// Whether the step's time counts now: its task runs, or it merges its base branch in once
-    /// the time it merged is as long as its timeout (#1943).
+    /// the time it merged is as long as its timeout (#1943); but not while its pull request is
+    /// ready and its merge held (#2607).
     pub(super) fn runs(&self) -> bool {
         let clock = self.state.lock().unwrap();
-        clock.runs || clock.merging && self.merging_counts(&clock)
+        !clock.held() && (clock.runs || clock.merging && self.merging_counts(&clock))
+    }
+
+    /// Takes in whether the step's own merge hold holds its merge now (#2607).
+    pub(super) fn hold(&self, held: bool) {
+        self.state.lock().unwrap().hold = held;
+    }
+
+    /// Whether what its member said last shows its pull request ready to merge (#2607).
+    pub(super) fn ready(&self) -> bool {
+        self.state.lock().unwrap().ready
+    }
+
+    /// Takes in whether a hold of every merge holds the step's merge now (#2607).
+    pub(super) fn freeze(&self, frozen: bool) {
+        self.state.lock().unwrap().frozen = frozen;
     }
 
     /// Whether the time the step merges its base branch in counts toward its timeout: it has
@@ -146,8 +178,8 @@ impl StepClock {
     /// Takes in what its member says of the step: queued there (for a free slot, its machine
     /// or a free folder) or paused, it waits; reconnecting, it goes on as it did, as the
     /// member may well still run it; merging its base branch in, its time doesn't count
-    /// (#1943); running its checks after its model, nor does it (#2004); anything else, its
-    /// task runs.
+    /// (#1943); running its checks after its model, nor does it (#2004); its pull request ready
+    /// to merge, nor does it while its merge is held (#2607); anything else, its task runs.
     pub(super) fn saw(&self, progress: &Progress) {
         let mut clock = self.state.lock().unwrap();
         if progress.phase == Phase::Reconnecting {
@@ -155,6 +187,8 @@ impl StepClock {
         }
         clock.merging = false;
         clock.checking = false;
+        clock.ready = progress.phase == Phase::PullRequest
+            && (progress.ready_pull_request.is_some() || progress.waiting == Some(Waiting::Merge));
         clock.seems_merging =
             progress.merging || MERGING_WORDS.iter().any(|w| progress.text.contains(w));
         clock.seems_checking = progress.phase == Phase::Checking
@@ -188,12 +222,15 @@ impl StepClock {
     }
 
     /// Takes in a tick of its timeout's wait: `awake` time that `counted` toward it, or else
-    /// that the step merged, ran its checks, or waited at its member, if it did (time paused
-    /// while it runs is none of these).
+    /// that the step waited with its pull request ready and its merge held, merged, ran its
+    /// checks, or waited at its member, if it did (time paused while it runs is none of these).
     pub(super) fn tally(&self, awake: Duration, counted: bool) {
         let mut clock = self.state.lock().unwrap();
         if counted {
             clock.ran += awake;
+        } else if clock.held() {
+            clock.held += awake;
+            clock.waited += awake;
         } else if clock.merging {
             clock.merged += awake;
         } else if clock.checking {
@@ -204,7 +241,8 @@ impl StepClock {
     }
 
     /// What its card says of its timeout once its task ran: how much of it it used, "ran 16
-    /// min of its 1 h", the time it merged, which doesn't count, the time its checks ran,
+    /// min of its 1 h", the time it merged, which doesn't count, the time it waited with its
+    /// pull request ready and its merge held, which doesn't either, the time its checks ran,
     /// which counts apart ("ran 52 min of its 1 h; checks 14 min, counted apart"), and whether
     /// the time it merges counts now, as it merged as long as its timeout. None for a step
     /// without a timeout.
@@ -219,6 +257,10 @@ impl StepClock {
         let merged = clock.merged.as_secs();
         if merged > 0 {
             text += &format!(", not counting {} merging its base branch", span(merged));
+        }
+        let held = clock.held.as_secs();
+        if held > 0 {
+            text += &format!(", not counting {} with its merge held", span(held));
         }
         let checked = clock.checked.as_secs();
         if checked > 0 {
@@ -1014,6 +1056,134 @@ mod tests {
             clock.used().unwrap().text,
             "ran 52 min of its 1 h, not counting 25 min merging its base branch; checks 14 min, \
              counted apart"
+        );
+    }
+
+    /// A member following pull request step `ship`'s pull request: its rounds run for `runs`,
+    /// then it says the pull request is ready, and once `pauses` no longer hold its merge, the
+    /// boss merges it, which takes a minute, and it delivers.
+    async fn pull_member(
+        mut report: impl FnMut(Progress),
+        pauses: RunPauses,
+        runs: Duration,
+    ) -> Result<Delivered> {
+        report(Progress::new(Phase::Running, "the model is working"));
+        tokio::time::sleep(runs).await;
+        let url = "https://github.com/o/r/pull/5";
+        report(Progress {
+            ready_pull_request: Some(crate::protocol::ReadyPullRequest {
+                url: url.into(),
+                number: 5,
+                head: "abc123".into(),
+                without_ci: None,
+            }),
+            waiting: Some(Waiting::Merge),
+            ..Progress::new(
+                Phase::PullRequest,
+                format!("pull request #5: ready ({url})"),
+            )
+        });
+        let mut changes = pauses.subscribe();
+        changes
+            .wait_for(|p| !p.merge_holds.contains_key("ship"))
+            .await?;
+        tokio::time::sleep(minutes(1)).await;
+        Ok(Delivered {
+            ok: true,
+            output: "merged pull request #5".into(),
+            ..Delivered::default()
+        })
+    }
+
+    /// Issue #2607: a pull request step with `timeout=1h` whose rounds run 20 minutes, then
+    /// whose ready pull request's merge is held for 5 hours, isn't cancelled: the time it is
+    /// ready and held counts as waited, not run, and its card says so. Released, the boss
+    /// merges it, and the minute that takes counts again.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_pull_request_held_past_its_timeout_isnt_cancelled_and_merges_once_released() {
+        let clock = StepClock::at_member(Some(3600));
+        let pauses = RunPauses::default();
+        assert!(pauses.hold_merge("ship", "you"));
+        let work = pull_member(
+            clock.clone().reporting(|_| {}),
+            pauses.clone(),
+            minutes(20) + OFF,
+        );
+        let done = tokio::spawn(within_pauses(
+            clock.clone(),
+            pauses.clone(),
+            "ship".into(),
+            false,
+            work,
+        ));
+        tokio::time::sleep(minutes(5 * 60) + OFF).await;
+        assert!(!done.is_finished(), "held 4 h 40 min, it isn't cancelled");
+        assert!(!clock.runs() && clock.ticking());
+        assert_eq!(
+            clock.used().unwrap().text,
+            "ran 20 min of its 1 h, not counting 4 h 40 min with its merge held"
+        );
+        assert_eq!(
+            clock.timed_out(3600).to_string(),
+            "cancelled: it took longer than its timeout=1h: it ran 20 min and had waited 4 h \
+             40 min",
+            "the held time counts as waited"
+        );
+
+        assert!(pauses.release_merge("ship"));
+        let merged = done.await.unwrap().unwrap();
+        assert!(merged.ok && merged.output == "merged pull request #5");
+        assert!(clock.runs());
+        assert_eq!(
+            clock.used().unwrap().text,
+            "ran 21 min of its 1 h, not counting 4 h 40 min with its merge held"
+        );
+    }
+
+    /// Issue #2607: only the time its pull request is ready leaves a held merge out of the
+    /// step's timeout. A held step whose rounds run 2 hours before its pull request is ready is
+    /// cancelled at its 1 h timeout, as before. A hold of every merge leaves the ready time out
+    /// too, and its time counts again once that hold ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_pull_request_steps_other_work_still_counts_against_its_timeout() {
+        let clock = StepClock::at_member(Some(3600));
+        let pauses = RunPauses::default();
+        assert!(pauses.hold_merge("ship", "you"));
+        let work = pull_member(
+            clock.clone().reporting(|_| {}),
+            pauses.clone(),
+            minutes(120),
+        );
+        let start = Instant::now();
+        let error = within_pauses(clock.clone(), pauses, "ship".into(), false, work)
+            .await
+            .unwrap_err();
+        assert_eq!(start.elapsed(), minutes(60));
+        assert_eq!(
+            format!("{error:#}"),
+            "cancelled: it took longer than its timeout=1h: it ran 1 h and had waited 0 s"
+        );
+
+        let clock = StepClock::at_member(Some(3600));
+        clock.saw(&Progress::new(Phase::Running, "the model is working"));
+        clock.freeze(true);
+        assert!(clock.runs(), "not ready yet");
+        clock.tally(minutes(10), true);
+        clock.saw(&Progress {
+            waiting: Some(Waiting::Merge),
+            ..Progress::new(
+                Phase::PullRequest,
+                "pull request #5: ready for you to merge",
+            )
+        });
+        assert!(!clock.runs(), "ready, and every merge is held");
+        clock.tally(minutes(90), false);
+        clock.freeze(false);
+        assert!(clock.runs(), "the hold of every merge ended");
+        clock.tally(minutes(2), true);
+        assert_eq!(
+            clock.used().unwrap().text,
+            "ran 12 min of its 1 h, not counting 1 h 30 min with its merge held"
         );
     }
 }

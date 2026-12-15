@@ -354,6 +354,16 @@ conventions of proofkin (mcbelton/proofkin) say (wait: overlapping)*.
 
 Any other overlap, with a plan that has started or with an open pull request, adds its wait.
 
+**With a pull request the plan supersedes.** A pull request a `supersedes:` line names
+(`supersedes: #2502`) makes no wait, whether the overlap would add it or a `wait:` line
+writes it: it closes only after this plan's pull request merges, so a plan that waited for it
+would wait for ever. The plan check refuses a `wait:` line for one. Its overlap with the plan
+isn't listed as a wait. The plan's pull request names the superseded ones, and the boss
+closes each that is still open when ours merges
+([pull requests a plan supersedes](../README.md#pull-requests-a-plan-supersedes)). The
+drafter writes the line when the goal says the plan takes over pull requests, naming each one
+the goal names.
+
 ### A plan that waits for nothing
 
 Issue [#2577](https://github.com/mcbelton/proofkin/issues/2577). The conventions add the
@@ -370,6 +380,32 @@ waits for overlapping work starts at once with **Start without waiting** on its 
 urgent plan's card says, in the line under its title, what it waits for and why, with that
 button. The conventions' own `wait: off` is different: it turns the overlap waits off for
 every plan of the repository.
+
+### A plan that takes over pull requests
+
+Issue [#2529](https://github.com/mcbelton/proofkin/issues/2529). A plan that redoes another
+pull request's work, such as a Dependabot update whose CI fails, names it on a `supersedes:`
+line: `supersedes: #2502, #2506` (`#N` in the repository of its steps' folders, or
+`owner/repo#N`). Those pull requests make no wait: `wait: overlapping` adds none for them,
+when the plan is drafted or when it starts, and the plan check shows no overlap with them,
+since each closes only once the plan's own pull request merges. The other open pull requests
+that change the same files still make it wait. The plan check refuses an entry that isn't
+`#N` or `owner/repo#N`, one named twice, and a `wait:` line for one of them. When the goal
+says the plan takes over pull requests, the drafter writes the line, naming each one the goal
+names, and no `wait:` for them.
+
+The plan's pull request names them in its description, after the issues it closes:
+*Supersedes #2502, #2506.* (`#N` in its own repository, `owner/repo#N` in another). Once it
+merges, the boss checks on GitHub that it merged from its step's branch, then comments on
+each superseded pull request of the same repository that is still open, *Superseded by #N,
+which merged*, with its link, and closes it. A Dependabot or Renovate pull request gets the
+comment only, since its bot closes it itself once the update is on the base branch, and would
+take one closed for it as the update declined. One whose comment fails stays open. Those already
+merged or closed stay as they are, and so do those of another repository, which no pull
+request of the plan replaced. Only the boss's own runs close them, not a team run it leads
+for a peer, and only on GitHub: on Azure Repos `#N` names a work item, so the description
+doesn't name them either. A peer before v0.56.19 opens the pull request without the line,
+and the step's card says so; the boss still closes them.
 
 ## Labels for pull requests
 

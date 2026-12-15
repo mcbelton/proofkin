@@ -3090,8 +3090,12 @@ report after api,tests @helper Write a one-paragraph status report
   its timeout, not counting its checks. The time its member runs the step's checks after its
   model (`verify=`, on each attempt) doesn't count either, and has no limit of the timeout's:
   the checks keep their own limits, so a step whose model finishes in time isn't cancelled
-  while its checks run ([check time and timeouts](docs/check-time.md)). Once its task runs,
-  its card says how much of its timeout it has used (*Timeout: ran 52 min of its 1 h, not
+  while its checks run ([check time and timeouts](docs/check-time.md)). Nor does the time a
+  pull request step's pull request is ready while its merge is held (**Hold merge**,
+  `merge=hold`, or **Hold all merges**): it counts as waited, so a hold longer than its
+  timeout, overnight say, doesn't cancel the step ([Holding merges](#holding-merges)). Once
+  its task runs, its card says how much of its timeout it has used (*Timeout: ran 52 min of
+  its 1 h, not
   counting 25 min merging its base branch; checks 14 min, counted apart*), and while its
   member merges, whether this time counts. If its timeout still cancels it while it merges
   (it merged longer than its timeout, or a member on an older release doesn't say when it
@@ -3348,6 +3352,21 @@ after it**:
   `wait: off`: the plan waits for nothing, overlaps included, and runs beside them, so their
   pull requests may conflict. `wait: off` goes with no other `wait:` line, and stays with the
   plan through restarts and resumes ([#2577](https://github.com/mcbelton/proofkin/issues/2577)).
+- **A plan that takes over pull requests names them** with a `supersedes:` line, before its
+  steps: `supersedes: #2502, acme/app#2506` (`#N` is a pull request of the repository its
+  steps' folders are in; commas or spaces between them; several lines add up). The plan
+  makes no wait for them: the conventions' `wait: overlapping` leaves them out, and the plan
+  check shows no overlap with them. It refuses an entry written otherwise, one named twice,
+  and a `wait:` line for one of them, since such a pull request closes only once the plan's
+  own merges. When the goal says the plan takes over pull requests, the drafter writes the
+  line, naming each one the goal names
+  ([#2529](https://github.com/mcbelton/proofkin/issues/2529)). The plan's pull request names
+  them in its description (*Supersedes #2502, acme/app#2506.*), and once it merges, the boss
+  comments on each one in the same repository that is still open, naming the pull request
+  that merged, and closes it (a Dependabot or Renovate one closes itself, so it only gets the
+  comment). Those already merged or closed stay as they are, as do those of
+  another repository. A team run's boss closes none, and on Azure Repos neither happens. A
+  peer before v0.56.19 opens the pull request without the line, and the step's card says so.
 
 Each step's task shows them in `paused`: `waits` (each with `wait`, its card `text`, which
 names the files that make the plan wait while it waits, *...: both change ui/app.js*,
@@ -4019,6 +4038,14 @@ while, for example during a release (#1125):
   release it (#1198). A hold is kept with the run, so it survives restarts of the boss
   and of the step's agent; `merge=hold` holds the step once per run, so a released step
   stays released after a restart.
+- **Held time doesn't count against the step's timeout** (#2607). The time a step spends with
+  its pull request ready and its merge held, by its own hold or by **Hold all merges**,
+  counts as waited, not run, so a hold longer than the step's `timeout=`, overnight for
+  example, doesn't cancel it. Its card's Timeout line says so (*Timeout: ran 1 h of its 3 h,
+  not counting 4 h 40 min with its merge held*), and its timing reports the held time as
+  waited. The progress line still says **merge held by you**, and releasing the hold merges
+  as usual. Time before the pull request is ready (conflicts, CI fixes and review rounds), and
+  other work the step does while held, still counts against its `timeout=`.
 - **Holds survive a resume.** A run that resumes a stopped one, whether resumed
   automatically after its member stopped, by **Resume…** or by a lead's `resume_run`, keeps
   the merge holds and step holds of the steps it reuses or runs again, with the same who,
@@ -6250,7 +6277,8 @@ ship after ok pr @alice:shop
   peers that don't report the ready head still wait for a person. Add `merge=owner` (the
   builder's **Leave merging to the owner**) to always leave this step's merge to a person,
   or `merge=hold` (**Start with its merge held**) to start it with its merge
-  [held](#what-the-boss-does-by-itself) until you release it.
+  [held](#what-the-boss-does-by-itself) until you release it. The time it is ready and held
+  doesn't count against its `timeout=` ([holding merges](#holding-merges)).
   With the merge queue on (the default), the boss merges ready pull requests in turn per
   repository. It tests up to 4 together on a `proofkin/queue/<n>` branch with one CI run
   when the repository's CI runs on those branches (#1174). A pull request that takes its
@@ -6311,6 +6339,42 @@ ship after ok pr @alice:shop
   `merge=hold` and `delegate=off`. It needs edit access (`workspace-write` or `full`) in the
   folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
+
+#### Pull requests a plan supersedes
+
+A plan that takes over other pull requests, such as a bot's update whose CI fails, names
+them with a `supersedes:` line (#2529):
+
+```text
+supersedes: #2502, acme/app#2506
+fix @alice:app verify=test Redo the lopdf update the two pull requests make
+```
+
+- **What it names.** Pull requests of the plan's own repository as `#N`, others as
+  `owner/repo#N`; separate several with commas, or use several lines, which add up. A pull
+  request named twice counts once, and a name that isn't a pull request number is dropped
+  from the description. The drafter writes the line when the goal says the plan takes over
+  or supersedes pull requests, naming each one the goal names and no other.
+- **They make no wait.** A superseded pull request that changes the same files adds no
+  `wait: overlapping` wait, and the plan check refuses a `wait:` line for one: it would wait
+  for a pull request that closes only after ours merges. Where the plans' tracker repository
+  is the one the steps work in, `wait: #7` and `supersedes: acme/app#7` (or the reverse) name
+  the same pull request, and the check refuses them too.
+- **Ours names them.** The plan's pull request step opens its pull request with a
+  `Supersedes #2502, acme/app#2506` line in its description. On Azure Repos, where `#N` names
+  a work item, the description names none.
+- **The boss closes them when ours merges.** Once GitHub reports our pull request merged
+  from its step's branch, the boss comments on each superseded pull request of the same
+  repository that is still open, naming ours, and closes it. Dependabot and Renovate pull
+  requests get the comment only: their bot closes them once the update is on the base branch,
+  and would take one closed for it as the update declined. A superseded pull request that
+  is already merged or closed stays as it is, and so does one whose comment fails, which
+  stays open. Superseded pull requests in another repository, and those of a team run the
+  boss leads for a peer, are never closed. The results go to the boss's log; the card
+  doesn't show them.
+- **Peers.** Naming and closing need the folder's agent to run release 0.56.19 or later. The
+  step's card names an older peer, whose pull request doesn't name the superseded ones, and
+  the boss closes none for it.
 
 **After the run.** A plan without a `pr` step can still have its work opened: in the web
 UI, a finished run's card (under **Evidence runs**) has **Open pull request of `step`…**
@@ -6492,8 +6556,10 @@ signoff after review approve @carol claims=PARSE-2 Approve the parser change for
 | `priority: urgent`, `high`, `normal` or `low` | Says how much the plan's work matters: where its work waits for room, the higher priority starts first, and no step that runs stops. Without it, `normal`. Any case; another value is refused. You can change it while the plan runs or waits; see [plan priority](#plan-priority). |
 | `about: summary`, and the lines indented under it | Describes the plan in Markdown: its first line is the summary, and the lines indented under it continue it, as a step's text does, kept as written. At most 6,000 characters. A tracked run's issue shows it in an **About** section. |
 | `wait: #N`, `wait: owner/repo#N` or `wait: plan N` | Holds the whole plan: no step starts until the issue is closed as completed (or the pull request merged), or until plan N has finished with its pull requests merged. See [Plans that wait](#plans-that-wait-and-plans-that-touch-the-same-files). |
+| `supersedes: #N` or `supersedes: owner/repo#N`, several separated by commas | Names the pull requests this plan takes over, such as a bot's that failed CI. They make no wait: `wait: overlapping` adds none for them, and the plan check refuses a `wait:` line for one. The plan's pull request names them in its description, and when it merges the boss closes each that is still open. See [Pull requests a plan supersedes](#pull-requests-a-plan-supersedes) (#2529). |
 
-Use each of these lines at most once, except `wait:`, which a plan may have several of.
+Use each of these lines at most once, except `wait:` and `supersedes:`, which a plan may have
+several of; the pull requests of several `supersedes:` lines add up.
 `model:`, `effort:` and `context:` don't apply to sign-offs,
 pull requests, team steps or `@workiq` steps. The plan check warns about an unused
 choice, and refuses one that no peer a step may go to offers. Comments (`//`) stay out of the run, so say
