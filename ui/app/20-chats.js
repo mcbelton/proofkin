@@ -359,8 +359,9 @@ function chatFollowUp(thread, target) {
 
 function askAnswerNode(task) {
   const { sources = [], withheld = 0 } = task.workiq_ask ?? {};
+  // A peer's or Work IQ's answer is text from outside (#2624).
   return el("div", { class: "result", tabindex: "0" },
-    task.output ? renderMarkdown(task.output)
+    task.output ? renderMarkdown(task.output, { untrusted: true })
       : el("p", { text: task.workiq ? "Work IQ returned no answer to show." : "No answer came to show." }),
     sources.length ? el("div", { class: "workiq-citations" }, el("p", { text: "Sources" }),
       el("ul", {}, sources.map(({ title, link }) => {
@@ -507,7 +508,7 @@ function showAskProgress(turn) {
   const partial = task.output ?? "";
   if (view.shown !== partial) {
     view.shown = partial;
-    view.partial.replaceChildren(...(partial ? [renderMarkdown(partial)] : []));
+    view.partial.replaceChildren(...(partial ? [renderMarkdown(partial, { untrusted: true })] : []));
   }
   view.partial.hidden = !partial;
   view.stop.disabled = task.id == null || Boolean(turn.stopping) || authLost;

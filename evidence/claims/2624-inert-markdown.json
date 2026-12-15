@@ -1,0 +1,10 @@
+{
+  "claims": [
+    {
+      "id": "UI-INERT-MARKDOWN",
+      "area": "ui",
+      "claim": "The web UI's Markdown renderer (ui/markdown.js) draws text from outside inert (#2624): raw HTML such as an <img onerror>, a <script> or an HTML comment stays text and builds no element; a Markdown image is drawn only from the page's own server (a path starting with one /) or a data:image address, and any other image is never loaded and shows as \"image blocked: <host>\", the host read as the browser reads it (after user@, with \\ as /). With untrusted set, every web link, an issue's or pull request's #N linked to GitHub too, shows its destination host after its text and in its accessible name, a link whose address hides characters or names no host stays text, and zero-width, other invisible and bidi characters, Unicode tags and variation selectors (but not a joiner between two emoji, nor the selector that gives a character with an emoji form that form, as in ❤️) show as ⟨U+XXXX⟩ markers in text, code, links, folded sections and tables, with their count for the whole text in a note above it.",
+      "tests": ["ui::untrusted_markdown_blocks_remote_images_shows_link_hosts_and_reveals_hidden_characters"]
+    }
+  ]
+}

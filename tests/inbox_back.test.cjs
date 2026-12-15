@@ -89,7 +89,9 @@ const changed = (r, more) => ({ request: { ...r, items: [], ...more }, tallies: 
   // It sits under who asked, where and when, before its triage.
   const lines = rowOf("r1").querySelectorAll("p").filter((p) => p.textContent).map(words);
   assert.match(lines[0], /^From Bob Example/);
-  assert.match(lines[1], /^Back: /);
+  assert.equal(lines[1], "GitHub in github.com/acme/app · at 9000");
+  assert.match(lines[2], /^Back: /);
+  assert.match(lines[3], /^Not triaged yet/);
   // One never ignored, or ignored again, says nothing of it.
   assert.equal(backLine(rowOf("r5")), null);
   assert.equal(backLine(rowOf("r6")), null);

@@ -1014,8 +1014,9 @@ WCAG 2.2 AA criteria this guide must name, and what each asks of Proofkin:
   remembering, transcribing or solving something. Allow paste and a password manager in
   those fields. The keys and tokens typed into Settings for other services stay
   `autocomplete="off"` (see [Forms](#forms)): they aren't the owner's own sign-in.
-- The e2e UX check (`e2e/ux/`) checks what it can by machine. The rest is checked by hand
-  against the definition of done below.
+- The e2e UX check (`e2e/ux/`) checks what it can by machine, including rule 12 (untrusted
+  rendering, see [Security-sensitive UX](#security-sensitive-ux)), which gates. The rest is
+  checked by hand against the definition of done below.
 
 ## Security and trust in the UI
 
@@ -1067,11 +1068,34 @@ the owner. These rules assume the text is hostile and the owner is hurried.
   lasts ("Always allow X in repo Y") names its scope and its end, never comes pre-ticked,
   and lists in one place where it can be taken back. Why: an approval nobody remembers giving
   can't be taken back.
-- **Render outside text as inert.** *To follow:* text from a request or a peer shows with its
-  source ("from an outside sender"), links show where they really go, and the page loads no
-  image from it (a Content-Security-Policy `img-src` that allows none, so a tracking pixel
-  can't leak that the owner read it). A name a peer reports about itself is untrusted too:
-  show it as code, never as a link or a mention.
+- **8.7 Render untrusted request and peer text as inert.** Text from a request or a peer is
+  third-party text that can carry prompt injection or exfiltration markup, such as a
+  Markdown image that points at an attacker's server. It renders inert:
+  - Remote images are blocked, and show as "image blocked: *host*", so a tracking pixel
+    can't leak that the owner read it.
+  - Every link shows its destination host next to its text, so link text can't hide where
+    it goes.
+  - Hidden and bidi characters (zero-width, direction-changing and variation selectors) are
+    revealed with a marker and a count, not left invisible. Where the text is folded, the
+    count shows on the fold, before it is opened.
+  - The origin label ("from an outside sender") is its own element, never part of the body
+    text, so the body can't imitate or hide it. It shows what Proofkin checked of the
+    requester's standing: the same tenant (or the organization's mail domain), write access
+    to the repository where a source reports it, or that nothing was checked. The name the
+    sender gives shows as code, so a name that reads like a standing can't pass for one.
+  - No approve, merge or sign-off control is ever built from request content: such
+    controls come only from Proofkin's own code.
+  - The server sends a Content-Security-Policy with `img-src 'self' data:`, so Markdown
+    can't make the page fetch remote content even if the renderer fails.
+
+  A name a peer reports about itself is untrusted too: show it as code, never as a link or
+  a mention. The e2e UX check's rule 12 (untrusted rendering) gates this. It opens a seeded
+  request that holds an `<img onerror>`, a remote Markdown image, zero-width and bidi
+  characters, an HTML comment and a link whose text
+  hides its host, and fails unless no request goes out, the marker for hidden characters
+  shows, and the CSP header is present. Follow-up of
+  [#2565](https://github.com/mcbelton/proofkin/issues/2565), tracked in
+  [#2624](https://github.com/mcbelton/proofkin/issues/2624).
 - **Practice and live look different.** *To follow:* a ribbon that stays on the screen while
   the owner is in a place that acts live ("Live – acts in your name") or one that only
   drafts ("Practice – nothing is posted"). Why: the same screen can do either, and the

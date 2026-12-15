@@ -883,8 +883,9 @@ function approvalItem(a) {
       showRequestError(error, err);
     }
   };
+  // What a peer asks you to approve is text from outside (#2624): each link shows its host.
   const details = el("details", { open: pull }, el("summary", { text: "What you're approving" }),
-    el("div", { class: "result", tabindex: "0" }, renderMarkdown(a.text)));
+    el("div", { class: "result", tabindex: "0" }, renderMarkdown(a.text, { untrusted: true })));
   if (a.plan_signoff) details.append(approvalChanges(a.id, details));
   return el("li", { class: `task approval${pull ? " pull-approval" : ""}` },
     el("div", { class: "task-top" },

@@ -15,6 +15,7 @@ use proofkin::inbox::{
     Arrived, Item, RepoChange, Requests, Sender, Source, State, Triage, Verdict, repos,
 };
 use proofkin::mcp::McpServer;
+use proofkin::profile::{WorkIqAccount, WorkIqConnection};
 use proofkin::pulls::peer_approve::AutoApprove;
 use proofkin::repo_account::{Connected, RepoAccount, RepoAccounts, RepoRef};
 use proofkin::ui::{self, UiInfo};
@@ -1613,6 +1614,63 @@ async fn a_grade_names_a_verdict_as_the_right_kind_while_the_handlers_cant_be_re
     let graded = call(port, owner, "POST", &one, fyi).await;
     assert_eq!(graded.status, 200, "{}", graded.body);
     assert_eq!(graded.body["request"]["graded"]["right_kind"], "fyi");
+    agent.shutdown().await;
+}
+
+/// What the Inbox's API says its source checked of who sent each request (#2624), by the
+/// owner's organization's domain as her profile has it now: Ada, in Teams, is of the owner's
+/// tenant; Ben's mail, from contoso.com, is checked of nothing until the owner's Work IQ account
+/// (alice@contoso.com) says that domain is her organization's, then of her organization, in the
+/// list and in the request in full; the GitHub notification is checked of nothing.
+#[tokio::test]
+async fn the_inbox_api_says_what_was_checked_of_each_sender_by_the_owners_domain() {
+    let home = tempfile::tempdir().unwrap();
+    let mut profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let standings = |listed: &Value| -> Vec<String> {
+        listed["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let (from, standing) = (r["from"].as_str(), r["standing"].as_str());
+                format!("{}: {}", from.unwrap(), standing.unwrap())
+            })
+            .collect()
+    };
+    let listed = call(port, owner, "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(
+        standings(&listed.body),
+        ["Ada: tenant", "Ben: unchecked", "Cy: unchecked"]
+    );
+
+    profile.config.workiq = Some(WorkIqAccount {
+        connection: WorkIqConnection::Cli {
+            account: Some("alice@contoso.com".into()),
+            program: Some(home.path().join("no-workiq-cli")),
+        },
+        upn: "Alice@Contoso.com".into(),
+        display_name: "Alice Example".into(),
+        tenant_id: "contoso".into(),
+        added: 0,
+    });
+    profile.save().unwrap();
+    let listed = call(port, owner, "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(
+        standings(&listed.body),
+        ["Ada: tenant", "Ben: organization", "Cy: unchecked"]
+    );
+    let one = format!("/api/inbox/requests/{}", seeded.new);
+    let full = call(port, owner, "GET", &one, Value::Null).await;
+    assert_eq!(full.status, 200, "{}", full.body);
+    assert_eq!(full.body["standing"], "organization");
+    assert_eq!(
+        full.body["text"],
+        "Ben writes\nabout Budget \u{1b}[2J question"
+    );
     agent.shutdown().await;
 }
 

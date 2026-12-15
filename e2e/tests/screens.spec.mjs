@@ -4,7 +4,9 @@
 // does, keeps a screenshot of it, and fails on what the gating checks find (overflow, misaligned
 // rows, text under 12 px, words broken across lines, serious accessibility issues under WCAG 2.2
 // AA and best practice, targets under 24 × 24 px, a focused control hidden whole, and the
-// screen's own assertions), naming the screen, width, theme, rule, check, element and
+// screen's own assertions, and on the request from outside, rule 12: a request sent to another
+// host, its hidden characters unmarked or the page's CSP without img-src 'self' data:), naming
+// the screen, width, theme, rule, check, element and
 // measurement. A known finding (KNOWN in ux/rules.mjs) and a report-only rule's finding are
 // printed on every run, by rule and screen, and don't fail it.
 import { test, expect } from "../ux/fixtures.mjs";
@@ -28,9 +30,11 @@ for (const screen of SCREENS) {
 
         const check = async (page, agent, testInfo) => {
           const theme = testInfo.project.name;
+          const watched = screen.watch ? await screen.watch(page, agent) : null;
           await screen.open(page, { plans: agent.plans, conversations: agent.conversations, runs: agent.runs });
           const where = `${screen.name} at ${size.width} px, ${theme}`;
           const { failures, violations } = await uxFailures(page, screen);
+          if (watched) failures.push(...(await watched.failures()));
           const shot = testInfo.outputPath(`${screen.name.replace(/[^\w]+/g, "-")}-${size.width}-${theme}.png`.toLowerCase());
           await page.screenshot({ path: shot, fullPage: true });
           await testInfo.attach(where, { path: shot, contentType: "image/png" });

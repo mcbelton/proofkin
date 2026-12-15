@@ -338,7 +338,8 @@ async function openRun(id) {
     renderRunGraph(id, run.graph ?? []);
     await renderRunE2e(id, run.e2e ?? 0);
     await renderRunPerf(id, run.perf ?? 0);
-    $("#run-report").replaceChildren(renderMarkdown(run.report));
+    // The report holds the steps' results, which peers wrote: text from outside (#2624).
+    $("#run-report").replaceChildren(renderMarkdown(run.report, { untrusted: true }));
     // Already open when another run is opened from it (the run it resumes, or resumes it).
     if (!$("#run-dialog").open) $("#run-dialog").showModal();
     $("#run-close").focus();

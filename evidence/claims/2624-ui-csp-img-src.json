@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-CSP-IMG-SRC-SELF-DATA",
+      "area": "web ui",
+      "claim": "The web UI's page and every script and stylesheet it names come with one Content-Security-Policy header whose img-src is 'self' data: and nothing else, so Markdown in an Inbox request or a peer's output can't make the browser fetch an image from another server (issue #2624). The policy's other directives stay as they were: default-src, script-src and style-src 'self', and frame-ancestors 'none'. The documents sandbox, which draws the Markdown a run's steps wrote with the same renderer, has img-src 'self' data: too.",
+      "tests": [
+        "ui::the_web_ui_is_served_with_a_csp_that_allows_images_only_from_itself_and_data_urls"
+      ]
+    }
+  ]
+}

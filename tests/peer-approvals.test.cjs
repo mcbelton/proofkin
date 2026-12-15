@@ -225,7 +225,8 @@ async function approvalsCases() {
       sent.push({ url, body: JSON.parse(options.body) });
     },
     toast: (text) => toasts.push(text),
-    renderMarkdown: (text) => new Node("markdown", text),
+    // Records whether it was asked to draw the text as text from outside (#2624).
+    renderMarkdown: (text, refs = {}) => Object.assign(new Node("markdown", text), { untrusted: refs.untrusted === true }),
     mdPreview: { attach: (note) => ({ box: note }) },
     externalLink: (href, text, label) => {
       const a = new Node("a", text);
@@ -245,6 +246,8 @@ async function approvalsCases() {
   const details = find(pull, (n) => n.tag === "details");
   assert.ok("open" in details.attrs, "what code checked shows without a click");
   assert.equal(find(details, (n) => n.tag === "markdown").text, state.approvals[0].text);
+  // What the peer wrote is drawn as text from outside (#2624): each link shows its host.
+  assert.equal(find(details, (n) => n.tag === "markdown").untrusted, true);
   const link = find(pull, (n) => n.tag === "a");
   assert.deepEqual([link.attrs.href, link.attrs["aria-label"]], [PR, "The pull request boss asks you to approve"]);
   assert.ok(button(pull, "Approve") && button(pull, "Decline"));
