@@ -634,9 +634,10 @@ reply, and shows `question_shown`:
   those rows and cells, as it does rows typed between `|`s (a row of only dashes making the
   rows above it the header).
 - **Long text is clamped.** A long question shows its first lines in a box of limited height,
-  with its full text one press away (a control on the card opens it, and closes it again): the
-  whole text is in the page and reachable from the keyboard and a screen reader, not cut. A
-  long word, such as a link or an ID, wraps instead of widening the card.
+  which scrolls and which the keyboard reaches, with its full text one press away (a control on
+  the card opens it, and closes it again): the whole text is in the page and reachable from the
+  keyboard and a screen reader, not cut. A long word, such as a link or an ID, wraps instead of
+  widening the card.
 - **Plain text stays inert.** The question is shown as text, never as HTML or markdown: a tag,
   a link or a `*star*` in it is shown as typed, and no part of it is run, opened or styled.
 - **Breaks are never guessed.** The text shows the breaks Teams sent, and no others. A question
@@ -749,8 +750,9 @@ decides, posts, keeps or who may see it. The command line is unchanged.
   (the chat or channel by its name, as [Answering from the queue](#answering-from-the-queue)
   says, never its raw Teams ID), when, a badge for its status (**Waits for you**, **Draft to
   send**, **To grade**, **Reply not posted**, or what the stand-in decided), **Unsent reply**
-  while a reply to it is being written, and a one- or two-line preview of the question. A raw ID
-  is never shown beside a name: the reading pane gives the asker's ID under **Diagnostics**.
+  while a reply to it is being written, and the start of the question (at most 200 characters,
+  its line breaks dropped), wrapping in the row. A raw ID is never shown beside a name: the
+  reading pane gives the asker's ID under **Diagnostics**.
 - **Jumps.** **Suggested reactions (n)**, shown when there are some, and **Digest of your time
   away**, beside the views, move focus to those parts of the card, under Messages.
 

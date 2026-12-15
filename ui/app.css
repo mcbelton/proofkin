@@ -3740,7 +3740,7 @@ details.form-section { display: block; }
 .standin-jumps { margin-inline-start: auto; }
 .standin-messages-tools { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .standin-messages-tools .field { flex: 1 1 200px; min-width: 0; max-width: 360px; }
-.standin-messages-tools input[type="search"] { width: 100%; }
+.standin-messages-tools input[type="search"] { width: 100%; min-height: 28px; }
 .standin-messages-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .standin-messages-status p { margin: 0; overflow-wrap: anywhere; }
 #standin-messages-error:empty, #standin-log-error:empty, #standin-queue-error:empty { display: none; }
@@ -3765,10 +3765,8 @@ details.form-section { display: block; }
 .standin-row-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
 .standin-row-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
 .standin-row-meta { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
-.standin-row-preview {
-  font-size: 13px; overflow-wrap: anywhere;
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
-}
+/* The start of the question, which the script cuts with an ellipsis, wrapping whole. */
+.standin-row-preview { font-size: 13px; overflow-wrap: anywhere; }
 .standin-reader {
   flex: 1 1 0; display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0;
   padding: 0 10px 10px; overflow-y: auto; overscroll-behavior: contain;
@@ -3817,13 +3815,16 @@ details.form-section { display: block; }
 }
 /* A question in the queue, the log and the reactions (#2742): under its label, in a quote of
    its own, its paragraphs, lists and tables as the asker laid them out. A long one is clamped,
-   fading out, until its button shows it whole. */
+   fading out and scrolling in its box (which the keyboard reaches), until its button shows it
+   whole. */
 .standin-question { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
 .standin-question-text { align-self: stretch; display: flex; flex-direction: column; gap: 6px; min-width: 0; line-height: 1.45; }
 .standin-question-text.clamped {
-  max-height: calc(7 * 1.45em + 16px); overflow: hidden;
+  max-height: calc(7 * 1.45em + 16px); overflow-y: auto; overscroll-behavior: contain;
   -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent); mask-image: linear-gradient(to bottom, #000 70%, transparent);
 }
+.standin-question-text.clamped:focus-visible { -webkit-mask-image: none; mask-image: none; }
+.standin-question-more { min-height: 24px; }
 .standin-question-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
 .list .standin-question-list li { display: flex; align-items: baseline; gap: 6px; padding: 0; border-radius: 0; }
 .list .standin-question-list li:hover { background: none; }

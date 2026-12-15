@@ -3344,14 +3344,25 @@ function standinQuestionShown(entry, where) {
   const blocks = standinQuestionBlocks(text);
   const id = `standin-question-${where}-${String(entry.id).replace(/[^\w-]/g, "_")}`;
   const body = el("blockquote", { class: "standin-quote standin-question-text", id }, ...standinQuestionNodes(blocks));
-  const box = el("div", { class: "standin-question" }, el("p", { class: "muted small", text: "Question:" }), body);
+  const box = el("div", { class: "standin-question" }, el("p", { class: "muted small", id: `${id}-label`, text: "Question:" }), body);
   if (standinQuestionLines(blocks) <= STANDIN_QUESTION_LINES && text.length <= STANDIN_QUESTION_CHARS) return box;
   const key = `${where} ${entry.id}`;
   const more = el("button", {
     type: "button", class: "btn small link standin-question-more", "aria-controls": id, "data-question": key,
   });
+  // Clamped, the question scrolls in its box, which the keyboard reaches, named by its label.
+  const clamp = (on) => {
+    body.classList.toggle("clamped", on);
+    if (on) {
+      body.setAttribute("tabindex", "0");
+      body.setAttribute("aria-labelledby", `${id}-label`);
+    } else {
+      body.removeAttribute("tabindex");
+      body.removeAttribute("aria-labelledby");
+    }
+  };
   const show = (open) => {
-    body.classList.toggle("clamped", !open);
+    clamp(!open);
     more.setAttribute("aria-expanded", String(open));
     more.textContent = open ? "Show less" : "Show the whole question";
     if (open) standinQuestionsOpen.add(key);
@@ -3360,12 +3371,14 @@ function standinQuestionShown(entry, where) {
   show(standinQuestionsOpen.has(key));
   more.addEventListener("click", () => show(more.getAttribute("aria-expanded") !== "true"));
   // Keyboard focus never stays on something clipped out of sight, such as a table.
-  body.addEventListener("focusin", () => show(true));
+  body.addEventListener("focusin", (event) => {
+    if (event.target !== body) show(true);
+  });
   // Once laid out, a question that fits after all shows whole, with no button.
   if (!standinQuestionsOpen.has(key) && typeof requestAnimationFrame === "function") {
     requestAnimationFrame(() => {
       if (!body.isConnected || !body.clientHeight || body.scrollHeight > body.clientHeight + 1) return;
-      body.classList.toggle("clamped", false);
+      clamp(false);
       if (document.activeElement !== more) more.remove();
     });
   }
@@ -4969,8 +4982,9 @@ function standinComposeResume(state) {
 async function standinComposeDrop(state) {
   if (buttonBusy(state.parts.submit) || state.parts["save-edit"]?.hasAttribute("data-busy")) return false;
   if (standinComposeChanged(state)) {
+    const edit = state.mode === "edit";
     const yes = await confirmDialog({
-      title: state.mode === "edit" ? "Discard your edits to the answer?" : "Discard your answer?",
+      title: edit ? "Discard your edits to the answer?" : "Discard your answer?",
       body: "What you wrote here isn't sent or saved, and is lost.",
       confirm: "Discard",
       cancel: "Keep editing",
