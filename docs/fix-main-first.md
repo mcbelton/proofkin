@@ -10,11 +10,24 @@ feature work.
 ## What it watches
 
 For each repository it links (`proofkin repo list`), the boss looks for the open issues labeled
-`P0`: a minute after it starts, once its peers are back, then every 5 minutes (every minute
-while it waits for a re-run's result). It needs the profile's GitHub account. It takes a
+`P0`: a minute after it starts, once its peers are back, then at once when a workflow run
+completes on the repository's default branch or an issue there is labeled `P0`, as the
+repository's GitHub event subscription hears (#2522). Looking stays as the safety net: every
+minute while a repository's subscription is down, every 5 to 10 minutes while all are up, every
+5 minutes while it links none, and every minute while it waits for a re-run's result. Each time
+a subscription connects again it looks at once, for what it may have missed. It needs the
+profile's GitHub account. It takes a
 `P0` issue a person opened only when its author can push to the repository (write, maintain or
 admin, as GitHub says); it leaves one from another account alone, and looks at it again next
 time.
+
+**It listens too.** A github.com repository's [event subscription](github-events.md) wakes it
+when a workflow run completes on the repository's default branch, and when an issue is labeled
+`P0`: it looks at that repository at once, reading GitHub again. What the event says is never
+kept. While the subscription is up, the look on a timer is only the safety net, every 5 to 10
+minutes; while it is down, the boss looks as above (every 5 minutes, every minute while it
+waits for a re-run's result), and it reads everything again after a reconnect. A repository on
+GHE.com or Azure Repos has no subscription and keeps the timer.
 
 It takes each issue once, across a restart too: the profile's `fix-main.json` keeps the issues
 it took, whether each is real, flaky or urgent, and its plan. Taking one, it:

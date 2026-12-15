@@ -309,6 +309,174 @@ async fn merge_rules_lines(
     lines
 }
 
+/// Doctor's lines on the GitHub event subscription of each of `profile`'s linked repositories,
+/// and of each other one its running agent holds (#2522): listening since when, with the events
+/// heard, or why its parts look instead. For one on github.com whose subscription isn't running,
+/// it checks that gh has its webhook extension, and that the repository's account may manage
+/// its webhooks (see [`github_events_row`]). They don't make the machine unready: looking is
+/// the safety net.
+async fn github_events_lines(profile: &Profile) -> Result<Vec<String>> {
+    use crate::github_events::{self, Status, Why};
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?.repos;
+    let running = github_events::running(profile);
+    let linked: BTreeMap<String, &crate::github::Repo> = repos
+        .iter()
+        .map(|repo| {
+            let key = github_events::key(&format!("{}/{}", repo.host, repo.slug));
+            (key, repo)
+        })
+        .collect();
+    let rows = github_events::linked(
+        linked.keys().cloned(),
+        running.as_deref().unwrap_or_default(),
+    );
+    if rows.is_empty() {
+        return Ok(vec![format!(
+            "  events  {:<14} no linked repository to listen to",
+            profile.name
+        )]);
+    }
+    let gh = crate::repo_account::Cli::gh();
+    let mut extension = None;
+    let mut lines = Vec::new();
+    for row in rows {
+        let row = if matches!(
+            row.status,
+            Status::Looking {
+                why: Why::NotStarted,
+                ..
+            }
+        ) {
+            if extension.is_none() {
+                extension = Some(github_events::has_extension(&gh).await);
+            }
+            let extension = extension.as_ref().expect("it was just checked");
+            let admin = match (extension, linked.get(&row.repo)) {
+                (Ok(true), Some(repo)) => Some(manages_webhooks(profile, repo).await),
+                _ => None,
+            };
+            github_events_row(row, running.is_some(), extension, admin)
+        } else {
+            row
+        };
+        lines.push(github_events_line(&row));
+    }
+    Ok(lines)
+}
+
+/// Whether the account `repo` is reached with may manage its webhooks, as `gh webhook forward`
+/// needs: GitHub's answer of whether it is an admin of it.
+async fn manages_webhooks(profile: &Profile, repo: &crate::github::Repo) -> Result<bool, String> {
+    use crate::pulls::approvals::Hub;
+    let gh = crate::repo_account::Cli::gh();
+    let creds = crate::repo_account::github_for(profile, &repo.host, &repo.slug, &gh)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let api = crate::tracker::GhApi::new(creds);
+    let answer = api
+        .get(&format!("repos/{}", repo.slug))
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    answer
+        .pointer("/permissions/admin")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| "GitHub didn't say what the account may do there".to_owned())
+}
+
+/// A repository's subscription `row`, which hasn't started, as doctor finds it: looking because
+/// gh has no webhook extension (`extension`) or the account may not manage its webhooks
+/// (`admin`); else not started, saying why: no part of the running agent (`agent_runs`) needs
+/// it now, or the agent isn't running, or what doctor couldn't tell.
+fn github_events_row(
+    row: crate::github_events::RepoStatus,
+    agent_runs: bool,
+    extension: &Result<bool, String>,
+    admin: Option<Result<bool, String>>,
+) -> crate::github_events::RepoStatus {
+    use crate::github_events::{RepoStatus, Status, Why};
+    let looking = |why, detail: Option<String>| {
+        let status = Status::Looking { why, detail };
+        RepoStatus::new(row.repo.clone(), status, row.holders, row.reconnects)
+    };
+    match (extension, admin) {
+        (Ok(false), _) => looking(Why::NoExtension, None),
+        (Err(e), _) => looking(
+            Why::NotStarted,
+            Some(format!(
+                "couldn't tell whether gh has its webhook extension: {e}"
+            )),
+        ),
+        (Ok(true), Some(Ok(false))) => looking(
+            Why::NoRight,
+            Some(
+                "ask an admin of the repository to make its account an admin, or connect it \
+                 with an account that is one"
+                    .to_owned(),
+            ),
+        ),
+        (Ok(true), Some(Err(e))) => looking(
+            Why::NotStarted,
+            Some(format!(
+                "couldn't read whether its account may manage its webhooks: {e}"
+            )),
+        ),
+        _ if row.holders > 0 => row,
+        _ if agent_runs => looking(
+            Why::NotStarted,
+            Some(
+                "no plan, follow or Inbox source needs it now; it listens once one does".to_owned(),
+            ),
+        ),
+        _ => looking(
+            Why::NotStarted,
+            Some(
+                "the agent isn't running; it listens once a plan, a follow or the Inbox needs it"
+                    .to_owned(),
+            ),
+        ),
+    }
+}
+
+/// Doctor's line on a repository's subscription `row`: OK while it listens, with since when
+/// and the events heard, or while it looks for a reason doctor can't name a fix for (its host,
+/// no part needs it now, it reconnects); MISS while gh has no webhook extension or the account
+/// may not manage the repository's webhooks, with the fix.
+fn github_events_line(row: &crate::github_events::RepoStatus) -> String {
+    use crate::github_events::{LOOK_DOWN, Status, Why};
+    let what = format!("events {}", row.repo);
+    let (ok, said) = match &row.status {
+        Status::Listening { since, heard } => {
+            let heard = if heard.is_empty() {
+                "no events heard yet".to_owned()
+            } else {
+                let counts: Vec<String> = heard
+                    .iter()
+                    .map(|(event, count)| format!("{event} {count}"))
+                    .collect();
+                format!("heard {}", counts.join(", "))
+            };
+            let since = crate::runs::utc(*since);
+            (true, format!("listening since {since} UTC; {heard}"))
+        }
+        Status::Looking { why, detail } => {
+            let mut said = format!(
+                "looks every {} s instead: {}",
+                LOOK_DOWN.as_secs(),
+                why.says()
+            );
+            if let Some(detail) = detail {
+                said.push_str(&format!(" ({detail})"));
+            }
+            if let Some(fix) = why.fix() {
+                said.push_str(&format!("; run: {fix}"));
+            }
+            let fixable = matches!(why, Why::NoExtension | Why::NoRight);
+            (!fixable, said)
+        }
+    };
+    report_line(ok, &what, &said)
+}
+
 /// The built-in MCP servers the profiles here offer or run (see [`presets_of`]).
 fn offered_presets() -> Vec<(String, McpPreset)> {
     Profile::list()
@@ -1394,7 +1562,8 @@ fn machine_lines(
 
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
 /// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo,
-/// uses its self-hosted relays and lookup, and asks GitHub about its linked repositories. It
+/// uses its self-hosted relays and lookup, asks GitHub about its linked repositories, and shows
+/// each one's GitHub event subscription (see [`github_events_lines`]). It
 /// checks what the built-in MCP servers the profiles offer need, the Dev Box server's installs
 /// too (see [`built_in_mcp_lines`]), says for each profile whether this machine is
 /// company-managed and its Dev Box (see [`machine_lines`]), and checks the work folders of
@@ -1607,6 +1776,13 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             profile.name
         );
         ready &= github_policy_ready(profile).await?;
+        println!(
+            "  GitHub event subscriptions of profile {}'s linked repositories:",
+            profile.name
+        );
+        for line in github_events_lines(profile).await? {
+            println!("{line}");
+        }
     }
     println!(
         "{}",
@@ -1623,6 +1799,173 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
 mod tests {
     use super::*;
 
+    /// #2522: `proofkin doctor --profile` has a row for each linked repository's GitHub event
+    /// subscription, and each other one the running agent holds. OK while it listens, with
+    /// since when and the events heard; OK while it looks for its host (GHE.com, Azure Repos),
+    /// while it reconnects, or while no part needs it or the agent isn't running; MISS, with the
+    /// fix, while gh has no webhook extension (`gh extension install cli/gh-webhook`) or the
+    /// account may not manage the repository's webhooks.
+    #[test]
+    fn doctor_shows_each_linked_repositorys_event_subscription_or_why_it_looks() {
+        use crate::github_events::{RepoStatus, Status, Why, linked};
+        let heard = BTreeMap::from([
+            ("check_suite".to_owned(), 3),
+            ("pull_request".to_owned(), 1),
+        ]);
+        let since = 1_765_800_000;
+        let app = RepoStatus::new(
+            "github.com/acme/app".to_owned(),
+            Status::Listening { since, heard },
+            2,
+            1,
+        );
+        let ended = RepoStatus::new(
+            "github.com/acme/held".to_owned(),
+            Status::Looking {
+                why: Why::Disconnected,
+                detail: Some("gh webhook forward ended".to_owned()),
+            },
+            1,
+            1,
+        );
+        let held = RepoStatus::new(
+            "github.com/acme/new".to_owned(),
+            Status::Looking {
+                why: Why::NotStarted,
+                detail: None,
+            },
+            1,
+            0,
+        );
+        let linked_repos = [
+            "acme/app",
+            "acme/lib",
+            "octo.ghe.com/acme/app",
+            "dev.azure.com/org/proj/repo",
+        ];
+        let rows = linked(
+            linked_repos.map(str::to_owned),
+            &[app, ended.clone(), held.clone()],
+        );
+        let names: Vec<&str> = rows.iter().map(|row| row.repo.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "dev.azure.com/org/proj/repo",
+                "github.com/acme/app",
+                "github.com/acme/held",
+                "github.com/acme/lib",
+                "github.com/acme/new",
+                "octo.ghe.com/acme/app",
+            ]
+        );
+        let line = github_events_line;
+        assert_eq!(
+            line(&rows[1]),
+            report_line(
+                true,
+                "events github.com/acme/app",
+                "listening since 2025-12-15 12:00:00 UTC; heard check_suite 3, pull_request 1",
+            )
+        );
+        assert_eq!(
+            line(&rows[0]),
+            report_line(
+                true,
+                "events dev.azure.com/org/proj/repo",
+                "looks every 60 s instead: it's on Azure Repos, which has no gh webhook forward",
+            )
+        );
+        assert_eq!(
+            line(&rows[5]),
+            report_line(
+                true,
+                "events octo.ghe.com/acme/app",
+                "looks every 60 s instead: gh webhook forward works only on github.com, not \
+                 GitHub Enterprise",
+            )
+        );
+        assert_eq!(
+            line(&ended),
+            report_line(
+                true,
+                "events github.com/acme/held",
+                "looks every 60 s instead: its subscription ended, and it connects again soon \
+                 (gh webhook forward ended)",
+            )
+        );
+
+        let lib = rows[3].clone();
+        let what = "events github.com/acme/lib";
+        assert_eq!(
+            line(&github_events_row(lib.clone(), true, &Ok(false), None)),
+            report_line(
+                false,
+                what,
+                "looks every 60 s instead: gh has no webhook extension; run: gh extension \
+                 install cli/gh-webhook",
+            )
+        );
+        assert_eq!(
+            line(&github_events_row(
+                lib.clone(),
+                true,
+                &Ok(true),
+                Some(Ok(false))
+            )),
+            report_line(
+                false,
+                what,
+                "looks every 60 s instead: the repository's account may not manage its \
+                 webhooks (ask an admin of the repository to make its account an admin, or \
+                 connect it with an account that is one)",
+            )
+        );
+        assert_eq!(
+            line(&github_events_row(
+                lib.clone(),
+                true,
+                &Ok(true),
+                Some(Ok(true))
+            )),
+            report_line(
+                true,
+                what,
+                "looks every 60 s instead: its subscription hasn't started (no plan, follow or \
+                 Inbox source needs it now; it listens once one does)",
+            )
+        );
+        assert_eq!(
+            line(&github_events_row(
+                lib.clone(),
+                false,
+                &Ok(true),
+                Some(Ok(true))
+            )),
+            report_line(
+                true,
+                what,
+                "looks every 60 s instead: its subscription hasn't started (the agent isn't \
+                 running; it listens once a plan, a follow or the Inbox needs it)",
+            )
+        );
+        let unread = github_events_row(lib, true, &Ok(true), Some(Err("HTTP 502".to_owned())));
+        assert!(
+            line(&unread)
+                .contains("(couldn't read whether its account may manage its webhooks: HTTP 502)")
+        );
+        assert_eq!(
+            github_events_row(held.clone(), true, &Ok(true), None),
+            held,
+            "a subscription the agent holds that hasn't started stays as the agent says"
+        );
+        let no_gh = Err("gh isn't installed, so gh webhook forward can't run".to_owned());
+        assert!(
+            line(&github_events_row(held, true, &no_gh, None)).contains(
+                "(couldn't tell whether gh has its webhook extension: gh isn't installed"
+            )
+        );
+    }
     /// #1205: `proofkin doctor --profile` says, for each linked repository, GitHub's SAML
     /// single sign-on refusal with the link that authorizes the token, its IP allow list
     /// refusal, and the enterprise boundary, in words with what to do; and marks them MISS.

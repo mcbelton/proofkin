@@ -7941,6 +7941,10 @@ struct FakePulls {
     linked: Mutex<Option<proofkin::github::Repo>>,
     task_head_override: std::sync::OnceLock<String>,
     maintenance: std::sync::OnceLock<CacheMaintenance>,
+    /// How many times a step read a pull request's state.
+    reads: AtomicUsize,
+    /// The hub whose subscription to acme/app's GitHub events wakes the steps, if any (#2522).
+    events: std::sync::OnceLock<proofkin::github_events::Hub>,
 }
 
 /// A fake report of a PR conflict, against a real local git remote. The status
@@ -8009,6 +8013,7 @@ impl PullRequests for FakePulls {
     async fn status(&self, _share: &str, number: u64) -> anyhow::Result<proofkin::pulls::Status> {
         use proofkin::pulls::{Conflict, PullHead, Status};
 
+        self.reads.fetch_add(1, Ordering::SeqCst);
         let mut status = Status {
             state: self.states.lock().unwrap()[&number].clone(),
             ..Default::default()
@@ -8071,6 +8076,11 @@ impl PullRequests for FakePulls {
 
     fn poll(&self) -> Duration {
         Duration::from_millis(50)
+    }
+
+    fn events(&self, _share: &str) -> Option<(proofkin::github_events::Hub, String)> {
+        let hub = self.events.get()?;
+        Some((hub.clone(), "acme/app".to_owned()))
     }
 
     async fn update(
@@ -8913,6 +8923,137 @@ async fn a_paused_agent_keeps_following_its_pull_request() {
     );
     assert!(worker.paused());
     assert_eq!(pulls.calls.lock().unwrap().len(), 1);
+}
+
+/// Issue #2522: a pull request step holds its repository's GitHub event subscription while it
+/// follows its pull request, and reads the pull request again each time the subscription
+/// connects. While it is up, the step looks only every 5 to 10 minutes, so it reads nothing on
+/// its own, and events about another pull request, or not about its checks finishing, don't
+/// wake it. A CI completed event about its pull request, by its number or (as a fork's checks
+/// name none) by its branch, makes it read at once. Once the subscription drops, it looks
+/// every poll again; and once its pull request is merged, it lets go of the repository.
+#[tokio::test]
+async fn a_ci_completed_event_wakes_the_step_that_owns_the_pull_request_which_reads_it_at_once() {
+    use proofkin::github_events::{GithubEvent, Hub, Why};
+
+    /// How many reads the step made once it stopped reading for a while.
+    async fn settled(pulls: &FakePulls) -> usize {
+        timeout(wait(), async {
+            loop {
+                let before = pulls.reads.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if pulls.reads.load(Ordering::SeqCst) == before {
+                    return before;
+                }
+            }
+        })
+        .await
+        .expect("the step stops reading while the subscription is up")
+    }
+
+    /// Waits a few seconds at most for the step to read more than `after` times.
+    async fn read_at_once(pulls: &FakePulls, after: usize, why: &str) {
+        timeout(Duration::from_secs(5), async {
+            while pulls.reads.load(Ordering::SeqCst) <= after {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(why);
+    }
+
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let hub = Hub::default();
+    assert!(pulls.events.set(hub.clone()).is_ok());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    worker.pulls = Some(pulls.clone());
+    let (worker, _worker_events) = worker.start().await;
+    let (boss, _boss_events) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan =
+        Plan::parse("impl @worker:app create feature.txt\nship after impl pr @worker:app").unwrap();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move { run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await }
+    });
+    // It subscribed before its first look, which comes a poll later while the subscription is
+    // down.
+    wait_until(|| pulls.reads.load(Ordering::SeqCst) > 0).await;
+    let key = "github.com/acme/app";
+    let [held] = hub.statuses().try_into().expect("one repository held");
+    assert_eq!((held.repo.as_str(), held.holders), (key, 1));
+    let branch = pulls.calls.lock().unwrap()[0].1.branch.clone();
+
+    hub.connected(key, 1);
+    let quiet = settled(&pulls).await;
+    hub.connected(key, 2);
+    read_at_once(&pulls, quiet, "a reconnect reads it again").await;
+
+    let quiet = settled(&pulls).await;
+    let event = |name: &str, action: &str, numbers: &[u64]| GithubEvent {
+        repo: key.to_owned(),
+        event: name.to_owned(),
+        action: Some(action.to_owned()),
+        pulls: numbers.to_vec(),
+        ..GithubEvent::default()
+    };
+    assert_eq!(hub.publish(&event("check_suite", "completed", &[2])), 0);
+    assert_eq!(hub.publish(&event("check_suite", "requested", &[1])), 0);
+    assert_eq!(hub.publish(&event("pull_request", "labeled", &[1])), 0);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        pulls.reads.load(Ordering::SeqCst),
+        quiet,
+        "nothing it waits for woke it"
+    );
+    assert_eq!(hub.publish(&event("check_suite", "completed", &[1])), 1);
+    read_at_once(&pulls, quiet, "its CI completing reads it at once").await;
+
+    let quiet = settled(&pulls).await;
+    let fork = GithubEvent {
+        reference: Some(format!("refs/heads/{branch}")),
+        ..event("workflow_run", "completed", &[])
+    };
+    assert_eq!(hub.publish(&fork), 1);
+    read_at_once(
+        &pulls,
+        quiet,
+        "CI completing on its branch reads it at once",
+    )
+    .await;
+
+    let quiet = settled(&pulls).await;
+    hub.looking(key, Why::Disconnected, None);
+    read_at_once(
+        &pulls,
+        quiet + 3,
+        "it looks every poll once the subscription drops",
+    )
+    .await;
+
+    pulls.states.lock().unwrap().insert(1, "MERGED".into());
+    let result = timeout(wait(), run).await.unwrap().unwrap();
+    assert!(
+        matches!(result["ship"], StepState::Done { verified: true, .. }),
+        "{result:?}"
+    );
+    wait_until(|| hub.statuses().is_empty()).await;
 }
 
 /// Issue #1695: each task a plan run sends carries the step issues as they are when it is

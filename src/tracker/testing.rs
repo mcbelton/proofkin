@@ -150,6 +150,8 @@ pub(super) struct Fake {
     pub(super) full_unlinked: bool,
     /// The account GitHub answers as, `(id, login)` (none: alice, `U1`).
     pub(super) viewer: Option<(&'static str, &'static str)>,
+    /// How many times issues' comments were read.
+    pub(super) comment_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// How GitHub fails a request that creates issues (see [`Fake::create_failures`]): it makes the
@@ -642,6 +644,7 @@ impl Api for Fake {
                     "pageInfo": { "hasPreviousPage": false, "startCursor": null }, "nodes": nodes } } } })
             }
             "IssueComments" => {
+                (self.comment_reads).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let (_, login) = self.viewer.unwrap_or(("U1", "alice"));
                 let issues = self.issues.lock().unwrap();
                 let mut repo = serde_json::Map::new();

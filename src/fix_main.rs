@@ -4,12 +4,16 @@
 //! main", "Windows CI is failing on main", "UX check is failing on main"), comment on them when
 //! it fails again, and close them once main passes.
 //!
-//! - **Intake.** About a minute after the boss starts ([`FIRST_LOOK`]) and every [`TICK`] (every
-//!   [`SOON`] while a re-run's result or the owner's answer to a revert is awaited), it looks for
-//!   the open issues labeled `P0` of each repository it links ([`look`]). It takes each once,
-//!   across a restart too: the profile's `fix-main.json` keeps what it took ([`State`]). It
-//!   comments on the issue that it took it and what it will do, and the feed and the audit log
-//!   say so. It takes a person's issue only when its author can push to the repository.
+//! - **Intake.** About a minute after the boss starts ([`FIRST_LOOK`]), it looks for the open
+//!   issues labeled `P0` of each repository it links ([`look`]). It looks again at once when a
+//!   workflow run completes on a repository's default branch or an issue there is labeled `P0`
+//!   (#2522, see [`Wakes`]); else every minute while a repository's GitHub event subscription is
+//!   down, every 5 to 10 minutes while all are up, and every [`TICK`] while it links none (every
+//!   [`SOON`] while a re-run's result or the owner's answer to a revert is awaited). It takes
+//!   each once, across a restart too: the profile's `fix-main.json` keeps what it took
+//!   ([`State`]). It comments on the issue that it took it and what it will do, and the feed and
+//!   the audit log say so. It takes a person's issue only when its author can push to the
+//!   repository.
 //! - **One agent per issue.** The owner's agents share the owner's GitHub account, so the take
 //!   comment ends with a hidden marker naming the agent's endpoint id. An agent leaves an issue
 //!   another agent took to that one, posting no take comment of its own, and takes it over only
@@ -88,11 +92,13 @@ pub mod hold;
 mod recovered;
 pub mod revert;
 mod takers;
+mod wakes;
 
 use github::{Github, OpenIssue, Rerun, Run};
 use recovered::{MainNow, recovered_answer};
 use takers::Claim;
 pub use takers::TakenByOther;
+pub use wakes::Wakes;
 
 /// The label of the issues the boss takes.
 pub const P0: &str = "P0";
@@ -100,7 +106,7 @@ pub const P0: &str = "P0";
 pub const FLAKY: &str = "flaky";
 /// How long after the boss starts it first looks: its peers connect again meanwhile.
 pub const FIRST_LOOK: Duration = Duration::from_secs(60);
-/// How often it looks.
+/// How often it looks while it links no repository (see [`Wakes::wait`]).
 pub const TICK: Duration = Duration::from_secs(5 * 60);
 /// How often it looks while a re-run's result, or the owner's answer to a revert, is awaited.
 pub const SOON: Duration = Duration::from_secs(60);
@@ -460,16 +466,17 @@ fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-/// The repositories the boss links, each once, with its default branch: `(owner/name, branch)`.
-fn linked(profile: &Profile) -> Result<Vec<(String, String)>> {
+/// The repositories the boss links, each once, with its default branch and host:
+/// `(owner/name, branch, host)`.
+fn linked(profile: &Profile) -> Result<Vec<(String, String, String)>> {
     let repos = crate::github::RepoStore::load(&profile.repos_path())?;
-    let mut linked: Vec<(String, String)> = Vec::new();
+    let mut linked: Vec<(String, String, String)> = Vec::new();
     for repo in repos.repos {
         if !linked
             .iter()
-            .any(|(s, _)| s.eq_ignore_ascii_case(&repo.slug))
+            .any(|(s, _, _)| s.eq_ignore_ascii_case(&repo.slug))
         {
-            linked.push((repo.slug, repo.branch));
+            linked.push((repo.slug, repo.branch, repo.host));
         }
     }
     Ok(linked)
@@ -579,11 +586,13 @@ fn ran_plans(profile: &Profile) -> bool {
         })
 }
 
-/// What a look did: whether to look again [`SOON`], and what it couldn't do.
+/// What a look did: whether to look again [`SOON`], what it couldn't do, and the repositories
+/// it looked at, as `host/owner/name`, whose events wake it (see [`Wakes`]).
 #[derive(Debug, Default)]
 pub struct Looked {
     pub soon: bool,
     pub problems: Vec<String>,
+    pub repos: Vec<String>,
 }
 
 /// One look (see the module's docs): the open `P0` issues of the repositories `profile` links
@@ -598,7 +607,12 @@ pub async fn look(profile: &Profile, boss: &dyn Boss) -> Result<Looked> {
     }
     let repos = if acting { linked(profile)? } else { Vec::new() };
     let live = boss.plans();
-    let mut looked = Looked::default();
+    let mut looked = Looked {
+        repos: (repos.iter())
+            .map(|(slug, _, host)| format!("{host}/{slug}"))
+            .collect(),
+        ..Looked::default()
+    };
     if repos.is_empty() && !live.iter().any(|p| p.issue.is_some()) {
         if !state.labeled.is_empty() {
             state.labeled.clear();
@@ -615,7 +629,7 @@ pub async fn look(profile: &Profile, boss: &dyn Boss) -> Result<Looked> {
         live,
         me: profile.identity()?.public(),
     };
-    for (repo, branch) in &repos {
+    for (repo, branch, _) in &repos {
         if let Err(e) = intake.repo(repo, branch, &mut looked.problems).await {
             looked.problems.push(format!("{repo}: {e:#}"));
         }

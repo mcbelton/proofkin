@@ -3,7 +3,7 @@
 //! looking every few minutes; one past its time bound and one past its max runs, which each
 //! tell the people its handler was acting with that the owner takes over, and hand the request
 //! over to them; follows resumed after a restart; and a pull request follow on github.com, which
-//! listens to its events, renews its subscription every day and reads the pull request again
+//! listens to its events through the agent's subscription and reads the pull request again
 //! after each reconnect.
 
 use std::time::Duration;
@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use super::acting::{Acts, LABEL, did, head, propose};
 use super::*;
+use crate::github_events::{Hub, Timing};
 use crate::inbox::State;
 use crate::inbox::actions::follows;
 use crate::standin::chats::tests::{message, user};
@@ -24,9 +25,21 @@ const TOOLS: &str = "fabrikam.ghe.com/team/tools";
 /// What a handler's note says when its follow hands a request over to Alice.
 const TAKES_OVER: &str = "I've stopped following this up: Alice Smith takes it from here.";
 
+/// A listener with no subscription yet, as the agent's at its start, on a hub of its own whose
+/// forwards connect again `retry` after one ended, then twice that.
+fn listener_retrying(retry: Duration) -> Listener {
+    let timing = Timing {
+        retry_soon: retry,
+        retry_later: 2 * retry,
+        ..Timing::default()
+    };
+    let hub = Hub::with_timing(timing);
+    Listener::on(hub, Arc::new(Notify::new()), Arc::new(Store::default()))
+}
+
 /// A listener with no subscription yet, as the agent's at its start.
 fn listener() -> Listener {
-    Listener::new(Arc::new(Notify::new()))
+    listener_retrying(Duration::from_millis(200))
 }
 
 /// What the follows of `profile` do at one look of the engine: their looks without the model,
@@ -810,16 +823,17 @@ async fn follows_resume_after_a_restart_with_their_next_look_and_deadline() {
     assert_eq!(model.prompts().len(), 2);
 }
 
-/// A pull request follow on github.com listens to the pull request's events instead of
-/// looking: it subscribes with the repository's account (`gh webhook forward` for its
-/// repository's pull request, review, review comment, check suite and push events) and reads the
-/// pull request once subscribed; an hour on, it hasn't looked. A review's event wakes it: it
-/// reads the pull request again and runs the handler on what changed. A day after it
-/// subscribed, it renews its subscription and reads the pull request again; when the connection
-/// drops, it subscribes again a minute later and reads it again. The pull request's merge ends
-/// it, done, and its subscription with it.
+/// A pull request follow on github.com listens to the pull request's events through the agent's
+/// subscription instead of looking: the subscription runs one `gh webhook forward` for its
+/// repository with the repository's account, for every event any part listens to, and the
+/// follow reads the pull request once subscribed; an hour on, it hasn't looked. A review's
+/// event wakes it: it reads the pull request again and runs the handler on what changed. When
+/// the connection drops, the subscription connects again by itself, and the follow reads the
+/// pull request again. The pull request's merge ends it, done, and its hold on the
+/// subscription with it.
 #[tokio::test]
-async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_each_reconnect() {
+async fn a_github_pull_request_follow_listens_through_the_agents_subscription_and_reads_it_after_each_reconnect()
+ {
     let acts = Acts::new();
     let alice = &acts.alice;
     alice.connect(WIDGETS, octo());
@@ -845,10 +859,9 @@ async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_ea
             "pulls": pr(false, &json!([])),
             "webhooks": { "contoso-labs/widgets": [
                 {
-                    "after": "reviewed", "events": [submitted(99), submitted(12)], "stay": true,
-                    "extension": true,
+                    "after": "reviewed", "events": [submitted(99), submitted(12)],
+                    "until": "dropped", "extension": true,
                 },
-                { "events": [] },
                 { "after": "merged", "events": [closed], "stay": true },
             ]},
         }),
@@ -878,12 +891,14 @@ async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_ea
     };
     let subscribed = (
         [
-            "webhook",
-            "forward",
-            "--repo=contoso-labs/widgets",
-            "--events=pull_request,pull_request_review,pull_request_review_comment,check_suite,push",
+            "webhook".to_owned(),
+            "forward".to_owned(),
+            "--repo=contoso-labs/widgets".to_owned(),
+            format!(
+                "--events={}",
+                crate::github_events::forward::EVENTS.join(",")
+            ),
         ]
-        .map(str::to_owned)
         .to_vec(),
         Some("gh-octo-token".to_owned()),
     );
@@ -896,8 +911,8 @@ async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_ea
     assert_eq!(forwards(), std::slice::from_ref(&subscribed));
     assert_eq!(reads(alice, pull), 1);
     let listening = the_follow(&alice.profile).listening.unwrap();
-    let on = (listening.on, listening.since, listening.connects);
-    assert_eq!(on, (true, Some(NOW + 2 * MINUTE), 1));
+    let on = (listening.on, listening.since.is_some(), listening.connects);
+    assert_eq!(on, (true, true, 1));
 
     // It listens instead of looking: an hour on, it hasn't looked.
     alice.at(NOW + HOUR);
@@ -917,41 +932,17 @@ async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_ea
     let prompt = &model.prompts()[1];
     assert!(prompt.contains("reviews: 0 → 1"), "{prompt}");
 
-    // A day after it subscribed, it renews its subscription, once the forward it replaces and
-    // the extension that forward ran ended, and reads the pull request again.
-    alice.at(NOW + 2 * MINUTE + DAY);
-    let watched = follow(&acts, &model, &mut listener).await;
+    // Its connection drops; the subscription connects again by itself, and the follow reads
+    // the pull request again.
+    signal(alice, "dropped");
+    let watched = until(&acts, &model, &mut listener, |watched, _| watched.looks > 0).await;
     assert_eq!((watched.looks, watched.ran), (1, 0), "{watched:?}");
     assert_eq!(forwards(), [subscribed.clone(), subscribed.clone()]);
-    let extension = extensions(alice)[0];
-    assert!(
-        ended(extension).await,
-        "the old forward's extension {extension} runs on"
-    );
     assert_eq!(reads(alice, pull), 3);
-    let renewed = the_follow(&alice.profile).listening.unwrap();
-    let on = (renewed.on, renewed.since, renewed.connects);
-    assert_eq!(on, (true, Some(NOW + 2 * MINUTE + DAY), 2));
-
-    // Its connection drops; a minute later it subscribes again, and reads the pull request.
-    let dropped = |_: &Watched, follow: &Followed| {
-        follow
-            .listening
-            .as_ref()
-            .is_some_and(|listening| !listening.on)
-    };
-    assert_eq!(until(&acts, &model, &mut listener, dropped).await.looks, 0);
-    let why = the_follow(&alice.profile).listening.unwrap().why.unwrap();
-    assert!(why.starts_with("gh webhook forward ended"), "{why}");
-    alice.at(NOW + 3 * MINUTE + DAY);
-    let watched = follow(&acts, &model, &mut listener).await;
-    assert_eq!(watched.looks, 1, "{watched:?}");
-    assert_eq!(forwards().len(), 3);
-    assert_eq!(reads(alice, pull), 4);
     let back = the_follow(&alice.profile).listening.unwrap();
-    assert_eq!((back.on, back.connects), (true, 3));
+    assert_eq!((back.on, back.connects), (true, 2));
 
-    // It merges: its event ends the follow, done, and then its subscription.
+    // It merges: its event ends the follow, done, and then its hold on the subscription.
     github(alice, json!({ "pulls": pr(true, &ben) }));
     signal(alice, "merged");
     let watched = until(&acts, &model, &mut listener, |watched, _| watched.done > 0).await;
@@ -959,12 +950,13 @@ async fn a_github_pull_request_follow_listens_renews_daily_and_reads_it_after_ea
     let done = the_follow(&alice.profile);
     let ended = (done.status, done.why.as_str());
     assert_eq!(ended, (FollowStatus::Done, "its pull request was merged"));
-    assert_eq!(reads(alice, pull), 5);
+    assert_eq!(reads(alice, pull), 4);
     assert_eq!(
         follow(&acts, &model, &mut listener).await,
         Watched::default()
     );
     assert!(!listener.listening(&done.id));
+    assert!(listener.state(&done.id).is_none());
     assert_eq!(model.prompts().len(), 2);
 }
 
@@ -1135,53 +1127,44 @@ async fn two_follows_on_one_repository_share_one_webhook_forward_until_the_last_
 /// FWD-2 (#2384): a follow whose forward can't run falls back to looking, and says so and why:
 /// gh without its webhook extension ends `gh webhook forward` at once, so the follow looks
 /// every 10 minutes instead, and the web UI's API (its card) and `proofkin inbox action follows
-/// list` say that it does, and that gh has no webhook extension. Once it didn't connect three
-/// times in a row, they say it tries again in a day.
+/// list` say that it does, and that gh has no webhook extension. The subscription checks again
+/// by itself every few minutes, past the connects in a row that make another failure wait a
+/// day, as a person may install the extension meanwhile; it goes on saying the same.
 #[tokio::test]
 async fn a_follow_whose_forward_fails_says_it_looks_instead_and_why() {
     let acts = Acts::new();
     let alice = &acts.alice;
     widgets_followed(&acts, &[12], json!([{ "fail": true }])).await;
     let model = Model::new(Vec::new());
-    let mut listener = listener();
-    let dropped = |_: &Watched, follow: &Followed| {
-        follow
-            .listening
-            .as_ref()
-            .is_some_and(|listening| !listening.on)
-    };
+    let mut listener = listener_retrying(Duration::from_secs(1));
     let no_extension = "gh has no webhook extension (gh extension install cli/gh-webhook)";
     let instead = |why: &str| {
         format!(
             "It looks every 10 minutes instead of listening to its pull request's events: {why}"
         )
     };
+    let says = |said: String| {
+        move |_: &Watched, follow: &Followed| follow.looks_instead().as_deref() == Some(&said)
+    };
 
     // It subscribes, and gh ends at once: it looks instead, and says why.
     alice.at(NOW + 2 * MINUTE);
-    until(&acts, &model, &mut listener, dropped).await;
-    let fell_back = the_follow(&alice.profile);
     let said = instead(no_extension);
-    assert_eq!(fell_back.looks_instead().as_deref(), Some(said.as_str()));
+    until(&acts, &model, &mut listener, says(said.clone())).await;
+    let fell_back = the_follow(&alice.profile);
     let json = crate::inbox::view::follow_json(&fell_back);
     assert_eq!(json["looks_instead"], json!(said));
     let listed = crate::inbox::view::describe_follow(&fell_back, NOW, &chrono::Utc);
     assert!(listed.contains(&format!("listening  {said}\n")), "{listed}");
 
-    // It subscribes again a minute later, then five, and gh ends each time: it tries again in
-    // a day.
-    for at in [NOW + 3 * MINUTE, NOW + 8 * MINUTE] {
-        alice.at(at);
-        let listened = |_: &Watched, follow: &Followed| !dropped(&Watched::default(), follow);
-        until(&acts, &model, &mut listener, listened).await;
-        until(&acts, &model, &mut listener, dropped).await;
-    }
-    assert_eq!(forwards(alice), 3);
-    let in_a_day = format!(
-        "{no_extension}; it didn't connect {} times in a row, so it tries again in a day",
-        follows::listen::MAX_TRIES
-    );
-    let said = instead(&in_a_day);
+    // It subscribes again by itself, past the tries that would make another failure wait a
+    // day, and gh ends each time: without the extension, it goes on checking every few minutes
+    // (here every 2 s), saying the same, so it listens soon once a person installs it.
+    let tries = follows::listen::MAX_TRIES as usize + 1;
+    let checked = |_: &Watched, follow: &Followed| {
+        forwards(alice) >= tries && follow.looks_instead().as_deref() == Some(&said)
+    };
+    until(&acts, &model, &mut listener, checked).await;
     let json = crate::inbox::view::follow_json(&the_follow(&alice.profile));
     assert_eq!(json["looks_instead"], json!(said));
     assert!(model.prompts().is_empty());

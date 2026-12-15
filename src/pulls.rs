@@ -53,8 +53,26 @@ pub use ci::{CiLog, FailedCheck};
 pub use copilot::CopilotReview;
 pub use reviews::ReviewThreads;
 
-/// How often an open pull request's state is asked of GitHub.
-pub const POLL: Duration = Duration::from_secs(60);
+/// How often an open pull request's state is asked of GitHub while its repository's GitHub
+/// event subscription is down (#2522): while it is up, a step looks every 5 to 10 minutes (see
+/// [`PullRequests::poll_every`]).
+pub const POLL: Duration = crate::github_events::LOOK_DOWN;
+
+/// The GitHub events about its pull request that wake a pull request step (#2522), which then
+/// reads its state, checks and threads at once. `pull_request.edited` is for a base edited.
+pub const STEP_EVENTS: &[&str] = &[
+    "check_suite.completed",
+    "check_run.completed",
+    "workflow_run.completed",
+    "pull_request.synchronize",
+    "pull_request.closed",
+    "pull_request.reopened",
+    "pull_request.ready_for_review",
+    "pull_request.edited",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "pull_request_review_thread",
+];
 
 /// How long a pull request step that links its run's Azure Boards work item (#1891) goes
 /// between checks of the link while no branch policy waits for it: each check is an az call.
@@ -1669,6 +1687,23 @@ pub trait PullRequests: Send + Sync {
         POLL
     }
 
+    /// The hub and the repository (`host/owner/name`) whose GitHub events wake a pull request
+    /// step in folder `share` (#2522); none: the step only looks.
+    fn events(&self, _share: &str) -> Option<(crate::github_events::Hub, String)> {
+        None
+    }
+
+    /// How long a step waits before it looks at its pull request (`part`, its URL) again:
+    /// [`PullRequests::poll`] while its repository's subscription is down, and 5 to 10 minutes
+    /// while it is up (see [`crate::github_events::look_interval`]).
+    fn poll_every(&self, listening: bool, part: &str) -> Duration {
+        if listening {
+            crate::github_events::look_interval(true, part)
+        } else {
+            self.poll()
+        }
+    }
+
     /// What to tell the feed when GitHub's rate limit for the token it asks with runs low or
     /// out, once until it resets: [`PullRequests::poll`] waits longer meanwhile.
     fn rate_notice(&self) -> Option<String> {
@@ -2695,10 +2730,23 @@ impl PullRequests for ProfilePulls {
 
     /// Slower while GitHub's rate limit for the profile's token runs low (#1212).
     fn poll(&self) -> Duration {
-        let Some((host, user)) = self.account() else {
-            return POLL;
-        };
-        crate::github::rate_limit::pace(&host, &user, POLL)
+        self.poll_every(false, "")
+    }
+
+    fn events(&self, share: &str) -> Option<(crate::github_events::Hub, String)> {
+        let profile = self.profile.reload().ok()?;
+        let repo = Self::linked_repo(&profile, share).ok()??;
+        let key = format!("{}/{}", repo.host, repo.slug);
+        Some((crate::github_events::hub().clone(), key))
+    }
+
+    /// The interval helper's, slower while GitHub's rate limit for the profile's token runs low.
+    fn poll_every(&self, listening: bool, part: &str) -> Duration {
+        let every = crate::github_events::look_interval(listening, part);
+        match self.account() {
+            Some((host, user)) => crate::github::rate_limit::pace(&host, &user, every),
+            None => every,
+        }
     }
 
     fn rate_notice(&self) -> Option<String> {
@@ -3980,6 +4028,50 @@ mod tests {
         assert_eq!(duration_words(Duration::from_secs(45)), "45 seconds");
         assert_eq!(duration_words(Duration::from_millis(1)), "1 second");
         assert_eq!(duration_words(Duration::ZERO), "0 seconds");
+    }
+
+    /// A pull request step's events (#2522) are those of its folder's linked repository, on the
+    /// agent's hub; a folder that isn't linked has none. The step looks every 60 s while that
+    /// repository's subscription is down, every 5 to 10 minutes while it is up, the same each
+    /// time for the same pull request, and every 60 s again once it drops.
+    #[test]
+    fn a_step_looks_every_5_to_10_minutes_while_its_repository_listens_and_every_minute_once_it_drops()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::open_in(tmp.path(), "laptop").unwrap();
+        crate::github::RepoStore {
+            repos: vec![Repo {
+                name: "app".into(),
+                slug: "Octo/App".into(),
+                host: "github.com".into(),
+                path: tmp.path().join("app"),
+                branch: "main".into(),
+            }],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        let pulls = ProfilePulls::new(profile);
+        let (_, repo) = pulls.events("app").expect("a linked folder has events");
+        assert_eq!(repo, "github.com/Octo/App");
+        assert!(pulls.events("docs").is_none());
+
+        let url = "https://github.com/octo/app/pull/7";
+        let hub = crate::github_events::Hub::default();
+        let hold = hub.hold(&repo);
+        assert_eq!(pulls.poll_every(hold.listening(), url), POLL);
+        assert_eq!(POLL, Duration::from_secs(60));
+        hub.connected(&repo, 100);
+        let up = pulls.poll_every(hold.listening(), url);
+        assert!(
+            (Duration::from_secs(5 * 60)..=Duration::from_secs(10 * 60)).contains(&up),
+            "{up:?}"
+        );
+        assert_eq!(pulls.poll_every(hold.listening(), url), up);
+        hub.looking(&repo, crate::github_events::Why::Disconnected, None);
+        assert_eq!(
+            pulls.poll_every(hold.listening(), url),
+            Duration::from_secs(60)
+        );
     }
 
     /// The tests' fake gh (`tests/fixtures/repo_account_gh.cjs`) in `dir`, with `signed_in`

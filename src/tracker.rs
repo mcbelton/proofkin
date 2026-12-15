@@ -174,6 +174,7 @@ pub use settling::{
     RepositoryRuns, SyncResult, Synced, WaitingRun, WaitingSub, settle, settle_other, sync,
     waiting_other,
 };
+pub use texts::IssueTexts;
 pub use tracking::{IssueRefs, PauseNotice, Tracking, resume, start, take_up};
 use tracking::{Kept, Msg, holds_m365};
 
@@ -912,8 +913,12 @@ struct Run {
     open_runs: Option<OpenRuns>,
     /// The step issues it works on, so a run at the same time doesn't share them.
     claim: Claim,
-    /// The text of the plan's issues each step gets, by step (see [`texts::step_texts`]).
-    texts: HashMap<String, Vec<crate::plan::IssueText>>,
+    /// The text of the plan's issues each step gets, by step (see [`texts::PlanIssues::texts`]),
+    /// shared with the run's tasks.
+    texts: IssueTexts,
+    /// The plan's issues and their comments as last read, to read again when one gets a
+    /// comment (#2522).
+    plan_issues: texts::PlanIssues,
     /// The run's plan record on GitHub.
     record: Record,
     /// What it does once GitHub's limit for creating content allows it.

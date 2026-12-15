@@ -1,9 +1,10 @@
-//! Fix main first (#1879) in the running boss: about a minute after it starts, then every few
-//! minutes, it takes the open `P0` issues of its linked repositories, triages them and starts
-//! their plans, and changes the priority of a plan whose issue was relabeled (see
-//! [`crate::fix_main`]). Its plans are drafted as Plan › Draft drafts them, and start as Run
-//! plan starts them. A revert it proposes asks the owner here, as an approval request. What a
-//! look couldn't read is noted on stderr once until it changes: it
+//! Fix main first (#1879) in the running boss: about a minute after it starts, then as soon as a
+//! workflow run completes on a linked repository's default branch or an issue there is labeled
+//! `P0`, and every few minutes as the safety net, it takes the open `P0` issues of its linked
+//! repositories, triages them and starts their plans, and changes the priority of a plan whose
+//! issue was relabeled (see [`crate::fix_main`]). Its plans are drafted as Plan › Draft drafts
+//! them, and start as Run plan starts them. A revert it proposes asks the owner here, as an
+//! approval request. What a look couldn't read is noted on stderr once until it changes: it
 //! says nothing in the feed, which a repository without such issues never hears of.
 
 use super::*;
@@ -140,7 +141,8 @@ impl Boss for Hands {
     }
 }
 
-/// Starts the looks, until the agent stops.
+/// Starts the looks, until the agent stops: at once when an event of a repository it looked at
+/// wakes it (see [`fix_main::Wakes`]), else as their subscriptions' state says.
 pub(super) fn start(s: &AppState) {
     let shared = Arc::downgrade(s);
     let agent = s.agent.clone();
@@ -148,10 +150,12 @@ pub(super) fn start(s: &AppState) {
         let mut wait = fix_main::FIRST_LOOK;
         let mut said: Vec<String> = Vec::new();
         let asks = Asks::default();
+        let mut wakes = fix_main::Wakes::new(crate::github_events::hub());
         loop {
             tokio::select! {
                 () = agent.wait_stopped() => return,
                 () = tokio::time::sleep(wait) => {}
+                () = wakes.woken() => {}
             }
             let Some(s) = shared.upgrade() else { return };
             let profile = s.profile_now();
@@ -161,15 +165,12 @@ pub(super) fn start(s: &AppState) {
             };
             let problems = match fix_main::look(&profile, &hands).await {
                 Ok(looked) => {
-                    wait = if looked.soon {
-                        fix_main::SOON
-                    } else {
-                        fix_main::TICK
-                    };
+                    wakes.follow(looked.repos.iter().map(String::as_str));
+                    wait = wakes.wait(looked.soon);
                     looked.problems
                 }
                 Err(e) => {
-                    wait = fix_main::TICK;
+                    wait = wakes.wait(false);
                     vec![format!("{e:#}")]
                 }
             };

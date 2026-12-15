@@ -695,6 +695,39 @@ pub(super) async fn change_checks_setting(
     Ok(Json(json!({ "mode": setting.mode })))
 }
 
+/// Each repository's GitHub event subscription (#2522), as Settings shows it: each linked
+/// repository and each other one the agent's parts hold, listening since when with the events
+/// heard, or looking and why, in [`crate::github_events::RepoStatus`]'s form.
+pub(super) async fn github_events_setting(
+    State(s): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(bad_request)?;
+    github_events_json(&profile, crate::github_events::hub()).map(Json)
+}
+
+fn github_events_json(
+    profile: &Profile,
+    hub: &crate::github_events::Hub,
+) -> Result<Value, ApiError> {
+    Ok(json!({ "repos": github_events_shown(profile, hub)? }))
+}
+
+/// Each of `profile`'s linked repositories and each other one `hub` holds, with its GitHub
+/// event subscription, as Settings' GitHub events card shows them (`events` on
+/// `/api/repo-accounts`).
+pub(super) fn github_events_shown(
+    profile: &Profile,
+    hub: &crate::github_events::Hub,
+) -> Result<Vec<crate::github_events::RepoStatus>, ApiError> {
+    let repos = crate::github::RepoStore::load(&profile.repos_path())
+        .map_err(|e| bad_request(format!("{e:#}")))?
+        .repos;
+    let linked = repos
+        .iter()
+        .map(|repo| format!("{}/{}", repo.host, repo.slug));
+    Ok(crate::github_events::linked(linked, &hub.statuses()))
+}
+
 pub(super) fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::Retrier {
     let (launch, warn) = (Arc::downgrade(shared), Arc::downgrade(shared));
     let changed = Arc::downgrade(shared);
@@ -743,5 +776,81 @@ mod tests {
         profile.set_fix_main_first(false).unwrap();
         let profile = profile.reload().unwrap();
         assert_eq!(fix_main_first_json(&profile)["enabled"], false);
+    }
+
+    /// Issue #2522: `GET /api/plans/github-events`, which Settings shows, gives each linked
+    /// repository's GitHub event subscription and each other one the agent's parts hold, in the
+    /// hub's form: listening since when with the events heard; looking for its host's reason
+    /// (GHE.com, Azure Repos); not started while no part needs it; or why it looks, with
+    /// `gh extension install cli/gh-webhook` when gh has no webhook extension.
+    #[test]
+    fn the_github_events_setting_shows_each_repositorys_subscription() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let linked = |host: &str, slug: &str| crate::github::Repo {
+            name: slug.rsplit('/').next().unwrap().to_owned(),
+            slug: slug.to_owned(),
+            host: host.to_owned(),
+            path: home.path().join(slug),
+            branch: "main".to_owned(),
+        };
+        let store = crate::github::RepoStore {
+            repos: vec![
+                linked("github.com", "acme/app"),
+                linked("github.com", "acme/lib"),
+                linked("octo.ghe.com", "acme/app"),
+                linked("dev.azure.com", "org/proj/repo"),
+            ],
+        };
+        std::fs::write(profile.repos_path(), serde_json::to_vec(&store).unwrap()).unwrap();
+        let hub = crate::github_events::Hub::default();
+        let app = hub.hold("acme/app");
+        let followed = hub.hold("acme/followed");
+        hub.connected("acme/app", 1_765_800_000);
+        hub.publish(&crate::github_events::GithubEvent {
+            repo: "acme/app".to_owned(),
+            event: "check_suite".to_owned(),
+            action: Some("completed".to_owned()),
+            pulls: vec![7],
+            ..Default::default()
+        });
+        hub.looking(
+            "acme/followed",
+            crate::github_events::Why::NoExtension,
+            None,
+        );
+
+        let shown = github_events_json(&profile, &hub).unwrap();
+        assert_eq!(
+            shown,
+            json!({ "repos": [
+                {
+                    "repo": "dev.azure.com/org/proj/repo", "state": "looking",
+                    "why": "azure_repos",
+                    "says": "it's on Azure Repos, which has no gh webhook forward",
+                    "holders": 0, "reconnects": 0,
+                },
+                {
+                    "repo": "github.com/acme/app", "state": "listening", "since": 1_765_800_000,
+                    "heard": { "check_suite": 1 }, "holders": 1, "reconnects": 1,
+                },
+                {
+                    "repo": "github.com/acme/followed", "state": "looking",
+                    "why": "no_extension", "says": "gh has no webhook extension",
+                    "fix": "gh extension install cli/gh-webhook", "holders": 1, "reconnects": 0,
+                },
+                {
+                    "repo": "github.com/acme/lib", "state": "looking", "why": "not_started",
+                    "says": "its subscription hasn't started", "holders": 0, "reconnects": 0,
+                },
+                {
+                    "repo": "octo.ghe.com/acme/app", "state": "looking", "why": "ghe_com",
+                    "says": "gh webhook forward works only on github.com, not GitHub Enterprise",
+                    "holders": 0, "reconnects": 0,
+                },
+            ] })
+        );
+        drop((app, followed));
     }
 }

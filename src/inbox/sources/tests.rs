@@ -12,6 +12,7 @@ use serde_json::json;
 
 use super::*;
 use crate::audit::AuditRecord;
+use crate::github_events::GithubEvent;
 use crate::inbox::triage::tests::{FakeModel, says};
 use crate::inbox::{Ask, ChannelRef, Ref, RepoChange, Request, Verdict, repos, triage};
 use crate::repo_account::{Connected, RepoRef};
@@ -870,6 +871,104 @@ async fn github_notifications_are_read_once_per_account_each_with_its_own_checkp
     assert!(!audit.contains("Change 12"), "{audit}");
 }
 
+/// GitHub, listening: while the GitHub source is on, it holds the agent's subscription to each
+/// github.com repository on for the Inbox. Each time the subscription connects, and on an event
+/// that may bring it something new (an issue assigned), it looks at once, before its next look
+/// is due; on one that can't (a push to a pull request) it doesn't. Turned off, it lets go of
+/// the subscription, which stops.
+#[tokio::test]
+async fn a_github_event_makes_the_github_source_look_before_its_next_look() {
+    let mut alice = Alice::new(600);
+    let hub = Hub::default();
+    alice.looker.listen_through(hub.clone());
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let serve = |alice: &Alice, last: &str, threads: &[Value]| {
+        let state = json!({
+            "notifications": { "github.com": { "gh-octo-token": {
+                "lastModified": last, "pollInterval": 60, "threads": threads,
+            }}},
+            "repos": { widgets: { "private": true } },
+        });
+        let path = format!("{}.github.json", alice.gh_log.display());
+        std::fs::write(path, state.to_string()).unwrap();
+    };
+    let mut threads = vec![thread(
+        "10",
+        "review_requested",
+        widgets,
+        "PullRequest",
+        12,
+        "2026-12-15 08:55",
+    )];
+    serve(&alice, "Tue, 15 Dec 2026 08:59:00 GMT", &threads);
+    let looks = |alice: &Alice| {
+        let calls = alice.gh_calls();
+        let notifications = |(args, _): &&(Vec<String>, Option<String>)| {
+            args[0] == "api"
+                && args
+                    .last()
+                    .is_some_and(|last| last.starts_with("notifications"))
+        };
+        calls.iter().filter(notifications).count()
+    };
+    alice.at("2026-12-15 09:00").await;
+    assert_eq!((looks(&alice), alice.requests().len()), (1, 1));
+    assert_eq!(hub.status(WIDGETS).map(|status| status.holders), Some(1));
+
+    // The subscription connects: the source looks again, though its next look isn't due.
+    let connected = async {
+        while hub.status(WIDGETS).map(|status| status.reconnects) != Some(1) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), connected)
+        .await
+        .expect("the subscription connects");
+    alice.at("2026-12-15 09:02").await;
+    assert_eq!(looks(&alice), 2);
+
+    // Ada is assigned issue 7; a push to a pull request comes first, and the source waits for
+    // its next look.
+    threads.insert(
+        0,
+        thread("14", "assign", widgets, "Issue", 7, "2026-12-15 09:03"),
+    );
+    serve(&alice, "Tue, 15 Dec 2026 09:03:00 GMT", &threads);
+    let pushed = GithubEvent {
+        repo: WIDGETS.to_owned(),
+        event: "pull_request".to_owned(),
+        action: Some("synchronize".to_owned()),
+        pulls: vec![12],
+        ..GithubEvent::default()
+    };
+    assert_eq!(hub.publish(&pushed), 0);
+    alice.at("2026-12-15 09:04").await;
+    assert_eq!(looks(&alice), 2);
+
+    // The assignment's event comes: the source looks at once.
+    let assigned = GithubEvent {
+        repo: WIDGETS.to_owned(),
+        event: "issues".to_owned(),
+        action: Some("assigned".to_owned()),
+        issue: Some(7),
+        ..GithubEvent::default()
+    };
+    assert_eq!(hub.publish(&assigned), 1);
+    alice.at("2026-12-15 09:05").await;
+    assert_eq!(looks(&alice), 3);
+    let issue = Ref::Issue {
+        repo: WIDGETS.into(),
+        number: 7,
+    };
+    assert_eq!(alice.about(&issue).items.len(), 1);
+
+    // Turned off, it lets go of the subscription.
+    alice.only(&[], 5);
+    alice.at("2026-12-15 09:06").await;
+    assert_eq!(hub.status(WIDGETS), None);
+}
 /// An ignored request comes back on a new direct ask from GitHub, and not on chatter (#2669):
 /// a notification whose latest change is a comment, or a mention, leaves it ignored; a new
 /// review request makes it wait for Alice, to be triaged again, saying it came back.

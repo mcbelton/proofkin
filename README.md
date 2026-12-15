@@ -255,7 +255,7 @@ repository are built in the tests with test keys.
 **3. Check, sign in, connect**
 
 ```powershell
-proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors)
+proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors), and for each linked github.com repository whether the agent listens to its GitHub events (since when, and the events heard) or looks instead and why, with `gh extension install cli/gh-webhook` when gh has no webhook extension ([GitHub events](docs/github-events.md))
 proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, each folder's git hook setup (pre-commit, husky, lefthook or a committed core.hooksPath folder, or none) with the hook tools and pre-commit hook environments it needs that this machine lacks and how to install them, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
@@ -1813,6 +1813,38 @@ The tests:
 The enterprise-boundary and conditional-access refusals are recognized by their wording
 ("Enterprise Managed User", "outside … enterprise", "conditional access"). GitHub doesn't
 document an exact text for them.
+
+**GitHub event subscriptions.** With `--profile`, `proofkin doctor` also has an `events` row
+for each linked repository, and for each other one the running agent's parts hold (#2522). The
+running agent keeps its subscriptions in the profile's `github-events.json`; doctor reads them
+only while that same agent process runs. A repository whose subscription isn't running is
+checked here: whether gh has its webhook extension, and whether the repository's account is an
+admin of it, as `gh webhook forward` needs.
+
+| The row says | Mark | What to do |
+| --- | --- | --- |
+| `listening since 2026-12-15 12:00:00 UTC; heard check_suite 3, pull_request 1` | `OK` | Nothing |
+| `looks every 60 s instead: gh has no webhook extension; run: gh extension install cli/gh-webhook` | `MISS` | Run that command |
+| `looks every 60 s instead: the repository's account may not manage its webhooks (…)` | `MISS` | Ask an admin of the repository to make its account an admin, or connect it with one |
+| `looks every 60 s instead: gh webhook forward works only on github.com, not GitHub Enterprise` (GHE.com), or `it's on Azure Repos, …` | `OK` | Nothing: its parts look instead |
+| `looks every 60 s instead: its subscription hasn't started (…)`: no part needs it now, or the agent isn't running | `OK` | Nothing: it listens once a plan, a follow or the Inbox needs it |
+| `looks every 60 s instead: its subscription ended, and it connects again soon (…)` | `OK` | Nothing: it reconnects by itself |
+
+`GET /api/plans/github-events` gives the same, from the agent's own subscriptions, and
+Settings' GitHub events card reads it as `events` on `GET /api/repo-accounts` (a list of the
+same rows):
+`{"repos": [{"repo": "github.com/acme/app", "state": "listening", "since": 1765800000,
+"heard": {"check_suite": 3}, "holders": 1, "reconnects": 1}, {"repo": "github.com/acme/lib",
+"state": "looking", "why": "no_extension", "says": "gh has no webhook extension", "fix": "gh
+extension install cli/gh-webhook", "holders": 1, "reconnects": 0}]}`. `why` is one of
+`no_extension`, `no_right`, `ghe_com`, `azure_repos`, `disconnected` or `not_started`; `since` is
+in seconds since 1970.
+
+The tests: `lib::setup::doctor_shows_each_linked_repositorys_event_subscription_or_why_it_looks`
+checks doctor's row in each state,
+`lib::github_events::shown::doctor_reads_the_subscriptions_only_the_running_agents_process_kept`
+that doctor reads only the running agent's, and
+`lib::ui::settings::the_github_events_setting_shows_each_repositorys_subscription` the route.
 
 ### Proven GitHub accounts
 
@@ -4113,10 +4145,16 @@ the plan that fixes it, and holds other merges until main passes. The details:
 
 - **What it watches.** The open issues labeled `P0` of each repository the boss links
   (`proofkin repo list`), read with the profile's GitHub account: a minute after the boss
-  starts, then every 5 minutes (every minute while it waits for a re-run's result). It takes
+  starts, then at once when a workflow run completes on a repository's default branch or an
+  issue there is labeled `P0`, as the repository's GitHub event subscription hears. It still
+  looks as a safety net: every minute while a repository's subscription is down, every 5 to
+  10 minutes while all are up (every minute while it waits for a re-run's result). It takes
   each issue once, across restarts too, comments on it that it took it and what it will do,
   and says so in the feed and the audit log. It takes a `P0` issue a person opened only when
-  its author can push to the repository.
+  its author can push to the repository. A github.com repository's event subscription wakes
+  it when a workflow run completes on the default branch or an issue is labeled `P0`, and
+  then the timer is only the safety net (every 5 to 10 minutes while it listens; as above
+  while it doesn't), see [GitHub events](docs/github-events.md).
 - **One agent per issue.** Your agents share your GitHub account, so the take comment ends with
   a hidden marker naming the agent's endpoint id. An agent leaves an issue another of your
   agents took to that one, posting no take comment of its own, and takes it over only once that
@@ -5589,10 +5627,27 @@ ship after ok pr @alice:shop
     progress or failed still holds it, as `wait-for-test-windows` does until `test-windows`
     starts.
 - The step then waits until the pull request is merged (done) or closed without being
-  merged (failed), asking GitHub every minute. Its card links the pull request while it
-  waits, and on a tracked run its issue is **In review**. Branch protection still
+  merged (failed), asking GitHub every minute. While its repository's GitHub event
+  subscription listens, an event about the pull request (its CI completing, a push, a
+  review or a review comment or thread, or it being closed, reopened, marked ready or
+  retargeted) makes it ask at once, and it asks only every 5 to 10 minutes otherwise; it
+  asks every minute again once the subscription drops. Its card links the pull request
+  while it waits, and on a tracked run its issue is **In review**. Branch protection still
   decides what merging needs, whether a person merges or the boss does. A
   `timeout=` on the step stops the wait; the pull request stays open.
+- **GitHub events wake it** (#2522). For a pull request on github.com, the agent's one
+  subscription to the repository's events (`gh webhook forward`, which needs no public URL)
+  wakes the step that owns the pull request when a check suite, check run or workflow run
+  completes, when the pull request is pushed to, closed, reopened, made ready for review or
+  has its base edited, and when a review, a review comment or a review thread changes. The
+  step then reads its pull request at once; an event for another pull request doesn't wake it.
+  What an event says is never kept nor given to a model. If the subscription drops, the step
+  looks every minute again, and reads everything again after it reconnects. The extension
+  must be installed (`gh extension install cli/gh-webhook`, which `proofkin doctor` offers) and
+  the repository's account must be able to manage its webhooks; GHE.com and Azure Repos
+  aren't supported, and there is no public receiver (a classic repository webhook or a GitHub
+  App's), which would need an anonymous public endpoint a private Dev Tunnel isn't. Those
+  repositories keep the 60 s look.
 - **Approvals: what is still needed, by whom.** When the step opens or finds the pull
   request, and again on each new head, it reads the approval policy of its base branch:
   - the base branch's rulesets (`GET /repos/{o}/{r}/rules/branches/{branch}`): the
@@ -5654,7 +5709,9 @@ ship after ok pr @alice:shop
   with a merge type the branch's policy allows, never bypassing a policy. The step's card and
   **Settings › Merging** › *Waiting for the base branch's rules* show those unmet rules and
   the merge method the boss uses. There is no bypass button: you can bypass the rules on
-  GitHub or Azure DevOps yourself.
+  GitHub or Azure DevOps yourself. On github.com, an event for a ruleset, a branch protection
+  rule or a merge queue group wakes the steps on that repository, which read the rules again
+  at once ([GitHub events](docs/github-events.md)).
   See [docs/merge-rules.md](docs/merge-rules.md).
 
   A pull request is only **ready** once it has the approvals the policy requires: GitHub's
@@ -6750,7 +6807,7 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 | `labels=windows,ci` | On a `pr` step: labels the folder's agent adds to the pull request as it opens it, so that the workflows that run when a label is added run before the merge (at most 10; repeat it to add more). A repository's `pr_labels:` [plan convention](docs/plan-conventions.md#labels-for-pull-requests) adds its own after them. With automatic merges, the boss merges only once a check run from each workflow they start passed, or none appeared in 5 minutes; a failed one gets a CI-fix round ([labels](#pull-request-labels), [the checks a label starts](#labeled-checks)). |
 | `timeout=30m` | Cancels the step if it runs longer (`s`, `m`, `h` or `d`, up to 7 days), on every peer working on it. Only the time its task runs counts: not the time it waits at its peer before it starts (for a free slot, its machine, a folder, or its peer to come back), paused time, time the machine sleeps, the time its member merges its base branch in or resolves the conflicts that brings, up to as long as the timeout ([merge time and timeouts](docs/merge-time.md)), or the time its member runs its checks after its model, which keep their own limits ([check time and timeouts](docs/check-time.md)). A timeout while it merges, or while it runs its checks, runs it again by itself, once, with twice the timeout, at most 7 days. Its card says how much it has used, and **Resume…** can give any step that runs again a new one ([squads and plans](#squads-and-plans)). |
 | `workiq=all` / `workiq=email,files` | Searches your Microsoft 365 (Work IQ) for the step's first sentence when the step is sent, and puts what it finds in the prompt before `Your task:`. `all` searches everything; a list names sources: `email`, `meetings`, `files`, `teams`, `people`, `connectors`. Not on sign-offs. See [Microsoft 365 search in a step](#microsoft-365-search-in-a-step-workiq). |
-| `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), then the comments people wrote on it by the time the run starts or resumes, newest first (each redacted, 10,000 characters in all, saying how many older ones were left out), so the plan needn't repeat them. The run's own tracking comments and apps' comments are left out; those a person wrote from the same account are kept. Each other step whose text names the issue (`#15`, `owner/repo#15` or its address) gets the same text, after its own issue's; one issue is never given twice, and issues the plan doesn't work on aren't given. Its commit is titled with the issue's title. |
+| `issue=#15` or `issue=owner/repo#15` | In a [tracked run](#tracked-work), the step works on the named issue instead of a new sub-issue. A bare number uses the run's repository. The task gets the issue's title and body in front of it (as external content, secrets redacted, cut at 20,000 characters, saying how much was left out), then the comments people wrote on it by the time the run starts or resumes, newest first (each redacted, 10,000 characters in all, saying how many older ones were left out), so the plan needn't repeat them; a comment added while the run runs reaches the tasks sent after the repository's GitHub event subscription hears it (#2522). The run's own tracking comments and apps' comments are left out; those a person wrote from the same account are kept. Each other step whose text names the issue (`#15`, `owner/repo#15` or its address) gets the same text, after its own issue's; one issue is never given twice, and issues the plan doesn't work on aren't given. Its commit is titled with the issue's title. |
 | `move-after=N` | On a step a model runs pinned to a peer: how many minutes (1 to 1440, default 10) it waits on its peer before it moves to its squad: with `or #squad`, for a free slot, its [hourly limit](#plan-hourly-limit) or the peer to resume; without, while the peer is offline, on standby or asleep ([a pinned step follows its squad](#plan-move)). |
 | `pin=strict` | On a step a model runs pinned to a peer, without `or #squad` or `move-after=`, for a step that truly needs its machine: it never moves to a squad by itself. It fails as before when its peer isn't connected, and the [automatic resume](#what-the-boss-does-by-itself) gives that peer up to an hour to come back ([a pinned step follows its squad](#plan-move)). |
 | `os=linux` / `os=linux,windows` | The operating systems the step's runs, tests or builds need: `linux`, `windows` or `macos`, in any case; repeat it to add more. The plan check warns when no member of its squad (or the peer it names) runs one, by the system each last told the boss ([the systems squads run](#plan-systems)); it doesn't change where the step runs. Give it when the step needs a system its words only name: the check also reads a clear request in them (*Run the tests on Linux*), not a mention (*fix the test that fails on Windows*). Not on sign-offs, pull request steps, team steps or `@workiq` steps. |
@@ -8555,6 +8612,9 @@ read again first, refusing them with the error and fixes it would refuse the run
   repository's tracker with **Change**: its own issues, a shared tracker, Azure Boards or off.
   When the privacy guard refuses a change, the dialog says why, with **Track it in its own
   issues** and **Don't track its runs**.
+**GitHub events**: each repository's GitHub event subscription (#2522): **Listening** since
+  when, with the events heard, or **Looking** every minute instead, with why, and
+  `gh extension install cli/gh-webhook` where gh has no webhook extension.
 
 See [Repository accounts](docs/repository-accounts.md#in-settings) for the cards and their API.
 
@@ -8735,7 +8795,11 @@ proofkin tracker status --for tasks --profile boss
 Without that option they use the main tracker. The web UI's **Tracker** card shows both;
 use **Link** or **Change** to set **Repository for tasks** and its optional board, and
 **Stop tracking tasks** to unlink just that one. `tracker sync` and the agent's periodic
-check settle both trackers.
+check settle both trackers. On a github.com repository, the agent's
+[event subscription](docs/github-events.md) wakes the tracker and the steps that name an
+issue when someone comments on a plan's issue (`issue_comment`), so they read its comments
+again at once; the periodic check is then only the safety net, every 5 to 10 minutes while the
+agent listens and every 60 s while it doesn't. The comment's text is never kept from the event.
 
 Unless the plan names a repository, a `kind: task` plan uses the tasks tracker when
 linked, otherwise the main tracker. Other plans default to the main tracker. The plan
@@ -8757,7 +8821,10 @@ request closes the issue on merge. For a plan that does several issues, put each
 including the issues of the steps a fan-in (`apply=a,b`) joins, whichever member did them,
 and on an untracked run too (`#N` is then in the plan's `tracker:`, else in the folder's
 repository) (#2561). Each other step whose text names that issue (`#N`,
-`owner/repo#N` or its address) gets them too. Don't tell a step to run `gh issue view` or
+`owner/repo#N` or its address) gets them too. A comment a person adds to the issue while
+the run runs reaches the tasks sent from then on: the run's tracking reads the issue's
+comments again as soon as the repository's GitHub event subscription hears the comment, and
+each time that subscription connects again (#2522). Don't tell a step to run `gh issue view` or
 any other command that needs the network: its sandbox can't run them.
 Use `track:` to name its parent if it has one; otherwise leave `track:` out for a new run
 issue. `track: #N` is for an issue whose work is split into sub-issues: a run leaves the
@@ -8817,12 +8884,15 @@ open. It opens at once with the list it read last, which the agent keeps for eac
 repository and board, and says when that list was read (*Updated 3 minutes ago ·
 refreshing…*, the time in its tooltip). The agent refreshes the list in the background,
 reading only the items changed since its last read: when you open the dialog and the list
-is more than a minute old, every minute while someone has looked at it in the last 10
-minutes, and a few seconds after Proofkin files, plans or closes an issue or changes one on
-the board. A refresh never holds up the dialog: it shows the list it has, then swaps in the
-new one when it arrives, keeping your place. Every 30 minutes a refresh reads every item
-again, as a read of changed items can't see removed ones, and changes made outside this
-agent show up with the timer. The first time, with no list kept, it shows items as each
+is older than its refresh interval, on a timer while someone has looked at it in the last 10
+minutes (every minute while the repository's GitHub event subscription is down, every 5 to 10
+minutes while it is up), soon after GitHub says an issue of the repository changed, and a few
+seconds after Proofkin files, plans or closes an issue or changes one on the board. A refresh
+never holds up the dialog: it shows the list it has, then swaps in the new one when it
+arrives, keeping your place. Every 30 minutes, and each time the event subscription connects
+again, a refresh reads every item again, as a read of changed items can't see removed ones,
+and changes made outside this agent show up with the timer or the event. The first time,
+with no list kept, it shows items as each
 page of 100 arrives (*more items coming…*). The dialog and the page behind it never go
 blank while it loads, and an error shows above the list, which stays. It reads closed
 sub-issues from GitHub only while **Show closed sub-issues** is on, and one level of
@@ -15743,6 +15813,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [docs/plan-summary.md](docs/plan-summary.md): the plan view's summary strip ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): a segment per step that goes to it, the counts by status, the running steps, the plan's `wait:` lines as chips, and when it started or how long it took
 - [docs/plan-timeline.md](docs/plan-timeline.md): the plan view's Timeline ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): a row per step grouped by part, bars from start to end or now by status, waits apart from work, the line for now, and what the steps not started wait for
 - [docs/plan-table.md](docs/plan-table.md): the plan view's table ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its columns, step names kept whole, each step's model and effort as they resolve, its compact links, and its own scrolling box with the Step column kept in view
+- [docs/github-events.md](docs/github-events.md) ([#2522](https://github.com/mcbelton/proofkin/issues/2522)): the agent's one event subscription for each linked github.com repository (`gh webhook forward`, no public URL), shared by plan pull request steps, Fix main first, the tracker, merge rules and the Inbox; what each event wakes, that payloads are never kept, looking every 5 to 10 minutes while it listens and every 60 s while it doesn't, what Settings and `proofkin doctor` show (with `gh extension install cli/gh-webhook`), and what isn't supported (GHE.com, Azure Repos, a public receiver)
 - [docs/vps.md](docs/vps.md): hosting a boss on a VPS under your domain with the container image
 - [docs/troubleshooting.md](docs/troubleshooting.md): where to look when a plan step fails, stalls or is slow, what each message means, what to do when a worker runs short of disk space or its builds run slow, and how to set up a Windows worker for faster builds
 - [docs/housekeeping.md](docs/housekeeping.md), [src/housekeeping.rs](src/housekeeping.rs) and [src/agent/housekeeping.rs](src/agent/housekeeping.rs): what an agent's work keeps on disk (its worktrees and their build caches, its task branches, the model's session logs), what its housekeeping removes and when, what it never removes, the four limits only its owner sets, `proofkin worktrees --clean [--dry-run]`, and each peer's footprint and last cleanup on the Peers list

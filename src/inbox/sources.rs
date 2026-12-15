@@ -7,7 +7,9 @@
 //! - mail (see [`mail`]), through Work IQ: new mail in the owner's inbox from their
 //!   organization, and Azure DevOps' and GitHub's notification mail;
 //! - GitHub notifications (see [`github`]), once for each account a repository connected for
-//!   the Inbox uses, about those repositories only;
+//!   the Inbox uses, about those repositories only; it also listens to the github.com
+//!   repositories' events through the agent's subscriptions (see [`crate::github_events`]), and
+//!   looks at once when one may bring it something new (see [`GITHUB_EVENTS`]);
 //! - Azure Boards (see [`azure`]), optional: work items assigned to the owner and Azure Repos
 //!   pull requests with the owner as a reviewer, in the connected repositories' projects.
 //!
@@ -28,6 +30,7 @@
 //! owner-only: IDs, times, links and counts, never a message. A checkpoint moves on only once
 //! what its look found is kept, and a source turned off forgets its own.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,9 +39,11 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Notify;
 
 use super::{Added, Arrived, InboxRepos, Item, RepoSettings, Requests, Source};
 use crate::audit::{AuditLog, InboxCallOutcome, InboxCallRecord};
+use crate::github_events::{self, Accounts, Hub, Subject, Subscription};
 use crate::profile::Profile;
 use crate::repo_account::{Cli, CredentialStore, OsCredentialStore, RepoAccount, RepoAccounts};
 use crate::standin::StandIn;
@@ -529,6 +534,20 @@ impl Tools<'_> {
 /// A connected repository on for the Inbox, with its settings and account.
 pub type OnRepo = (RepoSettings, RepoAccount);
 
+/// The repository events that may bring the GitHub source something new: an issue or a pull
+/// request opened or assigned, a review asked for, and a comment or a review written. One wakes
+/// the source, which looks at once, as often as GitHub lets it (see [`github`]).
+pub const GITHUB_EVENTS: [&str; 8] = [
+    "issues.opened",
+    "issues.assigned",
+    "issue_comment.created",
+    "pull_request.opened",
+    "pull_request.assigned",
+    "pull_request.review_requested",
+    "pull_request_review.submitted",
+    "pull_request_review_comment.created",
+];
+
 /// Looks at the Inbox's sources for `profile`'s owner while the agent runs (see the module's
 /// documentation), keeping what they find in the Inbox's requests.
 pub struct Looker {
@@ -543,14 +562,22 @@ pub struct Looker {
     audit: AuditLog,
     /// The last error the looker logged about its files, so as not to say it again.
     said: Option<String>,
+    /// The subscriptions to repositories' events the GitHub source listens to, if it does.
+    hub: Option<Hub>,
+    /// Its subscription to each github.com repository on for the Inbox, by its key (see
+    /// [`github_events::key`]).
+    subs: HashMap<String, Subscription>,
+    /// Told when one of them hears an event, or connects.
+    wake: Arc<Notify>,
 }
 
 impl Looker {
     /// The looker of `profile`'s owner, which connects to Work IQ with the profile as saved at
     /// the time, calls gh and az, keeps repository tokens in the OS credential store, goes by
-    /// the machine's clock and logs to `log`.
+    /// the machine's clock, listens to the repositories' events through the agent's
+    /// subscriptions and logs to `log`.
     pub fn new(profile: &Profile, log: Log) -> Self {
-        Self::with(
+        let mut looker = Self::with(
             profile,
             away::connect(profile),
             Cli::gh(),
@@ -558,10 +585,13 @@ impl Looker {
             Arc::new(OsCredentialStore::new(profile.clone())),
             Arc::new(SystemClock),
             log,
-        )
+        );
+        looker.listen_through(github_events::hub().clone());
+        looker
     }
 
-    /// A looker with these Work IQ connection, CLIs, credential store, clock and log.
+    /// A looker with these Work IQ connection, CLIs, credential store, clock and log, which
+    /// doesn't listen to the repositories' events.
     pub fn with(
         profile: &Profile,
         connect: Connect,
@@ -582,7 +612,48 @@ impl Looker {
             log,
             audit: AuditLog::new(profile.audit_path()),
             said: None,
+            hub: None,
+            subs: HashMap::new(),
+            wake: Arc::new(Notify::new()),
         }
+    }
+
+    /// Has its GitHub source listen to the events of the github.com repositories on for the
+    /// Inbox through `hub`'s subscriptions (see [`GITHUB_EVENTS`]).
+    pub fn listen_through(&mut self, hub: Hub) {
+        self.subs.clear();
+        self.hub = Some(hub);
+    }
+
+    /// Holds the GitHub source's subscriptions to the events of `on`'s github.com
+    /// repositories while it is `listening`, and lets go of the others; whether one heard an
+    /// event, or connected again, since the last tick, so the source looks now.
+    fn listen(&mut self, listening: bool, on: &[OnRepo]) -> bool {
+        let Some(hub) = self.hub.clone() else {
+            return false;
+        };
+        let wanted: HashMap<String, String> = on
+            .iter()
+            .filter(|_| listening)
+            .filter(|(settings, _)| github_events::Why::of_host(&settings.repo.host).is_none())
+            .map(|(settings, _)| {
+                let repo = settings.repo.to_string();
+                (github_events::key(&repo), repo)
+            })
+            .collect();
+        self.subs.retain(|key, _| wanted.contains_key(key));
+        let mut woke = false;
+        for (key, repo) in wanted {
+            let sub = self.subs.entry(key).or_insert_with(|| {
+                let accounts =
+                    Accounts::new(&self.profile.dir, self.gh.clone(), self.store.clone());
+                let hold = hub.hold_with(&repo, Arc::new(accounts));
+                hold.subscribe_with(&GITHUB_EVENTS, Subject::Repository, self.wake.clone())
+            });
+            woke |= sub.reconnected();
+            woke |= !sub.heard().is_empty();
+        }
+        woke
     }
 
     /// Looks at each source that is on and due, while a connected repository is on for the
@@ -607,6 +678,7 @@ impl Looker {
             .into_iter()
             .map(|(settings, account)| (settings.clone(), account.clone()))
             .collect();
+        let heard = self.listen(settings.get(Source::Github).on, &on);
         if on.is_empty() {
             return;
         }
@@ -618,6 +690,9 @@ impl Looker {
             }
         };
         let before = state.clone();
+        if heard && state.github.next.is_some_and(|next| next > now) {
+            state.github.next = Some(now);
+        }
         self.said = None;
         // The owner's organization, as the profile says it now.
         let current = self
@@ -898,10 +973,14 @@ fn next_midnight(at: DateTime<Local>) -> u64 {
 /// (see [`Looker`]), logging to `log`.
 pub fn spawn(profile: &Profile, log: Log) {
     let mut looker = Looker::new(profile, log);
+    let wake = looker.wake.clone();
     tokio::spawn(async move {
         loop {
             looker.tick().await;
-            tokio::time::sleep(TICK).await;
+            tokio::select! {
+                () = tokio::time::sleep(TICK) => {}
+                () = wake.notified() => {}
+            }
         }
     });
 }

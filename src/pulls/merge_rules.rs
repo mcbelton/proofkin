@@ -8,6 +8,10 @@
 //! needed (see [`super::approvals`]), a required check that is pending or never started, and
 //! signed commits, linear history, required deployments or a merge queue.
 //!
+//! The boss, before it merges a plan pull request, waits for what the rules still need, and
+//! reads them again when its repository's GitHub events say they changed ([`RulesWait`],
+//! #2522).
+//!
 //! Doctor's and Connect's report of the rules (`RulesSeen`, see [`crate::repo_fit`]) and the
 //! approval policy read the rulesets and the protection the same way, through
 //! [`read_branch`].
@@ -27,6 +31,10 @@ use serde_json::{Value, json};
 use super::approvals::{Hub, Policy, add_protection, add_rules, branch_path, said};
 use crate::protocol::{MergeRule, RuleLink};
 use crate::repo_fit::{CheckSource, RequiredCheck};
+
+mod wait;
+
+pub use wait::{RULE_EVENTS, RulesWait};
 
 /// How long a repository's rules are kept before a step reads them again.
 pub const RULES_KEPT: Duration = Duration::from_secs(5 * 60);

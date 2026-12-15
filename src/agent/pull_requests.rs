@@ -50,6 +50,25 @@ async fn unless_paused<T>(
     }
 }
 
+/// Waits until `events` wakes its step (#2522); forever without a subscription.
+async fn events_woken(events: Option<&crate::github_events::Subscription>) {
+    match events {
+        Some(events) => events.woken().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// How long a pull request step waits before it looks at `opened` again: longer while its
+/// repository's GitHub events (`events`) wake it (#2522).
+fn look_after(
+    pulls: &dyn PullRequests,
+    events: Option<&crate::github_events::Subscription>,
+    opened: &Opened,
+) -> Duration {
+    let listening = events.is_some_and(|events| events.hold().listening());
+    pulls.poll_every(listening, &opened.url)
+}
+
 /// What a paused pull request step's card says (#1035), with the round in progress it
 /// stopped (`dropped`), if it stopped one (#1309).
 fn paused_note(dropped: Option<&str>) -> String {
@@ -863,10 +882,22 @@ impl Inner {
         };
         // One it takes over is looked at at once (#1670): a round the peer it moved from
         // couldn't start, or stopped as it moved, goes on here now, not a poll later.
+        // Meanwhile its repository's GitHub events about it wake it at once (#2522): by its
+        // number, its branch or its head. Each wake reads its state, checks and threads; so
+        // does each connect or drop of the repository's subscription, which wakes every step.
+        let events = pulls.events(&share.name).map(|(hub, repo)| {
+            let events = hub.hold(&repo).subscribe(
+                crate::pulls::STEP_EVENTS,
+                crate::github_events::Subject::PullRequest(opened.number),
+            );
+            events.set_head(Some(&head));
+            events.set_branch(Some(&ask.branch));
+            events
+        });
         let mut poll_after = if ask.takeover.is_some() {
             Duration::ZERO
         } else {
-            pulls.poll()
+            look_after(pulls, events.as_ref(), opened)
         };
         let mut retry_requested = false;
         // Its owner asked it to address its review comments (#1388), until a review poll
@@ -897,10 +928,11 @@ impl Inner {
                 () = tokio::time::sleep(poll_after) => false,
                 () = retry_signal.notified() => true,
                 () = asks.wake.notified() => false,
+                () = events_woken(events.as_ref()) => false,
                 Ok(()) = paused.changed() => false,
             };
             address_requested |= asks.address_reviews.swap(false, Ordering::SeqCst);
-            poll_after = pulls.poll();
+            poll_after = look_after(pulls, events.as_ref(), opened);
             if let Some(text) = pulls.rate_notice() {
                 let _ = self.events.send(Event::GithubRateLow { text });
             }
@@ -961,6 +993,9 @@ impl Inner {
                 .is_none_or(|(seen, _)| *seen != tip.commit)
             {
                 head_seen = Some((tip.commit.clone(), tokio::time::Instant::now()));
+                if let Some(events) = &events {
+                    events.set_head(Some(&tip.commit));
+                }
             }
             let watch =
                 round_watch.get_or_insert_with(|| MaintenanceRounds::watch(&share.path, &tip.id));

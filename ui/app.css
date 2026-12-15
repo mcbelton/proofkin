@@ -2232,6 +2232,8 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
 .repo-settings-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .repo-settings-now { flex: 1 1 16em; min-width: 0; overflow-wrap: anywhere; }
 .repo-settings-row .btn { margin-left: auto; }
+.repo-events-detail { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
+.repo-events-detail p { margin: 0; }
 .repo-tracker-fixes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
 .plan-check-fixes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .plan-check-fixes .btn { color: var(--text); }

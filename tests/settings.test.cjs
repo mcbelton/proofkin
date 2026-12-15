@@ -5,7 +5,7 @@
 // ui/workers.js, ui/connect.js, ui/inbox.js and ui/settings.js. The API is a fake that records each request,
 // so a case sees the method, path and body each control sends, as the agent would get them.
 //
-//   node tests/settings.test.cjs <sections|routes|main>
+//   node tests/settings.test.cjs <sections|routes|main|…|events>
 //
 // sections: every section shows each of its settings with its name, what it does and its value
 //   now, and a control of each section saves through the API it used before the move; the
@@ -73,6 +73,11 @@
 // workers:  a digital worker's Delete asks first, the owner typing its name to confirm (#2672),
 //   and is busy while it deletes (#2670): aria-disabled, keeping the focus, its words and name
 //   "Deleting helper…", another click doing nothing; Cancel deletes nothing.
+// events:   GitHub and the tracker › GitHub events (#2522), after Repository trackers: each
+//   repository's event subscription as /api/repo-accounts gives it, Listening since when with
+//   the events heard, or Looking with why, gh's words and gh extension install cli/gh-webhook
+//   where the extension is missing; none now and an agent that doesn't report them each say so
+//   in the card, and a failed read keeps what loaded, with no toast.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -81,7 +86,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "deps", "dialogs", "busy", "workers"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "deps", "dialogs", "busy", "workers", "events"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -327,6 +332,14 @@ answer("GET /api/repo-accounts", {
     { repo: "github.com/ada/app", host: "github.com", slug: "ada/app", folder: "app", account: null, by_default: true, tracker: "none", tracker_mapped: false },
   ],
   trackers: [],
+  // Each repository's GitHub event subscription (#2522), as the hub's statuses serialize
+  // (src/github_events.rs): octo/app listens; ada/app looks, as gh has no webhook extension.
+  events: [
+    { repo: "github.com/ada/app", state: "looking", why: "no_extension", says: "gh has no webhook extension",
+      fix: "gh extension install cli/gh-webhook", holders: 1, reconnects: 0 },
+    { repo: "github.com/octo/app", state: "listening", since: Date.UTC(2026, 11, 15, 9) / 1000,
+      heard: { check_suite: 3, pull_request: 1 }, holders: 2, reconnects: 1 },
+  ],
 });
 
 // ---------- the scripts ----------
@@ -498,6 +511,7 @@ async function sectionsCases() {
     "without-ci": "No shared repository without CI", models: "Copilot",
     github: "Default for new repositories: ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
     "repo-accounts": "2 accounts on 1 host · 2 repositories", "repo-trackers": "No trackers · 1 repository mapped",
+    "github-events": "1 of 2 repositories listening",
     "fix-main-first": "On",
     workiq: "Signed in · notices off", "inbox-actions": "1 handler: review", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",
@@ -2461,11 +2475,92 @@ async function busyCases() {
   assert.equal(document.activeElement, $("#plan-checks"));
 }
 
+// ---------- GitHub events ----------
+async function eventsCases() {
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/github");
+  await tick();
+  await tick();
+  // In GitHub and the tracker, after Repository trackers, from what /api/repo-accounts gives
+  // as the page opens.
+  const box = $('[data-setting="github-events"]');
+  assert.ok($("#settings-github").contains(box) && shown(box));
+  assert.equal(box.previousElementSibling, $('[data-setting="repo-trackers"]'), "after Repository trackers");
+  assert.equal(words($("#github-events-h")), "GitHub events");
+  assert.equal(nowValue("github-events"), "1 of 2 repositories listening");
+  assert.deepEqual(plain(S.settingsFind("webhook")), ["github-events"]);
+  const rows = $("#github-events").querySelectorAll("li.repo-settings-row");
+  assert.deepEqual(rows.map((r) => r.getAttribute("data-repo")), ["github.com/ada/app", "github.com/octo/app"]);
+  assert.equal($("#github-events ul").getAttribute("aria-labelledby"), "github-events-h");
+  const text = (n) => clean(n.textContent);
+
+  // A repository that listens: since when, and how many of each event it heard.
+  const [looks, listens] = rows;
+  assert.equal(text(listens.querySelector(".badge")), "Listening");
+  assert.ok(listens.querySelector(".badge").className.includes("ok"));
+  assert.equal(text(listens.querySelector(".repo-events-detail")),
+    `Since ${new Date(Date.UTC(2026, 11, 15, 9)).toISOString()}. Its parts still look every 5 to 10 minutes, in case an event is missed.`
+    + "Heard 4 events: check_suite (3), pull_request (1)");
+  assert.deepEqual(listens.querySelectorAll("code").map((c) => c.textContent), ["check_suite", "pull_request"]);
+
+  // One that looks says why, with the command that installs gh's webhook extension, each of its
+  // words kept whole on one line (#1676).
+  assert.equal(text(looks.querySelector(".badge")), "Looking");
+  assert.ok(looks.querySelector(".badge").className.includes("warn"));
+  assert.equal(text(looks.querySelector(".repo-events-detail")),
+    "Its parts look every minute instead, as gh has no webhook extension.To listen, run gh extension install cli/gh-webhook on this computer.");
+  const install = looks.querySelector("code");
+  assert.equal(install.textContent, "gh extension install cli/gh-webhook");
+  assert.deepEqual(install.children.map((w) => [w.className, w.textContent]), [["whole-word", "cli/gh-webhook"]]);
+
+  // A dropped one says so with gh's words, and offers no command; nothing heard yet says so.
+  const repoAccounts = answers.get("GET /api/repo-accounts");
+  answer("GET /api/repo-accounts", {
+    ...repoAccounts,
+    events: [
+      { repo: "github.com/ada/app", state: "listening", since: Date.UTC(2026, 11, 15, 10) / 1000, heard: {}, holders: 1, reconnects: 2 },
+      { repo: "github.com/octo/app", state: "looking", why: "disconnected", detail: "gh webhook forward exited: connection reset",
+        says: "its subscription ended, and it connects again soon", holders: 2, reconnects: 1 },
+    ],
+  });
+  await sandbox.loadRepoAccounts();
+  S.settingsRefresh();
+  const [heardNone, dropped] = $("#github-events").querySelectorAll("li.repo-settings-row");
+  assert.match(text(heardNone), /Listening.*No event heard yet\.$/);
+  assert.equal(text(dropped.querySelector(".repo-events-detail")),
+    "Its parts look every minute instead, as its subscription ended, and it connects again soon.Details: gh webhook forward exited: connection reset");
+  assert.equal(dropped.querySelector("code"), null, "no command for a drop");
+  assert.equal(nowValue("github-events"), "1 of 2 repositories listening");
+
+  // No subscription now, and an agent that doesn't report them, each say so.
+  answer("GET /api/repo-accounts", { ...repoAccounts, events: [] });
+  await sandbox.loadRepoAccounts();
+  S.settingsRefresh();
+  assert.match(text($("#github-events")), /^No repository needs one now: a repository's subscription starts when/);
+  assert.equal(nowValue("github-events"), "No repository needs one now");
+  const { events: _, ...older } = repoAccounts;
+  answer("GET /api/repo-accounts", older);
+  await sandbox.loadRepoAccounts();
+  S.settingsRefresh();
+  assert.equal(text($("#github-events")), "This agent doesn't say whether it hears GitHub events: its parts look every minute.");
+  assert.equal(nowValue("github-events"), "Not reported by this agent");
+  // A read that fails keeps what loaded, as the other repository cards do, with no toast.
+  answer("GET /api/repo-accounts", () => {
+    throw new Error("profile.json can't be read");
+  });
+  await sandbox.loadRepoAccounts();
+  S.settingsRefresh();
+  assert.equal(text($("#github-events")), "This agent doesn't say whether it hears GitHub events: its parts look every minute.");
+  answer("GET /api/repo-accounts", repoAccounts);
+  assert.deepEqual(toasts.filter((t) => t.kind === "error"), [], "no toast: the card says it");
+}
+
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
-  lessons: lessonsCases, deps: depsCases, dialogs: dialogsCases, busy: busyCases, workers: workersCases,
+  lessons: lessonsCases, deps: depsCases, dialogs: dialogsCases, busy: busyCases, workers: workersCases, events: eventsCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

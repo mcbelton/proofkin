@@ -10,7 +10,8 @@ without saying which. A pull request step reads the rules and names the ones tha
 ## What a step reads, and when
 
 A pull request step reads its base branch's effective rules when it opens its pull request,
-and again on each poll while GitHub says the merge is `BLOCKED`:
+and again on each poll while GitHub says the merge is `BLOCKED`, and when an event wakes the
+step (below):
 
 - `GET /repos/{owner}/{repo}/rules/branches/{branch}`: the rules of every ruleset that
   applies to the branch, the organization's included;
@@ -29,6 +30,14 @@ What the step's account can't read is written once to the agent's log, for examp
 protection without admin rights. The step then names only what it could read. If GitHub
 doesn't answer a part it read before, the last reading stays (for up to an hour), and the step
 reads the rules again on its next look.
+
+**Events wake it.** When the agent's [GitHub event subscription](github-events.md) for the
+repository is up, a `repository_ruleset`, `branch_protection_rule` or `merge_group` event
+wakes the steps whose base branch is in that repository: they read its rules, and its merge
+queue's groups, again at once, and the kept reading of 5 minutes doesn't hold that back. The
+event's content is never kept. A change to a rule no event comes for is found at the next
+look, every 5 to 10 minutes while the subscription is up and every 60 s while it isn't. A
+repository on GHE.com or Azure Repos has no subscription.
 
 ## What the step names
 

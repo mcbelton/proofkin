@@ -181,9 +181,9 @@ use settings::{
     change_merge_queue_setting, change_merge_setting, change_own_limits, change_pause,
     change_peer_caps, change_peer_pause, change_upgrade_peers_setting, change_work_off_setting,
     checks_setting, delegate_setting, dismiss_limit_proposal, fix_main_first_setting,
-    get_own_limits, install_releases_setting, keep_awake_setting, merge_queue_setting,
-    merge_setting, request_peer_control, request_peer_limits, request_peer_upgrade,
-    reset_boss_limits, upgrade_peers_setting, work_off_setting,
+    get_own_limits, github_events_setting, install_releases_setting, keep_awake_setting,
+    merge_queue_setting, merge_setting, request_peer_control, request_peer_limits,
+    request_peer_upgrade, reset_boss_limits, upgrade_peers_setting, work_off_setting,
 };
 use tasks::{
     Settled, TaskBody, cancel_running, cancel_task, cancelled_by, clear_tasks, create_task,
@@ -2329,6 +2329,7 @@ async fn start_inner(
             "/api/plans/checks",
             get(checks_setting).put(change_checks_setting),
         )
+        .route("/api/plans/github-events", get(github_events_setting))
         .route(
             "/api/plans/raise-after",
             get(plan_priority::raise_after_setting).put(plan_priority::change_raise_after_setting),

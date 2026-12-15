@@ -202,98 +202,257 @@ fn names_issue(text: &str, repo: &str, number: u64, local: &str) -> bool {
             .any(|(at, _)| ends(at + address.len()))
 }
 
-/// What each step's task gets of `plan`'s issues, by step (see
-/// [`crate::plan::RunContext::issue_texts`]), from `steps`' issues: the issue it works on
-/// (`issue=`) first, then each other issue a step of the plan works on that its own words name
-/// (see [`names_issue`]), each once. Each has its title and body (see [`issue_text`]), then the
-/// comments people wrote on it, newest first (see [`Discussion::text`]). When its comments
-/// can't be read, its text says so, and so do `problems`.
-pub(super) async fn step_texts(
-    tracker: &Tracker,
-    plan: &Plan,
-    steps: &BTreeMap<String, Issue>,
-    problems: &mut Vec<String>,
-) -> HashMap<String, Vec<IssueText>> {
-    // The issues the plan's steps work on, each once, in the plan's order.
-    let mut issues: Vec<&Issue> = Vec::new();
-    for step in plan.steps.iter().filter(|s| s.issue.is_some()) {
-        if let Some(issue) = steps.get(&step.id)
-            && !issues.iter().any(|i| same_issue(i, issue))
-        {
-            issues.push(issue);
-        }
+/// The text of a plan's issues each step's task gets, by step (see
+/// [`crate::plan::RunContext::issue_texts`] and [`PlanIssues::texts`]). A run's tracking shares
+/// it with the run, so a comment a person adds while the run runs (see
+/// [`PlanIssues::subscribe`]) is in the tasks sent from then on.
+#[derive(Debug, Clone, Default)]
+pub struct IssueTexts(Arc<std::sync::Mutex<HashMap<String, Vec<IssueText>>>>);
+
+impl IssueTexts {
+    /// Step `step`'s, as they are now: none when it neither works on nor names an issue of
+    /// the plan.
+    pub fn get(&self, step: &str) -> Vec<IssueText> {
+        self.lock().get(step).cloned().unwrap_or_default()
     }
-    let mut by_repo = BTreeMap::<&str, Vec<u64>>::new();
-    for issue in &issues {
-        by_repo
-            .entry(issue.repo.as_str())
-            .or_default()
-            .push(issue.number);
+
+    /// Puts `texts` in their place: the tasks sent from then on get them.
+    pub(super) fn set(&self, texts: HashMap<String, Vec<IssueText>>) {
+        *self.lock() = texts;
     }
-    let mut read = HashMap::new();
-    for (repo, numbers) in by_repo {
-        match tracker.discussions(repo, &numbers).await {
-            Ok(found) => {
-                read.extend(found.into_iter().map(|(n, d)| ((repo.to_owned(), n), d)));
+
+    /// All of them, as they are now.
+    #[cfg(test)]
+    pub(super) fn now(&self) -> HashMap<String, Vec<IssueText>> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<IssueText>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl From<HashMap<String, Vec<IssueText>>> for IssueTexts {
+    fn from(texts: HashMap<String, Vec<IssueText>>) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(texts)))
+    }
+}
+
+impl<const N: usize> From<[(String, Vec<IssueText>); N]> for IssueTexts {
+    fn from(texts: [(String, Vec<IssueText>); N]) -> Self {
+        HashMap::from(texts).into()
+    }
+}
+
+/// A subscription to the comments on one of a plan's issues, `(owner/name, number)` (see
+/// [`PlanIssues::subscribe`]).
+pub(super) type Commented = ((String, u64), crate::github_events::Subscription);
+
+/// The issues a plan's steps work on (`issue=`), each once, in the plan's order, and their
+/// comments as last read (see [`Discussion`]).
+#[derive(Debug, Default)]
+pub(super) struct PlanIssues {
+    /// Each step's own issue, by step.
+    steps: BTreeMap<String, Issue>,
+    issues: Vec<Issue>,
+    /// The comments read of each, by `(owner/name, number)`: none while they couldn't be read.
+    read: HashMap<(String, u64), Discussion>,
+}
+
+impl PlanIssues {
+    /// Those of `plan`, whose steps' issues are `steps`, with their comments read (see
+    /// [`PlanIssues::read`]).
+    pub(super) async fn of(
+        tracker: &Tracker,
+        plan: &Plan,
+        steps: &BTreeMap<String, Issue>,
+        problems: &mut Vec<String>,
+    ) -> Self {
+        let mut found = Self::default();
+        for step in plan.steps.iter().filter(|s| s.issue.is_some()) {
+            if let Some(issue) = steps.get(&step.id) {
+                found.steps.insert(step.id.clone(), issue.clone());
+                if !found.issues.iter().any(|i| same_issue(i, issue)) {
+                    found.issues.push(issue.clone());
+                }
             }
-            Err(e) => problems.push(format!("reading the comments of {repo}'s issues: {e:#}")),
+        }
+        let all = found.wanted();
+        found.read(tracker, &all, problems).await;
+        found
+    }
+
+    /// Each issue, as `(owner/name, number)`.
+    fn wanted(&self) -> Vec<(String, u64)> {
+        (self.issues.iter())
+            .map(|i| (i.repo.clone(), i.number))
+            .collect()
+    }
+
+    /// Reads again the comments of `which` of its issues, a request per repository. When
+    /// those of a repository can't be read, `problems` say so, and what was read of them
+    /// before stays.
+    pub(super) async fn read(
+        &mut self,
+        tracker: &Tracker,
+        which: &[(String, u64)],
+        problems: &mut Vec<String>,
+    ) {
+        let mut by_repo = BTreeMap::<&str, Vec<u64>>::new();
+        for issue in &self.issues {
+            if which
+                .iter()
+                .any(|(repo, n)| *n == issue.number && repo.eq_ignore_ascii_case(&issue.repo))
+            {
+                by_repo
+                    .entry(issue.repo.as_str())
+                    .or_default()
+                    .push(issue.number);
+            }
+        }
+        for (repo, numbers) in by_repo {
+            match tracker.discussions(repo, &numbers).await {
+                Ok(found) => {
+                    for n in &numbers {
+                        self.read.remove(&(repo.to_owned(), *n));
+                    }
+                    let found = found.into_iter().map(|(n, d)| ((repo.to_owned(), n), d));
+                    self.read.extend(found);
+                }
+                Err(e) => problems.push(format!("reading the comments of {repo}'s issues: {e:#}")),
+            }
         }
     }
-    let texts: Vec<(&Issue, IssueText)> = issues
-        .iter()
-        .map(|issue| {
-            let mut text = issue_text(&issue.repo, issue);
-            match read.get(&(issue.repo.clone(), issue.number)) {
-                Some(discussion) => {
-                    let said = discussion.text(&issue.url);
-                    if !said.is_empty() {
-                        text += &format!("\n\n{said}");
+
+    /// What each step's task gets of them, by step: the issue it works on (`issue=`) first,
+    /// then each other issue a step of the plan works on that its own words name (see
+    /// [`names_issue`]), each once. Each has its title and body (see [`issue_text`]), then the
+    /// comments people wrote on it, newest first (see [`Discussion::text`]). When its comments
+    /// couldn't be read, its text says so. `config` is the tracker's, whose repository a bare
+    /// `#N` names.
+    pub(super) fn texts(
+        &self,
+        config: &TrackerConfig,
+        plan: &Plan,
+    ) -> HashMap<String, Vec<IssueText>> {
+        let texts: Vec<(&Issue, IssueText)> = (self.issues.iter())
+            .map(|issue| {
+                let mut text = issue_text(&issue.repo, issue);
+                match self.read.get(&(issue.repo.clone(), issue.number)) {
+                    Some(discussion) => {
+                        let said = discussion.text(&issue.url);
+                        if !said.is_empty() {
+                            text += &format!("\n\n{said}");
+                        }
+                    }
+                    None => {
+                        text += &format!(
+                            "\n\n[Its comments couldn't be read; the whole issue is {}]",
+                            issue.url
+                        );
                     }
                 }
-                None => {
-                    text += &format!(
-                        "\n\n[Its comments couldn't be read; the whole issue is {}]",
-                        issue.url
-                    );
+                let reference = format!("{}#{}", issue.repo, issue.number);
+                (
+                    issue,
+                    IssueText {
+                        issue: reference,
+                        host: config.host.clone(),
+                        works_on: false,
+                        text,
+                    },
+                )
+            })
+            .collect();
+        let local = config.repo.as_str();
+        let mut by_step = HashMap::new();
+        for step in &plan.steps {
+            let own = step.issue.as_ref().and_then(|_| self.steps.get(&step.id));
+            let mut got: Vec<IssueText> = Vec::new();
+            if let Some((_, text)) =
+                own.and_then(|own| texts.iter().find(|(i, _)| same_issue(i, own)))
+            {
+                got.push(IssueText {
+                    works_on: true,
+                    ..text.clone()
+                });
+            }
+            for (issue, text) in &texts {
+                if own.is_some_and(|own| same_issue(own, issue)) {
+                    continue;
+                }
+                if names_issue(step.own_text(), &issue.repo, issue.number, local) {
+                    got.push(text.clone());
                 }
             }
-            let reference = format!("{}#{}", issue.repo, issue.number);
-            (
-                *issue,
-                IssueText {
-                    issue: reference,
-                    host: tracker.config.host.clone(),
-                    works_on: false,
-                    text,
-                },
-            )
-        })
-        .collect();
-    let local = tracker.config.repo.as_str();
-    let mut by_step = HashMap::new();
-    for step in &plan.steps {
-        let own = step.issue.as_ref().and_then(|_| steps.get(&step.id));
-        let mut got: Vec<IssueText> = Vec::new();
-        if let Some((_, text)) = own.and_then(|own| texts.iter().find(|(i, _)| same_issue(i, own)))
-        {
-            got.push(IssueText {
-                works_on: true,
-                ..text.clone()
-            });
-        }
-        for (issue, text) in &texts {
-            if own.is_some_and(|own| same_issue(own, issue)) {
-                continue;
-            }
-            if names_issue(step.own_text(), &issue.repo, issue.number, local) {
-                got.push(text.clone());
+            if !got.is_empty() {
+                by_step.insert(step.id.clone(), got);
             }
         }
-        if !got.is_empty() {
-            by_step.insert(step.id.clone(), got);
+        by_step
+    }
+
+    /// Subscriptions to the comments on each of its issues, on `hub`, the issues being on
+    /// `host` (#2522): one wakes when a comment is added to its issue, and each when its
+    /// repository's subscription reconnects or drops, so all are read again.
+    pub(super) fn subscribe(&self, hub: &crate::github_events::Hub, host: &str) -> Vec<Commented> {
+        let mut holds: Vec<(String, crate::github_events::Hold)> = Vec::new();
+        let mut subs = Vec::new();
+        for (repo, number) in self.wanted() {
+            let at = match holds
+                .iter()
+                .position(|(r, _)| r.eq_ignore_ascii_case(&repo))
+            {
+                Some(at) => at,
+                None => {
+                    holds.push((repo.clone(), hub.hold(&format!("{host}/{repo}"))));
+                    holds.len() - 1
+                }
+            };
+            let subject = crate::github_events::Subject::Issue(number);
+            let sub = holds[at].1.subscribe(&["issue_comment"], subject);
+            subs.push(((repo, number), sub));
+        }
+        subs
+    }
+}
+
+/// The issues of `subs` a comment was added to, once one was, with any other woken by then;
+/// waits for ever when there are none.
+pub(super) async fn commented(subs: &[Commented]) -> Vec<(String, u64)> {
+    use futures_util::FutureExt;
+    if subs.is_empty() {
+        return std::future::pending().await;
+    }
+    let woken = subs.iter().map(|(_, sub)| Box::pin(sub.woken()));
+    let (_, first, _) = futures_util::future::select_all(woken).await;
+    let mut issues = vec![subs[first].0.clone()];
+    for (at, (issue, sub)) in subs.iter().enumerate() {
+        if at != first && sub.woken().now_or_never().is_some() {
+            issues.push(issue.clone());
         }
     }
-    by_step
+    issues
+}
+
+impl Run {
+    /// Reads again the comments of `which` of `plan`'s issues, and puts the steps' texts in
+    /// their place (see [`IssueTexts`]): the tasks sent from then on get them. What it can't
+    /// read is noted on stderr, redacted.
+    pub(super) async fn read_issues(&mut self, plan: &Plan, which: &[(String, u64)]) {
+        let mut problems = Vec::new();
+        (self.plan_issues)
+            .read(&self.tracker, which, &mut problems)
+            .await;
+        for problem in problems {
+            let problem = crate::redact::redact(&problem).0;
+            eprintln!("proofkin: run {}: {problem}", self.run_id);
+        }
+        let texts = self.plan_issues.texts(&self.tracker.config, plan);
+        self.texts.set(texts);
+    }
 }
 
 fn same_issue(a: &Issue, b: &Issue) -> bool {
@@ -345,7 +504,7 @@ mod tests {
         let first = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
             .await
             .unwrap();
-        let before = &first.texts["fix"][0].text;
+        let before = first.texts.get("fix")[0].text.clone();
         assert!(
             before.contains("Also keep the hold across restarts."),
             "{before}"
@@ -387,8 +546,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let fix = task_of(&plan, "fix", &resumed.texts);
-        let docs = task_of(&plan, "docs", &resumed.texts);
+        let fix = task_of(&plan, "fix", &resumed.texts.now());
+        let docs = task_of(&plan, "docs", &resumed.texts.now());
         for (task, source, said) in [
             (&fix, "issue:12", "The issue this task works on:"),
             (
@@ -420,9 +579,87 @@ mod tests {
                 "{task}"
             );
         }
-        assert!(!resumed.texts.contains_key("other"), "{:?}", resumed.texts);
-        let other = task_of(&plan, "other", &resumed.texts);
+        let now = resumed.texts.now();
+        assert!(!now.contains_key("other"), "{now:?}");
+        let other = task_of(&plan, "other", &now);
         assert!(!other.contains("Keep held merges"), "{other}");
+    }
+
+    /// #2522: once the run's tracking started, a comment on an issue the plan works on, as its
+    /// repository's GitHub event subscription hears it, has that issue's comments read again,
+    /// and the texts of the step that works on it and of the step that names it have the new
+    /// comment; a comment on another issue or in another repository, or an event that isn't a
+    /// comment, reads nothing. A reconnect of the subscription reads it again.
+    #[tokio::test]
+    async fn a_comment_event_on_a_plan_issue_reads_it_again_for_its_steps() {
+        use crate::github_events::{GithubEvent, hub};
+        use std::sync::atomic::Ordering;
+        let fake = Fake::with(&[FakeIssue {
+            number: 12,
+            title: "Keep held merges".into(),
+            open: true,
+            body: "Hold the merge while a person reviews.".into(),
+            ..FakeIssue::default()
+        }]);
+        // A repository of its own, as the agent's hub is shared by every test.
+        let config = TrackerConfig {
+            repo: "acme/comment-wakes".into(),
+            ..config()
+        };
+        let plan = Plan::parse(
+            "fix @worker:app issue=#12 Change src/merge.rs: hold it as #12 says\n\
+             docs after fix @worker:app Document the hold of #12 in README.md",
+        )
+        .unwrap();
+        let tracking = start_with(fake.clone(), config, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let reads = || fake.comment_reads.load(Ordering::SeqCst);
+        let first = reads();
+        assert_eq!(first, 1);
+        let said = "Restarts must not drop the hold.";
+        let has = |step: &str| {
+            let texts = tracking.texts.get(step);
+            assert_eq!(texts.len(), 1, "{step}: {texts:?}");
+            texts[0].text.contains(said)
+        };
+        let repo = "github.com/acme/comment-wakes";
+        let comment = |repo: &str, event: &str, issue: u64| GithubEvent {
+            repo: repo.into(),
+            event: event.into(),
+            action: Some("created".into()),
+            issue: Some(issue),
+            ..GithubEvent::default()
+        };
+        (fake.issues.lock().unwrap().get_mut(&12).unwrap().comments).push((said.into(), false));
+
+        assert_eq!(hub().publish(&comment(repo, "issue_comment", 13)), 0);
+        let elsewhere = comment("github.com/acme/elsewhere", "issue_comment", 12);
+        assert_eq!(hub().publish(&elsewhere), 0);
+        assert_eq!(hub().publish(&comment(repo, "issues", 12)), 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reads(), first);
+        assert!(!has("fix") && !has("docs"));
+
+        assert_eq!(hub().publish(&comment(repo, "issue_comment", 12)), 1);
+        for _ in 0..500 {
+            if has("fix") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(has("fix") && has("docs"), "{:?}", tracking.texts.now());
+        assert_eq!(reads(), first + 1);
+
+        hub().connected(repo, 1);
+        for _ in 0..500 {
+            if reads() > first + 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(reads(), first + 2);
+        assert!(has("fix") && has("docs"));
     }
 
     /// #2460: an issue's comments come newest first; an app's and a run's tracking's are left

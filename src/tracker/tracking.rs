@@ -48,9 +48,10 @@ pub struct Tracking {
     pub refs: IssueRefs,
     /// The text of the plan's issues each step gets, by step: the issue it works on
     /// (`issue=#N`), then each other issue of the plan its own words name, each with its
-    /// title, body and people's comments, redacted and cut (see [`texts::step_texts`] and
-    /// [`crate::plan::RunContext::issue_texts`]).
-    pub texts: HashMap<String, Vec<crate::plan::IssueText>>,
+    /// title, body and people's comments, redacted and cut (see [`texts::PlanIssues::texts`]
+    /// and [`crate::plan::RunContext::issue_texts`]). A comment added to one of them while the
+    /// run runs is in them from then on (#2522).
+    pub texts: IssueTexts,
     /// The issues, as set up when the run started.
     pub tracked: TrackedRun,
     /// The issues as they are now, and what keeps them for a restart.
@@ -76,7 +77,7 @@ impl Tracking {
             tx,
             task,
             refs: IssueRefs::in_boards(&tracked),
-            texts: HashMap::new(),
+            texts: IssueTexts::default(),
             tracked,
             kept,
             holder: Holder::default(),
@@ -595,13 +596,15 @@ async fn taken_up(
         steps.insert(step.clone(), issue.clone());
     }
     let mut problems = tracked.problems.clone();
-    let texts = texts::step_texts(&tracker, plan, &steps, &mut problems).await;
+    let plan_issues = texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
+    let texts = IssueTexts::from(plan_issues.texts(&tracker.config, plan));
     let mut run = Run {
         issue: StepIssue::from(run_issue),
         previous: run_issue.status.clone(),
         own_issue: made_by_a_run(run_issue),
         continues: tracked.continues,
         texts,
+        plan_issues,
         steps: steps
             .iter()
             .map(|(id, i)| (id.clone(), StepIssue::from(i)))
@@ -639,6 +642,10 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
     let holder = Holder::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let held_by = holder.clone();
+    // A comment on one of the plan's issues has it read again (#2522), and so does each of
+    // them when their repository's subscription reconnects or drops.
+    let comments =
+        (run.plan_issues).subscribe(crate::github_events::hub(), &run.tracker.config.host);
     let task = tokio::spawn(async move {
         // The steps whose results held Microsoft 365 content, as they ended.
         let mut held = HashSet::new();
@@ -658,6 +665,10 @@ pub(super) fn follow(mut run: Run, plan: &Plan) -> Tracking {
                 () = until(late) => {
                     let _section = hold(&held_by).await;
                     run.catch_up(&plan, Wait::Paced).await;
+                    continue;
+                }
+                issues = texts::commented(&comments) => {
+                    run.read_issues(&plan, &issues).await;
                     continue;
                 }
             };

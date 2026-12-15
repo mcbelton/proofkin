@@ -1,0 +1,90 @@
+{
+  "claims": [
+    {
+      "id": "GITHUB-EVENTS-ROUTING",
+      "area": "github events",
+      "claim": "The agent's GitHub event hub (src/github_events.rs, #2522) wakes, for each event published to a repository, only the subscriptions of that repository whose event names (name, or name.action) and subject it is about: a pull request by number or by the head its checks ran on, an issue, the default branch, a label in any case, or the whole repository. A repository's subscription runs while any hold on it is kept and stops once none is, and its status for the web API says whether it listens, since when and the events heard, or why it looks, with gh extension install cli/gh-webhook offered when gh has no webhook extension.",
+      "tests": [
+        "lib::github_events::an_event_wakes_only_the_subscriptions_it_is_about",
+        "lib::github_events::a_subscription_stops_once_no_hold_is_left_and_says_why_it_looks"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-RECONNECT",
+      "area": "github events",
+      "claim": "Each time a repository's event subscription connects, its reconnect counter goes up and every subscription of the repository is woken once to read again; when it drops, every subscription is woken without a reconnect, and the events heard are counted from the last connect.",
+      "tests": [
+        "lib::github_events::every_connect_wakes_each_holder_once_to_read_again"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-LOOK-INTERVAL",
+      "area": "github events",
+      "claim": "A part looks at its repository every 60 s while the repository's event subscription is down, and every 5 to 10 minutes while it is up, the same interval each time for the same part and spread across parts; it is back to 60 s as soon as the subscription drops.",
+      "tests": [
+        "lib::github_events::a_part_looks_every_minute_while_down_and_every_5_to_10_minutes_while_up"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-FORWARD",
+      "area": "github events",
+      "claim": "The first hold that can run a github.com repository's subscription starts one gh webhook forward for it, with the repository's account and the union of the events every part needs (src/github_events/forward.rs, #2522); other holds share it, however the repository's name is written, and it stops, its process killed, once no hold is left. Each delivery it prints, wrapped with its headers over several lines, is published as an event with only what routes it, and the payload is dropped. A repository on GHE.com or Azure Repos runs none and says why.",
+      "tests": [
+        "lib::github_events::forward::the_first_hold_starts_one_forward_for_every_event_and_publishes_what_it_hears",
+        "lib::github_events::forward::the_forward_stops_with_its_process_once_no_hold_is_left",
+        "lib::github_events::forward::a_delivery_becomes_an_event_with_only_what_routes_it"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-AGENT-RUNNER",
+      "area": "github events",
+      "claim": "A part that holds a repository without a runner of its own, as a plan's pull request step, Fix main first, the tracker and merge rules do, starts its subscription with the agent's runner (Hub::run_with, which proofkin agent sets to reach each repository with the account its pull request steps use: the one it was connected to, else the profile's own; #2522): repositories held before the agent set it start at once, later holds start theirs, a repository still has one forward whichever hold started it, and one on GHE.com runs none.",
+      "tests": [
+        "lib::github_events::forward::a_hold_without_a_runner_starts_the_forward_with_the_agents"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-FORWARD-RENEW",
+      "area": "github events",
+      "claim": "A repository's forward renews every 24 hours, killing the old one before it starts the new, and each connect wakes its parts to read again. One that drops after it lasted connects again a minute later; one that then ends at once, five minutes later; once it didn't connect three times in a row, a day later, saying so meanwhile.",
+      "tests": [
+        "lib::github_events::forward::a_forward_renews_daily_and_connects_again_after_a_minute_then_five_then_a_day"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-FORWARD-WHY",
+      "area": "github events",
+      "claim": "A forward that can't run says why: without gh's webhook extension (checked with gh extension list before each connect) gh webhook forward isn't run and the repository says to run gh extension install cli/gh-webhook; it checks again every five minutes, never waiting a day for it, so once it is installed it connects within five minutes, or at once on a retry; GitHub refusing the repository's webhooks to its account, gh having no webhook command and gh not starting each say so. proofkin doctor's helpers tell whether gh has the extension and install it only when asked.",
+      "tests": [
+        "lib::github_events::forward::without_its_webhook_extension_gh_isnt_run_and_it_says_how_to_get_it",
+        "lib::github_events::forward::a_forward_that_cant_run_says_why",
+        "lib::github_events::forward::gh_installs_its_webhook_extension_only_when_asked"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-INBOX-SOURCE",
+      "area": "github events",
+      "claim": "While the Inbox's GitHub source is on, it holds the agent's subscription to each github.com repository on for the Inbox (src/inbox/sources.rs, #2522), against the fake gh: each time the subscription connects, and on an event that may bring it something new (an issue assigned or opened, a review requested, a comment), it reads its notifications at once, before its next look is due; on another event, such as a push to a pull request, it waits for its next look. Turned off, it lets go of the subscription, which stops.",
+      "tests": [
+        "lib::inbox::sources::a_github_event_makes_the_github_source_look_before_its_next_look"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-DOCTOR",
+      "area": "github events",
+      "claim": "proofkin doctor --profile has a row for each linked repository's GitHub event subscription, and each other one the running agent holds: OK while it listens, with since when (UTC) and the events heard by name; OK while it looks because of its host (GHE.com, Azure Repos), while it reconnects, or while no part needs it or the agent isn't running; MISS while gh has no webhook extension, offering gh extension install cli/gh-webhook, or while the repository's account may not manage its webhooks. Doctor reads the running agent's subscriptions from its profile only when that same agent process kept them.",
+      "tests": [
+        "lib::setup::doctor_shows_each_linked_repositorys_event_subscription_or_why_it_looks",
+        "lib::github_events::shown::doctor_reads_the_subscriptions_only_the_running_agents_process_kept"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-SETTINGS-ROUTE",
+      "area": "github events",
+      "claim": "GET /api/plans/github-events gives each linked repository's GitHub event subscription and each other one the agent's parts hold, in the hub's serialized form: listening with since and the events heard, or looking with why (not started, no extension with its fix, GHE.com, Azure Repos), with holders and reconnects.",
+      "tests": [
+        "lib::ui::settings::the_github_events_setting_shows_each_repositorys_subscription"
+      ]
+    }
+  ]
+}

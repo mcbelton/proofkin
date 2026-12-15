@@ -19,6 +19,7 @@ async function loadRepoAccounts() {
   }
   renderRepoAccounts();
   renderRepoTrackers();
+  renderGithubEvents();
 }
 
 /** Reads them again while Settings is open (the profile's account or tracker link changed). */
@@ -258,7 +259,56 @@ function renderRepoTrackers() {
   box.replaceChildren(...parts);
 }
 
-/** One tracker, with the repositories mapped to it. */
+/** GitHub events (#2522): each repository's event subscription, as `events` on
+ * /api/repo-accounts gives it (src/github_events.rs's statuses): listening since when, with
+ * the events heard, or why its parts look every minute instead, with what fixes it. */
+function renderGithubEvents() {
+  const box = $("#github-events");
+  if (!box) return;
+  const info = repoSettings.info;
+  if (!info) {
+    box.replaceChildren(repoSettingsWaiting("your repositories' GitHub events"));
+    return;
+  }
+  if (!Array.isArray(info.events)) {
+    box.replaceChildren(el("p", { class: "muted small", text: "This agent doesn't say whether it hears GitHub events: its parts look every minute." }));
+    return;
+  }
+  box.replaceChildren(info.events.length
+    ? el("ul", { class: "repo-settings-rows", role: "list", "aria-labelledby": "github-events-h" }, ...info.events.map(githubEventsRow))
+    : el("p", { class: "muted small", text: "No repository needs one now: a repository's subscription starts when a plan's pull request step, Fix main first, the tracker or the Inbox needs it, and stops when none does." }));
+}
+
+/** One repository's subscription: Listening or Looking, and what it heard or why it looks. */
+function githubEventsRow(s) {
+  const listening = s.state === "listening";
+  return el("li", { class: "repo-settings-row", "data-repo": s.repo },
+    el("span", { class: "repo-settings-name mono", text: s.repo }), " ",
+    el("span", { class: `badge ${listening ? "ok" : "warn"}`, text: listening ? "Listening" : "Looking" }),
+    el("div", { class: "repo-events-detail small" }, ...(listening ? githubEventsHeard(s) : githubEventsLooking(s))));
+}
+
+/** A listening subscription: since when, and how many of each event it heard. */
+function githubEventsHeard(s) {
+  const heard = Object.entries(s.heard ?? {});
+  const total = heard.reduce((n, [, count]) => n + count, 0);
+  return [
+    el("p", { text: `Since ${stamp(s.since * 1000)}. Its parts still look every 5 to 10 minutes, in case an event is missed.` }),
+    heard.length
+      ? el("p", {}, `Heard ${total} ${total === 1 ? "event" : "events"}: `,
+        ...heard.flatMap(([name, count], i) => [i ? ", " : null, el("code", { text: name }), ` (${count})`]))
+      : el("p", { class: "muted", text: "No event heard yet." }),
+  ];
+}
+
+/** A looking subscription: why, with gh's words, and the command that lets it listen. */
+function githubEventsLooking(s) {
+  return [
+    el("p", { text: `Its parts look every minute instead, as ${s.says ?? s.why}.` }),
+    s.detail ? el("p", { class: "muted", text: `Details: ${s.detail}` }) : null,
+    s.fix ? el("p", {}, "To listen, run ", el("code", {}, ...wholeWords(s.fix)), " on this computer.") : null,
+  ].filter(Boolean);
+}
 function repoTrackerTile(t) {
   const name = t.tracker.startsWith("ado:") ? `Azure Boards of ${t.tracker.slice(4)}` : t.tracker;
   const link = { tracker: "The profile's tracker", "tasks tracker": "The tasks tracker" }[t.link] ?? null;
