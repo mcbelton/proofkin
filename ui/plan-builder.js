@@ -948,6 +948,8 @@ const planBuilder = (() => {
   function setView(view, { focus = true } = {}) {
     const body = $("#plan-editor-body");
     body.dataset.view = view;
+    // Each view has its own address on the editor's page (ui/app/46-plan-editor-page.js).
+    if (typeof planEditorViewShown === "function") planEditorViewShown(view);
     // Describe writes a plan: the editor opens again on the view plans are edited in.
     if (view !== "describe") localStorage.setItem(VIEW_KEY, view);
     for (const b of document.querySelectorAll("#plan-view [data-view]")) {

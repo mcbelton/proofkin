@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-EDITOR-KEEPS-WORK-2671",
+      "area": "ui",
+      "claim": "The plan editor never loses work (issue #2671): its plan, the view it is edited in and Describe's fields are kept in the browser's storage as they change, never in the address, and come back when the editor opens after a reload, Back and Forward, and in a second tab; an open tab takes up what another tab changes instead of writing its older copy over it, and opening another plan while one is unsaved asks before replacing it. While it has unsaved changes its footer says so and the browser asks before the tab closes or reloads (beforeunload is set only then); leaving the editor's page (its Back, the browser's Back or another screen's address) asks Discard your changes to the plan? first (#2565 part C), the page showing until the answer, where Keep editing stays and Discard puts the plan back as it opened. The kept plan is forgotten once it has run, been scheduled or been discarded; a run that fails keeps it, the page staying.",
+      "tests": [
+        "ui::the_plan_editor_keeps_its_plan_view_and_describe_fields_through_a_reload",
+        "ui::the_plan_editors_tabs_share_its_unsaved_plan_and_ask_before_replacing_it",
+        "ui::the_plan_editor_says_when_its_plan_is_unsaved_until_it_runs_or_is_scheduled",
+        "ui::leaving_the_plan_editor_with_unsaved_changes_asks_before_discarding_them"
+      ]
+    }
+  ]
+}

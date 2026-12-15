@@ -9,6 +9,7 @@ import { aboutLayout, sessionRow } from "../ux/develop.mjs";
 import { branchRow, tableHeaders } from "../ux/documents.mjs";
 import { graphFit } from "../ux/plan-graph.mjs";
 import { tableFit } from "../ux/plan-table.mjs";
+import { planEditorFooter } from "../ux/plan-editor.mjs";
 import { standinLayout } from "../ux/standin.mjs";
 import { cspFailures, hiddenMarker, outboundFailures, watchOutbound } from "../ux/untrusted.mjs";
 
@@ -755,6 +756,78 @@ test.describe("the plan table's step names and links", () => {
       <div id="graph-dialog"><p>Its steps were cleared from Tasks.</p></div></body></html>`);
     expect(await page.evaluate(tableFit, { root: "#graph-dialog" })).toEqual([
       { check: "plan-table", element: "#graph-dialog table.pg-table", measurement: "shows no plan table" },
+    ]);
+  });
+});
+
+test.describe("the plan editor page's Run plan footer", () => {
+  /**
+   * The plan-editor-footer failures on a plan editor page laid out `layout`, in view `view`
+   * with a plan of `lines` lines, whose body, styled `body`, holds `tall` px of cards, and whose
+   * footer, styled `foot`, holds Run plan (with `run` on it), after the body or, `inBody`, at
+   * its end; `more` after the page.
+   */
+  async function footer(page, { layout = "", view = "builder", lines = 12, body = "", tall = 2000, foot = "position: sticky; bottom: 0", run = "", inBody = false, more = "" } = {}) {
+    const plan = Array.from({ length: lines }, (_, i) => `part-${i + 1} @builder-one:app Write part ${i + 1}`).join("\n");
+    const end = `<div class="editor-foot" style="${foot}"><button type="button" id="plan-editor-run" ${run}>Run plan</button></div>`;
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 14px/1.5 sans-serif; margin: 0; } .editor-foot { display: flex; justify-content: flex-end; padding: 8px 16px; background: #fff; }</style>
+      </head><body><main id="plan-editor-page" style="${layout}"><h1 tabindex="-1">Plan editor</h1>
+      <div id="plan-editor-body" data-view="${view}" style="${body}"><textarea id="plan-editor-text" hidden>${plan}</textarea>
+        <div style="height: ${tall}px">Cards</div>${inBody ? end : ""}</div>${inBody ? "" : end}
+      </main>${more}</body></html>`);
+    return page.evaluate(planEditorFooter, { root: "#plan-editor-page" });
+  }
+  /** The page's own layout: the body scrolls between the heading and the footer. */
+  const COLUMN = { layout: "display: flex; flex-direction: column; height: 100vh", body: "flex: 1; min-height: 0; overflow-y: auto", foot: "" };
+
+  test("catches a footer that scrolls away with the page", async ({ page }) => {
+    const failures = await footer(page, { foot: "" });
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toBe("#plan-editor-run");
+    expect(failures[0].measurement).toMatch(/^Run plan is out of the \d+ × \d+ px window as the page shows it: .*; its footer doesn't stay in view$/);
+  });
+
+  test("catches a footer at the end of the body that scrolls", async ({ page }) => {
+    const failures = await footer(page, { ...COLUMN, inBody: true });
+    expect(failures).toHaveLength(1);
+    expect(failures[0].element).toBe("#plan-editor-run");
+    expect(failures[0].measurement).toMatch(/^Run plan is out of the \d+ × \d+ px window as the page shows it: /);
+  });
+
+  test("catches Run plan under something drawn over it", async ({ page }) => {
+    const toast = '<div id="toast" style="position: fixed; left: 0; right: 0; bottom: 0; height: 80px; background: #eee">Saved</div>';
+    const failures = await footer(page, { more: toast });
+    expect(failures).toHaveLength(1);
+    expect(failures[0].measurement).toMatch(/^Run plan is under #toast as the page shows it, at [\d.]+, [\d.]+ px$/);
+  });
+
+  test("fails when nothing scrolls in the Builder view of a long plan, so it can't see the footer stay", async ({ page }) => {
+    expect(await footer(page, { tall: 100 })).toEqual([{
+      check: "plan-editor-footer", element: "#plan-editor-page",
+      measurement: "nothing scrolls in the Builder view of a plan of 12 lines, so the check can't see Run plan stay in view",
+    }]);
+    expect(await footer(page, { tall: 100, lines: 3 })).toEqual([]);
+  });
+
+  test("fails when Run plan is hidden, except in Describe", async ({ page }) => {
+    for (const view of ["builder", "text", "graph"]) {
+      expect(await footer(page, { view, run: "hidden" })).toEqual([
+        { check: "plan-editor-footer", element: "#plan-editor-run", measurement: `Run plan isn't shown in the ${view} view` },
+      ]);
+    }
+    expect(await footer(page, { view: "describe", run: "hidden" })).toEqual([]);
+  });
+
+  test("leaves a sticky footer, and a footer under the part that scrolls, alone", async ({ page }) => {
+    expect(await footer(page)).toEqual([]);
+    expect(await footer(page, COLUMN)).toEqual([]);
+  });
+
+  test("fails when the page isn't there", async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body><p>Tasks</p></body></html>`);
+    expect(await page.evaluate(planEditorFooter, { root: "#plan-editor-page" })).toEqual([
+      { check: "plan-editor-footer", element: "#plan-editor-page", measurement: "isn't on the page" },
     ]);
   });
 });
