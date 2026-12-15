@@ -96,6 +96,17 @@ jobs:
       - name: Run the UX check
         working-directory: e2e
         run: npx playwright test
+      # Board items again at the two window sizes and themes where its fake GitHub's state lock
+      # stayed (#2698): 390 px light and 1024 px dark, each five times on fresh test agents, so
+      # a lock a gh call leaves behind fails here, not now and then. A renamed test fails with
+      # no tests found. Their screenshots and failing traces go in ux-report/ with the check's.
+      - name: Repeat Board items at 390 px light and 1024 px dark
+        working-directory: e2e
+        run: |
+          npx playwright test --project light --grep "Board items 390 px has no UX failures" \
+            --repeat-each 5 --reporter list --output ux-report/board-items-light
+          npx playwright test --project dark --grep "Board items 1024 px has no UX failures" \
+            --repeat-each 5 --reporter list --output ux-report/board-items-dark
       - name: Upload the screenshots and the report
         if: always()
         uses: actions/upload-artifact@v7
