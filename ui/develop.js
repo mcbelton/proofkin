@@ -896,7 +896,7 @@ function renderDevelopUndo() {
   box.replaceChildren(...[
     el("span", { text: `“${undo.title}” deleted: you can bring it back for ${minutes} minute${minutes === 1 ? "" : "s"}.` }),
     el("button", {
-      type: "button", class: "btn small", "data-focus": "undo", disabled: undo.undoing, onclick: developUndoDelete,
+      type: "button", class: "btn small", "data-focus": "undo", ...drawnBusy(undo.undoing), onclick: developUndoDelete,
     }, undo.undoing ? "Undoing…" : "Undo"),
     undo.error ? el("span", { class: "form-error", text: undo.error }) : null,
   ].filter(Boolean));
@@ -936,7 +936,7 @@ function developSessionNode(s, found = null) {
   if (found) item.append(el("p", { class: "develop-item-found", text: developFoundLine(found) }));
   const action = (name, text, onclick, more = {}) => el("button", {
     type: "button", class: `btn link${more.danger ? " danger" : ""}`, "data-focus": `${id}:${name}`,
-    "aria-describedby": `${head}-t`, disabled: Boolean(busy) || Boolean(more.why), title: more.why || null,
+    "aria-describedby": `${head}-t`, ...drawnBusy(busy), disabled: !busy && Boolean(more.why), title: more.why || null,
     onclick, ...(more.attrs ?? {}),
   }, busy && busy === (more.busy ?? name) ? DEVELOP_BUSY[busy] : text);
   const idle = state === "idle";
@@ -981,11 +981,11 @@ function developRenameNode(renaming, head) {
     el("p", { class: "form-error", id: `${head}-title-error`, role: "alert", text: renaming.error }),
     el("div", { class: "develop-actions" },
       el("button", {
-        type: "button", class: "btn small", "data-focus": `${renaming.id}:cancel-title`, disabled: renaming.saving,
+        type: "button", class: "btn small", "data-focus": `${renaming.id}:cancel-title`, ...drawnBusy(renaming.saving),
         onclick: developCancelRename,
       }, "Cancel"),
       el("button", {
-        type: "button", class: "btn small primary", "data-focus": `${renaming.id}:save-title`, disabled: renaming.saving,
+        type: "button", class: "btn small primary", "data-focus": `${renaming.id}:save-title`, ...drawnBusy(renaming.saving),
         onclick: developSaveTitle,
       }, renaming.saving ? "Saving…" : "Save title")));
 }
@@ -1851,7 +1851,8 @@ function developApprovalNode(approval, session) {
     el("div", { class: "develop-actions" }, cancelReject, sendReject));
   const buttons = [approve, reject, edit, cancelReject, sendReject, reword?.open, reword?.cancel, reword?.send].filter(Boolean);
   // The agent is making the change you approved: nothing to answer until it says what came of it.
-  if (approval.approving) for (const b of buttons) b.disabled = true;
+  // aria-disabled (#2670), so the focus stays where it was, and the status above says why.
+  if (approval.approving) holdButtons(buttons);
   // One form opens at a time: Reject…'s note, or Edit decision…'s field.
   const forms = [[reject, rejectForm], ...(reword ? [[reword.open, reword.form]] : [])];
   const unfold = (opener) => {
@@ -1997,22 +1998,26 @@ function developImagesQuery(query) {
 /** Answers the lead's request: approves it (the agent makes the change on its own, and its card
  * shows what came of it, see developApprovalNode), with the decision it proposes as the owner
  * reworded it (`decision`) if they did, or rejects it, with the owner's note. The answer is the
- * lead's next turn. While it runs, `pressed` says so and `buttons` are disabled; a refusal shows
- * in `error`. */
+ * lead's next turn. While it runs, `pressed` says so and `buttons` are held aria-disabled, so
+ * the focus stays (#2670); a refusal shows in `error`. Approve carries an idempotency key, the
+ * same for each try until one succeeds, so a retry can't approve twice. */
 async function developDecide(approval, { approve, note = "", decision = null }, { error, pressed, buttons }) {
   if (developState.deciding) return;
   developState.deciding = approval.id;
   error.textContent = "";
-  for (const b of buttons) b.disabled = true;
+  const release = holdButtons(buttons);
   const label = pressed.textContent;
   pressed.textContent = approve ? "Approving…" : "Rejecting…";
   const answer = !approve ? { approve: false, ...(note ? { note } : {}) }
     : decision === null ? { approve: true } : { approve: true, decision };
   const seq = developState.seq;
+  const idempotency = `develop-approve:${approval.id}`;
   try {
     const res = await api(`/api/develop/approvals/${encodeURIComponent(approval.id)}`, {
       method: "POST", body: JSON.stringify(answer),
+      ...(approve ? { headers: { "Idempotency-Key": requestKey(idempotency) } } : {}),
     });
+    if (approve) requestKey(idempotency, true);
     developState.deciding = null;
     if (res.approving) {
       // The agent makes the change on its own (#2349): its card shows what came of it once the
@@ -2041,7 +2046,7 @@ async function developDecide(approval, { approve, note = "", decision = null }, 
   } catch (err) {
     developState.deciding = null;
     error.textContent = err.message;
-    for (const b of buttons) b.disabled = false;
+    release();
     pressed.textContent = label;
     pressed.focus();
   }
@@ -2069,8 +2074,8 @@ async function developRunEdited() {
   const error = $("#plan-editor-develop-error");
   error.textContent = "";
   editing.running = true;
-  run.disabled = true;
-  run.textContent = "Running…";
+  // Busy, aria-disabled (#2670): it keeps its focus.
+  const restore = markBusy(run, "Running…");
   try {
     const res = await api("/api/plans", {
       method: "POST", body: JSON.stringify({ text: $("#plan-editor-text").value, develop_approval: editing.id }),
@@ -2084,10 +2089,9 @@ async function developRunEdited() {
     $("#develop-input").focus();
   } catch (err) {
     error.textContent = err.message;
-    run.textContent = "Approve and run plan";
   } finally {
     editing.running = false;
-    run.disabled = false;
+    restore();
   }
 }
 
@@ -2525,7 +2529,7 @@ function developWaitingNode(w) {
   const head = `develop-after-${w.id}`;
   const cancelling = developState.cancellingWaiting.has(w.id);
   const cancel = el("button", {
-    type: "button", class: "btn small danger", id: `${head}-cancel`, disabled: cancelling,
+    type: "button", class: "btn small danger", id: `${head}-cancel`, ...drawnBusy(cancelling),
     "aria-describedby": `${head}-h`, onclick: () => developCancelWaiting(w.id),
   }, cancelling ? "Cancelling…" : "Cancel");
   return el("li", { class: "task develop-waiting", id: head, tabindex: "-1" },

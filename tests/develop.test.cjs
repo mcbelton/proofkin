@@ -27,7 +27,7 @@ const sandbox = {
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   fetch: async (p, options = {}) => {
-    const request = { method: options.method ?? "GET", path: p, body: options.body ? JSON.parse(options.body) : undefined };
+    const request = { method: options.method ?? "GET", path: p, headers: options.headers ?? {}, body: options.body ? JSON.parse(options.body) : undefined };
     requests.push(request);
     await gate;
     const route = routes[`${request.method} ${p}`];
@@ -238,6 +238,8 @@ function helperCases() {
 const feed = $("#develop-feed");
 const cards = () => feed.querySelectorAll(".develop-approval");
 const button = (root, text) => root.querySelectorAll("button").find((b) => b.textContent === text);
+// A button held while a request runs (#2670): aria-disabled, never disabled, so it keeps its focus.
+const held = (b) => b.getAttribute("aria-disabled") === "true" && !b.disabled;
 
 async function newSessionCases() {
   // The Develop tab is in the composer's radio group, after Plan.
@@ -418,7 +420,7 @@ async function approvalCases() {
   const error = card.querySelector(".form-error");
   assert.equal(error.textContent, "the agent is busy: try again");
   assert.equal(error.getAttribute("role"), "alert");
-  assert.ok(card.querySelectorAll("button").every((b) => !b.disabled));
+  assert.ok(card.querySelectorAll("button").every((b) => !b.disabled && !held(b)));
   assert.equal(note.value, "  Use the tasks repository  ");
   assert.equal(document.activeElement, button(card, "Reject"));
 
@@ -435,8 +437,8 @@ async function approvalCases() {
   };
   const rejecting = fire(button(card, "Reject"), "click");
   await tick();
-  assert.ok(button(card, "Rejecting…").disabled, "it says so while it runs");
-  assert.ok(button(card, "Approve").disabled);
+  assert.ok(held(button(card, "Rejecting…")), "it says so while it runs, keeping its focus (#2670)");
+  assert.ok(held(button(card, "Approve")));
   open();
   await rejecting;
   gate = Promise.resolve();
@@ -458,6 +460,7 @@ async function approvalCases() {
   routes = {
     "POST /api/develop/approvals/r2": (r) => {
       assert.deepEqual(r.body, { approve: true });
+      assert.match(r.headers["Idempotency-Key"] ?? "", /^[0-9a-f]{32}$/, "Approve can't act twice (#2670)");
       const approved = owner("I approved your request.", 330, { answers: "r2", tools: [{ name: "file_issue", arguments: again.arguments, result: filed(812, "Add X") }] });
       return { body: {
         outcome: "approved", next_turn: "the lead's turns today are used up (200)",
@@ -523,8 +526,8 @@ async function approvalCases() {
   await fire(button(cards().at(-1), "Approve"), "click");
   let card4 = cards().at(-1);
   assert.equal(card4.querySelector("h3").textContent, "Waiting for your approval: File an issue");
-  assert.ok(button(card4, "Approving…").disabled, "it says so while the agent makes the change");
-  assert.ok(card4.querySelectorAll("button").every((b) => b.disabled), "nothing to answer meanwhile");
+  assert.ok(held(button(card4, "Approving…")), "it says so while the agent makes the change");
+  assert.ok(card4.querySelectorAll("button").every(held), "nothing to answer meanwhile");
   assert.match(card4.querySelector('[role="status"]').textContent, /this agent is making the change/);
   assert.equal(toasts.at(-1), "Approving: the change is being made, and the lead is told what came of it");
   assert.equal(D.developComposer(true), "This agent is making the change you approved: the lead answers once it's made.",
@@ -541,7 +544,7 @@ async function approvalCases() {
   card4 = cards().at(-1);
   assert.equal(card4.querySelector(".form-error").textContent, `Approving it failed: ${slow}`);
   assert.equal(card4.querySelector(".form-error").getAttribute("role"), "alert");
-  assert.ok(!button(card4, "Try again").disabled);
+  assert.ok(!button(card4, "Try again").disabled && !held(button(card4, "Try again")));
   assert.equal(card4.querySelector('[role="status"]'), null);
   assert.match(D.developComposer(true), /approve or reject it first/);
   routes = {
@@ -552,7 +555,7 @@ async function approvalCases() {
     },
   };
   await fire(button(card4, "Try again"), "click");
-  assert.ok(button(cards().at(-1), "Approving…").disabled);
+  assert.ok(held(button(cards().at(-1), "Approving…")));
   assert.equal(cards().at(-1).querySelector(".form-error").textContent, "", "no stale failure while it runs again");
   const outcome = "I approved your request to file issue \"Add X\": filed #813 \"Add X\".";
   routes = {
@@ -1049,7 +1052,7 @@ async function waitingCases() {
   const cancelling = fire(button(items()[0], "Cancel"), "click");
   await tick();
   assert.equal($("#develop-after-w1-cancel").textContent, "Cancelling…");
-  assert.ok($("#develop-after-w1-cancel").disabled);
+  assert.ok(held($("#develop-after-w1-cancel")), "busy, it keeps its focus (#2670)");
   assert.equal($("#develop-after-w1-error").textContent, "");
   vm.runInContext("renderDevelopAfter()", sandbox);
   assert.equal($("#develop-after-w1-cancel").textContent, "Cancelling…", "a redraw while it runs still says so");

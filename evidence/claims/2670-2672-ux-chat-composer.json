@@ -1,0 +1,51 @@
+{
+  "claims": [
+    {
+      "id": "UX-2670-CHAT-SEND-ONCE",
+      "area": "chat",
+      "claim": "POST /api/chat and POST /api/private-chat take a send_id: a message sent again with the send_id of one already sent goes no further and gets the first send's answer, one still being sent is answered 409, and the page sends each message with a ULID send_id, the same one when Send is pressed again after a failure and a new one after a success.",
+      "tests": [
+        "lib::ui::chat::a_messages_send_id_sends_it_once_and_a_retry_gets_its_reply",
+        "lib::ui::chat::a_message_to_all_peers_sent_again_with_its_send_id_goes_once",
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::mentions_leave_a_messages_recipients_unchanged",
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows"
+      ]
+    },
+    {
+      "id": "UX-2670-COMPOSER-BUSY",
+      "area": "web-ui",
+      "claim": "While the composer sends, asks Microsoft 365 or checks what a lookup would send, Send is aria-disabled=\"true\", never disabled, says what it does and keeps the focus; a second submit while it runs sends nothing; once the request ends it is as it was. The Allowlist dialog's Add or Change is busy the same way while it saves.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search",
+        "ui::microsoft_365_responders_and_follow_ups_stay_in_the_owner_ask_panel",
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
+        "ui::the_allowlist_dialog_only_offers_peer_permissions_in_change_mode"
+      ]
+    },
+    {
+      "id": "UX-2672-CHAT-RETENTION-UNDO",
+      "area": "chat",
+      "claim": "Saving a chat retention that deletes conversations now runs at once, without a confirm, Save busy but focusable meanwhile, and offers one inline Undo under its form and in the list that brings back what it deleted.",
+      "tests": [
+        "ui::the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_search"
+      ]
+    },
+    {
+      "id": "UX-2672-PLAN-BUILDER-UNDO",
+      "area": "web-ui",
+      "claim": "The plan editor's Builder removes a step or a claim at once, with no confirm, and offers an inline Undo under the list it left, the focus on that list's Add button. Undo puts the plan's text back as it was, focuses the card it brought back, stays as the cards are drawn again, refuses in words once the plan changed since, and goes when the Builder loads another plan.",
+      "tests": [
+        "ui::the_plan_builder_removes_a_step_or_claim_at_once_and_offers_its_undo"
+      ]
+    },
+    {
+      "id": "UX-2670-2672-WORKER-DELETE",
+      "area": "web-ui",
+      "claim": "Deleting a digital worker, which can't be undone, keeps its confirm and asks for the worker's name typed; another name keeps the dialog open with the error under the field, and Cancel deletes nothing. While it deletes, Delete is aria-disabled, never disabled, keeps the focus, says \"Deleting <name>…\" in its text and accessible name, and another click deletes nothing.",
+      "tests": [
+        "ui::deleting_a_digital_worker_asks_for_its_name_and_is_busy_while_it_deletes"
+      ]
+    }
+  ]
+}

@@ -1,7 +1,9 @@
 // The confirmations a page's scripts can ask (#2565, rule 8): every object literal that names
 // both a `title` and a `confirm`, as `confirmDialog()` takes them, whether written in its call or
 // built by a helper (a tunnel action's `confirmation`, peerReviewsConfirmation). Read from the
-// scripts' text, so a confirmation the test agent never shows is checked too.
+// scripts' text, so a confirmation the test agent never shows is checked too. Each is in its
+// tier (#2672, tiers.mjs): a recoverable action doesn't confirm at all.
+import { QUESTIONS, RECOVERABLE, listed } from "./tiers.mjs";
 
 /** `src` with what isn't code (strings, template text, comments and regular expressions) blanked
  * out, so brackets and commas can be counted on it; and where each string or template is. */
@@ -201,7 +203,7 @@ function declared(src, code, strings, name, before) {
 
 /** Every confirmation `src` (a script's text, named `file`) can ask: { file, line, title,
  * confirm, cancel, body (each the strings it can read, or null when it is computed some other
- * way), irreversible and danger (their source's text, or null when not given) }. A property
+ * way), irreversible, danger and typed (their source's text, or null when not given) }. A property
  * given by a variable (`confirm,` or `confirm: label`) reads the variable's declaration before
  * it. Object patterns (a parameter's defaults) aren't confirmations, and are left out. */
 export function confirmationsIn(src, file) {
@@ -234,6 +236,7 @@ export function confirmationsIn(src, file) {
       body: by("body") ? read(by("body")) : null,
       irreversible: flag("irreversible"),
       danger: flag("danger"),
+      typed: flag("typed"),
     });
   }
   return found;
@@ -283,14 +286,36 @@ export function isDiscardQuestion(c) {
     && (c.title ?? []).every((t) => /^Discard \S/.test(t));
 }
 
+/** Whether `c` names a name to type (`typed`), its first focus in that field. */
+export function asksForName(c) {
+  return typeof c.typed === "string" && !/^(["'`])\1$|^(null|undefined|false)$/.test(c.typed.trim());
+}
+
+/** Confirmation `c`'s tier (#2672, tiers.mjs): { tier, why, restore }, its tier "recoverable",
+ * "merge-leading" or "unrecoverable", or "question" for rule 9's questions before a changed
+ * form closes. */
+export function tierOf(c) {
+  const recoverable = listed(RECOVERABLE, c);
+  if (recoverable) return { tier: "recoverable", why: recoverable.why, restore: recoverable.restore };
+  if (isDiscardQuestion(c) || listed(QUESTIONS, c)) return { tier: "question", why: "rule 9 asks it before a changed form closes" };
+  if (leadsToMerge(c)) return { tier: "merge-leading", why: "it can end in a merge" };
+  return { tier: "unrecoverable", why: "the audit lists no restore path for it" };
+}
+
 /** Rule 8's failures among confirmations `list` (confirmationsIn's), each { check, element,
- * measurement }: a title or label the check can't read; a title or button that reads "Are you
- * sure?", "OK" or "Confirm"; an action label that names no verb and object; and a confirmation
- * that leads to a merge without `irreversible: true` (its first focus would be its action). */
+ * measurement }: a recoverable action that confirms, where it should run at once with its Undo
+ * (#2672); a title or label the check can't read; a title or button that reads "Are you sure?",
+ * "OK" or "Confirm"; an action label that names no verb and object; and a merge-leading or
+ * unrecoverable action whose first focus isn't safe: it passes neither `irreversible: true`
+ * (Cancel first) nor a name to type (its field first). */
 export function confirmFailures(list) {
   const failures = [];
   const fail = (c, measurement) => failures.push({ check: "confirm-dialog", element: `${c.file}:${c.line}`, measurement });
   for (const c of list) {
+    const { tier, why, restore } = tierOf(c);
+    if (tier === "recoverable") {
+      fail(c, `it is recoverable (${why}; restore: ${restore}), so it runs at once with a timed inline Undo and doesn't confirm`);
+    }
     for (const [key, what] of [["title", "title"], ["confirm", "action label"]]) {
       if (!c[key]?.length) fail(c, `its ${what} is computed where the check can't read it: give it as a string or template, or a const that holds one`);
     }
@@ -304,8 +329,9 @@ export function confirmFailures(list) {
         if (!namesVerbAndObject(label)) fail(c, `its action label "${label}" doesn't name a verb and its object`);
       }
     }
-    if (leadsToMerge(c) && c.irreversible !== "true") {
-      fail(c, `it leads to a merge, so it passes irreversible: true and opens on Cancel (irreversible: ${c.irreversible ?? "not given"})`);
+    if ((tier === "merge-leading" || tier === "unrecoverable") && c.irreversible !== "true" && !asksForName(c)) {
+      const does = tier === "merge-leading" ? "leads to a merge" : "can't be undone";
+      fail(c, `it ${does}, so it passes irreversible: true and opens on Cancel (irreversible: ${c.irreversible ?? "not given"})`);
     }
   }
   return failures;

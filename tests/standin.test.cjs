@@ -31,6 +31,13 @@ const toasts = [];
 const requests = [];
 // What each request sent, as `requests` lists them.
 const bodies = [];
+// The Idempotency-Key each request sent, if any, as `requests` lists them (#2670).
+const keys = [];
+/// Whether `button` is held while it sends (#2670): it says so to screen readers and ignores
+/// clicks, but isn't disabled, so it keeps its focus.
+const held = (button) => button.getAttribute("aria-disabled") === "true" && !button.disabled;
+/// Whether `button` can be used: neither disabled nor held.
+const free = (button) => !button.disabled && !button.hasAttribute("aria-disabled");
 const stamp = (ms) => new Date(ms).toISOString();
 const sandbox = Object.assign(loadApp({}), {
   document,
@@ -46,11 +53,13 @@ const sandbox = Object.assign(loadApp({}), {
   fetch: (p, options) => {
     requests.push({ method: options?.method ?? "GET", path: p });
     bodies.push(options?.body === undefined ? undefined : JSON.parse(options.body));
+    keys.push(options?.headers?.["Idempotency-Key"]);
     return fetch(base + p, options);
   },
   toast: (message) => toasts.push(message),
   stamp,
   btoa,
+  crypto: globalThis.crypto,
   setTimeout,
   clearTimeout,
   console,
@@ -132,16 +141,16 @@ async function pickFrom(sel, value) {
 /// The options of the select `sel`: each one's value and text.
 const optionsOf = (sel) => $(sel).querySelectorAll("option").map((o) => [o.value, o.textContent]);
 
-/// Submits the form `sel`, checking its button says `busy` and is disabled while it sends.
+/// Submits the form `sel`, checking its button says `busy` and is held while it sends.
 async function submit(sel, button, busy) {
   const sent = requests.length;
   const done = fire($(sel), "submit");
   if (busy) {
     assert.equal($(button).textContent, busy);
-    assert.ok($(button).disabled, `${button} must be disabled while it sends`);
+    assert.ok(held($(button)), `${button} must be held, keeping its focus, while it sends`);
   }
   await done;
-  if (busy) assert.ok(!$(button).disabled && $(button).textContent !== busy);
+  if (busy) assert.ok(free($(button)) && $(button).textContent !== busy);
   return requests.length - sent;
 }
 
@@ -227,7 +236,7 @@ async function cardCases() {
   // Turning it on from the card.
   const turning = fire(toggle, "click");
   assert.equal(toggle.textContent, "Turning on…");
-  assert.ok(toggle.disabled);
+  assert.ok(held(toggle));
   await turning;
   assert.equal(toggle.textContent, "Turn off");
   assert.equal((await saved()).enabled, true);
@@ -893,7 +902,7 @@ async function logCases() {
   const first = $('#standin-queue li[data-id="c3c3c3c3"] .standin-done');
   const marking = fire(first, "click");
   assert.equal(first.textContent, "Marking done…");
-  assert.ok(first.disabled, "Done is disabled while it sends");
+  assert.ok(held(first), "Done is held while it sends");
   await marking;
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/c3c3c3c3/done" }]);
   assert.deepEqual(ids(await queueNow()), ["b2b2b2b2"]);
@@ -919,7 +928,7 @@ async function logCases() {
   assert.equal($("#standin-queue-error").getAttribute("role"), "alert");
   assert.deepEqual(shown("#standin-queue"), ["a1a1a1a1", "b2b2b2b2"]);
   assert.equal(document.activeElement, stale);
-  assert.ok(!stale.disabled && stale.textContent === "Done");
+  assert.ok(free(stale) && stale.textContent === "Done");
   // Reading the queue again puts it right.
   await S.loadStandin();
   assert.deepEqual(shown("#standin-queue"), ["b2b2b2b2"]);
@@ -1169,13 +1178,13 @@ async function answerCases() {
   sent = requests.length;
   const drafting = fire($("#standin-answer-draft"), "click");
   assert.equal(textOf("#standin-answer-draft"), "Drafting…");
-  for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok($(id).disabled, `${id} waits`);
+  for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok(held($(id)), `${id} waits`);
   assert.ok($("#standin-answer-text").readOnly, "Your answer waits for the draft");
   await drafting;
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: draftPath }]);
   assert.deepEqual(bodies.at(-1), {});
   assert.equal(textOf("#standin-answer-draft"), "Draft");
-  assert.ok(!$("#standin-answer-submit").disabled && !$("#standin-answer-text").readOnly);
+  assert.ok(free($("#standin-answer-submit")) && !$("#standin-answer-text").readOnly);
   assert.equal($("#standin-answer-text").value, expected.text);
   assert.equal(document.activeElement, $("#standin-answer-text"));
   assert.ok(!$("#standin-answer-sources").hidden);
@@ -1226,13 +1235,13 @@ async function answerCases() {
   assert.ok(!$("#standin-answer-dialog").open, "Discard closes it");
   await fire(answerOf("c3c3c3c3"), "click");
   assert.equal(textOf("#standin-answer-draft"), "Draft");
-  for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok(!$(id).disabled, `${id} is free`);
+  for (const id of ["#standin-answer-draft", "#standin-answer-redraft", "#standin-answer-submit"]) assert.ok(free($(id)), `${id} is free`);
   assert.ok(!$("#standin-answer-text").readOnly);
   await type("#standin-answer-text", "Mine.");
   await stale;
   assert.equal(textOf("#standin-answer-draft-error"), "");
   assert.equal($("#standin-answer-text").value, "Mine.");
-  assert.ok(!$("#standin-answer-text").readOnly && !$("#standin-answer-draft").disabled);
+  assert.ok(!$("#standin-answer-text").readOnly && free($("#standin-answer-draft")));
   await fire($("#standin-answer-cancel"), "click");
   await fire(answerOf("b2b2b2b2"), "click");
 
@@ -2163,7 +2172,7 @@ async function marksCases() {
   const sent = requests.length;
   const done = fire(wrong, "click");
   assert.equal(wrong.textContent, "Marking…");
-  assert.ok(wrong.disabled, "Wrong is disabled while it marks");
+  assert.ok(held(wrong), "Wrong is held while it marks");
   await done;
   assert.deepEqual(requests.slice(sent).map((r) => `${r.method} ${r.path}`), [`POST ${markPath("a1a1a1a1")}`]);
   assert.deepEqual(bodies.at(-1), { mark: "wrong" });
@@ -2199,7 +2208,7 @@ async function marksCases() {
   assert.equal(error.getAttribute("role"), "alert");
   assert.ok((right.getAttribute("aria-describedby") ?? "").split(/\s+/).includes(error.id));
   assert.equal(document.activeElement, right);
-  assert.ok(!right.disabled && right.textContent === "Right");
+  assert.ok(free(right) && right.textContent === "Right");
   assert.equal(await markOf("b2b2b2b2"), null);
 
   // Right, in the log: marked right again, which tests/ui.rs reads in the log.
@@ -2441,7 +2450,7 @@ async function draftsCases() {
   let sent = requests.length;
   const saving = fire($("#standin-draft-save"), "click");
   assert.equal($("#standin-draft-save").textContent, "Saving…");
-  assert.ok($("#standin-draft-save").disabled && $("#standin-draft-submit").disabled, "both buttons wait");
+  assert.ok(held($("#standin-draft-save")) && held($("#standin-draft-submit")), "both buttons wait");
   await saving;
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/f6f6f6f6/edit" }]);
   assert.deepEqual(bodies[sent], { text: EDITED });
@@ -2478,10 +2487,11 @@ async function draftsCases() {
   sent = requests.length;
   const sending = fire(send, "click");
   assert.equal(send.textContent, "Sending…");
-  assert.ok(send.disabled, "Send is disabled while it sends");
+  assert.ok(held(send), "Send is held while it sends");
   await sending;
   assert.deepEqual(requests.slice(sent), [{ method: "POST", path: "/api/standin/queue/a8a8a8a8/send" }]);
   assert.deepEqual(bodies[sent], {});
+  assert.equal((keys[sent] ?? "").length, 32, "Send carries an Idempotency-Key");
   assert.deepEqual(queued(), ["c3c3c3c3", "c7c7c7c7", "b2b2b2b2"]);
   assert.equal(document.activeElement, buttonOf("b2b2b2b2", ".standin-answer"));
   assert.equal(lastToast(), "Sent the stand-in's answer to Megan Bowen");
@@ -2514,7 +2524,7 @@ async function draftsCases() {
   await fire(stale, "click");
   assert.equal(textOf("#standin-queue-error"), why);
   assert.equal(document.activeElement, stale);
-  assert.ok(!stale.disabled && stale.textContent === "Send");
+  assert.ok(free(stale) && stale.textContent === "Send");
   $("#standin-queue-error").textContent = "the server's words";
   audit(card);
 }
@@ -2910,7 +2920,7 @@ async function sourcesCases() {
   sent = requests.length;
   const adding = fire($("#standin-source-add"), "click");
   assert.equal($("#standin-source-add").textContent, "Adding…");
-  assert.ok($("#standin-source-add").disabled);
+  assert.ok(held($("#standin-source-add")));
   await adding;
   assert.deepEqual(bodies[sent], { link, weekly: true });
   shownAt("standin-source-link", why);
@@ -3366,7 +3376,7 @@ async function writingCases() {
   let sent = requests.length;
   const done = fire(dismiss, "click");
   assert.equal(dismiss.textContent, "Dismissing…");
-  assert.ok(dismiss.disabled, "Dismiss is disabled while it sends");
+  assert.ok(held(dismiss), "Dismiss is held while it sends");
   await done;
   assert.deepEqual(requests[sent], { method: "POST", path: "/api/standin/log/f6f6f6f6/reaction/dismiss" });
   assert.deepEqual($("#standin-reactions").children.map((li) => li.dataset.id), ["a7a7a7a7"]);
@@ -3628,7 +3638,7 @@ async function learningCases() {
   const approve = $("#standin-learn-draft-1-approve");
   const approving = fire(approve, "click");
   assert.equal(approve.textContent, "Approving…");
-  assert.ok(approve.disabled, "Approve is disabled while it sends");
+  assert.ok(held(approve), "Approve is held while it sends");
   await approving;
   assert.deepEqual(requests[sent], { method: "POST", path: `${learnPath}/drafts/1/approve` });
   assert.deepEqual(bodies[sent], { topic: "payments-release" });
@@ -3690,7 +3700,7 @@ async function learningStopCases() {
   const sent = requests.length;
   const stopping = fire(stop, "click");
   assert.equal(stop.textContent, "Stopping…");
-  assert.ok(stop.disabled, "Stop is disabled while it sends");
+  assert.ok(held(stop), "Stop is held while it sends");
   await stopping;
   assert.deepEqual(requests[sent], { method: "POST", path: `${learnPath}/stop` });
   assert.equal(lastToast(), "Stopping: it stops before its next read or draft");

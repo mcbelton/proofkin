@@ -141,7 +141,7 @@ function workerNode(w) {
           el("span", { text: "Starts with this agent" })))),
     el("button", {
       type: "button", class: "icon-btn", title: `Delete ${w.name}`, "aria-label": `Delete digital worker ${w.name}`,
-      onclick: () => deleteWorker(w),
+      onclick: (e) => deleteWorker(w, e.currentTarget),
     }, icon(ICONS.trash)));
 }
 
@@ -160,26 +160,40 @@ async function setStartWithOwner(w, input) {
   }
 }
 
-async function deleteWorker(w) {
+async function deleteWorker(w, button) {
+  if (buttonBusy(button)) return;
   const running = w.process?.state === "running" ? "It's running, so it's stopped first. " : "";
   const release = w.release
     ? ` It runs release ${w.release.version} of factory agent ${w.release.agent}: that deployment ends (the agent and its releases stay).`
     : "";
+  // Unrecoverable, and wide: its key, allowlist entry, squads and deployment go (#2672).
   const ok = await confirmDialog({
     title: `Delete digital worker ${w.name}?`,
     body: `${running}It leaves your allowlist and squads, and its profile goes: its key, its allowlist, the folders it shares and its audit log. Its data folder stays (${w.data_folder}).${release}`,
     confirm: "Delete worker",
     danger: true,
     irreversible: true,
+    typed: w.name,
+    focusFallback: () => $("#add-worker-btn"),
   });
   if (!ok) return;
+  // Its busy words are its name meanwhile, so what it shows is what it is called.
+  const name = button.getAttribute("aria-label");
+  const busy = `Deleting ${w.name}…`;
+  button.setAttribute("aria-label", busy);
   try {
-    const res = await api(`/api/workers/${encodeURIComponent(w.name)}`, { method: "DELETE" });
-    const left = res.squads?.length ? `; it left ${res.squads.map((s) => `#${s}`).join(", ")}` : "";
-    const ended = res.deployments_ended?.length ? `; its deployment of ${res.deployments_ended.join(", ")} ended` : "";
-    toast(`Deleted ${w.name}${left}${ended}`);
-  } catch (err) {
-    toast(err.message, "error");
+    await busyButton(button, busy, async () => {
+      try {
+        const res = await api(`/api/workers/${encodeURIComponent(w.name)}`, { method: "DELETE" });
+        const left = res.squads?.length ? `; it left ${res.squads.map((s) => `#${s}`).join(", ")}` : "";
+        const ended = res.deployments_ended?.length ? `; its deployment of ${res.deployments_ended.join(", ")} ended` : "";
+        toast(`Deleted ${w.name}${left}${ended}`);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  } finally {
+    button.setAttribute("aria-label", name);
   }
 }
 
@@ -225,19 +239,17 @@ function renderWorkerProviders() {
 async function signInCopilot(pick, button) {
   const [user, host] = pick.value.split("@");
   $("#worker-error").textContent = "";
-  button.disabled = true;
-  button.textContent = "Signing in…";
-  try {
-    const res = await api("/api/sign-in/copilot", { method: "POST", body: JSON.stringify({ user, host }) });
-    toast(`Signed in to Copilot as ${res.account}`);
-    await loadWorkers();
-    renderWorkerProviders();
-    $("#worker-providers input:not(:disabled)")?.focus();
-  } catch (err) {
-    $("#worker-error").textContent = err.message;
-    button.disabled = false;
-    button.textContent = "Sign in to Copilot";
-  }
+  await busyButton(button, "Signing in…", async () => {
+    try {
+      const res = await api("/api/sign-in/copilot", { method: "POST", body: JSON.stringify({ user, host }) });
+      toast(`Signed in to Copilot as ${res.account}`);
+      await loadWorkers();
+      renderWorkerProviders();
+      $("#worker-providers input:not(:disabled)")?.focus();
+    } catch (err) {
+      $("#worker-error").textContent = err.message;
+    }
+  });
 }
 
 function renderWorkerFolders() {
@@ -290,29 +302,26 @@ async function submitWorker(e) {
     return;
   }
   const button = $("#worker-submit");
-  button.disabled = true;
-  button.textContent = "Creating…";
-  try {
-    const res = await api("/api/workers", {
-      method: "POST",
-      body: JSON.stringify({ name, role: $("#worker-role").value, providers, folders, start_with_owner: $("#worker-start").checked }),
-    });
-    $("#worker-dialog").close();
-    if (res.error) toast(`Created ${name}, but it didn't start: ${res.error}`, "error");
-    else toast(res.started ? `Created ${name}; it's starting` : `Created ${name}`);
-    await loadWorkers().catch(() => {});
-  } catch (err) {
-    error.textContent = err.message;
-    // To the field the server refused, if it's about one.
-    const field = /name|allowlist|exists/.test(err.message) ? $("#worker-name")
-      : /folder/.test(err.message) ? $("#worker-folders input")
-        : /role/.test(err.message) ? $("#worker-role") : null;
-    button.disabled = false;
-    (field ?? button).focus();
-  } finally {
-    button.disabled = false;
-    button.textContent = "Create worker";
-  }
+  if (buttonBusy(button)) return;
+  await busyButton(button, "Creating…", async () => {
+    try {
+      const res = await api("/api/workers", {
+        method: "POST",
+        body: JSON.stringify({ name, role: $("#worker-role").value, providers, folders, start_with_owner: $("#worker-start").checked }),
+      });
+      $("#worker-dialog").close();
+      if (res.error) toast(`Created ${name}, but it didn't start: ${res.error}`, "error");
+      else toast(res.started ? `Created ${name}; it's starting` : `Created ${name}`);
+      await loadWorkers().catch(() => {});
+    } catch (err) {
+      error.textContent = err.message;
+      // To the field the server refused, if it's about one; else the button keeps the focus.
+      const field = /name|allowlist|exists/.test(err.message) ? $("#worker-name")
+        : /folder/.test(err.message) ? $("#worker-folders input")
+          : /role/.test(err.message) ? $("#worker-role") : null;
+      field?.focus();
+    }
+  });
 }
 
 $("#add-worker-btn").addEventListener("click", openWorkerDialog);

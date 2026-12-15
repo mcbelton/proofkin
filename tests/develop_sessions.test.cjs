@@ -6,6 +6,8 @@
 // tests/fake-page.cjs, with the agent played by a fake fetch over a few sessions, and timers
 // the cases run themselves.
 const assert = require("node:assert/strict");
+// A button busy while its request runs (#2670): aria-disabled, never disabled.
+const busyHeld = (b) => Boolean(b) && b.getAttribute("aria-disabled") === "true" && !b.disabled;
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -245,7 +247,7 @@ async function renameCases() {
   const saving = fire(input.s1(), "keydown", { key: "Enter" });
   await new Promise((resolve) => setImmediate(resolve));
   const save = row("s1").querySelectorAll("button").find((b) => b.textContent === "Saving…");
-  assert.ok(save?.disabled, "Save title says Saving… while it runs");
+  assert.ok(busyHeld(save), "Save title says Saving… while it runs, keeping its focus (#2670)");
   open();
   await saving;
   gate = Promise.resolve();
@@ -268,7 +270,7 @@ async function pinCases() {
   action("s1", "Pin").focus();
   const pinning = fire(action("s1", "Pin"), "click");
   await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(action("s1", "Pinning…").disabled);
+  assert.ok(busyHeld(action("s1", "Pinning…")));
   open();
   await pinning;
   gate = Promise.resolve();

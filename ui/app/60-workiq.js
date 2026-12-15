@@ -23,7 +23,8 @@ function renderWorkiq() {
     type: "button", class: `btn small${kind ? ` ${kind}` : ""}`, "data-action": action, onclick,
   }, label);
   const check = () => el("button", {
-    type: "button", class: "btn small", "data-action": "check", disabled: workiqChecking,
+    type: "button", class: "btn small", "data-action": "check",
+    "aria-disabled": workiqChecking && "true", "data-busy": workiqChecking && "",
     title: "Checks the connection step by step; the last check is one real Work IQ call, counted against today's budget",
     onclick: (e) => runWorkiqDoctor(e.currentTarget),
   }, workiqChecking ? "Checking…" : "Check");
@@ -129,7 +130,9 @@ async function runWorkiqDoctor(button) {
   if (workiqChecking) return;
   const refocus = document.activeElement === button;
   workiqChecking = true;
-  button.disabled = true;
+  // Busy (#2670): it keeps its focus, and a click meanwhile does nothing.
+  button.setAttribute("aria-disabled", "true");
+  button.setAttribute("data-busy", "");
   button.textContent = "Checking…";
   try {
     workiqReport = { ...(await api("/api/workiq/doctor", { method: "POST" })), at: Date.now() };
@@ -166,7 +169,7 @@ function openWorkiqSignIn() {
 async function submitWorkiqSignIn(e) {
   e.preventDefault();
   const button = $("#workiq-submit");
-  if (button.disabled) return;
+  if (buttonBusy(button)) return;
   const dialog = $("#workiq-dialog");
   const error = $("#workiq-error");
   const account = $("#workiq-account");
@@ -178,16 +181,17 @@ async function submitWorkiqSignIn(e) {
     account.focus();
     return;
   }
-  button.disabled = true;
-  button.textContent = "Signing in…";
   try {
-    const res = await api("/api/workiq/sign-in", {
-      method: "POST",
-      body: JSON.stringify({ account: account.value.trim(), cli_path: $("#workiq-cli-path").value.trim() }),
+    const res = await busyButton(button, "Signing in…", async () => {
+      const res = await api("/api/workiq/sign-in", {
+        method: "POST",
+        body: JSON.stringify({ account: account.value.trim(), cli_path: $("#workiq-cli-path").value.trim() }),
+      });
+      workiqReport = null;
+      renderWorkiqChecks();
+      await loadWorkiq().catch((err) => toast(err.message, "error"));
+      return res;
     });
-    workiqReport = null;
-    renderWorkiqChecks();
-    await loadWorkiq().catch((err) => toast(err.message, "error"));
     if (dialog.open) dialog.close();
     toast(`Signed in to Work IQ: ${res.line ?? res.who}`);
   } catch (err) {
@@ -195,8 +199,6 @@ async function submitWorkiqSignIn(e) {
     if (dialog.open) error.textContent = err.message;
     else toast(err.message, "error");
   } finally {
-    button.disabled = false;
-    button.textContent = "Sign in";
     if (dialog.open && focusLost()) button.focus();
   }
 }
@@ -223,7 +225,7 @@ function workiqCallsProblem(text) {
 async function submitWorkiqBudget(e) {
   e.preventDefault();
   const button = $("#workiq-budget-submit");
-  if (button.disabled) return;
+  if (buttonBusy(button)) return;
   const dialog = $("#workiq-budget-dialog");
   const error = $("#workiq-budget-error");
   const fields = [[$("#workiq-per-day"), "Calls a day"], [$("#workiq-per-run"), "Calls per run"]];
@@ -238,10 +240,9 @@ async function submitWorkiqBudget(e) {
     return;
   }
   const [perDay, perRun] = fields.map(([input]) => Number(input.value.trim()));
-  button.disabled = true;
-  button.textContent = "Saving…";
   try {
-    const res = await api("/api/workiq/budget", { method: "PUT", body: JSON.stringify({ per_day: perDay, per_run: perRun }) });
+    const res = await busyButton(button, "Saving…", () =>
+      api("/api/workiq/budget", { method: "PUT", body: JSON.stringify({ per_day: perDay, per_run: perRun }) }));
     if (dialog.open) dialog.close();
     toast(`Work IQ budget saved: ${nOf(res.per_day, "call")} a day, at most ${res.per_run} per run`);
     await loadWorkiq().catch((err) => toast(err.message, "error"));
@@ -249,8 +250,6 @@ async function submitWorkiqBudget(e) {
     if (dialog.open) error.textContent = err.message;
     else toast(err.message, "error");
   } finally {
-    button.disabled = false;
-    button.textContent = "Save budget";
     if (dialog.open && focusLost()) button.focus();
   }
 }
@@ -395,21 +394,21 @@ function waitingRuns(runs) {
 
 /** Puts every issue and pull request of the tracker's repository on its board. */
 async function addAllToBoard(t, button) {
+  if (buttonBusy(button)) return;
   const ok = await confirmDialog({
     title: `Put ${t.repo}'s issues on the board?`,
     body: "Every issue and pull request goes on it: open issues to do, open pull requests in review, closed and merged ones done. Statuses already set stay.",
     confirm: "Put issues on the board",
   });
   if (!ok) return;
-  button.disabled = true;
   try {
-    const res = await api("/api/tracker/add", { method: "POST", body: JSON.stringify({ open: true, closed: true }) });
+    const res = await busyButton(button, "Adding…", () =>
+      api("/api/tracker/add", { method: "POST", body: JSON.stringify({ open: true, closed: true }) }));
+    if (!res) return;
     const added = res.added.filter((a) => !a.already).length;
     toast(`Put ${added} on ${t.board.title}; ${res.added.length - added} were on it already${res.problems.length ? ` (${nOf(res.problems.length, "problem")}: see the activity feed)` : ""}`);
   } catch (err) {
     toast(err.message, "error");
-  } finally {
-    button.disabled = false;
   }
 }
 
@@ -503,26 +502,21 @@ function trackerLinkBody(repo, board, type) {
 async function submitTracker(e) {
   e.preventDefault();
   const button = $("#tracker-submit");
-  const label = button.textContent;
-  button.disabled = true;
-  button.textContent = "Saving…";
+  if (buttonBusy(button)) return;
   $("#tracker-error").textContent = "";
   try {
-    await api("/api/tracker", {
+    await busyButton(button, "Saving…", () => api("/api/tracker", {
       method: "PUT",
       body: JSON.stringify({
         ...trackerLinkBody("#tracker-repo", "#tracker-project", "#tracker-type"),
         tasks: trackerLinkBody("#tracker-tasks-repo", "#tracker-tasks-project", "#tracker-tasks-type"),
       }),
-    });
+    }));
     $("#tracker-dialog").close();
     toast("Tracker settings saved");
     await loadTracker().catch((err) => toast(err.message, "error"));
   } catch (err) {
     $("#tracker-error").textContent = err.message;
-  } finally {
-    button.disabled = false;
-    button.textContent = label;
   }
 }
 
@@ -552,10 +546,9 @@ async function unlinkTracker(tasks) {
 }
 
 async function syncTracker(button) {
-  button.disabled = true;
-  button.textContent = "Checking…";
   try {
-    const res = await api("/api/tracker/sync", { method: "POST" });
+    const res = await busyButton(button, "Checking…", () => api("/api/tracker/sync", { method: "POST" }));
+    if (!res) return;
     const waiting = [...res.waiting, ...(res.tasks?.waiting ?? []), ...res.other.flatMap((r) => r.waiting)];
     const stillOpen = waiting.reduce((n, run) => n + run.sub_issues.filter((s) => s.open).length, 0);
     const closed = [...res.closed.map((n) => `${tracker.tracker?.repo ?? ""}#${n}`),
@@ -567,9 +560,6 @@ async function syncTracker(button) {
     await loadTracker();
   } catch (err) {
     toast(err.message, "error");
-  } finally {
-    button.disabled = false;
-    button.textContent = "Check now";
   }
 }
 

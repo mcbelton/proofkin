@@ -22,7 +22,7 @@ const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
 const toasts = [];
-const sandbox = Object.assign(loadApp({}), {
+const sandbox = Object.assign(loadApp({ crypto: require("node:crypto").webcrypto }), {
   document,
   Node,
   HTMLElement: Element,
@@ -110,17 +110,19 @@ function assertLoaded(name, text, { editing, save, heading }) {
   assert.equal($("#tab-skills").getAttribute("aria-selected"), "true");
 }
 
-/** Saves the form from its button: while it saves, the button is disabled and says so. */
+/** Saves the form from its button: while it saves, the button is busy (aria-disabled, so it keeps
+ * its focus) and says so. */
 async function saving(label) {
   const f = form();
   assert.equal(f.save.textContent, label);
   f.save.focus();
   const done = fire(f.save.closest("form"), "submit");
-  assert.ok(f.save.disabled, "the save button is disabled while it saves");
+  assert.deepEqual([f.save.getAttribute("aria-disabled"), f.save.disabled], ["true", false], "the save button is busy while it saves");
   assert.equal(f.save.textContent, "Saving…");
+  assert.equal(document.activeElement, f.save, "it keeps its focus");
   assert.ok(f.cancel.disabled, "Cancel waits for the save");
   await done;
-  assert.ok(!f.save.disabled);
+  assert.ok(!f.save.hasAttribute("aria-disabled") && !f.save.disabled);
 }
 
 async function run() {
@@ -303,10 +305,10 @@ async function descriptions() {
   agentName.value = "refused";
   agentText.value = UNREADABLE;
   const saved = fire(agentForm, "submit");
-  assert.ok(agentSave.disabled, "the save button is disabled while it saves");
+  assert.deepEqual([agentSave.getAttribute("aria-disabled"), agentSave.disabled], ["true", false], "the save button is busy while it saves");
   assert.equal(agentSave.textContent, "Saving…");
   await saved;
-  assert.ok(!agentSave.disabled);
+  assert.ok(!agentSave.hasAttribute("aria-disabled") && !agentSave.disabled);
   assert.equal(agentForm.querySelector(".form-error").textContent, WHERE);
   assert.deepEqual([agentName.value, agentText.value], ["refused", UNREADABLE], "what was typed stays");
   assert.equal((await raw("GET", "/api/agents/refused")).status, 404, "nothing saved");

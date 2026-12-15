@@ -1,10 +1,13 @@
 // The dialog contract (issue #2565, rules 8 and 9), checked on the test agent.
 //
-// Rule 8, the confirm dialog: #confirm-dialog is an alertdialog named by its title; a confirmation
-// that can't be undone or leads to a merge opens on Cancel; none reads "Are you sure?", "OK" or
-// "Confirm"; and every action label names a verb and its object. Every confirmation in the
-// scripts the page serves is read from their text (ux/confirms.mjs), so one the test agent never
-// shows is checked too, and each is shown once through the page's own confirmDialog.
+// Rule 8, the confirm dialog, with friction by recoverability (#2672, ux/tiers.mjs): a recoverable
+// action doesn't confirm (it runs at once with its Undo: tests/recoverable.spec.mjs); an
+// unrecoverable or merge-leading one confirms in #confirm-dialog, an alertdialog named by its
+// title, whose first focus is safe (Cancel, or the name to type), and Escape cancels it; none
+// reads "Are you sure?", "OK" or "Confirm"; and every action label names a verb and its object.
+// Every confirmation in the scripts the page serves is read from their text (ux/confirms.mjs),
+// so one the test agent never shows is checked too, and each is shown once through the page's
+// own confirmDialog.
 //
 // Rule 9, closing a changed form: a form dialog nothing changed in closes at once on Escape and on
 // its Cancel; changed, either asks "Discard …?" with Keep editing focused, Keep editing goes back
@@ -13,7 +16,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "../ux/fixtures.mjs";
 import { describeFailures, uxFailures } from "../ux/run.mjs";
-import { confirmationsIn, confirmFailures } from "../ux/confirms.mjs";
+import { asksForName, confirmationsIn, confirmFailures, tierOf } from "../ux/confirms.mjs";
 
 test.use({ viewport: { width: 1440, height: 900 } });
 
@@ -88,18 +91,24 @@ const sample = (reading) => reading.replaceAll("{…}", "#1190").replaceAll("{?}
 const confirmationsOf = (scripts) => scripts.flatMap(({ file, text }) => confirmationsIn(text, file));
 
 test("rule 8 reads its failures in a page's confirmations", () => {
-  // The checks find what they are for: a vague title or button, a label with no object, and a
-  // merge that opens on its action; and pass a confirmation that keeps the contract.
+  // The checks find what they are for: a vague title or button, a label with no object, a merge
+  // or a loss that opens on its action, and a recoverable action that confirms at all; and pass
+  // a confirmation that keeps the contract, one with a name to type, and rule 9's question.
   const src = [
-    'confirmDialog({ title: "Are you sure?", confirm: "OK" });',
-    'confirmDialog({ title: `Stop ${x}?`, confirm: "Turn off", danger: true });',
-    'const label = "Confirm"; confirmDialog({ title: "Remove it?", confirm: label });',
+    'confirmDialog({ title: "Are you sure?", confirm: "OK", irreversible: true });',
+    'confirmDialog({ title: `Stop ${x}?`, confirm: "Turn off", danger: true, irreversible: true });',
+    'const label = "Confirm"; confirmDialog({ title: "Remove it?", confirm: label, irreversible: true });',
     'confirmDialog({ title: `Merge #${n}?`, confirm: `Merge #${n} anyway` });',
     'confirmDialog({ title: `Release the hold on #${n}?`, confirm: `Release hold on #${n}`, irreversible: true });',
+    'confirmDialog({ title: `Delete schedule ${s}?`, confirm: "Delete schedule", danger: true });',
+    'confirmDialog({ title: `Delete ${repo}?`, confirm: "Delete repository", typed: repo });',
     'function ask({ title = "x", confirm = "y" }) {}',
   ].join("\n");
   const found = confirmationsIn(src, "inline.js");
-  expect(found.map((c) => c.line)).toEqual([1, 2, 3, 4, 5]);
+  expect(found.map((c) => c.line)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  expect(found.map((c) => tierOf(c).tier)).toEqual([
+    "unrecoverable", "unrecoverable", "unrecoverable", "merge-leading", "unrecoverable", "unrecoverable", "unrecoverable",
+  ]);
   expect(confirmFailures(found).map((f) => `${f.element} ${f.measurement}`)).toEqual([
     'inline.js:1 its title reads "Are you sure?"',
     'inline.js:1 its action button reads "OK"',
@@ -108,10 +117,22 @@ test("rule 8 reads its failures in a page's confirmations", () => {
     'inline.js:3 its action button reads "Confirm"',
     "inline.js:3 its action label \"Confirm\" doesn't name a verb and its object",
     "inline.js:4 it leads to a merge, so it passes irreversible: true and opens on Cancel (irreversible: not given)",
+    "inline.js:6 it can't be undone, so it passes irreversible: true and opens on Cancel (irreversible: not given)",
   ]);
+
+  // In the audit's scripts: removing a handler is recoverable, so its confirmation fails however
+  // it is worded; New from an idea's question before it closes is rule 9's, with no tier.
+  const handler = confirmationsIn('confirmDialog({ title: `Remove the handler ${k}?`, confirm: "Remove handler", irreversible: true });', "ui/inbox.js");
+  expect(handler.map((c) => tierOf(c).tier)).toEqual(["recoverable"]);
+  expect(confirmFailures(handler).map((f) => `${f.element} ${f.measurement}`)).toEqual([
+    "ui/inbox.js:1 it is recoverable (a removed handler can be brought back for 10 minutes; restore: POST /api/inbox/actions/{kind}/restore), so it runs at once with a timed inline Undo and doesn't confirm",
+  ]);
+  const question = confirmationsIn('confirmDialog({ title: "Close New from an idea?", confirm: "Close New from an idea" });', "ui/idea.js");
+  expect(question.map((c) => tierOf(c).tier)).toEqual(["question"]);
+  expect(confirmFailures(question)).toEqual([]);
 });
 
-test("rule 8: every confirmation names its object, says no OK, and opens on Cancel when it can't be undone", async ({ signedIn: page }, testInfo) => {
+test("rule 8: a recoverable action doesn't confirm; every other names its object, says no OK, opens on Cancel and closes on Escape", async ({ signedIn: page }, testInfo) => {
   const { scripts, failures } = await pageScripts(page);
   const all = confirmationsOf(scripts);
   if (all.length < LEAST_CONFIRMATIONS) {
@@ -119,53 +140,69 @@ test("rule 8: every confirmation names its object, says no OK, and opens on Canc
   }
   failures.push(...confirmFailures(all));
 
-  // Each, shown once through the page's own confirmDialog: an alertdialog named by its title,
-  // its words as written, its first focus on Cancel exactly when it passes irreversible: true.
-  const shown = all.filter((c) => c.title?.length && c.confirm?.length).map((c) => ({
+  // Each that confirms, shown once through the page's own confirmDialog: an alertdialog named by
+  // its title, its words as written, its first focus on Cancel when it passes irreversible: true,
+  // in its field when it names a name to type; Escape cancels it, and so does its Cancel. A
+  // recoverable one has failed already: it doesn't confirm at all.
+  const shown = all.filter((c) => c.title?.length && c.confirm?.length && tierOf(c).tier !== "recoverable").map((c) => ({
     element: `${c.file}:${c.line}`,
     title: sample(c.title[0]),
     confirm: sample(c.confirm[0]),
     cancel: sample(c.cancel?.[0] ?? "Cancel"),
     irreversible: c.irreversible === "true" ? true : [null, "false"].includes(c.irreversible) ? false : null,
+    typed: asksForName(c) ? "acme/app" : "",
   }));
-  failures.push(...(await page.evaluate(async (list) => {
+  const open = (c) => page.evaluate((c) => {
     const found = [];
+    const fail = (measurement) => found.push({ check: "confirm-dialog", element: c.element, measurement });
     const dialog = document.querySelector("#confirm-dialog");
     const named = () => (dialog.getAttribute("aria-labelledby") ?? "").split(/\s+/)
       .map((id) => document.getElementById(id)?.textContent ?? "").join(" ").trim();
-    for (const c of list) {
-      const fail = (measurement) => found.push({ check: "confirm-dialog", element: c.element, measurement });
-      let answer;
-      try {
-        answer = window.confirmDialog({ title: c.title, confirm: c.confirm, cancel: c.cancel, irreversible: c.irreversible === true });
-      } catch (err) {
-        fail(`confirmDialog refuses it: ${err.message}`);
-        continue;
-      }
-      if (!dialog.open) fail("#confirm-dialog doesn't open");
-      if (dialog.getAttribute("role") !== "alertdialog") fail(`#confirm-dialog's role is ${dialog.getAttribute("role")}, not alertdialog`);
-      if (named() !== c.title) fail(`#confirm-dialog is named "${named()}", not its title "${c.title}"`);
-      const ok = document.querySelector("#confirm-ok");
-      const cancel = document.querySelector("#confirm-cancel");
-      if (ok.textContent !== c.confirm) fail(`its action button reads "${ok.textContent}", not "${c.confirm}"`);
-      if (cancel.textContent !== c.cancel) fail(`its cancel button reads "${cancel.textContent}", not "${c.cancel}"`);
-      const first = document.activeElement;
-      if (c.irreversible === true && first !== cancel) fail(`it can't be undone but opens on ${first?.id || first?.localName}, not Cancel`);
-      if (c.irreversible === false && first !== ok) fail(`it opens on ${first?.id || first?.localName}, not its action`);
-      if (c.irreversible === null && first !== ok && first !== cancel) fail(`it opens on ${first?.id || first?.localName}, neither of its buttons`);
-      cancel.click();
-      // The dialog's close event comes as a task of its own: the answer, before the next opens.
-      const yes = await Promise.race([answer, new Promise((done) => setTimeout(() => done("open"), 2000))]);
-      if (yes === "open") {
-        fail("its Cancel doesn't close it");
-        dialog.close();
-        await answer;
-      } else if (yes) {
-        fail("its Cancel answers yes");
-      }
+    try {
+      window.__confirmAnswer = window.confirmDialog({
+        title: c.title, confirm: c.confirm, cancel: c.cancel, irreversible: c.irreversible === true, typed: c.typed,
+      });
+    } catch (err) {
+      fail(`confirmDialog refuses it: ${err.message}`);
+      return { found, open: false };
     }
-    return found;
-  }, shown)));
+    if (!dialog.open) fail("#confirm-dialog doesn't open");
+    if (dialog.getAttribute("role") !== "alertdialog") fail(`#confirm-dialog's role is ${dialog.getAttribute("role")}, not alertdialog`);
+    if (named() !== c.title) fail(`#confirm-dialog is named "${named()}", not its title "${c.title}"`);
+    const ok = document.querySelector("#confirm-ok");
+    const cancel = document.querySelector("#confirm-cancel");
+    if (ok.textContent !== c.confirm) fail(`its action button reads "${ok.textContent}", not "${c.confirm}"`);
+    if (cancel.textContent !== c.cancel) fail(`its cancel button reads "${cancel.textContent}", not "${c.cancel}"`);
+    const first = document.activeElement;
+    const on = first?.id || first?.localName;
+    if (c.typed && first?.id !== "confirm-typed-input") fail(`it asks for a name to type but opens on ${on}, not its field`);
+    else if (!c.typed && c.irreversible === true && first !== cancel) fail(`it can't be undone but opens on ${on}, not Cancel`);
+    else if (!c.typed && c.irreversible === false && first !== ok) fail(`it opens on ${on}, not its action`);
+    else if (!c.typed && c.irreversible === null && first !== ok && first !== cancel) fail(`it opens on ${on}, neither of its buttons`);
+    return { found, open: dialog.open };
+  }, c);
+  // The dialog's close event comes as a task of its own: the answer, or "open" when it stays.
+  const answered = () => page.evaluate(async () => {
+    const yes = await Promise.race([window.__confirmAnswer, new Promise((done) => setTimeout(() => done("open"), 2000))]);
+    if (yes === "open") {
+      document.querySelector("#confirm-dialog").close();
+      await window.__confirmAnswer;
+    }
+    return yes;
+  });
+  for (const c of shown) {
+    const fail = (measurement) => failures.push({ check: "confirm-dialog", element: c.element, measurement });
+    for (const how of ["Escape", "its Cancel"]) {
+      const { found, open: opened } = await open(c);
+      if (how === "Escape") failures.push(...found);
+      if (!opened) break;
+      if (how === "Escape") await page.keyboard.press("Escape");
+      else await page.evaluate(() => document.querySelector("#confirm-cancel").click());
+      const yes = await answered();
+      if (yes === "open") fail(`${how} doesn't close it`);
+      else if (yes) fail(`${how} answers yes`);
+    }
+  }
 
   // As a person meets one: the longest title, shown, passes the page's checks and axe's.
   const longest = shown.reduce((a, b) => (b.title.length + b.confirm.length > a.title.length + a.confirm.length ? b : a), shown[0]);
@@ -178,7 +215,7 @@ test("rule 8: every confirmation names its object, says no OK, and opens on Canc
     await expect(page.locator("#confirm-dialog")).toBeHidden();
     expect(await page.evaluate(() => window.__answer)).toBe(false);
   }
-  await testInfo.attach("confirmations", { body: JSON.stringify(all, null, 2), contentType: "application/json" });
+  await testInfo.attach("confirmations", { body: JSON.stringify(all.map((c) => ({ ...c, ...tierOf(c) })), null, 2), contentType: "application/json" });
   await report(testInfo, "Confirm dialog", failures);
 });
 

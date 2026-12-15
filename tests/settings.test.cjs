@@ -59,7 +59,14 @@
 //   own, and a confirmation without its own title or action label throws; an irreversible one
 //   starts on Cancel, any other on its action. A form dialog changed since it opened asks
 //   "Discard …?" before Escape or its Cancel closes it: Keep editing (focused) goes back to the
-//   field, Discard closes it; unchanged, or a dialog that isn't a form, it closes at once.
+//   field, Discard closes it; unchanged, or a dialog that isn't a form, it closes at once. The
+//   tiers (#2672): what can be undone asks nothing; what can't, or leads to a merge, asks.
+// busy:     a setting's button while it saves (#2670): aria-disabled, not disabled, it keeps its
+//   focus (Pause and the CI's checks menu in the button drawn again), says "Saving…" (the menu
+//   named so too), ignores a second click, and is as it was once saved or refused.
+// workers:  a digital worker's Delete asks first, the owner typing its name to confirm (#2672),
+//   and is busy while it deletes (#2670): aria-disabled, keeping the focus, its words and name
+//   "Deleting helper…", another click doing nothing; Cancel deletes nothing.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -68,7 +75,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "dialogs"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "dialogs", "busy", "workers"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -334,6 +341,8 @@ function go(hash) {
 }
 const sandbox = {
   document, Node, HTMLElement: Element, CSS: { escape: (s) => String(s) }, console, setTimeout, clearTimeout,
+  // Busy buttons (busyButton) take an idempotency key from the browser's random numbers.
+  crypto: require("node:crypto").webcrypto,
   authLost: false,
   modelsSummary: () => "the defaults",
   openModelsDialog: (worker, opener) => modelsOpened.push({ worker, opener }),
@@ -396,6 +405,8 @@ const shown = (n) => {
 };
 const sectionOf = (id) => S.SETTINGS.find((s) => s.id === id).section;
 const nowValue = (id) => words($(`#setting-${id}-value .setting-now-value`));
+/// Whether `button` is busy as #2670 has it: aria-disabled, not disabled, so it keeps its focus.
+const busy = (button) => button.getAttribute("aria-disabled") === "true" && !button.disabled;
 /// Answers the confirmation dialog open now: `yes` confirms.
 function confirmWith(yes) {
   const dialog = $("#confirm-dialog");
@@ -879,19 +890,20 @@ async function limitsCases() {
   assert.equal(words($("#agent-limits-error")), "Highest processor ceiling: enter a whole number from 1 to 100.");
 
   // Changing only a range sends the ranges, whole, and not the limits: the boss's change stays.
-  // While it saves, its button is disabled and says so.
+  // While it saves, its button is busy (aria-disabled, keeping its focus) and says so.
   field("cpu-ceiling-max").value = "";
   field("queue-max").value = "30";
   let during;
   answer("POST /api/limits", (body) => {
-    during = { disabled: save.disabled, text: save.textContent };
+    during = { busy: busy(save), text: save.textContent };
     limitsInfo.ranges = { tasks_max: 4, queue_max: 30 };
     limitsInfo.ranges_summary = "a controlling boss may set tasks at once up to 4, queue up to 30, and only lower the rest";
     return limitsInfo;
   });
   assert.deepEqual(await writes(() => fire($("#agent-limits-form"), "submit")),
     [{ method: "POST", path: "/api/limits", body: { tasks_max: 4, queue_max: 30, reset_ranges: true } }]);
-  assert.deepEqual(during, { disabled: true, text: "Saving…" });
+  assert.deepEqual(during, { busy: true, text: "Saving…" });
+  assert.ok(!busy(save), "it is as it was once saved");
   assert.equal(save.textContent, "Save limits");
   assert.equal(words($("#agent-limits-error")), "");
   assert.equal(field("queue-max").value, "30");
@@ -992,13 +1004,13 @@ async function reviewsCases() {
   assert.deepEqual(await writes(() => fire(field("form"), "submit")), []);
   assert.equal(words(field("error")), "Name the agent role that reviews.");
 
-  // Opting in sends the folder, the peers and the engine; while it saves, its button is
-  // disabled and says so.
+  // Opting in sends the folder, the peers and the engine; while it saves, its button is busy
+  // (aria-disabled, keeping its focus) and says so.
   field("name").value = "security";
   field("model").value = "claude-opus-5.5";
   let during;
   answer("POST /api/reviews", (body) => {
-    during = { disabled: save.disabled, text: save.textContent };
+    during = { busy: busy(save), text: save.textContent };
     reviewsInfo.offers.push({ repo: body.repo, folder: true, requesters: body.requesters, engine: body.engine,
       engine_label: "security agent", model: body.model });
     return reviewsInfo;
@@ -1007,7 +1019,7 @@ async function reviewsCases() {
     method: "POST", path: "/api/reviews",
     body: { repo: "app", on: true, requesters: ["carol"], engine: "agent:security", model: "claude-opus-5.5" },
   }]);
-  assert.deepEqual(during, { disabled: true, text: "Saving…" });
+  assert.deepEqual(during, { busy: true, text: "Saving…" });
   assert.equal(save.textContent, "Review pull requests");
   assert.equal(words(field("error")), "");
   assert.deepEqual(field("list").querySelectorAll("li").map(words), [
@@ -1092,15 +1104,15 @@ async function proposalsCases() {
   // The agent's refusal shows inline, in its words, and the proposal stays to try again.
   let during;
   answer("POST /api/limits/proposals/apply", () => {
-    during = { disabled: button("Applying…")?.disabled, other: button("Dismiss").disabled };
+    during = { busy: busy(button("Applying…")), other: button("Dismiss").getAttribute("aria-disabled") };
     throw new Error("tasks on this machine 3 is outside your range");
   });
   await fire(button("Apply"), "click");
-  assert.deepEqual(during, { disabled: true, other: true }, "the buttons are disabled and Apply says Applying…");
+  assert.deepEqual(during, { busy: true, other: "true" }, "Apply is busy saying Applying…, and Dismiss does nothing meanwhile");
   const error = item.querySelector(".form-error");
   assert.equal(words(error), "tasks on this machine 3 is outside your range");
   assert.equal(error.getAttribute("role"), "alert");
-  assert.equal(button("Apply").disabled, false);
+  assert.ok(!busy(button("Apply")) && !button("Dismiss").hasAttribute("aria-disabled"), "both can be tried again");
 
   // Apply sends who proposed it; the owner's limits come back and the proposal is gone.
   answer("POST /api/limits/proposals/apply", () => {
@@ -1390,28 +1402,33 @@ async function mergingCases() {
   assert.match(costs, /Off: each merges as soon as its CI passes\. This is faster, but pull requests that pass at the same time can conflict or break main\.$/);
   assert.match(words($("#plan-merge-freeze-hint")), /^For a release\. Pull requests stay ready, and none merges until you turn this off\./);
 
-  // Now: automatic merges off, so the merge queue (on) is disabled, and says why.
+  // Now: automatic merges off, so the merge queue (on) is aria-disabled, never disabled, so it
+  // keeps the focus (#2670), and says why.
   const state = (control) => words($(`#${control.getAttribute("id")}-state`));
+  const blocked = (control) => {
+    assert.ok(!control.disabled, `${control.getAttribute("id")} is never disabled`);
+    return control.getAttribute("aria-disabled") === "true";
+  };
   assert.equal(auto.getAttribute("aria-checked"), "false");
   assert.equal(state(auto), "Off");
-  assert.ok(!auto.disabled);
+  assert.ok(!blocked(auto));
   assert.equal(queue.getAttribute("aria-checked"), "true");
   assert.equal(state(queue), "On");
-  assert.ok(queue.disabled, "the merge queue does nothing while automatic merges are off");
+  assert.ok(blocked(queue), "the merge queue does nothing while automatic merges are off");
   assert.equal(words($("#plan-merge-queue-why")),
     "Not used while automatic merges are off: you merge pull requests on GitHub. Turn on Merge pull requests automatically to change it.");
   assert.ok(queue.getAttribute("aria-describedby").split(" ").includes("plan-merge-queue-why"), "its reason is read with it");
   assert.deepEqual(await writes(() => fire(queue, "click")), [], "it changes nothing then");
   assert.equal(freeze.getAttribute("aria-checked"), "false");
   assert.equal(state(freeze), "Off");
-  assert.ok(!freeze.disabled);
+  assert.ok(!blocked(freeze));
 
   // Automatic merges on: the switch says so, and the merge queue can change.
   assert.deepEqual(await writes(() => fire(auto, "click")),
     [{ method: "PUT", path: "/api/plans/merge", body: { mode: "auto" } }]);
   assert.equal(auto.getAttribute("aria-checked"), "true");
   assert.equal(state(auto), "On");
-  assert.ok(!queue.disabled);
+  assert.ok(!blocked(queue));
   assert.equal(words($("#plan-merge-queue-why")), "");
   assert.deepEqual(await writes(() => fire(queue, "click")),
     [{ method: "PUT", path: "/api/plans/merge-queue", body: { mode: "off" } }]);
@@ -1563,7 +1580,8 @@ async function heldCases() {
   const cancelled = writes(() => fire(release(), "click"));
   await tick();
   assert.equal(words($("#confirm-h")), "Release the hold on #1190?");
-  assert.equal(words($("#confirm-body")), "The boss merges it as soon as it's ready: CI passed and sign-offs approved.");
+  assert.equal(words($("#confirm-body")), "The boss merges it as soon as it's ready: CI passed and "
+    + "sign-offs approved. Once it is merged it can't be held again; the step and its plan go on as they are.");
   assert.equal(words($("#confirm-ok")), "Release hold on #1190");
   assert.equal(document.activeElement, $("#confirm-cancel"), "it can't be undone, so Cancel has the focus");
   confirmWith(false);
@@ -1592,7 +1610,7 @@ async function heldCases() {
   const refused = writes(() => fire(release(), "click"));
   await tick();
   assert.equal(words($("#confirm-h")), "Release the hold on step docs's pull request?");
-  assert.match(words($("#confirm-body")), /All merges are held now too: it waits until you release them\.$/);
+  assert.match(words($("#confirm-body")), /All merges are held now too: it waits until you release them\. Once it is merged/);
   confirmWith(true);
   assert.deepEqual(await refused, [{ method: "POST", path: "/api/plans/4/steps/docs/release", body: undefined }]);
   assert.equal(words($("#plan-merge-holds-error")), "step docs's merge isn't held");
@@ -1711,7 +1729,7 @@ async function knowledgeCases() {
   // It turns on and off through its own API, saying so while it saves; a refusal shows inline.
   answer("PUT /api/plans/delegate-knowledge", (body) => body);
   const on = writes(() => fire(button, "click"));
-  assert.ok(button.disabled && button.textContent === "Saving…", "it says so while it saves");
+  assert.ok(busy(button) && button.textContent === "Saving…", "it says so while it saves");
   assert.deepEqual(await on, [{ method: "PUT", path: "/api/plans/delegate-knowledge", body: { enabled: true } }]);
   assert.equal(button.textContent, "Turn off delegated knowledge approvals");
   S.settingsRefresh();
@@ -1847,7 +1865,7 @@ async function fixMainCases() {
 
   // It turns off and on through its own API, saying so while it saves; a refusal shows inline.
   const off = writes(() => fire(button, "click"));
-  assert.ok(button.disabled && button.textContent === "Saving…", "it says so while it saves");
+  assert.ok(busy(button) && button.textContent === "Saving…", "it says so while it saves");
   assert.deepEqual(await off, [{ method: "PUT", path: "/api/plans/fix-main-first", body: { enabled: false } }]);
   assert.equal(button.textContent, "Turn on Fix main first");
   S.settingsRefresh();
@@ -1921,11 +1939,13 @@ async function lessonsCases() {
   confirmWith(false);
   assert.deepEqual(await cancelled, [], "Cancel approves nothing");
 
-  // Confirmed, it approves that one, saying "Approving…" meanwhile; then the list shows it
-  // approved, without the button.
+  // Confirmed, it approves that one, saying "Approving…" meanwhile, with an idempotency key so
+  // that a retry can't approve twice (#2670); then the list shows it approved, without the button.
   let release;
+  let sent;
   const gate = new Promise((resolve) => { release = resolve; });
   sandbox.api = async (p, options) => {
+    sent = options?.headers?.["Idempotency-Key"];
     await gate;
     return api(p, options);
   };
@@ -1935,7 +1955,10 @@ async function lessonsCases() {
   confirmWith(true);
   await tick();
   assert.equal(words(approve()), "Approving…");
-  assert.equal(approve().disabled, true);
+  // Busy, it is aria-disabled, never disabled (#2670).
+  assert.equal(approve().getAttribute("aria-disabled"), "true");
+  assert.ok(!approve().disabled);
+  assert.match(sent, /^[0-9a-f]{32}$/);
   assert.equal(approve().getAttribute("aria-label"), "Approving the merge of #40 of ada/app");
   pulls = [{ ...pulls[0], pull_request: { ...pulls[0].pull_request, asking: false } }, ...pulls.slice(1)];
   sandbox.api = api;
@@ -1984,6 +2007,58 @@ async function lessonsCases() {
   confirmWith(true);
 }
 
+// ---------- digital workers ----------
+async function workersCases() {
+  // A worker, running: its Delete asks first, as deleting it can't be undone and reaches its key,
+  // allowlist entry, squads and profile (#2672), and the owner types its name to confirm.
+  const helper = { name: "helper", id: null, role: "", providers: ["copilot"], folders: [], data_folder: "/data/helper",
+    process: { state: "running" }, start_with_owner: false };
+  answer("GET /api/workers", { ...workers, workers: [helper] });
+  // Its availability menu isn't what these cases look at.
+  sandbox.availabilityMenu = () => document.createElement("span");
+  await S.loadWorkers();
+  const remove = $("#worker-list").querySelectorAll("button").find((b) => b.getAttribute("aria-label") === "Delete digital worker helper");
+  remove.focus();
+  const deleting = writes(() => fire(remove, "click"));
+  await tick();
+  assert.ok($("#confirm-dialog").open);
+  assert.equal(words($("#confirm-h")), "Delete digital worker helper?");
+  assert.equal(words($("#confirm-typed-label")), "To confirm, type helper");
+  assert.equal(document.activeElement, $("#confirm-typed-input"), "the first focus is on the name to type");
+  // Another name doesn't confirm it: the error says so under the field, and the dialog stays.
+  $("#confirm-typed-input").value = "help";
+  const wrong = await fire($("#confirm-form"), "submit");
+  assert.ok(wrong.defaultPrevented);
+  assert.equal(words($("#confirm-typed-error")), "Type helper exactly as shown, or press Cancel.");
+  $("#confirm-typed-input").value = "helper";
+  assert.ok(!(await fire($("#confirm-form"), "submit")).defaultPrevented);
+  // While it is deleted, Delete is busy (#2670): aria-disabled, never disabled, it keeps the
+  // focus, says so in its words and its name alike, and another click does nothing.
+  let during = null;
+  answer("DELETE /api/workers/helper", () => {
+    during = {
+      aria: remove.getAttribute("aria-disabled"), disabled: Boolean(remove.disabled), focused: document.activeElement === remove,
+      text: words(remove), name: remove.getAttribute("aria-label"),
+    };
+    fire(remove, "click");
+    return { squads: ["qa"] };
+  });
+  confirmWith(true);
+  assert.deepEqual(await deleting, [{ method: "DELETE", path: "/api/workers/helper", body: undefined }]);
+  assert.deepEqual(during, { aria: "true", disabled: false, focused: true, text: "Deleting helper…", name: "Deleting helper…" });
+  assert.ok(!$("#confirm-dialog").open, "a click while busy asks nothing");
+  assert.equal(requests.filter((r) => r.method === "DELETE").length, 1, "and deletes nothing");
+  assert.equal(remove.getAttribute("aria-disabled"), null);
+  assert.equal(remove.getAttribute("aria-label"), "Delete digital worker helper");
+  assert.equal(toasts.at(-1).text, "Deleted helper; it left #qa");
+
+  // Cancel deletes nothing.
+  const asked = writes(() => fire(remove, "click"));
+  await tick();
+  confirmWith(false);
+  assert.deepEqual(await asked, []);
+}
+
 // ---------- dialogs ----------
 async function dialogsCases() {
   const confirm = $("#confirm-dialog");
@@ -2001,7 +2076,9 @@ async function dialogsCases() {
     assert.ok(!confirm.open);
   }
 
-  // Irreversible, it starts on Cancel; danger alone only colors the action, which has the focus.
+  // The tiers (#2672): what can be undone (Remove handler, with its Undo) asks nothing; what
+  // can't be undone, or leads to a merge, asks. Irreversible, it starts on Cancel; danger alone
+  // only colors the action, which has the focus.
   const opener = document.createElement("button");
   document.body.append(opener);
   opener.focus();
@@ -2015,7 +2092,7 @@ async function dialogsCases() {
   assert.equal(await asked, false);
   assert.equal(document.activeElement, opener);
   asked = sandbox.confirmDialog({ title: "Remove host office?", body: "Its peers stay.", confirm: "Remove host", danger: true });
-  assert.equal(document.activeElement, ok, "an action that can be undone starts on itself");
+  assert.equal(document.activeElement, ok, "an action that isn't irreversible starts on itself");
   confirmWith(true);
   assert.equal(await asked, true);
   opener.remove();
@@ -2122,11 +2199,90 @@ async function dialogsCases() {
   assert.ok(!standin.open && !confirm.open);
 }
 
+// ---------- busy buttons (#2670) ----------
+/// Holds back the agent's answers from now on: each request is listed in `asked` as it is sent,
+/// and answered as `answer` says only once `release()` is called.
+function holdAnswers() {
+  let open;
+  const gate = new Promise((resolve) => { open = resolve; });
+  const asked = [];
+  sandbox.api = async (p, options = {}) => {
+    asked.push(`${options.method ?? "GET"} ${p}`);
+    await gate;
+    return api(p, options);
+  };
+  return { asked, release: () => { sandbox.api = api; open(); } };
+}
+
+async function busyCases() {
+  S.initSettings(win);
+  await loadAll();
+  go("#settings/agent");
+
+  // A setting's button, while it saves, keeps its focus and its place in the tab order: it is
+  // aria-disabled, not disabled, says "Saving…", and a second click sends nothing.
+  const toggle = $("#plan-auto-resume");
+  assert.equal(toggle.textContent, "Turn on automatic resumes");
+  toggle.focus();
+  answer("PUT /api/plans/auto-resume", (body) => body);
+  let hold = holdAnswers();
+  const saving = fire(toggle, "click");
+  await tick();
+  assert.deepEqual([toggle.textContent, toggle.getAttribute("aria-disabled"), toggle.disabled], ["Saving…", "true", false]);
+  assert.equal(document.activeElement, toggle, "it keeps its focus");
+  await fire(toggle, "click");
+  assert.deepEqual(hold.asked, ["PUT /api/plans/auto-resume"], "a second click while it saves sends nothing");
+  hold.release();
+  await saving;
+  assert.deepEqual([toggle.textContent, toggle.hasAttribute("aria-disabled")], ["Turn off automatic resumes", false]);
+  assert.equal(document.activeElement, toggle);
+  // Refused, it is as it was, the agent's words show inline, and it can be tried again.
+  answer("PUT /api/plans/auto-resume", () => {
+    throw new Error("profile.json can't be written");
+  });
+  await fire(toggle, "click");
+  assert.equal(words($("#plan-auto-resume-error")), "profile.json can't be written");
+  assert.deepEqual([toggle.textContent, toggle.hasAttribute("aria-disabled"), toggle.disabled], ["Turn off automatic resumes", false, false]);
+  assert.equal(document.activeElement, toggle);
+
+  // Pause, drawn again while it saves, keeps the focus in its new button, which does nothing.
+  $("#pause-agent").focus();
+  answer("PUT /api/pause", (body) => ({ paused: body.paused, standby: false }));
+  hold = holdAnswers();
+  const pausing = fire($("#pause-agent"), "click");
+  await tick();
+  const pause = $("#pause-agent");
+  assert.deepEqual([pause.textContent, pause.getAttribute("aria-disabled"), pause.disabled], ["Saving…", "true", false]);
+  assert.equal(document.activeElement, pause, "the button drawn again has the focus");
+  await fire(pause, "click");
+  assert.deepEqual(hold.asked, ["PUT /api/pause"], "a second click while it saves sends nothing");
+  hold.release();
+  await pausing;
+  assert.deepEqual([$("#pause-agent").textContent, $("#pause-agent").hasAttribute("aria-disabled")], ["Resume", false]);
+  assert.equal(document.activeElement, $("#pause-agent"));
+
+  // The CI's checks menu: its button, busy while a choice saves, is named as it says.
+  go("#settings/github");
+  answer("PUT /api/plans/checks", (body) => body);
+  const menu = $("#plan-checks");
+  menu.focus();
+  hold = holdAnswers();
+  const choice = $("#plan-checks-menu").querySelectorAll("button").find((b) => words(b).startsWith("Left to the pull request's CI"));
+  const choosing = fire(choice, "click");
+  await tick();
+  assert.deepEqual([menu.textContent, menu.getAttribute("aria-disabled"), menu.disabled], ["Saving…", "true", false]);
+  assert.ok(menu.getAttribute("aria-label").startsWith("Saving…"), "named as it says");
+  hold.release();
+  await choosing;
+  assert.deepEqual([$("#plan-checks").textContent, $("#plan-checks").hasAttribute("aria-disabled")], ["CI's checks: left to CI", false]);
+  assert.equal(document.activeElement, $("#plan-checks"));
+}
+
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
-  lessons: lessonsCases, dialogs: dialogsCases,
+  lessons: lessonsCases, dialogs: dialogsCases, busy: busyCases, workers: workersCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

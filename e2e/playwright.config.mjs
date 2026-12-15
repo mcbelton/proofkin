@@ -34,8 +34,13 @@ export default defineConfig({
     { name: "streams", testMatch: /streams\.spec\.mjs/ },
     { name: "light", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "dark", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "dark" } },
-    // The confirm dialog's contract and closing a changed form (#2565, rules 8 and 9).
+    // The confirm dialog's contract and closing a changed form (#2565, rules 8 and 9), with
+    // friction by recoverability (#2672).
     { name: "dialogs", testMatch: /dialog-contract\.spec\.mjs/, use: { colorScheme: "light" } },
+    // A recoverable action's Undo (#2672) and busy buttons (#2670): on agents of their own, as
+    // their tests add and remove handlers the screens' tests would count.
+    { name: "recoverable-light", testMatch: /recoverable\.spec\.mjs/, use: { colorScheme: "light" } },
+    { name: "recoverable-dark", testMatch: /recoverable\.spec\.mjs/, use: { colorScheme: "dark" } },
     // Set up answering here (#1847), walked with the keyboard: on agents of their own, as its
     // tests add places and topics the screens' tests would count.
     { name: "standin-setup-light", testMatch: /standin-setup\.spec\.mjs/, use: { colorScheme: "light" } },

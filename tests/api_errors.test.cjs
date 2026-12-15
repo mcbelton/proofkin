@@ -181,7 +181,7 @@ async function slowResume() {
   Object.assign(page, {
     state: { runs: [{ id: "old" }], tasks: [] }, stepRetryRequests: new Set(), stepRetryErrors: new Map(),
     el: (tag, attrs, ...children) => ({ tag, attrs, children }),
-    renderTasks() {}, loadRuns: async () => {},
+    renderTasks() {}, loadRuns: async () => {}, document: {},
   });
   const choice = () => page.stepRetryChoice(failed, null, page.state.runs);
   const button = () => page.stepRetryNode(failed, choice()).children[0];
@@ -193,7 +193,8 @@ async function slowResume() {
   for (const [ms, at] of [[15100, "15.1 s"], [44900, "1 minute"]]) {
     await advance(ms);
     assert.equal(button().children[0], "Resuming…", `the button is still busy at ${at}`);
-    assert.equal(button().attrs.disabled, true);
+    assert.equal(button().attrs["aria-disabled"], "true");
+    assert.equal(button().attrs.disabled, undefined, "busy, never disabled (#2670)");
   }
   assert.equal(sent.at(-1).options.signal.aborted, false, "the resume is never cancelled while the agent works on it");
   busy.send({ plan: 2, steps: {}, run: "new" });

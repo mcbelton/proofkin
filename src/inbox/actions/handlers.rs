@@ -22,7 +22,8 @@
 //! - for a built-in handler's kind, the settings of its built-in's own, such as the largest
 //!   pull request #2189's reviews take (see [`Handler::settings`]).
 //!
-//! The owner adds, changes and removes handlers (see [`add`], [`set`] and [`remove`]). Each
+//! The owner adds, changes and removes handlers (see [`add`], [`set`] and [`remove`]); a removed
+//! handler can be brought back for [`UNDO_MS`] (see [`restore`]), after which it is gone. Each
 //! change is checked against the profile first, changes nothing when it fails, and says which
 //! field is wrong. One that turns on approving on its own in a repository comes back with a
 //! notice for the web UI and the CLI to show: an approval is in the owner's name, and their
@@ -1184,6 +1185,31 @@ impl HandlerChange {
 pub struct Handlers {
     #[serde(default)]
     pub handlers: Vec<Handler>,
+    /// The handlers removed less than [`UNDO_MS`] ago, which [`restore`] can still bring back
+    /// (#2672); none runs, and triage doesn't name their kinds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<Removed>,
+}
+
+/// How long a removed handler can be brought back (#2672): as long as a deleted chat
+/// conversation or lead session can.
+pub const UNDO_MS: u64 = crate::develop::UNDO_MS;
+
+/// A handler removed less than [`UNDO_MS`] ago, kept so that [`restore`] can bring it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removed {
+    pub handler: Handler,
+    /// Where it was in the list.
+    pub at: usize,
+    /// When it was removed, in ms since the Unix epoch.
+    pub removed_ms: u64,
+}
+
+impl Removed {
+    /// Whether it can still be brought back at `now_ms`.
+    pub fn restorable(&self, now_ms: u64) -> bool {
+        now_ms < self.removed_ms.saturating_add(UNDO_MS)
+    }
 }
 
 impl Handlers {
@@ -1217,6 +1243,14 @@ impl Handlers {
     /// The handler of the kind `kind`, in any case.
     pub fn get(&self, kind: &str) -> Option<&Handler> {
         self.handlers.iter().find(|handler| handler.handles(kind))
+    }
+
+    /// Whether a handler of the kind `kind` was removed less than [`UNDO_MS`] before `now_ms`,
+    /// so that [`restore`] can bring it back.
+    pub fn restorable(&self, kind: &str, now_ms: u64) -> bool {
+        self.removed
+            .iter()
+            .any(|r| r.handler.handles(kind) && r.restorable(now_ms))
     }
 
     /// The handlers that run.
@@ -1352,16 +1386,94 @@ pub fn set(
 }
 
 /// Removes `profile`'s handler of the kind `kind`, and returns it. Its runs stay in the Inbox
-/// until their retention ends.
+/// until their retention ends. For [`UNDO_MS`] [`restore`] can bring it back.
 pub fn remove(profile: &Profile, kind: &str) -> std::result::Result<Handler, Refused> {
+    remove_at(profile, kind, now_ms())
+}
+
+/// As [`remove`], at `now_ms` (ms since the Unix epoch): it is kept until [`UNDO_MS`] after,
+/// for [`restore`], in place of one of its kind removed before. Those removed longer ago are
+/// let go.
+pub fn remove_at(
+    profile: &Profile,
+    kind: &str,
+    now_ms: u64,
+) -> std::result::Result<Handler, Refused> {
     Handlers::update(profile, |handlers| {
         let at = handlers
             .handlers
             .iter()
             .position(|handler| handler.handles(kind))
             .ok_or_else(|| ("kind", no_handler(kind)))?;
-        Ok(handlers.handlers.remove(at))
+        let handler = handlers.handlers.remove(at);
+        handlers
+            .removed
+            .retain(|r| r.restorable(now_ms) && !r.handler.handles(kind));
+        handlers.removed.push(Removed {
+            handler: handler.clone(),
+            at,
+            removed_ms: now_ms,
+        });
+        Ok(handler)
     })
+}
+
+/// Brings back `profile`'s handler of the kind `kind` (#2672), removed less than [`UNDO_MS`]
+/// before `now_ms`, where it was in the list, as it was; follows it stopped meanwhile stay
+/// stopped. Checked against the profile and `builtins` as [`add`] checks a handler, as things
+/// may have changed since. Refused, changing nothing, when none of its kind can be brought back
+/// (its time is up: it is gone for good), or a handler of its kind was added since.
+pub fn restore(
+    profile: &Profile,
+    kind: &str,
+    builtins: &[Arc<dyn BuiltIn>],
+    now_ms: u64,
+) -> std::result::Result<Handler, Refused> {
+    let accounts = RepoAccounts::load(&profile.dir).map_err(|e| ("actions", e))?;
+    Handlers::update(profile, |handlers| {
+        handlers.removed.retain(|r| r.restorable(now_ms));
+        let Some(index) = handlers
+            .removed
+            .iter()
+            .position(|r| r.handler.handles(kind))
+        else {
+            return Err(("kind", gone_for_good(kind)));
+        };
+        if let Some(there) = handlers.get(kind) {
+            return Err((
+                "kind",
+                anyhow!(
+                    "the kind '{}' has a handler again, added since: remove it first",
+                    there.kind
+                ),
+            ));
+        }
+        let removed = handlers.removed.remove(index);
+        let handler = removed.handler.tidied(&accounts)?;
+        handler.check_fields(profile, builtins)?;
+        handler
+            .check_auto_approvals(profile, None)
+            .map_err(|e| ("actions", e))?;
+        let at = removed.at.min(handlers.handlers.len());
+        handlers.handlers.insert(at, handler.clone());
+        Ok(handler)
+    })
+}
+
+/// Why a handler of the kind `kind` can't be brought back.
+pub fn gone_for_good(kind: &str) -> anyhow::Error {
+    anyhow!(
+        "the handler {:?} can't be brought back: a removed handler can be for {} minutes",
+        kind.trim(),
+        UNDO_MS / 60_000
+    )
+}
+
+/// The time now, in ms since the Unix epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn no_handler(kind: &str) -> anyhow::Error {

@@ -1049,7 +1049,9 @@ struct ClearTasksBody {
 /// steps once the whole plan has ended) but failed work (see [`finished_tasks`]), while
 /// running ones stay; with a list of plans and tasks, only those, failed ones included (see
 /// [`chosen_tasks`]). Other agents can no longer look up work of theirs that is let go.
-/// Evidence runs stay.
+/// Evidence runs stay. For [`super::cleared_tasks::UNDO_MS`] they can be brought back with
+/// their images (`undo`: the `cleared` id `POST /api/tasks/restore` takes, and `undo_ms`), after
+/// which they are gone (#2672).
 pub(super) async fn clear_tasks(
     State(s): State<AppState>,
     body: Bytes,
@@ -1069,13 +1071,30 @@ pub(super) async fn clear_tasks(
             Some(chosen) => chosen_tasks(&tasks, chosen)?,
         };
         let images = gone_images(&tasks, &gone);
-        tasks.retain(|t| !gone.contains(&t.id));
+        let (left, cleared): (Vec<TaskView>, Vec<TaskView>) = std::mem::take(&mut *tasks)
+            .into_iter()
+            .partition(|t| !gone.contains(&t.id));
+        *tasks = left;
         s.send(json!({ "type": "tasks", "tasks": tasks.as_slice() }));
-        (gone.len(), tasks.clone(), images)
+        (cleared, tasks.clone(), images)
     };
-    forget_images(&s.info.profile.task_images(), &images);
+    let count = cleared.len();
+    let undo = if count == 0 {
+        Value::Null
+    } else {
+        let (id, expired) =
+            s.cleared
+                .lock()
+                .unwrap()
+                .keep(cleared, images, super::cleared_tasks::now());
+        forget_images(&s.info.profile.task_images(), &expired);
+        super::cleared_tasks::expire_later(&s);
+        json!({ "cleared": id, "undo_ms": super::cleared_tasks::UNDO_MS })
+    };
     s.unsaved.notify_one();
-    Ok(Json(json!({ "cleared": cleared, "tasks": tasks })))
+    Ok(Json(
+        json!({ "cleared": count, "tasks": tasks, "undo": undo }),
+    ))
 }
 
 /// The IDs of every finished task but failed work (see [`failed_work`]: a failed task on its

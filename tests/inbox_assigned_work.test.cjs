@@ -36,7 +36,7 @@ async function api(p, options = {}) {
 
 const toasts = [];
 const sandbox = Object.assign(loadApp({}), {
-  document, Node, HTMLElement: Element, console, api,
+  document, Node, HTMLElement: Element, console, api, crypto: globalThis.crypto,
   toast: (text, kind) => toasts.push({ text, kind }),
   stamp: (ms) => `at ${ms}`,
 });
@@ -210,7 +210,7 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   await tick();
   assert.deepEqual(requests.splice(0), [`PUT /api/inbox/assigned-work ${JSON.stringify(sent)}`]);
   assert.equal(words($("#inbox-assigned-save")), "Saving…");
-  assert.equal($("#inbox-assigned-save").disabled, true);
+  assert.equal($("#inbox-assigned-save").getAttribute("aria-disabled"), "true");
   // A refusal shows under the field the agent names, in its words, keeping what was typed.
   const notConnected = "\"members\" names a repository: \"https://github.com/acme/web\" isn't a connected repository";
   release({ status: 400, body: { error: notConnected, field: "members" } });
@@ -221,7 +221,7 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   assert.equal(dialog.open, true);
   assert.equal($("#inbox-assigned-members").value, `${APP}: devbox1, @devbox2\nhttps://github.com/acme/web: #any\ngithub.com/acme/old:`);
   assert.equal(words($("#inbox-assigned-save")), "Save changes");
-  assert.equal($("#inbox-assigned-save").disabled, false);
+  assert.equal($("#inbox-assigned-save").hasAttribute("aria-disabled"), false);
   // One that names no field of the dialog shows under the form.
   answer = () => ({ status: 400, body: { error: "settings has no field 'colour'", field: "settings.colour" } });
   await fire(form, "submit");
@@ -276,7 +276,7 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   await tick();
   assert.deepEqual(requests.splice(0), [`POST /api/inbox/follows/${following.id}/extend {"hours":24}`]);
   assert.equal(words(control(following.id, "extend-save")), "Extending…");
-  assert.equal(control(following.id, "extend-save").disabled, true);
+  assert.equal(control(following.id, "extend-save").getAttribute("aria-disabled"), "true");
   release({ status: 400, body: { error: "a follow follows at most 14 days from when it started", field: "hours" } });
   await extending;
   assert.equal(words($(`#inbox-assigned-f-${following.id}-extend-error`)), "a follow follows at most 14 days from when it started");
@@ -319,7 +319,7 @@ const assigned = (given, follows) => ({ settings: given, error: null, follows })
   await tick();
   assert.deepEqual(requests.splice(0), [`POST /api/inbox/follows/${following.id}/stop`]);
   assert.equal(words(control(following.id, "stop")), "Stopping…");
-  assert.equal(control(following.id, "stop").disabled, true);
+  assert.equal(control(following.id, "stop").getAttribute("aria-disabled"), "true");
   const stopped = { ...longer, status: "stopped", ended_ms: NOW + 3 * HOUR, why: "you stopped it" };
   release({ body: { follow: stopped } });
   await stopping;

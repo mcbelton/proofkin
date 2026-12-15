@@ -722,16 +722,17 @@ async function ideaRunWithout(fix) {
   });
 }
 
-/** Runs `work(submit, images)` with the dialog's buttons disabled, saying what failed inline
- * in the agent's words, with what was typed kept. */
+/** Runs `work(submit, images)` with the dialog's buttons busy (aria-disabled, so that they keep
+ * their focus, #2670), saying what failed inline in the agent's words, with what was typed
+ * kept. */
 async function ideaBusy(work) {
   if (ideaState.creating) return;
   const submit = $("#idea-new-submit");
   const back = $("#idea-new-back");
   const images = ideaImages();
   ideaState.creating = true;
-  submit.disabled = true;
-  back.disabled = true;
+  const restore = markBusy(submit);
+  const release = holdButtons([back]);
   images?.disable(true);
   try {
     await work(submit, images);
@@ -746,8 +747,8 @@ async function ideaBusy(work) {
   } finally {
     ideaState.creating = false;
     images?.disable(false);
-    submit.disabled = false;
-    back.disabled = false;
+    restore();
+    release();
     submit.textContent = ideaPreviewing() ? "Start" : IDEA_NEXT;
   }
 }
@@ -1006,7 +1007,10 @@ function renderIdeaPage() {
   const paused = Boolean(f.paused);
   const pausing = ideaState.busy.has("pause");
   pause.hidden = f.status === "done";
-  pause.disabled = pausing;
+  // Busy, aria-disabled (#2670): it keeps its focus, and ideaTogglePause ignores another press.
+  pause.disabled = false;
+  if (pausing) pause.setAttribute("aria-disabled", "true");
+  else pause.removeAttribute("aria-disabled");
   pause.textContent = pausing ? (paused ? "Resuming…" : "Pausing…") : paused ? "Resume" : "Pause";
   // Its icon says what it does, as its words do (#1874).
   pause.setAttribute("data-icon", paused ? "run" : "pause");
@@ -1091,11 +1095,11 @@ function ideaApprovalBox(f, s, at) {
     el("span", { class: "muted small", id: `${noteId}-hint`, text: "Needed to ask for changes or reject: what to change. Asking for changes does the stage again at once; rejecting stops it until you redo it." }),
     el("p", { class: "form-error", id: `idea-answer-error-${at}`, role: "alert", text: ideaState.errors.get(key) ?? "" }),
     el("div", { class: "approval-actions" },
-      el("button", { type: "button", class: "btn primary small", id: `idea-approve-${at}`, "data-icon": "approve", disabled: busy, onclick: () => answer("approve") },
+      el("button", { type: "button", class: "btn primary small", id: `idea-approve-${at}`, "data-icon": "approve", ...drawnBusy(busy), onclick: () => answer("approve") },
         ideaState.busy.has(`${key}-approve`) ? "Approving…" : "Approve"),
-      el("button", { type: "button", class: "btn small", id: `idea-changes-${at}`, disabled: busy, onclick: () => answer("changes") },
+      el("button", { type: "button", class: "btn small", id: `idea-changes-${at}`, ...drawnBusy(busy), onclick: () => answer("changes") },
         ideaState.busy.has(`${key}-changes`) ? "Asking…" : "Ask for changes"),
-      el("button", { type: "button", class: "btn small danger", id: `idea-reject-${at}`, "data-icon": "reject", disabled: busy, onclick: () => answer("reject") },
+      el("button", { type: "button", class: "btn small danger", id: `idea-reject-${at}`, "data-icon": "reject", ...drawnBusy(busy), onclick: () => answer("reject") },
         ideaState.busy.has(`${key}-reject`) ? "Rejecting…" : "Reject")));
 }
 
@@ -1112,12 +1116,23 @@ async function ideaAnswer(f, at, request, how) {
   ideaState.errors.delete(key);
   ideaState.busy.add(key);
   ideaState.busy.add(`${key}-${how}`);
+  // The buttons are drawn again busy (#2670): aria-disabled, so the one pressed keeps the focus.
+  const pressed = document.activeElement?.id;
+  const refocus = () => {
+    if (pressed && document.activeElement?.id !== pressed) document.getElementById(pressed)?.focus();
+  };
   renderIdeaPage();
+  refocus();
+  // Approve carries an idempotency key, the same for each try until one succeeds: a retry
+  // can't approve twice.
+  const idempotency = `idea-approve:${request}`;
   try {
     await api(`/api/approvals/${request}`, {
       method: "POST",
+      ...(how === "approve" ? { headers: { "Idempotency-Key": requestKey(idempotency) } } : {}),
       body: JSON.stringify({ approved: how === "approve", changes: how === "changes", note }),
     });
+    if (how === "approve") requestKey(idempotency, true);
     ideaState.notes.delete(key);
     toast(how === "approve" ? `Approved: ${f.id} goes on`
       : how === "changes" ? "Asked for changes: the stage is done again with your note"
@@ -1128,6 +1143,7 @@ async function ideaAnswer(f, at, request, how) {
     ideaState.busy.delete(key);
     ideaState.busy.delete(`${key}-${how}`);
     await loadIdeas();
+    refocus();
     if (!document.activeElement || document.activeElement === document.body) $("#idea-h").focus();
   }
 }
@@ -1151,7 +1167,7 @@ function ideaRedoBox(f, s, at) {
     el("span", { class: "muted small", id: `${noteId}-hint`, text: s.note ? "Empty: your last note again." : "The stage's plans get it with the idea." }),
     el("p", { class: "form-error", id: `idea-redo-error-${at}`, role: "alert", text: ideaState.errors.get(key) ?? "" }),
     el("div", { class: "dialog-actions" },
-      el("button", { type: "submit", class: "btn primary small", id: `idea-redo-${at}`, disabled: busy },
+      el("button", { type: "submit", class: "btn primary small", id: `idea-redo-${at}`, ...drawnBusy(busy) },
         busy ? "Starting…" : "Do it again")));
 }
 

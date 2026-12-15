@@ -606,15 +606,17 @@ const planDesigner = (() => {
     return parts;
   }
 
-  /// Runs `work` with `button` disabled and saying `text` ("Saving…") until it is done.
+  /// Runs `work` with `button` busy and saying `text` ("Saving…") until it is done: aria-disabled,
+  /// so that it keeps its focus (#2670), and another press while it runs does nothing.
   async function busy(button, text, work) {
+    if (button.getAttribute("aria-disabled") === "true") return undefined;
     const was = button.textContent;
-    button.disabled = true;
+    button.setAttribute("aria-disabled", "true");
     button.textContent = text;
     try {
       return await work();
     } finally {
-      button.disabled = false;
+      button.removeAttribute("aria-disabled");
       button.textContent = was;
     }
   }

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{State, rejection::JsonRejection};
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, Sse};
 use iroh::EndpointId;
@@ -54,6 +54,7 @@ pub(super) struct History {
     items: VecDeque<Item>,
     next_id: u64,
     tx: broadcast::Sender<Item>,
+    sends: Sends,
 }
 
 impl Default for History {
@@ -62,8 +63,99 @@ impl Default for History {
             items: VecDeque::new(),
             next_id: 1,
             tx: broadcast::channel(LIMIT).0,
+            sends: Sends::default(),
         }
     }
+}
+
+/// The messages sent lately to all peers or privately, by the id the page sent each with
+/// (`send_id`, #2670), and the reply to each: a retry of a send that reached the agent gets the
+/// same reply, and the message goes once. The latest [`LIMIT`] are kept, until a restart.
+#[derive(Default)]
+struct Sends(VecDeque<(String, Option<Value>)>);
+
+/// What a send's id finds (see [`Sends::claim`]).
+#[derive(Debug, PartialEq)]
+enum Claim {
+    /// It wasn't sent: it is claimed, to send now.
+    New,
+    /// It is being sent now.
+    Sending,
+    /// It was sent, with this reply.
+    Sent(Value),
+}
+
+impl Sends {
+    /// Claims send `id` (see [`Claim`]).
+    fn claim(&mut self, id: &str) -> Claim {
+        match self.0.iter().find(|(kept, _)| kept == id) {
+            Some((_, Some(reply))) => Claim::Sent(reply.clone()),
+            Some((_, None)) => Claim::Sending,
+            None => {
+                self.0.push_back((id.to_owned(), None));
+                if self.0.len() > LIMIT {
+                    self.0.pop_front();
+                }
+                Claim::New
+            }
+        }
+    }
+
+    /// Send `id`, claimed, ended: with `reply` it was sent, and a retry gets that reply; without
+    /// one it failed, and a retry sends it.
+    fn ended(&mut self, id: &str, reply: Option<&Value>) {
+        match reply {
+            Some(reply) => {
+                if let Some(kept) = self.0.iter_mut().find(|(kept, _)| kept == id) {
+                    kept.1 = Some(reply.clone());
+                }
+            }
+            None => self.0.retain(|(kept, _)| kept != id),
+        }
+    }
+}
+
+/// Sends a message once for its id `send_id` (see [`Sends`]): `send` runs for one not sent yet,
+/// and its reply is kept; a retry gets that reply, and one while it is being sent is refused
+/// (409). Without an id, `send` runs.
+fn send_once(
+    app: &Shared,
+    send_id: Option<&str>,
+    send: impl FnOnce() -> Result<Value, ApiError>,
+) -> Result<Value, ApiError> {
+    let Some(id) = send_id else {
+        return send();
+    };
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(bad_request(
+            "A message's send_id is 1 to 64 letters, digits, - or _.",
+        ));
+    }
+    let claim = app.private_chat.lock().unwrap().sends.claim(id);
+    match claim {
+        Claim::Sent(reply) => return Ok(reply),
+        Claim::Sending => {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "This message is being sent already: wait a moment, then send it again."
+                })),
+            ));
+        }
+        Claim::New => {}
+    }
+    let reply = send();
+    app.private_chat
+        .lock()
+        .unwrap()
+        .sends
+        .ended(id, reply.as_ref().ok());
+    reply
 }
 
 impl History {
@@ -166,6 +258,9 @@ fn updates(
 #[serde(deny_unknown_fields)]
 pub(super) struct PublicBody {
     text: String,
+    /// The id the page sent it with, the same for a retry (see [`send_once`]).
+    #[serde(default)]
+    send_id: Option<String>,
 }
 
 pub(super) async fn public(
@@ -177,13 +272,16 @@ pub(super) async fn public(
     if text.is_empty() {
         return Err(bad_request("message is empty"));
     }
-    let sent = app.agent.broadcast(text);
-    // The owner as the feed shows them: the name they gave themselves, if any (#1890).
-    app.push_feed(json!({
-        "kind": "chat", "from": app.agent.name(), "text": text, "self": true,
-        "display_name": app.profile_now().chosen_name(),
-    }));
-    Ok(Json(json!({ "sent": sent })))
+    send_once(&app, body.send_id.as_deref(), || {
+        let sent = app.agent.broadcast(text);
+        // The owner as the feed shows them: the name they gave themselves, if any (#1890).
+        app.push_feed(json!({
+            "kind": "chat", "from": app.agent.name(), "text": text, "self": true,
+            "display_name": app.profile_now().chosen_name(),
+        }));
+        Ok(json!({ "sent": sent }))
+    })
+    .map(Json)
 }
 
 fn chat_responder(target: &str) -> Result<Option<EndpointId>, ApiError> {
@@ -865,6 +963,9 @@ fn progress_sink(shared: AppState, id: u64) -> ProgressSink {
 pub(super) struct PrivateBody {
     text: String,
     recipients: Vec<String>,
+    /// The id the page sent it with, the same for a retry (see [`send_once`]).
+    #[serde(default)]
+    send_id: Option<String>,
 }
 
 pub(super) async fn private(
@@ -884,20 +985,95 @@ pub(super) async fn private(
         .map(|id| id.parse::<EndpointId>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| bad_request("Invalid private recipient."))?;
-    let message = app
-        .agent
-        .send_private_chat(recipients, body.text.trim().to_owned())
-        .map_err(bad_request)?;
-    let sent = message.members.len() - 1;
-    let conversation = super::chats::keep_private(&app, &message);
-    let item = app.private_chat.lock().unwrap().push(message, conversation);
-    Ok(no_store(Json(json!({ "sent": sent, "item": item }))))
+    let reply = send_once(&app, body.send_id.as_deref(), || {
+        let message = app
+            .agent
+            .send_private_chat(recipients, body.text.trim().to_owned())
+            .map_err(bad_request)?;
+        let sent = message.members.len() - 1;
+        let conversation = super::chats::keep_private(&app, &message);
+        let item = app.private_chat.lock().unwrap().push(message, conversation);
+        Ok(json!({ "sent": sent, "item": item }))
+    })?;
+    Ok(no_store(Json(reply)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::sent_until_it_ends;
     use super::*;
+
+    /// #2670: a send's id is claimed once: while it is being sent a retry is told so, once it is
+    /// sent a retry gets its reply, and a failed one can be sent again. The latest [`LIMIT`] are
+    /// kept.
+    #[test]
+    fn a_messages_send_id_sends_it_once_and_a_retry_gets_its_reply() {
+        let mut sends = Sends::default();
+        assert_eq!(sends.claim("a"), Claim::New);
+        assert_eq!(sends.claim("a"), Claim::Sending);
+        sends.ended("a", Some(&json!({ "sent": 2 })));
+        assert_eq!(sends.claim("a"), Claim::Sent(json!({ "sent": 2 })));
+        assert_eq!(sends.claim("b"), Claim::New);
+        sends.ended("b", None);
+        assert_eq!(sends.claim("b"), Claim::New, "a failed send goes again");
+        for n in 0..LIMIT {
+            sends.claim(&format!("n{n}"));
+        }
+        assert_eq!(sends.claim("a"), Claim::New, "only the latest are kept");
+    }
+
+    /// #2670: `POST /api/chat` sent again with the same send_id, as a retry is, answers as the
+    /// first did and puts the message in the feed once; another id sends it again, and an id
+    /// that isn't one is refused.
+    #[tokio::test]
+    async fn a_message_to_all_peers_sent_again_with_its_send_id_goes_once() {
+        use crate::agent::{Agent, AgentConfig, Network};
+        let root = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::open_in(root.path(), "owner").unwrap();
+        let mut config = AgentConfig::new("owner", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let info = super::super::UiInfo {
+            profile,
+            network: Network::Local,
+            serving: false,
+            access: crate::llm::Access::Full,
+            workspace: root.path().to_path_buf(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let server = super::super::start(agent, events, info, None, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let app = server.shared.clone();
+        let send = |id: &str| {
+            let body = PublicBody {
+                text: "Lunch at noon".into(),
+                send_id: Some(id.into()),
+            };
+            public(State(app.clone()), Ok(Json(body)))
+        };
+        let mine = || {
+            let feed = app.feed.lock().unwrap();
+            feed.iter().filter(|item| item["kind"] == "chat").count()
+        };
+
+        let Json(first) = send("01JABCDEFGHJKMNPQRSTVWXYZ0").await.unwrap();
+        assert_eq!(first, json!({ "sent": 0 }));
+        assert_eq!(mine(), 1);
+        let Json(again) = send("01JABCDEFGHJKMNPQRSTVWXYZ0").await.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(mine(), 1, "a retry doesn't send it again");
+        let Json(other) = send("01JABCDEFGHJKMNPQRSTVWXYZ1").await.unwrap();
+        assert_eq!(other, json!({ "sent": 0 }));
+        assert_eq!(mine(), 2);
+        let (status, Json(error)) = send("not one!").await.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error["error"].as_str().unwrap().contains("send_id"));
+        assert_eq!(mine(), 2);
+    }
 
     fn item(id: u64, text: &str) -> Item {
         Item {

@@ -488,7 +488,7 @@ function chatActionFlags(action, editing) {
       const removing = busy === `remove ${address}`;
       return el("button", {
         type: "button", class: "btn small", "data-icon": "trash", id: chatActionId(id, `drop-${at}`),
-        "aria-label": `${removing ? "Removing" : "Remove"} ${address}`, disabled: Boolean(busy) || authLost,
+        "aria-label": `${removing ? "Removing" : "Remove"} ${address}`, ...drawnBusy(busy), disabled: !busy && authLost,
         onclick: () => chatActionRemove(id, address),
       }, removing ? "Removing…" : "Remove");
     })) : null);
@@ -642,12 +642,12 @@ function chatActionForm(action, editing) {
     el("p", { class: "form-error", id: errorId, role: "alert", text: chatActionCapital(editing.error) }),
     el("div", { class: "chat-action-form-buttons" },
       el("button", {
-        type: "button", class: "btn small", id: chatActionId(id, "cancel"), disabled: editing.saving,
+        type: "button", class: "btn small", id: chatActionId(id, "cancel"), ...drawnBusy(editing.saving),
         onclick: () => chatActionCancel(id),
       }, "Cancel"),
       el("button", {
         type: "submit", class: "btn small primary", "data-icon": "save", id: chatActionId(id, "save"),
-        disabled: editing.saving || authLost,
+        ...drawnBusy(editing.saving), disabled: !editing.saving && authLost,
       }, editing.saving ? "Saving…" : "Save draft")));
   form.addEventListener("submit", (submit) => {
     submit.preventDefault();

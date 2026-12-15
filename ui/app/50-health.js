@@ -234,7 +234,8 @@ async function submitMonitor(e) {
     return;
   }
   const submit = $("#monitor-submit");
-  submit.disabled = true;
+  if (buttonBusy(submit)) return;
+  const restore = markBusy(submit, "Adding…");
   try {
     await api("/api/monitors", {
       method: "POST",
@@ -248,7 +249,7 @@ async function submitMonitor(e) {
   } catch (err) {
     $("#monitor-error").textContent = err.message;
   } finally {
-    submit.disabled = false;
+    restore();
   }
 }
 
@@ -350,8 +351,8 @@ async function submitKbImport(e) {
     refuse(resultsInput, "Ask for at least 1 result, or leave it empty to keep all that fit.");
     return;
   }
-  button.disabled = true;
-  button.textContent = "Importing…";
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Importing…");
   let imported = false;
   try {
     const res = await api("/api/kb/import/workiq", {
@@ -381,7 +382,7 @@ async function submitKbImport(e) {
     if (dialog.open) error.textContent = message;
     else toast(message, "error");
   } finally {
-    button.disabled = false;
+    restore();
     button.textContent = "Import topic";
     if (dialog.open && focusLost()) (imported ? $("#kb-import-cancel") : button).focus();
   }
@@ -531,11 +532,9 @@ function showPlanLessons(report, lessons) {
     shown.set(lesson.id, item);
 
     const send = async (button, body) => {
-      if (button.disabled) return;
+      if (buttonBusy(button)) return;
       error.textContent = "";
-      const text = button.textContent;
-      button.disabled = true;
-      button.textContent = "Saving…";
+      const restore = markBusy(button, "Saving…");
       try {
         const res = await api(`/api/kb/plan-lessons/${encodeURIComponent(item.lesson.id)}`, {
           method: "PUT", body: JSON.stringify(body),
@@ -544,8 +543,7 @@ function showPlanLessons(report, lessons) {
       } catch (err) {
         error.textContent = err.message;
       } finally {
-        button.disabled = false;
-        button.textContent = text;
+        restore();
         if (report.contains(button) && focusLost()) button.focus();
       }
     };
@@ -555,14 +553,15 @@ function showPlanLessons(report, lessons) {
       send(notUseful, { feedback: item.lesson.feedback === "not_useful" ? "none" : "not_useful" }));
     pin.addEventListener("click", () => send(pin, { pinned: !item.lesson.pinned }));
     remove.onclick = async () => {
+      if (buttonBusy(remove)) return;
       if (!(await confirmDialog({
         title: "Delete this lesson?",
         body: `The drafter will no longer read it.${item.lesson.by_owner ? "" : " The original run report stays as it was."}`,
         confirm: "Delete lesson", danger: true, irreversible: true,
       }))) return;
+      if (buttonBusy(remove)) return;
       error.textContent = "";
-      remove.disabled = true;
-      remove.textContent = "Deleting…";
+      const restore = markBusy(remove, "Deleting…");
       try {
         await api(`/api/kb/plan-lessons/${encodeURIComponent(item.lesson.id)}`, { method: "DELETE" });
         // Delete topic says how many lessons are left.
@@ -576,11 +575,8 @@ function showPlanLessons(report, lessons) {
         }
       } catch (err) {
         error.textContent = err.message;
-        if (report.contains(remove)) {
-          remove.disabled = false;
-          remove.textContent = "Delete lesson";
-          remove.focus();
-        }
+        restore();
+        if (report.contains(remove)) remove.focus();
       }
     };
     return item;
@@ -594,7 +590,7 @@ function showPlanLessons(report, lessons) {
   const add = el("button", { type: "submit", class: "btn small primary", text: "Add lesson" });
   const submit = async (event) => {
     event.preventDefault();
-    if (add.disabled) return;
+    if (buttonBusy(add)) return;
     addError.textContent = "";
     input.removeAttribute("aria-invalid");
     if (!input.value.trim()) {
@@ -603,8 +599,7 @@ function showPlanLessons(report, lessons) {
       input.focus();
       return;
     }
-    add.disabled = true;
-    add.textContent = "Adding…";
+    const restore = markBusy(add, "Adding…");
     try {
       const res = await api("/api/kb/plan-lessons", { method: "POST", body: JSON.stringify({ text: input.value }) });
       sync(res.lessons);
@@ -614,8 +609,7 @@ function showPlanLessons(report, lessons) {
       addError.textContent = err.message;
       input.setAttribute("aria-invalid", "true");
     } finally {
-      add.disabled = false;
-      add.textContent = "Add lesson";
+      restore();
       if (report.contains(input) && focusLost()) input.focus();
     }
   };
@@ -742,9 +736,9 @@ function showOwnerDecisions(report, decisions) {
         edit.focus();
         return;
       }
-      save.disabled = true;
-      cancel.disabled = true;
-      save.textContent = "Saving…";
+      if (buttonBusy(save)) return;
+      const restore = markBusy(save, "Saving…");
+      const release = holdButtons([cancel]);
       try {
         const res = await api(`/api/kb/owner-decisions/${encodeURIComponent(decision.id)}`, {
           method: "PUT", body: JSON.stringify({ text: input.value }),
@@ -758,21 +752,20 @@ function showOwnerDecisions(report, decisions) {
         if (err.status === 400) input.setAttribute("aria-invalid", "true");
         if (report.contains(input)) input.focus();
       } finally {
-        save.disabled = false;
-        cancel.disabled = false;
-        save.textContent = "Save decision";
+        restore();
+        release();
       }
     });
     remove.addEventListener("click", async () => {
-      if (remove.disabled) return;
+      if (buttonBusy(remove)) return;
       if (!(await confirmDialog({
         title: `Delete the decision “${about}”?`,
         body: "The leads and the plan drafter no longer read it. Your other decisions stay as they are.",
         confirm: "Delete decision", danger: true, irreversible: true,
       }))) return;
+      if (buttonBusy(remove)) return;
       error.textContent = "";
-      remove.disabled = true;
-      remove.textContent = "Deleting…";
+      const restore = markBusy(remove, "Deleting…");
       try {
         const res = await api(`/api/kb/owner-decisions/${encodeURIComponent(decision.id)}`, { method: "DELETE" });
         sync(res.decisions);
@@ -780,11 +773,8 @@ function showOwnerDecisions(report, decisions) {
         if (report.contains(list)) $("#run-close").focus();
       } catch (err) {
         error.textContent = err.message;
-        if (report.contains(remove)) {
-          remove.disabled = false;
-          remove.textContent = "Delete decision";
-          remove.focus();
-        }
+        restore();
+        if (report.contains(remove)) remove.focus();
       }
     });
     return item;
@@ -826,7 +816,8 @@ function hideTopicDelete() {
   shownTopic = null;
   const remove = $("#run-delete-topic");
   remove.hidden = true;
-  remove.disabled = false;
+  remove.restoreBusy?.();
+  remove.restoreBusy = null;
   remove.textContent = "Delete topic";
   remove.onclick = null;
   const edit = $("#run-edit-skill");
@@ -859,23 +850,24 @@ function topicDeleteText(topic, res) {
  * without it, with focus on the panel's Import button; an error shows in the dialog, in the
  * server's words. */
 async function deleteTopic(topic, res, button) {
-  if (button.disabled) return;
+  if (buttonBusy(button)) return;
   if (!(await confirmDialog({
     title: `Delete topic ${topic}?`, body: topicDeleteText(topic, res), confirm: "Delete topic",
     danger: true, irreversible: true,
   }))) return;
   const error = $("#run-delete-error");
   const dialog = $("#run-dialog");
+  if (buttonBusy(button)) return;
   error.textContent = "";
-  button.disabled = true;
-  button.textContent = "Deleting…";
+  // Busy until it is done, or the dialog shows another topic (hideTopicDelete).
+  button.restoreBusy = markBusy(button, "Deleting…");
   let done;
   try {
     done = await api(`/api/kb/${encodeURIComponent(topic)}`, { method: "DELETE" });
   } catch (err) {
     if (shownTopic !== topic) return toast(err.message, "error");
-    button.disabled = false;
-    button.textContent = "Delete topic";
+    button.restoreBusy?.();
+    button.restoreBusy = null;
     if (!dialog.open) return toast(err.message, "error");
     error.textContent = err.message;
     button.focus();

@@ -73,7 +73,7 @@ function focusShareTasks(name) {
 }
 
 function openShareTasks(share) {
-  if ($("#share-tasks-save").disabled) return;
+  if (buttonBusy($("#share-tasks-save"))) return;
   taskLimitFolder = share.name;
   $("#share-tasks-h").textContent = `Editing task limit for ${share.name}`;
   $("#share-tasks").value = share.task_limit ?? "any";
@@ -85,24 +85,21 @@ function openShareTasks(share) {
 async function submitShareTasks(e) {
   e.preventDefault();
   const save = $("#share-tasks-save");
-  if (save.disabled) return;
+  if (buttonBusy(save)) return;
   const name = taskLimitFolder;
   $("#share-tasks-error").textContent = "";
-  save.disabled = true;
-  save.textContent = "Saving…";
   try {
-    const body = JSON.stringify({ tasks: $("#share-tasks").value });
-    const { task_limit } = await api(`/api/shares/${encodeURIComponent(name)}/tasks`, { method: "PUT", body });
-    const share = state.me.shares.find((s) => s.name === name);
-    if (share) share.task_limit = task_limit;
+    await busyButton(save, "Saving…", async () => {
+      const body = JSON.stringify({ tasks: $("#share-tasks").value });
+      const { task_limit } = await api(`/api/shares/${encodeURIComponent(name)}/tasks`, { method: "PUT", body });
+      const share = state.me.shares.find((s) => s.name === name);
+      if (share) share.task_limit = task_limit;
+    });
     $("#share-tasks-dialog").close();
     renderMe();
     focusShareTasks(name);
   } catch (err) {
     $("#share-tasks-error").textContent = err.message;
-  } finally {
-    save.disabled = false;
-    save.textContent = "Save task limit";
   }
 }
 
@@ -133,10 +130,12 @@ function checksDetectRow(check, source) {
   return { keep, name, command, result, li };
 }
 
-/** Disables Try checks and Save checks while the dialog loads or one of them runs. */
-function checksDetectBusy(busy) {
-  $("#checks-detect-try").disabled = busy;
-  $("#checks-detect-save").disabled = busy;
+/** Disables Try checks and Save checks while the dialog loads, or but `except` while it runs
+ * (busyButton: it keeps its focus). */
+function checksDetectBusy(busy, except = null) {
+  for (const button of [$("#checks-detect-try"), $("#checks-detect-save")]) {
+    if (button !== except) button.disabled = busy;
+  }
 }
 
 /** Opens the Checks dialog of shared folder `folder`; with `onlyIfProposed` (after Link repo),
@@ -246,48 +245,43 @@ function showChecksDetectResults(res) {
 
 async function tryChecksDetect() {
   const button = $("#checks-detect-try");
-  if (button.disabled) return;
+  if (button.disabled || buttonBusy(button)) return;
   const { checks, error } = checksDetectPicked();
   $("#checks-detect-error").textContent = error ?? "";
   if (error) return;
   const open = checksDetect.open;
-  checksDetectBusy(true);
-  button.textContent = "Trying…";
+  checksDetectBusy(true, button);
   $("#checks-detect-status").textContent = "Trying the kept checks once on the default branch…";
   try {
-    const res = await api(`/api/shares/${encodeURIComponent(checksDetect.folder)}/checks/try`, {
+    const res = await busyButton(button, "Trying…", () => api(`/api/shares/${encodeURIComponent(checksDetect.folder)}/checks/try`, {
       method: "POST",
       body: JSON.stringify({ checks, worker: $("#checks-detect-worker").value || null }),
-    });
+    }));
     if (open === checksDetect.open) showChecksDetectResults(res);
   } catch (err) {
     if (open !== checksDetect.open) return;
     $("#checks-detect-status").textContent = "";
     showRequestError($("#checks-detect-error"), err);
   } finally {
-    if (open === checksDetect.open) {
-      checksDetectBusy(false);
-      button.textContent = "Try checks";
-    }
+    if (open === checksDetect.open) checksDetectBusy(false, button);
   }
 }
 
 async function saveChecksDetect(e) {
   e.preventDefault();
   const save = $("#checks-detect-save");
-  if (save.disabled) return;
+  if (save.disabled || buttonBusy(save)) return;
   const { checks, error } = checksDetectPicked();
   $("#checks-detect-error").textContent = error ?? "";
   if (error) return;
   const open = checksDetect.open;
   const folder = checksDetect.folder;
-  checksDetectBusy(true);
-  save.textContent = "Saving…";
+  checksDetectBusy(true, save);
   try {
-    const res = await api(`/api/shares/${encodeURIComponent(folder)}/checks`, {
+    const res = await busyButton(save, "Saving…", () => api(`/api/shares/${encodeURIComponent(folder)}/checks`, {
       method: "PUT",
       body: JSON.stringify({ checks }),
-    });
+    }));
     const share = state.me?.shares?.find((s) => s.name === folder);
     if (share) share.checks = res.checks;
     if (open === checksDetect.open) $("#checks-detect-dialog").close();
@@ -297,10 +291,7 @@ async function saveChecksDetect(e) {
   } catch (err) {
     if (open === checksDetect.open) $("#checks-detect-error").textContent = err.message;
   } finally {
-    if (open === checksDetect.open) {
-      checksDetectBusy(false);
-      save.textContent = "Save checks";
-    }
+    if (open === checksDetect.open) checksDetectBusy(false, save);
   }
 }
 
@@ -416,17 +407,17 @@ function pullRequestsToggle(s) {
       : null);
 }
 
-/// Runs a team plan request with `button` disabled and saying `busy`; on success closes
-/// the dialog and refreshes the card, on an error shows the server's words and keeps the text.
+/// Runs a team plan request with `button` busy and saying `busy` (busyButton, so it keeps its
+/// focus) and the form's other buttons held (aria-disabled, #2670); on success closes the dialog
+/// and refreshes the card, on an error shows the server's words and keeps the text.
 async function sendTeamPlan(button, busy, request, done) {
-  const buttons = [...$("#team-form").querySelectorAll("button")];
-  const label = button.textContent;
+  if (buttonBusy(button)) return;
+  const buttons = [...$("#team-form").querySelectorAll("button")].filter((b) => b !== button);
   $("#team-error").textContent = "";
-  for (const b of buttons) b.disabled = true;
-  button.textContent = busy;
+  const release = holdButtons(buttons);
   const folder = teamFolder;
   try {
-    await request(`/api/shares/${encodeURIComponent(folder)}/team`);
+    await busyButton(button, busy, () => request(`/api/shares/${encodeURIComponent(folder)}/team`));
     $("#team-dialog").close();
     toast(done(folder));
     await loadState();
@@ -436,8 +427,7 @@ async function sendTeamPlan(button, busy, request, done) {
   } catch (err) {
     $("#team-error").textContent = err.message;
   } finally {
-    for (const b of buttons) b.disabled = false;
-    button.textContent = label;
+    release();
   }
 }
 
@@ -527,8 +517,10 @@ async function submitSquad(e) {
       + `${idle.length === 1 ? "runs" : "run"} no models in a folder shared with you. Pick a member that does, or leads a team plan.`;
     return;
   }
+  const submit = $("#squad-form").querySelector('button[type="submit"]');
+  if (buttonBusy(submit)) return;
   try {
-    await api("/api/squads", { method: "POST", body: JSON.stringify({ name, members }) });
+    await busyButton(submit, "Saving…", () => api("/api/squads", { method: "POST", body: JSON.stringify({ name, members }) }));
     $("#squad-dialog").close();
     toast(`Squad #${name} saved`);
   } catch (err) {
@@ -628,17 +620,15 @@ async function submitProject(e) {
     error.textContent = `There is already a project ${name}: use Change… on it instead.`;
     return;
   }
-  submit.disabled = true;
-  submit.textContent = "Saving…";
+  if (buttonBusy(submit)) return;
   try {
-    await api("/api/projects", { method: "POST", body: JSON.stringify({ name, repos, ...(tracker ? { tracker } : {}) }) });
+    await busyButton(submit, "Saving…", () => api("/api/projects", {
+      method: "POST", body: JSON.stringify({ name, repos, ...(tracker ? { tracker } : {}) }),
+    }));
     $("#project-dialog").close();
     toast(`Project ${name} saved`);
   } catch (err) {
     error.textContent = err.message;
-  } finally {
-    submit.disabled = false;
-    submit.textContent = "Save project";
   }
 }
 
@@ -677,11 +667,9 @@ async function cancelTask(t, button) {
     openCancelPlan(t, button);
     return;
   }
-  button.disabled = true;
   try {
-    await api(`/api/tasks/${t.id}`, { method: "DELETE" });
+    await busyButton(button, "Cancelling…", () => api(`/api/tasks/${t.id}`, { method: "DELETE" }));
   } catch (err) {
-    button.disabled = false;
     toast(err.message, "error");
   }
 }
@@ -718,26 +706,19 @@ function openCancelPlan(task, opener) {
     ? `These pull requests stay open: ${pulls.join(", ")}.` : "No open pull requests are known.";
   field.value = "";
   error.textContent = "";
-  button.disabled = false;
-  button.textContent = "Cancel plan";
   let closed = false;
   const submit = async (event) => {
     event.preventDefault();
-    if (button.disabled) return;
-    button.disabled = true;
-    button.textContent = "Cancelling…";
     error.textContent = "";
     const why = field.value.trim();
     try {
-      await api(`/api/tasks/${task.id}`, { method: "DELETE", ...(why ? { body: JSON.stringify({ why }) } : {}) });
-      if (!closed) dialog.close();
+      await busyButton(button, "Cancelling…", async () => {
+        await api(`/api/tasks/${task.id}`, { method: "DELETE", ...(why ? { body: JSON.stringify({ why }) } : {}) });
+        if (!closed) dialog.close();
+      });
     } catch (err) {
       if (closed) toast(err.message, "error");
-      else {
-        error.textContent = err.message;
-        button.textContent = "Cancel plan";
-        button.disabled = false;
-      }
+      else error.textContent = err.message;
     }
   };
   form.addEventListener("submit", submit);
@@ -759,12 +740,23 @@ async function retryStep(t, choice) {
   const continuedBy = choice.kind === "resume" && typeof planContinuedBy === "function"
     ? planContinuedBy(state.tasks ?? [], t.run) : null;
   if (continuedBy != null && (!await planContinuedConfirm(continuedBy, t.run) || stepRetryRequests.has(key))) return;
+  // The button pressed is drawn again, busy (#2670): it keeps the focus it had.
+  const mark = `${choice.fix ? "fix:" : ""}${key}`;
+  const focused = document.activeElement?.getAttribute?.("data-step-retry") === mark;
+  const refocus = () => {
+    if (focused) document.querySelector(`[data-step-retry="${CSS.escape(mark)}"]`)?.focus();
+  };
+  // Try the merge again sends an idempotency key, so that a retry can't merge twice.
+  const merge = choice.kind === "merge";
+  const headers = merge ? { "Idempotency-Key": requestKey(`merge:${key}`) } : undefined;
   stepRetryRequests.add(key);
   if (choice.fix) stepRetryRequests.add(`fix:${key}`);
   stepRetryErrors.delete(errorKey);
   renderTasks();
+  refocus();
   try {
-    const result = await api(choice.url, { method: "POST", body: JSON.stringify(choice.body) });
+    const result = await api(choice.url, { method: "POST", body: JSON.stringify(choice.body), ...(headers ? { headers } : {}) });
+    if (merge) requestKey(`merge:${key}`, true);
     if (choice.kind === "resume") {
       if (result.run && !state.runs.some((r) => r.id === result.run)) {
         state.runs.push({ id: result.run, resumes: t.run, plan: result.plan });
@@ -778,6 +770,7 @@ async function retryStep(t, choice) {
     stepRetryRequests.delete(key);
     stepRetryRequests.delete(`fix:${key}`);
     renderTasks();
+    refocus();
   }
 }
 
@@ -862,24 +855,28 @@ function approvalItem(a) {
   // Its note is Markdown: Write / Preview shows it as it will look.
   const noteBox = mdPreview.attach(note, { name: `the note for request ${a.id}`, shown: "note" }).box;
   const error = el("p", { class: "form-error", role: "alert" });
-  // approve: true, "changes" or false (reject).
+  // approve: true, "changes" or false (reject). Approve sends an idempotency key, so that a
+  // retry can't approve twice (#2670).
   const answer = async (how, button) => {
+    // One answer at a time: the others do nothing while one is sent.
+    if ([...button.parentNode.children].some(buttonBusy)) return;
     if (how !== true && !pull && !note.value.trim()) {
       error.textContent = how === "changes" ? "Say what to change." : "Say why you reject it.";
       note.focus();
       return;
     }
-    button.disabled = true;
+    error.textContent = "";
+    const busy = how === true ? "Approving…" : how === "changes" ? "Asking…" : pull ? "Declining…" : "Rejecting…";
     try {
-      await api(`/api/approvals/${a.id}`, {
+      await busyButton(button, busy, (key) => api(`/api/approvals/${a.id}`, {
         method: "POST",
+        ...(how === true ? { headers: { "Idempotency-Key": key } } : {}),
         body: JSON.stringify({ approved: how === true, changes: how === "changes", note: note.value }),
-      });
+      }));
       toast(pull
         ? how === true ? "Approved: it posts an approving review with its GitHub account" : "Declined: the boss asks someone else"
         : how === true ? "Approved" : how === "changes" ? "Asked for changes: the work is done again, then you're asked again" : "Rejected");
     } catch (err) {
-      button.disabled = false;
       // Refused while the agent restarts in a moment (#1800): a notice, the note kept.
       showRequestError(error, err);
     }

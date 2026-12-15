@@ -262,12 +262,12 @@ function panePages(spec, options = {}) {
     // What the list holds now: a live update that answers while this page loads replaces it,
     // and this page, asked past its old end, would then leave a gap after the new one.
     const held = items;
-    // A disabled button loses the focus in some browsers: it comes back once the page is in,
-    // unless the person moved it meanwhile.
+    // Busy, it is aria-disabled, which keeps the focus (#2670); a list drawn again may still
+    // drop it: it comes back once the page is in, unless the person moved it meanwhile.
     const hadFocus = doc.activeElement === older;
     const focusHere = () => hadFocus && [older, doc.body, null, undefined].includes(doc.activeElement);
     loadingOlder = true;
-    older.disabled = true;
+    older.setAttribute("aria-disabled", "true");
     older.textContent = "Loading…";
     olderError.textContent = "";
     busy(true);
@@ -279,7 +279,7 @@ function panePages(spec, options = {}) {
       if (turn === asked) olderError.textContent = err.message;
     } finally {
       loadingOlder = false;
-      older.disabled = false;
+      older.removeAttribute("aria-disabled");
       older.textContent = "Load older";
       if (turn === asked) busy(false);
     }

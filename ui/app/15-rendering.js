@@ -2,6 +2,7 @@
 let savingPause = false;
 
 async function changeAgentPause() {
+  if (savingPause) return;
   savingPause = true;
   renderMe();
   try {
@@ -48,6 +49,13 @@ function renderMe() {
   }
 
   // Settings › This agent, Remote access, Models and providers, and Shared folders and checks.
+  // Drawn again, a busy button keeps its focus (#2670): Pause, or a host's Remove.
+  const focused = document.activeElement;
+  const focusedHost = focused?.getAttribute?.("data-host");
+  const refocus = focused?.id === "pause-agent" ? () => $("#pause-agent")
+    : focusedHost ? () => [...document.querySelectorAll(".ui-hosts button")]
+      .find((b) => b.getAttribute("data-host") === focusedHost)
+      : null;
   const list = (id) => {
     const dl = $(id);
     dl.replaceChildren();
@@ -70,12 +78,14 @@ function renderMe() {
   fact("Work from peers", el("div", { class: "row-actions" },
     el("span", { role: "status", text: me.standby ? "Offline (standby)" : me.paused ? "Paused" : "Not paused" }),
     el("button", {
-      id: "pause-agent", type: "button", class: "btn small", disabled: savingPause,
-      // While it saves, it is named as it says (Saving…).
+      id: "pause-agent", type: "button", class: "btn small",
+      // While it saves, it stays focusable but does nothing, named as it says (Saving…).
+      "aria-disabled": savingPause && "true", "data-busy": savingPause,
       "aria-label": savingPause ? null : me.standby ? "Bring this agent online" : me.paused ? "Resume this agent" : "Pause this agent",
       title: me.paused ? "Take new work from peers again" : "Finish accepted work without taking new work from peers",
       onclick: changeAgentPause,
     }, savingPause ? "Saving…" : me.standby ? "Online" : me.paused ? "Resume" : "Pause")));
+  if (refocus && !focused.isConnected) refocus()?.focus();
   // A restart its owner asked for (`proofkin --upgrade`) that waits for it to be idle (#1800).
   // The banner stays while the agent restarts: the state read once it is back clears it.
   if (me.restart) fact("Restart", el("span", { text: me.restart.text }));
@@ -217,10 +227,12 @@ function webUiAccess(me) {
       el("span", { class: "mono", text: host }),
       el("span", { class: "muted small", text: how(host) }),
       el("button", {
-        type: "button", class: "btn small danger", disabled: removingUiHost !== null, "data-icon": "trash",
+        type: "button", class: "btn small danger", "data-icon": "trash", "data-host": host,
+        // While one host is removed, every Remove stays focusable but does nothing (#2670).
+        "aria-disabled": removingUiHost !== null && "true", "data-busy": removingUiHost === host,
         "aria-label": `${removingUiHost === host ? "Removing" : "Remove"} host ${host}`,
         title: "Stop the web UI answering at this host name",
-        onclick: () => removeUiHost(host),
+        onclick: () => removingUiHost === null ? removeUiHost(host) : undefined,
       }, removingUiHost === host ? "Removing…" : "Remove")))),
     el("span", { class: "muted small", text: "Keep a tunnel to it private, and remove its host when you're done." }));
 }
@@ -469,7 +481,7 @@ function peerPauseButton(peer, connected) {
   const pending = peerPausePending.has(peer.id);
   return el("button", {
     id: `${connected ? "peer" : "trusted"}-pause-${peer.id}`,
-    type: "button", class: "btn small", disabled: pending,
+    type: "button", class: "btn small", ...drawnBusy(pending),
     // While it saves, it is named as it says (Saving…).
     "aria-label": pending ? null : `${action} ${peerShown(peer.name)} for this agent`,
     title: peer.paused ? "Send this peer new work again if its owner allows it"
@@ -510,7 +522,7 @@ function availabilityMenu({ name, key, route, availability, paused, offline, dis
     menuButton({
       id: key, label: pending ? "Saving…" : "Availability",
       ariaLabel: `${pending ? "Saving availability" : "Availability"} for ${name}`,
-      title: "Keep it online, pause its new work, or take it offline", disabled: pending || disabled,
+      title: "Keep it online, pause its new work, or take it offline", ...drawnBusy(pending), disabled: !pending && disabled,
       items: [
         { text: "Online", hint: "Takes new work", checked: current === "online", onclick: choose("online") },
         { text: "Paused", hint: "Finishes what it's running; takes no new work", checked: current === "paused",
@@ -647,7 +659,7 @@ function drawPeerList() {
       typeof movePeerStepsButton === "function" ? movePeerStepsButton(p) : null,
       p.older_than_boss && canAskForUpgrade && !p.availability?.standby ? el("button", {
         type: "button", class: "btn small",
-        disabled: !!p.upgrade_status || peerUpgradePending.has(p.id),
+        ...drawnBusy(peerUpgradePending.has(p.id)), disabled: !peerUpgradePending.has(p.id) && !!p.upgrade_status,
         onclick: () => requestPeerUpgrade(p),
       }, peerUpgradePending.has(p.id) ? "Asking…" : `Upgrade to v${p.upgrade_to}`) : null,
       // Upgrade now: what proofkin --upgrade does on it, for a peer that lets this boss
@@ -656,7 +668,7 @@ function drawPeerList() {
         && !p.upgrade_wait?.installing && !p.upgrade_wait?.now ? el("button", {
           type: "button", class: "btn small danger",
           title: "Stop the tasks it runs for peers, install this boss's release and restart it",
-          disabled: peerUpgradePending.has(p.id),
+          ...drawnBusy(peerUpgradePending.has(p.id)),
           onclick: () => requestPeerUpgrade(p, true),
         }, peerUpgradePending.has(p.id) ? "Asking…" : "Upgrade now") : null,
       peerRenameButton(p),
@@ -1132,7 +1144,7 @@ function machineProposal(proposal) {
     el("span", { class: "muted small", text: `Changes ${proposal.changed.join(", ")} · ${stamp(proposal.at_ms)}` }),
     proposal.outcomes.map((o) => el("span", { class: o.status === "applied" ? "badge ok" : "badge warn", text: o.said })),
     proposal.id ? el("button", {
-      type: "button", class: "btn small", "data-dismiss-proposal": proposal.id, disabled: proposal.dismissing,
+      type: "button", class: "btn small", "data-dismiss-proposal": proposal.id, ...drawnBusy(proposal.dismissing),
       title: "Take it off the card. The boss doesn't propose this change for this machine again for a day, unless new evidence comes",
       onclick: () => dismissCapacityProposal(proposal.id),
     }, proposal.dismissing ? "Dismissing…" : "Dismiss") : null,
@@ -1623,7 +1635,7 @@ async function submitPeerLimits(e) {
   e.preventDefault();
   const button = $("#peer-limits-submit");
   const peer = peerLimitsPeer;
-  if (button.disabled || !peer) return;
+  if (buttonBusy(button) || !peer) return;
   const dialog = $("#peer-limits-dialog");
   const error = $("#peer-limits-error");
   const inputs = peerLimitsInputs();
@@ -1637,18 +1649,15 @@ async function submitPeerLimits(e) {
     $(inputs[field]).focus();
     return;
   }
-  button.disabled = true;
-  button.textContent = "Saving…";
   try {
-    await api(`/api/peers/${encodeURIComponent(peer.id)}/limits`, { method: "POST", body: JSON.stringify(body) });
+    await busyButton(button, "Saving…", () =>
+      api(`/api/peers/${encodeURIComponent(peer.id)}/limits`, { method: "POST", body: JSON.stringify(body) }));
     if (dialog.open) dialog.close();
     toast(`${peerShown(peer.name)} saved its machine limits`);
   } catch (err) {
     if (dialog.open) error.textContent = err.message;
     else toast(err.message, "error");
   } finally {
-    button.disabled = false;
-    button.textContent = "Save limits";
     if (dialog.open && focusLost()) button.focus();
   }
 }
@@ -1755,7 +1764,7 @@ async function submitPeerCaps(e) {
   e.preventDefault();
   const button = $("#peer-caps-submit");
   const peer = peerCapsPeer;
-  if (button.disabled || !peer) return;
+  if (buttonBusy(button) || !peer) return;
   const dialog = $("#peer-caps-dialog");
   const error = $("#peer-caps-error");
   error.textContent = "";
@@ -1772,18 +1781,15 @@ async function submitPeerCaps(e) {
     }
     if (text) body[key] = Number(text);
   }
-  button.disabled = true;
-  button.textContent = "Saving…";
   try {
-    await api(`/api/trust/${encodeURIComponent(peer.id)}/caps`, { method: "PUT", body: JSON.stringify(body) });
+    await busyButton(button, "Saving…", () =>
+      api(`/api/trust/${encodeURIComponent(peer.id)}/caps`, { method: "PUT", body: JSON.stringify(body) }));
     if (dialog.open) dialog.close();
     toast(`Saved ${peerShown(peer.name)}'s usage caps`);
   } catch (err) {
     if (dialog.open) error.textContent = err.message;
     else toast(err.message, "error");
   } finally {
-    button.disabled = false;
-    button.textContent = "Save caps";
     if (dialog.open && focusLost()) button.focus();
   }
 }
@@ -1833,7 +1839,7 @@ async function submitChecksRun(e) {
   e.preventDefault();
   const button = $("#checks-run-submit");
   const peer = checksRunPeer;
-  if (button.disabled || !peer) return;
+  if (buttonBusy(button) || !peer) return;
   const dialog = $("#checks-run-dialog");
   const error = $("#checks-run-error");
   error.textContent = "";
@@ -1844,21 +1850,17 @@ async function submitChecksRun(e) {
     return;
   }
   const branch = $("#checks-run-branch").value.trim();
-  button.disabled = true;
-  button.textContent = "Starting…";
   try {
-    const task = await api("/api/checks/run", {
+    const task = await busyButton(button, "Starting…", () => api("/api/checks/run", {
       method: "POST",
       body: JSON.stringify({ peer: peer.id, share: $("#checks-run-share").value, checks, branch: branch || null }),
-    });
+    }));
     if (dialog.open) dialog.close();
     toast(`${peerShown(peer.name)} is running ${checks.join(", ")}: task #${task.id} shows their output`);
   } catch (err) {
     if (dialog.open) showRequestError(error, err);
     else toast(err.message, isRestarting(err) ? "" : "error");
   } finally {
-    button.disabled = false;
-    button.textContent = "Run checks";
     if (dialog.open && focusLost()) button.focus();
   }
 }
@@ -1918,8 +1920,8 @@ function refusalActions(peer) {
   const ignore = el("button", {
     type: "button", class: "btn small", title: "Refuse this peer without showing notices",
     onclick: async () => {
-      ignore.disabled = true;
-      ignore.textContent = "Saving…";
+      if (buttonBusy(ignore)) return;
+      const restore = markBusy(ignore, "Saving…");
       error.textContent = "";
       try {
         await api(`/api/trust/${encodeURIComponent(peer)}/ignore`, { method: "POST" });
@@ -1928,8 +1930,7 @@ function refusalActions(peer) {
       } catch (err) {
         error.textContent = err.message;
       } finally {
-        ignore.disabled = false;
-        ignore.textContent = "Ignore";
+        restore();
       }
     },
   }, "Ignore");

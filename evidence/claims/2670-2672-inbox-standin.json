@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "UX-2670-INBOX-BUSY",
+      "area": "inbox",
+      "claim": "Every Inbox button that sends a request (a request's Ignore and Triage again, Save grade, a proposal's sign-off, Decline and Undo, Retry, a follow's Stop and Extend, Add or Save handler, Turn off or on, Remove, Add to the stand-in, a repository's Save, and the assigned-work Save) is held while it runs: aria-disabled=\"true\", never disabled, saying what it does (\"Posting…\") and keeping the keyboard's focus; a second click sends nothing, and the buttons beside it are held too. Once the request ends it is as it was. An answer to a proposal carries an Idempotency-Key, and Retry sends the failed answer's key again.",
+      "tests": [
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade",
+        "ui::the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo",
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows",
+        "ui::inbox_actions_show_and_change_the_assigned_work_settings_and_its_follow_throughs",
+        "ui::the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order"
+      ]
+    },
+    {
+      "id": "UX-2672-INBOX-HANDLER-UNDO",
+      "area": "inbox",
+      "claim": "Remove on an Inbox handler's card runs at once, asking nothing, as the agent keeps a removed handler for a while: the list shows, where the card was, \"Removed the handler {kind}: Undo brings it back for …\" with Undo, says so once in a polite status, and moves the focus to the Inbox actions heading, with no toast. The list drawn again keeps it in its place. Undo restores the handler through POST /api/inbox/actions/{kind}/restore, where it was, with the focus on its Remove; refused, the agent's words show by the Undo, which stays. When the agent's window ends the Undo goes and the removal stands. A refused Remove shows under the list in the agent's words.",
+      "tests": [
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows"
+      ]
+    },
+    {
+      "id": "UX-2670-STANDIN-BUSY",
+      "area": "standin",
+      "claim": "Every Stand-in button that sends a request (each tab's Save, Add and Search, Turn on or off, a queued question's Done, Send, Discard, Save draft and Send in Edit…, Draft and Redraft, Send or Save answer, Right and Wrong, Dismiss, Approve, Start and Stop of a learning run) is held while it runs: aria-disabled=\"true\", never disabled, saying what it does and keeping the keyboard's focus; the buttons beside it (Draft, Redraft and Send while the model drafts; Save draft and Send in Edit…; Save and Skip in Set up answering here) are held too, and a held button ignores clicks. Once the request ends they are as they were; a draft still running when its dialog closes gives them back at once. Send carries an Idempotency-Key.",
+      "tests": [
+        "ui::the_standin_card_shows_the_state_and_changes_each_setting_naming_the_field_in_error",
+        "ui::the_standin_card_shows_the_queue_and_the_log_filters_it_and_done_updates_the_count",
+        "ui::the_standin_card_answers_a_queued_question_in_a_dialog_sending_and_saving_it",
+        "ui::the_standin_queue_sends_edits_and_discards_a_draft_the_stand_in_held",
+        "ui::the_standin_digest_and_log_mark_an_answer_right_or_wrong",
+        "ui::the_standin_dialog_learns_from_a_listed_place_and_reviews_its_drafts",
+        "ui::the_standin_dialog_shows_a_learning_runs_progress_and_stops_it",
+        "ui::the_standin_setup_dialog_opens_after_add_and_saves_each_step_as_its_tab_would",
+        "ui::the_standin_setup_dialog_skips_a_step_and_goes_on"
+      ]
+    }
+  ]
+}

@@ -11,6 +11,7 @@ const requests = [];
 const toasts = [];
 const scope = Object.assign(loadApp({}), {
   state, stepRetryRequests: new Set(), stepRetryErrors: new Map(),
+  document: {},
   el: (tag, attrs, ...children) => ({ tag, attrs, children }),
   renderTasks() {},
   loadRuns: async () => {},
@@ -49,7 +50,8 @@ async function cases() {
   const asked = retryStep(failed, resume);
   assert.deepEqual(requests, [["/api/pr/retry", "POST", { run: "old" }]]);
   const pending = stepRetryNode(failed, resume).children[0];
-  assert.equal(pending.attrs.disabled, true);
+  // Busy, it stays focusable (#2670): aria-disabled, never disabled.
+  assert.deepEqual([pending.attrs["aria-disabled"], pending.attrs.disabled], ["true", undefined]);
   assert.equal(pending.children[0], "Resuming…");
   send({ run: "new", plan: 2 });
   await asked;
@@ -115,8 +117,8 @@ async function cases() {
   const fixing = retryStep(review, fixable.findings);
   assert.deepEqual(requests, [[url, "POST", sendBack]]);
   [again, fix] = stepRetryNode(review, fixable).children;
-  assert.deepEqual([again.attrs.disabled, again.children[0]], [true, "Try again"]);
-  assert.deepEqual([fix.attrs.disabled, fix.children[0]], [true, "Resuming…"]);
+  assert.deepEqual([again.attrs["aria-disabled"], again.children[0]], ["true", "Try again"]);
+  assert.deepEqual([fix.attrs["aria-disabled"], fix.children[0]], ["true", "Resuming…"]);
   send({ run: "rv2", plan: 4 });
   await fixing;
   assert.equal(scope.stepRetryRequests.size, 0);

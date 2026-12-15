@@ -401,6 +401,7 @@ async function startSession() {
 function init() {
   applyTheme();
   initLayout();
+  holdBusyActivation(document);
   markdownBoxes();
   // @ and # suggest as a message is typed, in the box with its switch (ui/plan-suggest.js).
   planSuggestions()?.on($("#chat-input"), true, CHAT_SUGGEST_SOURCES, { prose: true });

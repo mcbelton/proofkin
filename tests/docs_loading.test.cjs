@@ -75,7 +75,8 @@ async function page() {
   assert.ok($("#docs-main").contains(box()), "in the reader's place");
   assert.equal(box().getAttribute("role"), "status");
   assert.equal($("#docs-loading-text").textContent, "Reading the documents…");
-  assert.ok($("#docs-submit").disabled);
+  assert.ok(!$("#docs-submit").disabled && $("#docs-submit").getAttribute("aria-disabled") === "true",
+    "busy, it keeps its focus (#2670)");
   assert.equal($("#docs-submit").textContent, "Opening…");
 
   // The answer: the frame loads the reader under the progress, out of sight, while the
@@ -89,7 +90,7 @@ async function page() {
   assert.equal(frame().src, "/preview/cap/#theme=light");
   assert.ok(!frame().hidden && loadingFrame());
   assert.equal(frame().getAttribute("aria-busy"), "true");
-  assert.ok(!$("#docs-submit").disabled);
+  assert.ok(!$("#docs-submit").disabled && !$("#docs-submit").hasAttribute("aria-disabled"));
   assert.equal($("#docs-submit").textContent, "Show documents");
   assert.equal(frame().getAttribute("sandbox"), "allow-scripts", "the sandbox stays as it was");
 
@@ -128,7 +129,7 @@ async function page() {
   assert.ok(!String(frame().src).includes("/preview/late/"));
   await fire(docsOpen, "click");
   assert.equal($("#docs-status").textContent, "");
-  assert.ok(!$("#docs-submit").disabled);
+  assert.ok(!$("#docs-submit").disabled && !$("#docs-submit").hasAttribute("aria-disabled"));
   assert.equal($("#docs-submit").textContent, "Show documents");
 
   // The progress takes the reader's cell, over the frame, which loads out of sight.

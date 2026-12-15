@@ -381,6 +381,9 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn:disabled { opacity: .55; cursor: not-allowed; }
+/* A busy button, or an option that doesn't apply (#2670): aria-disabled, so that it keeps the
+   focus, which stays visible, it looks as a disabled one does. */
+.btn[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
 /* A toggle that is on: a tinted fill and a thicker accent border, not color alone. */
 .btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 /* Icons on buttons (#1874): a .btn with data-icon="name" shows that icon before its label. The
@@ -398,7 +401,7 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 @media (forced-colors: active) {
   .btn[data-icon]::before { forced-color-adjust: none; background-color: ButtonText; }
   a.btn[data-icon]::before { background-color: LinkText; }
-  .btn[data-icon]:disabled::before { background-color: GrayText; }
+  .btn[data-icon]:disabled::before, .btn[data-icon][aria-disabled="true"]::before { background-color: GrayText; }
 }
 /* The icons, by name. tests/button_icons.test.cjs checks that each is used and well formed. */
 [data-icon="add"] { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 5v14M5 12h14'/%3E%3C/svg%3E"); }
@@ -1906,6 +1909,9 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .task-clear-bar .form-error { flex-basis: 100%; }
 .task-clear-bar .form-error:empty { display: none; }
 .task-clear-bar #task-clear-kept { flex-basis: 100%; margin: 0; }
+/* Each clear's Undo (#2672), under the Tasks head while the agent keeps what it cleared. */
+.task-clear-undo { display: grid; gap: 6px; }
+.task-clear-undo:not(:empty) { margin: 0 0 10px; }
 /* A section's filter-and-sort toolbar (ui/pane-filter.js, #2497): a pressed chip shows it by a
    check mark and a thicker border, not by color alone. */
 .pane-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; }
@@ -2686,6 +2692,29 @@ a.btn { text-decoration: none; }
 .btn.danger-fill { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
 .btn.danger-fill:hover { filter: brightness(.92); background: var(--danger); }
 .confirm-body { margin: 0; color: var(--muted); }
+/* The name typed to confirm a rare irreversible action with a wide reach (confirmDialog's typed). */
+.confirm-typed { display: grid; gap: 4px; margin-top: 12px; }
+.confirm-typed label { font-size: 13px; font-weight: 600; }
+.confirm-typed input {
+  font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px;
+}
+.confirm-typed input[aria-invalid="true"] { border-color: var(--danger); }
+/* A recoverable action's timed Undo, on the row or card it changed (offerUndo, #2672). */
+.undo-inline {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 8px; font-size: 13px;
+  background: var(--surface-2); border-radius: var(--radius-sm); overflow-wrap: anywhere;
+}
+.undo-inline .btn { flex: none; }
+.undo-inline .form-error:empty { display: none; }
+/* An incomplete form's problems (formReady, #2670): under each field, and in its summary. */
+.field-problem { margin: 2px 0 0; color: var(--danger); }
+.error-summary {
+  padding: 8px 12px; border: 2px solid var(--danger); border-radius: var(--radius-sm); font-size: 13px;
+}
+.error-summary-title { margin: 0 0 4px; font-weight: 600; }
+.error-summary ul { margin: 0; padding-inline-start: 18px; }
+.error-summary a { color: var(--danger); }
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .form-actions.start { justify-content: flex-start; }
 /* This agent › Pull request reviews (#1127): what it reviews, each with Stop, and whom for. */
@@ -3443,8 +3472,8 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
   background: var(--accent) radial-gradient(circle at 23px 50%, var(--on-accent) 6px, transparent 7px);
   border-color: var(--accent);
 }
-.merge-switch:disabled { cursor: not-allowed; color: var(--muted); }
-.merge-switch:disabled::before { opacity: .5; }
+.merge-switch:disabled, .merge-switch[aria-disabled="true"] { cursor: not-allowed; color: var(--muted); }
+.merge-switch:disabled::before, .merge-switch[aria-disabled="true"]::before { opacity: .5; }
 .merge-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--radius-sm); }
 .merge-state { margin: 2px 0 0 44px; }
 .merge-part > .muted, .merge-part > .form-error { margin-left: 44px; }

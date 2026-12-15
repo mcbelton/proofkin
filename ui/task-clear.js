@@ -5,9 +5,10 @@
 // the runs that resume it are one card, with one checkbox on its outer card, and clear
 // together (ui/plan-family.js). While the section's filters or the pane's find hide some cards
 // (ui/task-groups.js), Select failed, Select all finished and Clear finished act on the cards
-// shown and say how many are hidden. The pure helpers at the
-// top are tested in node (tests/task_clear.test.cjs); the rest uses app.js helpers ($, el,
-// api, toast, confirmDialog, stamp, state, renderTasks) when it runs.
+// shown and say how many are hidden. Clearing is recoverable, so each clear runs at once and
+// offers Undo under the Tasks head while the agent keeps what it cleared (#2672). The pure
+// helpers at the top are tested in node (tests/task_clear.test.cjs); the rest uses app.js
+// helpers ($, el, api, toast, busyButton, offerUndo, stamp, state, renderTasks) when it runs.
 "use strict";
 
 /** The plans and tasks ticked to clear, by key: "plan:ID" or "task:ID". */
@@ -109,10 +110,11 @@ function taskClearKept(tasks) {
   return [...resumed, ...continued];
 }
 
-/** The Tasks head: Clear finished, disabled with the reason while nothing can be cleared, and
- * how many failed plans and tasks are kept, with Select failed. While filters or the find
- * hide some cards (`shown`, the keys of those shown; null shows all), both count only the
- * cards shown and say how many more the filters hide. */
+/** The Tasks head: Clear finished, aria-disabled with the reason while nothing can be cleared
+ * (#2670: it keeps the focus, and pressed, does nothing), and how many failed plans and tasks
+ * are kept, with Select failed. While filters or the find hide some cards (`shown`, the keys
+ * of those shown; null shows all), both count only the cards shown and say how many more the
+ * filters hide. While it clears, it stays busy as it is. */
 function renderTaskClearHead(tasks, shown = null) {
   const button = $("#clear-tasks-btn");
   const finished = taskClearFinished(tasks);
@@ -121,8 +123,10 @@ function renderTaskClearHead(tasks, shown = null) {
   const hidden = finished.length - here.length;
   const why = !none ? hidden ? `Clears the ${here.length} finished shown; ${hidden} more ${hidden === 1 ? "is" : "are"} hidden and stay${hidden === 1 ? "s" : ""}` : ""
     : hidden ? `Nothing finished is shown: ${hidden} ${hidden === 1 ? "is" : "are"} hidden` : TASK_CLEAR_NOTHING;
-  if (none && button.contains(document.activeElement)) $("#tasks-h").focus();
-  button.disabled = none;
+  if (!buttonBusy(button)) {
+    if (none) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+  }
   if (why) button.setAttribute("title", why);
   else button.removeAttribute("title");
   taskClearSay($("#clear-tasks-why"), why);
@@ -242,8 +246,8 @@ function renderTaskClearBar() {
   if (hide && !bar.hidden && bar.contains(document.activeElement)) $("#tasks-h").focus();
   bar.hidden = hide;
   const button = $("#clear-selected-btn");
-  button.disabled = taskClearBusy;
-  taskClearSay(button, taskClearBusy ? "Clearing…" : `Clear selected (${n})`);
+  // While it clears, it is busy and says so (busyButton).
+  if (!buttonBusy(button)) taskClearSay(button, `Clear selected (${n})`);
   const kept = $("#task-clear-kept");
   const keptText = taskClearKept(state.tasks).join(" ");
   taskClearSay(kept, keptText);
@@ -279,71 +283,85 @@ function taskClearSelectAll(which) {
   }
 }
 
-/** Clear finished while filters or the find hide some cards: asks once, saying how many it
- * clears and how many the filters hide, then clears only the finished ones shown (`shown`,
- * their keys); failed ones stay, as Clear finished always keeps them. */
+/** Offers Undo for a clear that ran (#2672), as DELETE /api/tasks answered (`res`): `what` it
+ * cleared ("Cleared 2 tasks"), with Undo, under the Tasks head, which brings them back (POST
+ * /api/tasks/restore) for as long as the agent keeps them. An answer with nothing to undo is
+ * said in a toast. */
+function taskClearUndo(res, what) {
+  const undo = res.undo;
+  if (!undo) {
+    toast(what);
+    return;
+  }
+  offerUndo({
+    key: `tasks:${undo.cleared}`, host: $("#task-clear-undo"), what, ms: undo.undo_ms,
+    restore: () => api("/api/tasks/restore", { method: "POST", body: JSON.stringify({ cleared: undo.cleared }) }),
+    undone: (result) => {
+      state.tasks = result.tasks;
+      renderTasks();
+    },
+    focusAfter: () => $("#tasks-h"),
+  });
+}
+
+/** Clears `body` (DELETE /api/tasks's; none for Clear finished) with `button` busy, saying
+ * "Clearing…": the agent's answer, or null when it refused, in its words, in `refused(message)`,
+ * or when the button was busy already. */
+async function taskClearSend(button, body, refused) {
+  try {
+    const res = await busyButton(button, "Clearing…", () => api("/api/tasks", {
+      method: "DELETE", ...(body ? { body: JSON.stringify(body) } : {}),
+    }));
+    return res ?? null;
+  } catch (err) {
+    refused(err.message);
+    return null;
+  }
+}
+
+/** Clear finished while filters or the find hide some cards: clears at once only the finished
+ * ones shown (`shown`, their keys), with Undo, saying how many the filters hide (#2672); failed
+ * ones stay, as Clear finished always keeps them. */
 async function taskClearShownFinished(shown) {
   const finished = taskClearFinished(state.tasks);
   const picked = new Set(finished.filter((i) => shown.has(i.key)).map((i) => i.key));
   if (!picked.size) return;
   const words = taskClearWords(picked);
   const hidden = finished.length - picked.size;
-  const rest = hidden ? ` ${hidden} more finished ${hidden === 1 ? "is" : "are"} hidden and stay${hidden === 1 ? "s" : ""}.` : "";
-  const ok = await confirmDialog({
-    title: `Clear the ${words} shown?`,
-    body: `The ${words} shown, done or cancelled, leave this list, a plan with all its steps and the runs that resume it.${rest} Failed plans and tasks stay until you clear them, and so do evidence runs.`,
-    confirm: `Clear ${words}`,
-    danger: true,
-    irreversible: true,
-  });
-  if (!ok) return;
-  try {
-    const res = await api("/api/tasks", { method: "DELETE", body: JSON.stringify(taskClearBody(picked, state.tasks)) });
-    for (const key of picked) taskClearPicked.delete(key);
-    state.tasks = res.tasks;
-    renderTasks();
-    if ($("#clear-tasks-btn").disabled) $("#tasks-h").focus();
-    toast(`Cleared ${words}.${rest}`);
-  } catch (err) {
-    toast(err.message, "error");
-  }
+  const rest = hidden ? `; ${hidden} more finished ${hidden === 1 ? "is" : "are"} hidden and stay${hidden === 1 ? "s" : ""}` : "";
+  const res = await taskClearSend($("#clear-tasks-btn"), taskClearBody(picked, state.tasks), (message) => toast(message, "error"));
+  if (!res) return;
+  for (const key of picked) taskClearPicked.delete(key);
+  state.tasks = res.tasks;
+  renderTasks();
+  taskClearUndo(res, `Cleared the ${words} shown${rest}`);
 }
 
-/** Clear selected: asks once, saying how many, then clears only those. */
+/** Clear selected: clears at once only those picked, with Undo (#2672). */
 async function clearPickedTasks() {
   if (!taskClearPicked.size || taskClearBusy) return;
   const words = taskClearWords(taskClearPicked);
-  const ok = await confirmDialog({
-    title: `Clear ${words}?`,
-    body: `The ${words} you selected leave this list, a plan with all its steps and the runs that resume it. The rest of Tasks stays, and so do evidence runs.`,
-    confirm: `Clear ${words}`,
-    danger: true,
-    irreversible: true,
-  });
-  if (!ok) return;
   const body = taskClearBody(taskClearPicked, state.tasks);
   const sent = [...taskClearPicked];
+  const button = $("#clear-selected-btn");
   taskClearBusy = true;
   $("#task-clear-error").textContent = "";
-  renderTaskClearBar();
-  try {
-    const res = await api("/api/tasks", { method: "DELETE", body: JSON.stringify(body) });
+  // In the server's words, by the button; what was picked stays picked.
+  const res = await taskClearSend(button, body, (message) => {
+    $("#task-clear-error").textContent = message;
+  });
+  taskClearBusy = false;
+  if (res) {
     for (const key of sent) taskClearPicked.delete(key);
-    taskClearBusy = false;
     state.tasks = res.tasks;
     renderTasks();
-    toast(`Cleared ${words}`);
-  } catch (err) {
-    // In the server's words, by the button; what was picked stays picked.
-    $("#task-clear-error").textContent = err.message;
-  } finally {
-    taskClearBusy = false;
-    renderTaskClearBar();
-    const bar = $("#task-clear-bar");
-    // The bar is gone once nothing is picked: focus stays in the panel.
-    if (bar.hidden) $("#tasks-h").focus();
-    else if (!bar.contains(document.activeElement)) $("#clear-selected-btn").focus();
+    taskClearUndo(res, `Cleared ${words}`);
   }
+  renderTaskClearBar();
+  const bar = $("#task-clear-bar");
+  // The bar is gone once nothing is picked: focus stays in the panel.
+  if (bar.hidden) $("#tasks-h").focus();
+  else if (!bar.contains(document.activeElement)) button.focus();
 }
 
 function initTaskClear() {

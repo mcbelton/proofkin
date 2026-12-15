@@ -24,9 +24,12 @@ mount(index, "dialog", 'id="confirm-dialog"');
 // ---------- the API ----------
 const requests = [];
 let answer = () => assert.fail("no request was expected");
+/** The Idempotency-Key of each request that sent one, in order (#2670). */
+const keys = [];
 async function api(p, options = {}) {
   const method = options.method ?? "GET";
   requests.push(`${method} ${p}${options.body ? ` ${options.body}` : ""}`);
+  if (options.headers?.["Idempotency-Key"]) keys.push(options.headers["Idempotency-Key"]);
   const { status = 200, body: answered } = await answer(`${method} ${p}`, options.body ? JSON.parse(options.body) : null);
   if (status >= 400) throw Object.assign(new Error(answered.error), { status, body: answered });
   return JSON.parse(JSON.stringify(answered));
@@ -34,7 +37,7 @@ async function api(p, options = {}) {
 
 const toasts = [];
 const sandbox = Object.assign(loadApp({}), {
-  document, Node, HTMLElement: Element, console, api,
+  document, Node, HTMLElement: Element, console, api, crypto: globalThis.crypto,
   toast: (text, kind) => toasts.push({ text, kind }),
   stamp: (ms) => `at ${ms}`,
 });
@@ -298,7 +301,7 @@ const kept = (changed, n) => {
   assert.deepEqual(requests.splice(0), [`POST /api/inbox/runs/0c1d2e3f/proposals/1/grade ${JSON.stringify({ grade: "small-edits", text: edited })}`]);
   const saving = form().querySelector('button[type="submit"]');
   assert.equal(words(saving), "Saving…");
-  assert.equal(saving.disabled, true);
+  assert.equal(saving.getAttribute("aria-disabled"), "true");
   release({ status: 400, body: { error: "the text has at most 4000 characters, not 4100", field: "text" } });
   await submitted;
   assert.equal(words($("#inbox-p-0c1d2e3f-1-grade-error")), "the text has at most 4000 characters, not 4100");
@@ -380,8 +383,9 @@ const kept = (changed, n) => {
   await tick();
   assert.deepEqual(requests.splice(0), ['POST /api/inbox/runs/0c1d2e3f/proposals/2/sign-off {"digest":"d2c"}']);
   assert.equal(words(control("0c1d2e3f-2-sign")), "Posting…");
-  assert.equal(control("0c1d2e3f-2-sign").disabled, true);
-  assert.equal(control("0c1d2e3f-2-decline").disabled, true);
+  assert.equal(control("0c1d2e3f-2-sign").getAttribute("aria-disabled"), "true");
+  assert.equal(control("0c1d2e3f-2-sign").disabled, false, "it keeps its focus while it posts");
+  assert.equal(control("0c1d2e3f-2-decline").getAttribute("aria-disabled"), "true");
   release(kept(posting, 2));
   await clicked;
   signing = card("0c1d2e3f-2");
@@ -402,8 +406,10 @@ const kept = (changed, n) => {
   // One that fails, the agent being busy, says why and offers Retry, which sends the same
   // answer again and says so meanwhile.
   answer = (call) => (call.startsWith("POST") ? { status: 503, body: { error: "the agent is busy: try again in a minute" } } : listing(call));
+  keys.length = 0;
   await fire(control("0c1d2e3f-5-decline"), "click");
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/runs/0c1d2e3f/proposals/5/decline", "GET /api/inbox/runs"]);
+  assert.equal(keys.length, 1, "the answer carries an Idempotency-Key");
   assert.equal(words($("#inbox-p-0c1d2e3f-5-error")), "the agent is busy: try again in a minute");
   assert.equal(words(control("0c1d2e3f-5-retry")), "Retry");
   assert.equal(control("0c1d2e3f-5-retry").getAttribute("aria-describedby"), "inbox-p-0c1d2e3f-5-error");
@@ -412,8 +418,10 @@ const kept = (changed, n) => {
   const retried = fire(control("0c1d2e3f-5-retry"), "click");
   await tick();
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/runs/0c1d2e3f/proposals/5/decline"]);
+  const [failedKey, retriedKey] = keys.splice(0);
+  assert.equal(retriedKey, failedKey, "Retry sends the failed answer's key again, so the agent acts on it once");
   assert.equal(words(control("0c1d2e3f-5-retry")), "Retrying…");
-  assert.equal(control("0c1d2e3f-5-retry").disabled, true);
+  assert.equal(control("0c1d2e3f-5-retry").getAttribute("aria-disabled"), "true");
   assert.equal(words($("#inbox-p-0c1d2e3f-5-error")), "");
   release(kept(declined, 5));
   await retried;
@@ -516,7 +524,7 @@ const kept = (changed, n) => {
   await tick();
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/follows/5e6f7a8b/stop"]);
   assert.equal(words(control("f-5e6f7a8b-stop")), "Stopping…");
-  assert.equal(control("f-5e6f7a8b-stop").disabled, true);
+  assert.equal(control("f-5e6f7a8b-stop").getAttribute("aria-disabled"), "true");
   const stopped = { ...extended, status: "stopped", why: "stopped by you", next_ms: null, ended_ms: 20000 };
   agent.follows = [stopped, done];
   release({ body: { follow: stopped } });
