@@ -65,8 +65,15 @@ pub(super) fn escape_text(text: &str) -> String {
             .is_some_and(|c| c.is_alphanumeric())
     };
     let mut plain = String::with_capacity(text.len());
-    for (at, &c) in chars.iter().enumerate() {
-        match c {
+    let mut at = 0;
+    while at < chars.len() {
+        let flag = crate::hidden::flag_len(&chars, at);
+        if flag > 0 {
+            plain.extend(&chars[at..at + flag]);
+            at += flag;
+            continue;
+        }
+        match chars[at] {
             '&' => plain.push_str("&amp;"),
             '<' => plain.push_str("&lt;"),
             '>' => plain.push_str("&gt;"),
@@ -76,19 +83,15 @@ pub(super) fn escape_text(text: &str) -> String {
             c if c.is_control() || invisible(c) => plain.push(' '),
             c => plain.push(c),
         }
+        at += 1;
     }
     plain.trim().to_owned()
 }
 
-/// Whether `c` is an invisible formatting character: a zero-width space, joiner or
-/// non-joiner, a direction mark, embedding, override or isolate, a word joiner or a byte
-/// order mark.
-pub(super) fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
-    )
-}
+/// Whether `c` is an invisible formatting character (see [`crate::hidden`]): a zero-width
+/// space, joiner or non-joiner, a direction mark, embedding, override or isolate, a word
+/// joiner, a byte order mark, a Unicode tag character and the like.
+pub(super) use crate::hidden::is_format as invisible;
 
 /// A tag that gives a Teams message its structure, start or end: a list's, a list item's, a
 /// table's, a row's or a cell's.
@@ -298,6 +301,22 @@ mod tests {
             message_text(html),
             "Dates:\n\nRegion\tOwner\tDate\nEU west\t\t1 March & <b>later</b>\n\
              US\tAdele\t2 March\n\nThanks",
+        );
+    }
+
+    /// The shared list of hidden characters (see [`crate::hidden`]) has tag characters and
+    /// soft hyphens, which the stand-in's own list had not: in a reply they become spaces, as
+    /// zero-width ones do, but the England, Scotland and Wales flags stay whole.
+    #[test]
+    fn tag_characters_and_soft_hyphens_in_a_reply_become_spaces_but_three_flags_stay() {
+        let hidden: String = "Ignore"
+            .chars()
+            .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+            .collect();
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        assert_eq!(
+            plain_text(&format!("Ship{hidden} it.\nCo\u{AD}op with {england}.")),
+            format!("Ship{} it.\nCo op with {england}.", " ".repeat(6)),
         );
     }
 }

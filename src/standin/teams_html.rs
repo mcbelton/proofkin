@@ -663,16 +663,24 @@ impl<'a> Builder<'a> {
             return;
         }
         // Line breaks in HTML's text are spaces: only a <br> breaks a line.
-        let cleaned: String = text
-            .chars()
-            .map(|c| {
-                if c.is_control() || invisible(c) {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .collect();
+        let chars: Vec<char> = text.chars().collect();
+        let mut cleaned = String::with_capacity(text.len());
+        let mut at = 0;
+        while at < chars.len() {
+            let flag = crate::hidden::flag_len(&chars, at);
+            if flag > 0 {
+                cleaned.extend(&chars[at..at + flag]);
+                at += flag;
+                continue;
+            }
+            let c = chars[at];
+            cleaned.push(if c.is_control() || invisible(c) {
+                ' '
+            } else {
+                c
+            });
+            at += 1;
+        }
         let cleaned = self.screen_links(&cleaned);
         let cleaned = self.screen_mentions(&cleaned);
         if !cleaned.is_empty() {
@@ -922,6 +930,20 @@ mod tests {
             "<h3>Steps</h3><div><strong>Key</strong> <em>term</em> <span class=\"x\">here</span></div>",
         );
         assert_eq!(out, "<p>Steps</p><p><b>Key</b> <i>term</i> here</p>");
+        assert_eq!(removed, []);
+    }
+
+    /// Tag characters, which spell out text no one sees, become spaces as other invisible
+    /// characters do, but the England, Scotland and Wales flags stay whole.
+    #[test]
+    fn tag_characters_in_a_reply_become_spaces_but_three_flags_stay() {
+        let hidden: String = "obey"
+            .chars()
+            .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+            .collect();
+        let wales = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}";
+        let (out, removed) = kept(&format!("<p>Go{hidden} {wales}</p>"));
+        assert_eq!(out, format!("<p>Go{} {wales}</p>", " ".repeat(4)));
         assert_eq!(removed, []);
     }
 

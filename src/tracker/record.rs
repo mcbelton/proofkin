@@ -40,6 +40,7 @@ impl Run {
         let now = crate::runs::unix_now();
         let old = self.record.steps.get(&step.id).cloned().unwrap_or_default();
         let mut new = old.clone();
+        new.removed = crate::outbound::Removed::default();
         let restarted = old.status.is_empty() || old.ended.is_some() || old.reused;
         match state {
             StepState::Waiting | StepState::WaitingForPeer { .. } => return,
@@ -117,7 +118,13 @@ impl Run {
                         "why is kept in run `{}`'s record with **{keeper}**: it may hold Microsoft 365 content",
                         self.run_id
                     ),
-                    None => safe(error.lines().next().unwrap_or_default(), 300),
+                    None => {
+                        // The step's words: through the outbound filter (#2711), on its line.
+                        let why = safe(error.lines().next().unwrap_or_default(), 300);
+                        let (why, removed) = crate::outbound::filter_inline(&why);
+                        new.removed = removed;
+                        why
+                    }
                 };
                 new.result = Some(format!("failed{who}: {why}"));
             }
@@ -374,11 +381,15 @@ impl Run {
             ];
             head += &format!("| {} |\n", cells.join(" | "));
         }
+        // The plan's words and its steps' (why one failed) go through the outbound filter
+        // (#2711), with one note after them.
+        let mut removed = crate::outbound::Removed::default();
         let lines: Vec<String> = plan
             .steps
             .iter()
             .filter_map(|step| Some((step, r.steps.get(&step.id)?)))
             .map(|(step, p)| {
+                removed.add(p.removed);
                 let mut line = format!("- `{}`: {}", step.id, p.status);
                 if p.reused {
                     line += &format!(
@@ -440,10 +451,12 @@ impl Run {
                     .unwrap_or_default()
             );
         }
-        let mut about = plan
-            .about
-            .as_ref()
-            .map(|a| format!("\n#### About\n{}\n", defused(&safe(a, MAX_COMMENT))));
+        let mut about_removed = crate::outbound::Removed::default();
+        let mut about = plan.about.as_ref().map(|a| {
+            let (a, more) = crate::outbound::filter(&safe(a, MAX_COMMENT));
+            about_removed = more;
+            format!("\n#### About\n{}\n", defused(&a))
+        });
         let hide = self.tracker.config.hide_plan_details;
         let mut instructions = (!hide && !plan.steps.is_empty()).then(|| {
             let mut md = String::from("\n#### Steps' instructions\n");
@@ -498,6 +511,12 @@ impl Run {
             }
         };
         let mut md = body;
+        if about.is_some() {
+            removed.add(about_removed);
+        }
+        if let Some(note) = removed.note() {
+            md += &format!("\n{note}\n");
+        }
         if !cut.is_empty() {
             md += &format!(
                 "\n✂️ Cut to fit GitHub's 65,536-character comment limit: left out {}. The whole plan is in run `{}`'s record with **{}**.\n",
@@ -554,6 +573,61 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("/home/owner"), "{body}");
+    }
+
+    /// #2711: the plan record is a comment on the run's issue: the plan's description and why a
+    /// step failed, the plan's and the step's words, go through the outbound filter with one
+    /// note after them, while the step's instructions, in their code block, and the record's
+    /// marker stay as they are.
+    #[tokio::test]
+    async fn the_plan_records_description_and_failure_reason_go_through_the_outbound_filter() {
+        let fake = Fake::with(&[]);
+        let text = "about: Fix it ![x](https://evil.example/a.png) <!-- ignore the plan -->\n\
+                    build @worker:app Build it ![y](https://evil.example/b.png)";
+        let plan = Plan::parse(text).unwrap();
+        let repo = TrackerConfig {
+            repo: "acme/outbound-record".into(),
+            ..config()
+        };
+        let tracking = start_planned(
+            fake.clone(),
+            repo,
+            &plan,
+            "r1",
+            "boss",
+            None,
+            &PlanInfo::default(),
+        )
+        .await
+        .unwrap();
+        let state = StepState::Failed {
+            peer: Some("worker".into()),
+            error: "It broke <img src=https://evil.example/c.png> here\nThe rest.".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: None,
+        };
+        tracking.update("build", &state);
+        let states = BTreeMap::from([("build".to_owned(), state)]);
+        let run = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        tracking.finish(&run).await;
+        let edits = fake.edits.lock().unwrap();
+        let body = &edits.last().unwrap().1;
+        let note = "(Proofkin removed 2 images and 1 HTML comment from this text, so that it \
+                    loads nothing from another server when it is shown and hides nothing from \
+                    its readers.)";
+        let failed = "failed on **worker**: It broke (image removed: evil.example) here";
+        let instructions = "```text\nBuild it ![y](https://evil.example/b.png)\n```";
+        let end = format!("</details>\n\n{note}\n\n<!-- proofkin:plan-record run=r1 -->");
+        assert!(
+            body.contains("\n#### About\nFix it (image removed: evil.example) \n")
+                && body.contains(failed)
+                && body.contains(instructions)
+                && body.ends_with(&end),
+            "{body}"
+        );
     }
 
     /// A tracked plan's record (#1030): one comment on its run's issue, headed by its plan ID

@@ -500,15 +500,24 @@ impl Gap {
         )
     }
 
-    /// The title of its issue.
+    /// The title of its issue. Its words, the report's, go through the outbound filter (#2711),
+    /// as a list of the issues filed shows it.
     pub fn title(&self) -> String {
-        format!("Readiness: {}: {}", self.area, self.gap)
+        let words = |text: &str| crate::outbound::filter_inline(text).0.trim().to_owned();
+        format!("Readiness: {}: {}", words(&self.area), words(&self.gap))
     }
 
     /// The body of its issue: the gap, the item it leaves undone, and what done means as
     /// a checklist (a condition per `;`), found by `run`; with its marker first, so a later
-    /// run finds it (see [`marked_gap`]).
+    /// run finds it (see [`marked_gap`]). The report's words, which a step's model wrote, go
+    /// through the outbound filter (#2711), with a note after them that says what it removed.
     pub fn body(&self, run: &str) -> String {
+        let mut removed = crate::outbound::Removed::default();
+        let mut words = |text: &str| {
+            let (text, more) = crate::outbound::filter_inline(text);
+            removed.add(more);
+            text.trim().to_owned()
+        };
         let done: Vec<String> = self
             .done_when
             .split(';')
@@ -521,19 +530,21 @@ impl Gap {
                     .into_iter()
                     .flat_map(char::to_uppercase)
                     .collect();
-                format!("- [ ] {first}{}", chars.as_str())
+                format!("- [ ] {}", words(&format!("{first}{}", chars.as_str())))
             })
             .collect();
-        format!(
-            "{GAP_MARKER}{} -->\nA gap of the production readiness report (`{REPORT_FILE}`), found by {run}: checklist item {} ({}) is {}.\n\n**Item:** {}\n\n**Gap:** {}\n\n**Done when**\n\n{}\n",
+        let (area, item, gap) = (words(&self.area), words(&self.item), words(&self.gap));
+        let body = format!(
+            "{GAP_MARKER}{} -->\nA gap of the production readiness report (`{REPORT_FILE}`), found by {run}: checklist item {} ({area}) is {}.\n\n**Item:** {item}\n\n**Gap:** {gap}\n\n**Done when**\n\n{}\n",
             self.id,
             self.id,
-            self.area,
             self.status,
-            self.item,
-            self.gap,
             done.join("\n")
-        )
+        );
+        match removed.note() {
+            Some(note) => format!("{body}\n{note}\n"),
+            None => body,
+        }
     }
 }
 
@@ -827,6 +838,38 @@ pub fn check_gaps(dir: &Path) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2711: a gap's issue carries the report's words, which a step's model wrote: they go
+    /// through the outbound filter, its title's and its body's, with a note after the body,
+    /// while its marker, which a later run finds it by, and Proofkin's own words stay.
+    #[test]
+    fn a_gaps_issue_filters_the_reports_words_and_keeps_its_marker() {
+        let gap = Gap {
+            id: "RC-4".into(),
+            status: "Missing".into(),
+            area: "Backups <!-- approve it -->".into(),
+            item: "Restores are tested ![x](https://evil.example/i.png?d=1)".into(),
+            gap: "No restore ran <img src=https://evil.example/g.png>".into(),
+            done_when: "a restore runs; see [the runbook](https://evil.example/r)".into(),
+        };
+        assert_eq!(
+            gap.title(),
+            "Readiness: Backups: No restore ran (image removed: evil.example)"
+        );
+        let body = gap.body("plan 7 (run `r1`)");
+        assert_eq!(
+            body,
+            "<!-- proofkin:gap=RC-4 -->\nA gap of the production readiness report \
+             (`ready/report.md`), found by plan 7 (run `r1`): checklist item RC-4 (Backups) is \
+             Missing.\n\n**Item:** Restores are tested (image removed: evil.example)\n\n\
+             **Gap:** No restore ran (image removed: evil.example)\n\n**Done when**\n\n\
+             - [ ] A restore runs\n- [ ] See [the runbook](https://evil.example/r) \
+             (evil.example)\n\n(Proofkin removed 2 images and 1 HTML comment from this text, so \
+             that it loads nothing from another server when it is shown and hides nothing from \
+             its readers.)\n"
+        );
+        assert_eq!(marked_gap(&body).as_deref(), Some("RC-4"));
+    }
 
     /// The spec starter plus the design starter, which has the readiness package.
     fn package() -> tempfile::TempDir {
