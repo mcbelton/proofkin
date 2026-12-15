@@ -252,25 +252,26 @@ function resumeButton(runId, details = null, continuedBy = null) {
   }, "Resume…");
 }
 
-/** Use the saved results when moving a waiting step, as for any stopped run. */
+/** Use the saved results when moving a waiting step, as for any stopped run. Stopping the run
+ * can't be undone, so it asks first; then `button` is busy (#2670) until Resume opens. */
 async function resumeWaitingStep(task, button) {
+  if (buttonBusy(button)) return;
   if (!await confirmDialog({
     title: `Move step ${task.step}?`,
-    body: "This stops the current run. In Resume, choose where the step runs next. Finished steps are reused.",
+    body: `This stops plan ${task.plan}'s current run: the steps it hasn't finished don't run in it. Its finished steps are kept, and Resume reuses them. In Resume, choose where step ${task.step} runs next.`,
     confirm: "Stop and open Resume",
     irreversible: true,
   })) return;
-  button.disabled = true;
-  button.textContent = "Stopping…";
   try {
-    const { run } = await api(`/api/tasks/${task.id}`, { method: "DELETE" });
-    if (!run) throw new Error("This plan stopped but has no saved run to resume.");
-    await openResumeDialog(run, button);
-    document.getElementById(`resume-on-${task.step}`)?.focus();
+    const opened = await busyButton(button, "Stopping…", async () => {
+      const { run } = await api(`/api/tasks/${task.id}`, { method: "DELETE" });
+      if (!run) throw new Error("This plan stopped but has no saved run to resume.");
+      await openResumeDialog(run, button);
+      return true;
+    });
+    if (opened) document.getElementById(`resume-on-${task.step}`)?.focus();
   } catch (err) {
     toast(err.message, "error");
-    button.disabled = false;
-    button.textContent = "Resume…";
   }
 }
 
@@ -312,8 +313,15 @@ async function openResumeDialog(runId, opener, details = null) {
   $("#resume-h").textContent = `Resume run ${runId}`;
   $("#resume-error").textContent = refused ?? "";
   const submit = $("#resume-submit");
-  submit.disabled = Boolean(refused);
-  submit.textContent = "Resume run";
+  // Refused, it can't resume: aria-disabled with the reason as its description, so that it
+  // keeps the focus (#2670); pressed, it does nothing.
+  if (refused) {
+    submit.setAttribute("aria-disabled", "true");
+    submit.setAttribute("aria-describedby", "resume-error");
+  } else {
+    submit.removeAttribute("aria-disabled");
+    submit.removeAttribute("aria-describedby");
+  }
   renderResumeSteps();
   renderResumeLists();
   $("#resume-dialog").showModal();
@@ -443,7 +451,8 @@ function onResumeTimeout(e) {
   resumeDialog.choices[step] = { ...resumeChoice(resumeDialog.choices, step), timeout: e.target.value };
 }
 
-/** Starts the run that resumes the dialog's run, as the choices and the note say. */
+/** Starts the run that resumes the dialog's run, as the choices and the note say, with Resume
+ * run busy meanwhile (#2670). */
 async function submitResume(e) {
   e.preventDefault();
   const { run, preview, choices } = resumeDialog;
@@ -451,11 +460,11 @@ async function submitResume(e) {
   const body = resumeAsk(preview, choices, $("#resume-note").value);
   const lists = resumeLists(preview, choices);
   const button = $("#resume-submit");
-  button.disabled = true;
-  button.textContent = "Resuming…";
+  if (buttonBusy(button)) return;
   $("#resume-error").textContent = "";
   try {
-    const started = await api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST", body: JSON.stringify(body) });
+    const started = await busyButton(button, "Resuming…",
+      () => api(`/api/runs/${encodeURIComponent(run)}/resume`, { method: "POST", body: JSON.stringify(body) }));
     // The new run shows under Tasks, and the button that opened this goes away.
     resumeDialog.opener = null;
     $("#resume-dialog").close();
@@ -465,9 +474,6 @@ async function submitResume(e) {
     toast(`Resuming run ${run}${plans}: ${resumeCount(lists.reused.length)} reused, ${lists.runs.length} to run. Follow it under Tasks.`);
   } catch (err) {
     $("#resume-error").textContent = err.message;
-  } finally {
-    button.disabled = false;
-    button.textContent = "Resume run";
   }
 }
 

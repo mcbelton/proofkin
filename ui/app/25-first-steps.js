@@ -412,13 +412,14 @@ function stepRetryNode(t, choice) {
     : "Resume the run this step is in";
   return el("div", { class: "task-actions" },
     el("button", {
-      type: "button", class: "btn small", disabled: busy, title,
+      type: "button", class: "btn small", title, ...drawnBusy(busy), "data-step-retry": stepRetryKey(t, choice),
       // Each asks for its work again (#1874), but addressing review comments, which isn't a retry.
       "data-icon": reviews ? null : "refresh",
       onclick: () => retryStep(t, choice),
     }, label),
     ...(choice.findings ? [el("button", {
-      type: "button", class: "btn small", disabled: busy, "data-icon": "refresh",
+      type: "button", class: "btn small", ...drawnBusy(busy), "data-icon": "refresh",
+      "data-step-retry": `fix:${stepRetryKey(t, choice)}`,
       title: "Resume the run sending what the review found, with its failing checks' output, back to the steps whose work it reviewed; then it reviews their new work",
       onclick: () => retryStep(t, choice.findings),
     }, fixing ? "Resuming…" : "Fix with these findings")] : []),
@@ -876,7 +877,7 @@ function taskNode(t, planGoing = false) {
         type: "button", class: "btn small", "data-release-step": `${t.plan}:${t.step}`,
         title: "Asks first: the boss then merges it as soon as it's ready",
         "aria-label": releasing ? `Releasing the hold on step ${t.step}` : `Release hold on step ${t.step}`,
-        disabled: releasing || undefined,
+        ...drawnBusy(releasing),
         onclick: () => releaseMergeHold(t),
       }, releasing ? "Releasing…" : "Release hold…") : null));
   }
@@ -1343,8 +1344,28 @@ function planOverlaps(planId, overlaps) {
 
 /** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting,
  * `7:not-overlap:plan 5` to stop waiting for plan 5 alone; see waitKey): their button stays
- * disabled and says so while the cards are drawn again. */
+ * busy and says so while the cards are drawn again. */
 const waitRequests = new Map();
+
+/** The attributes of a button drawn again while its request runs (#2670), `going` its busy
+ * words or true: busy and aria-disabled, never disabled, so that it keeps the focus and
+ * busyButton ignores it; none while nothing runs. */
+function drawnBusy(going) {
+  return going ? { "data-busy": "", "aria-disabled": "true" } : {};
+}
+
+/** The idempotency key of request `name` (#2670), for a merge-leading request whose button is
+ * drawn again while it runs, so that it can't hold its own key: the same for every try until
+ * one succeeds (`done`, which lets it go). */
+function requestKey(name, done = false) {
+  const keys = (requestKey.keys ??= new Map());
+  if (done) {
+    keys.delete(name);
+    return null;
+  }
+  if (!keys.has(name)) keys.set(name, newIdempotencyKey());
+  return keys.get(name);
+}
 
 /** The key in waitRequests of plan `planId`'s request to wait for `wait`, or, without one, to
  * stop waiting; with `notOverlap`, to stop waiting for `wait` alone. */
@@ -1361,7 +1382,7 @@ function waitButton(planId, wait, { label, busy, title, icon: iconName = null, n
   return el("button", {
     type: "button", class: "btn small", "data-wait-for": key, title, "data-icon": iconName,
     "aria-label": wait ? `${going ?? label}: wait for ${wait}` : `${going ?? label}: plan ${planId}`,
-    disabled: going ? true : undefined,
+    ...drawnBusy(going),
     onclick: () => setWait(planId, wait, busy, { notOverlap }),
   }, going ?? label);
 }
@@ -1401,7 +1422,7 @@ function pausedLine(pause, means) {
 }
 
 /** Pause and resume requests under way, by plan and step (`7:` for the plan itself): their
- * button stays disabled and says so while the cards are drawn again. */
+ * button stays busy and says so while the cards are drawn again. */
 const pauseRequests = new Map();
 
 /** The button that pauses or resumes plan `planId`, or its step `step` (with `merge`, holds
@@ -1419,7 +1440,7 @@ function pauseButton(planId, step, { pause, label, busy, title, stop = false, me
     "aria-label": `${said} ${named}`,
     // Pause and Hold pause it, Resume runs it (#1874); Stop keeps its own stop icon.
     "data-icon": stop ? null : pause ? "pause" : "run",
-    disabled: going ? true : undefined,
+    ...drawnBusy(going),
     onclick: () => setPause(planId, step, { pause, busy, stop, merge, round }),
   }, stop ? icon(ICONS.stop) : null, said);
 }
@@ -1647,17 +1668,20 @@ function moveWaitLabel(t) {
 /** The Move dialog's buttons: for a running step in an attempt or a round, Move when this
  * attempt (or round) ends, the primary one, with Move now beside it (#1600); else one that
  * moves now. While the dialog asks how far the step got, or a move request runs, both are
- * disabled, and the one pressed says "Moving…". */
+ * aria-disabled, never disabled, so that the focus stays (#2670), and the one pressed says
+ * "Moving…". With nowhere to move it they stay enabled: pressed, they say why. */
 function renderMoveSubmit() {
   const { task: t, group, busy, loading } = moveDialog;
   const wait = moveWaitOffered();
-  const blocked = Boolean(busy) || loading || !$("#move-to").value;
+  const held = Boolean(busy) || loading;
   const now = $("#move-now");
-  now.hidden = !wait;
-  now.disabled = blocked;
-  now.textContent = wait && busy === "now" ? "Moving…" : "Move now";
   const submit = $("#move-submit");
-  submit.disabled = blocked;
+  now.hidden = !wait;
+  for (const button of [now, submit]) {
+    if (held) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+  }
+  now.textContent = wait && busy === "now" ? "Moving…" : "Move now";
   submit.textContent = busy && !(wait && busy === "now") ? "Moving…"
     : group ? "Move steps" : wait ? moveWaitLabel(t) : moveRunning() ? "Move now" : "Move step";
 }
@@ -1795,7 +1819,13 @@ async function submitMove(e, now = false) {
   e.preventDefault();
   const { task: t, group } = moveDialog;
   const to = $("#move-to").value;
-  if ((!t && !group) || !to || moveDialog.busy || moveDialog.loading) return;
+  if ((!t && !group) || moveDialog.busy || moveDialog.loading) return;
+  if (!to) {
+    // Incomplete: the button stays enabled and says why it can't move it (#2670).
+    $("#move-error").textContent = "No other peer or squad is connected to move it to.";
+    $("#move-to").focus();
+    return;
+  }
   const why = $("#move-why").value.trim();
   const wait = !now && moveWaitOffered();
   // One step, or a plan's or a peer's steps (#1309).
@@ -2132,23 +2162,15 @@ async function clearTasks() {
   // While filters or the find hide some cards, only the finished ones shown (ui/task-clear.js).
   const shown = typeof taskGroupsShown === "function" ? taskGroupsShown() : null;
   if (shown) return taskClearShownFinished(shown);
-  const ok = await confirmDialog({
-    title: "Clear finished tasks?",
-    body: "Done and cancelled plans and tasks leave this list, with their skipped steps (a plan with the runs that resume it once the newest of them has ended). Failed plans and tasks stay until you clear them: tick their boxes, or tick one and press Select failed, then press Clear selected. Running tasks stay, and so do evidence runs.",
-    confirm: "Clear finished tasks",
-    danger: true,
-    irreversible: true,
-  });
-  if (!ok) return;
-  try {
-    const res = await api("/api/tasks", { method: "DELETE" });
-    state.tasks = res.tasks;
-    renderTasks();
-    // The button is disabled once nothing is left to clear: focus stays in the panel.
-    if ($("#clear-tasks-btn").disabled) $("#tasks-h").focus();
-    toast(`${res.cleared} task${res.cleared === 1 ? "" : "s"} cleared`);
-  } catch (err) {
-    toast(err.message, "error");
-  }
+  // Nothing finished to clear: it says why, and does nothing (#2670).
+  const button = $("#clear-tasks-btn");
+  if (button.getAttribute("aria-disabled") === "true") return undefined;
+  // Recoverable: it clears at once and offers Undo (#2672). Failed plans and tasks stay until
+  // they are picked and cleared, and running ones and evidence runs stay.
+  const res = await taskClearSend(button, null, (message) => toast(message, "error"));
+  if (!res) return undefined;
+  state.tasks = res.tasks;
+  renderTasks();
+  return taskClearUndo(res, `Cleared ${res.cleared} finished task${res.cleared === 1 ? "" : "s"}; failed ones stay`);
 }
 

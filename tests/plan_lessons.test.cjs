@@ -75,16 +75,16 @@ const buttons = (row) => Object.fromEntries(row.querySelectorAll("button").map((
 const pressed = (row) => ["Useful", "Not useful", "Pin"].filter((t) => buttons(row)[t].getAttribute("aria-pressed") === "true");
 const when = (date) => sandbox.stamp(Date.parse(`${date.replace(" ", "T")}Z`));
 
-/// Presses `button`, a toggle: while the request runs it is disabled and says so, then it
+/// Presses `button`, a toggle: while the request runs it is busy (aria-disabled, #2670) and says so, then it
 /// says what it did, keeping the focus.
 async function press(button) {
   const text = button.textContent;
   button.focus();
   const done = fire(button, "click");
-  assert.ok(button.disabled, `${text} is disabled while it saves`);
+  assert.ok(((b) => b.getAttribute("aria-disabled") === "true" && !b.disabled)(button), `${text} is busy while it saves`);
   assert.equal(button.textContent, "Saving…");
   await done;
-  assert.ok(!button.disabled);
+  assert.ok(((b) => !b.disabled && !b.hasAttribute("aria-disabled"))(button));
   assert.equal(button.textContent, text);
   assert.equal(document.activeElement, button, `focus stays on ${text}`);
 }
@@ -156,12 +156,12 @@ async function run() {
   assert.equal(document.activeElement, input);
   input.value = "keep checks small";
   const repeated = fire(form, "submit");
-  assert.ok(add.disabled, "Add lesson is disabled while it adds");
+  assert.ok(((b) => b.getAttribute("aria-disabled") === "true" && !b.disabled)(add), "Add lesson is busy while it adds");
   assert.equal(add.textContent, "Adding…");
   await repeated;
   assert.equal(addError.textContent, "That lesson is already in plan-lessons.");
   assert.equal(input.value, "keep checks small", "what was typed stays");
-  assert.ok(!add.disabled);
+  assert.ok(((b) => !b.disabled && !b.hasAttribute("aria-disabled"))(add));
   assert.equal(add.textContent, "Add lesson");
   input.value = "Give UI steps an hour.";
   await fire(form, "submit");

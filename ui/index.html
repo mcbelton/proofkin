@@ -721,6 +721,7 @@
           <p class="muted small" id="task-clear-kept" hidden></p>
         </div>
         <p class="visually-hidden" id="task-clear-status" role="status"></p>
+        <div class="task-clear-undo" id="task-clear-undo"></div>
         <div class="task-filter-host" id="task-filter-host" hidden></div>
         <p class="task-reveal pane-find-keep" id="task-reveal" hidden></p>
         <ol class="task-list" id="task-list"></ol>
@@ -1203,20 +1204,20 @@
             <div class="card-head"><h3 id="setting-merge-h">Merging</h3></div>
             <div class="setting-about"></div>
             <div class="merge-part">
-              <button type="button" role="switch" class="merge-switch" id="plan-merge" aria-checked="false" aria-describedby="plan-merge-state plan-merge-hint" disabled>Merge pull requests automatically</button>
+              <button type="button" role="switch" class="merge-switch" id="plan-merge" aria-checked="false" aria-describedby="plan-merge-state plan-merge-hint" aria-disabled="true">Merge pull requests automatically</button>
               <p class="small merge-state" id="plan-merge-state" aria-live="polite">Loading…</p>
               <p class="muted small setting-what" id="plan-merge-hint">On: the boss merges a plan's pull request with your GitHub account once its CI passes and its sign-offs are approved. Off: you merge them on GitHub.</p>
               <p class="form-error" id="plan-merge-error" role="alert"></p>
             </div>
             <div class="merge-part">
-              <button type="button" role="switch" class="merge-switch" id="plan-merge-queue" aria-checked="false" aria-describedby="plan-merge-queue-state plan-merge-queue-why plan-merge-queue-hint" disabled>One at a time (merge queue)</button>
+              <button type="button" role="switch" class="merge-switch" id="plan-merge-queue" aria-checked="false" aria-describedby="plan-merge-queue-state plan-merge-queue-why plan-merge-queue-hint" aria-disabled="true">One at a time (merge queue)</button>
               <p class="small merge-state" id="plan-merge-queue-state" aria-live="polite">Loading…</p>
               <p class="small merge-state" id="plan-merge-queue-why"></p>
               <p class="muted small" id="plan-merge-queue-hint">On: each pull request is brought up to date with main and merges only after its CI passes again. This is slower, but two pull requests can't break main together. Off: each merges as soon as its CI passes. This is faster, but pull requests that pass at the same time can conflict or break main.</p>
               <p class="form-error" id="plan-merge-queue-error" role="alert"></p>
             </div>
             <div class="merge-part">
-              <button type="button" role="switch" class="merge-switch" id="plan-merge-freeze" aria-checked="false" aria-describedby="plan-merge-freeze-state plan-merge-freeze-hint" disabled>Hold all merges</button>
+              <button type="button" role="switch" class="merge-switch" id="plan-merge-freeze" aria-checked="false" aria-describedby="plan-merge-freeze-state plan-merge-freeze-hint" aria-disabled="true">Hold all merges</button>
               <p class="small merge-state" id="plan-merge-freeze-state" aria-live="polite">Loading…</p>
               <p class="muted small" id="plan-merge-freeze-hint">For a release. Pull requests stay ready, and none merges until you turn this off. Pull requests held one by one stay held when you do.</p>
               <p class="form-error" id="plan-merge-freeze-error" role="alert"></p>
@@ -1840,6 +1841,11 @@
     <form method="dialog" id="confirm-form">
       <h2 id="confirm-h"></h2>
       <p id="confirm-body" class="confirm-body"></p>
+      <div class="confirm-typed" id="confirm-typed" hidden>
+        <label for="confirm-typed-input" id="confirm-typed-label"></label>
+        <input type="text" id="confirm-typed-input" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="confirm-typed-error">
+        <p class="form-error" id="confirm-typed-error" role="alert"></p>
+      </div>
       <div class="dialog-actions">
         <button type="button" class="btn" id="confirm-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="confirm-ok" value="ok"></button>
@@ -4449,6 +4455,7 @@
     </div>
   </dialog>
 
+  <p class="visually-hidden" id="undo-status" role="status"></p>
   <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

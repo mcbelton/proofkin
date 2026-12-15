@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UX-2670-DEVELOP-SEND-ONCE",
+      "area": "develop",
+      "claim": "The Lead tab's Send creates a session and posts its message, each with an Idempotency-Key. When the same request is sent again unchanged after a failure, such as a lost reply, it uses the same key, so the agent returns the earlier result rather than creating a second session or starting a second turn. After a request succeeds or its message changes, a new key is used.",
+      "tests": [
+        "ui::the_develop_tab_runs_lead_sessions_and_answers_their_requests"
+      ]
+    }
+  ]
+}

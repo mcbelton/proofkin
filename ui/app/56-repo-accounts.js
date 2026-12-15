@@ -183,7 +183,8 @@ function repoAccountChoiceChanged() {
 async function submitRepoAccount(e) {
   e.preventDefault();
   const open = repoSettings.account;
-  if (!open) return;
+  const button = $("#repo-account-submit");
+  if (!open || buttonBusy(button)) return;
   const error = $("#repo-account-error");
   error.textContent = "";
   const account = repoAccountPicked();
@@ -197,14 +198,11 @@ async function submitRepoAccount(e) {
     $("#repo-account-token").focus();
     return;
   }
-  const button = $("#repo-account-submit");
-  button.disabled = true;
-  button.textContent = "Checking access…";
   try {
-    const res = await api("/api/repo-accounts/account", {
+    const res = await busyButton(button, "Checking access…", () => api("/api/repo-accounts/account", {
       method: "POST",
       body: JSON.stringify({ repo: repoSettingsArg(open.row), account, ...(token ? { token } : {}) }),
-    });
+    }));
     const read = res.reach?.permission === "read" ? ": it can only read it, so pushes and pull requests will be refused" : "";
     // Drawn again first, so the focus goes back to its Change as the dialog closes.
     await loadRepoAccounts();
@@ -213,9 +211,6 @@ async function submitRepoAccount(e) {
   } catch (err) {
     // What was picked and typed stays; the agent says why it refused.
     error.textContent = err.message;
-  } finally {
-    button.disabled = false;
-    button.textContent = "Change account";
   }
 }
 
@@ -329,7 +324,8 @@ function repoTrackerPicked() {
 async function submitRepoTracker(e) {
   e?.preventDefault();
   const open = repoSettings.tracker;
-  if (!open) return;
+  const button = $("#repo-tracker-submit");
+  if (!open || buttonBusy(button)) return;
   const error = $("#repo-tracker-error");
   const fixes = $("#repo-tracker-fixes");
   error.textContent = "";
@@ -340,13 +336,10 @@ async function submitRepoTracker(e) {
     if (picked.field) $(picked.field).focus();
     return;
   }
-  const button = $("#repo-tracker-submit");
-  button.disabled = true;
-  button.textContent = "Checking and saving…";
   try {
-    const res = await api("/api/repo-accounts/tracker", {
+    const res = await busyButton(button, "Checking and saving…", () => api("/api/repo-accounts/tracker", {
       method: "POST", body: JSON.stringify({ repo: repoSettingsArg(open.row), tracker: picked.tracker }),
-    });
+    }));
     await loadRepoAccounts();
     $("#repo-tracker-dialog").close();
     toast(res.tracker === "off" ? `${open.row.repo}'s runs aren't tracked` : `${open.row.repo}'s runs are tracked in ${repoTrackerWords(res.tracker, open.row)}`);
@@ -354,9 +347,6 @@ async function submitRepoTracker(e) {
     // The privacy guard (or the tracker) refused it: its reason, and the choices it always takes.
     error.textContent = err.message;
     fixes.hidden = picked.tracker === "own" || picked.tracker === "off";
-  } finally {
-    button.disabled = false;
-    button.textContent = "Change tracker";
   }
 }
 

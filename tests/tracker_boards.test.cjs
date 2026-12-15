@@ -88,7 +88,7 @@ async function settingsCases() {
   fromIssue.setAttribute("id", "plan-from-issue");
   fromIssue.hidden = true;
   body.append(fromIssue);
-  const sandbox = loadApp({ document, Node, HTMLElement: Element, console, setTimeout, clearTimeout },
+  const sandbox = loadApp({ document, Node, HTMLElement: Element, console, setTimeout, clearTimeout, crypto: require("node:crypto").webcrypto },
     ...["let tracker = null;", "let github = null;", "const trackRepoLookups", "let planTrack", "let editorTrack", "let syncPlanKind",
       "let syncEditorKind"].map(statement));
   // The agent: each request as `METHOD path` with its body; `answer` answers it.
@@ -173,7 +173,8 @@ async function settingsCases() {
   await typeIn("tracker-tasks-repo", "");
 
   // Saving sends a project with its type, never a board typed before; while it runs, its button
-  // is disabled and says so. The agent's error shows inline, and what was typed stays.
+  // is busy (aria-disabled, so it keeps its focus) and says so. The agent's error shows inline,
+  // and what was typed stays.
   field("tracker-project").value = "https://github.com/users/ada/projects/1";
   field("tracker-type").value = " Feature ";
   let release = null;
@@ -186,7 +187,7 @@ async function settingsCases() {
   const submit = field("tracker-submit");
   const saving = fire(field("tracker-form"), "submit");
   await tick();
-  assert.equal(submit.disabled, true);
+  assert.deepEqual([submit.getAttribute("aria-disabled"), submit.disabled], ["true", false], "busy, it keeps its focus");
   assert.equal(submit.textContent, "Saving…");
   assert.deepEqual(requests.at(-1), {
     at: "PUT /api/tracker",
@@ -198,7 +199,7 @@ async function settingsCases() {
   assert.equal(field("tracker-error").textContent, refusal);
   assert.deepEqual(["tracker-repo", "tracker-project", "tracker-type"].map((id) => field(id).value),
     ["ado:acme/app", "https://github.com/users/ada/projects/1", " Feature "]);
-  assert.deepEqual([submit.disabled, submit.textContent], [false, "Link"]);
+  assert.deepEqual([submit.hasAttribute("aria-disabled"), submit.disabled, submit.textContent], [false, false, "Link"]);
 
   // Linked, with the process's backlog type: the card links the project's Azure Boards, and says
   // what each run gets and with which account, which needs Work Items (Read & write) there.

@@ -24,6 +24,7 @@ class Node {
     this.value = children[0]?.attrs.value ?? "";
   }
   setAttribute(name, value) { this.attrs[name] = value; }
+  removeAttribute(name) { delete this.attrs[name]; }
   addEventListener(name, f) { this.listeners[name] = f; }
   focus() {}
   showModal() { this.open = true; }

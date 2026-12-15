@@ -32,7 +32,7 @@ async function api(p, options = {}) {
 
 const toasts = [];
 const sandbox = Object.assign(loadApp({}, statement("let github =")), {
-  document, Node, HTMLElement: Element, console, api,
+  document, Node, HTMLElement: Element, console, api, crypto: globalThis.crypto,
   toast: (text, kind) => toasts.push({ text, kind }),
   stamp: (ms) => `at ${ms}`,
   repoSkillLabel: () => "Learn this repository",
@@ -225,15 +225,21 @@ const goneSettings = {
   assert.equal(rows()[0], before);
 
   // ---------- ignore ----------
-  // Ignore says so while it waits, disabled, then the request goes with the ignored ones;
-  // focus, on a row the fold now hides, goes on to the next request's first control.
+  // Ignore says so while it waits, busy (#2670): aria-disabled, keeping focus, and a second
+  // click sends nothing; then the request goes with the ignored ones; focus, on a row the fold
+  // now hides, goes on to the next request's first control.
   control(second, "ignore").focus();
   let release = deferred();
   let clicked = fire(control(second, "ignore"), "click");
   await tick();
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/requests/b2c3d4e5/ignore"]);
   assert.equal(words(control(rowOf("b2c3d4e5"), "ignore")), "Ignoring…");
-  assert.equal(control(rowOf("b2c3d4e5"), "ignore").disabled, true);
+  assert.equal(control(rowOf("b2c3d4e5"), "ignore").getAttribute("aria-disabled"), "true");
+  assert.equal(control(rowOf("b2c3d4e5"), "ignore").disabled, false, "it keeps its focus");
+  assert.equal(document.activeElement, control(rowOf("b2c3d4e5"), "ignore"));
+  assert.equal(control(rowOf("b2c3d4e5"), "retriage").getAttribute("aria-disabled"), "true", "its row's other buttons wait too");
+  await fire(control(rowOf("b2c3d4e5"), "ignore"), "click");
+  assert.deepEqual(requests, [], "a click while it waits sends nothing");
   release({ body: changed(question, { state: "ignored" }) });
   await clicked;
   assert.deepEqual(rows().map((li) => li.dataset.request), ["a1b2c3d4", "d4e5f6a7", "c3d4e5f6"]);
@@ -252,7 +258,7 @@ const goneSettings = {
 
   // ---------- triage again ----------
   // An ignored request, shown, is triaged again: it leaves the ignored ones, and focus, which
-  // left its button while it was disabled, goes back to it.
+  // stays on its button while it waits, is on it still.
   $("#inbox-ignored").open = true;
   await fire($("#inbox-ignored"), "toggle");
   control(rowOf("b2c3d4e5"), "retriage").focus();
@@ -298,7 +304,8 @@ const goneSettings = {
   assert.deepEqual(requests.splice(0), ['POST /api/inbox/requests/a1b2c3d4/grade {"kind_right":true,"repo_right":false}']);
   const saving = $("#inbox-a1b2c3d4-grade").querySelector('button[type="submit"]');
   assert.equal(words(saving), "Saving…");
-  assert.equal(saving.disabled, true);
+  assert.equal(saving.getAttribute("aria-disabled"), "true");
+  assert.equal(saving.disabled, false, "busy, it stays focusable");
   release({ status: 400, body: { error: "request \"a1b2c3d4\" has no triage to grade", field: "id" } });
   await submitted;
   assert.equal(words($("#inbox-a1b2c3d4-grade-error")), "request \"a1b2c3d4\" has no triage to grade");
@@ -543,13 +550,13 @@ const goneSettings = {
   await tick();
   assert.deepEqual(requests.splice(0), ['POST /api/standin/channels {"team":"Platform","channel":"General"}']);
   assert.equal(words(standin(0)), "Adding…");
-  assert.equal(standin(0).disabled, true);
+  assert.equal(standin(0).getAttribute("aria-disabled"), "true");
   const looked = { team: "Platform", team_id: "t-1", channel: "General", channel_id: "c-1" };
   release({ body: { channel: looked, replaced: true, shown: "Platform/General: team t-1, channel c-1", take_messages_only: null } });
   await adding;
   assert.deepEqual(said(0), ["The stand-in still watches it for @mentions of you: Platform/General: team t-1, channel c-1.", ""]);
   assert.equal(words(standin(0)), "Add to the stand-in");
-  assert.equal(standin(0).disabled, false);
+  assert.equal(standin(0).hasAttribute("aria-disabled"), false);
   answer = () => ({ status: 400, body: { error: "Work IQ isn't signed in: proofkin workiq login" } });
   await fire(standin(1), "click");
   assert.equal(requests.splice(0).length, 1);
@@ -582,14 +589,14 @@ const goneSettings = {
   };
   assert.deepEqual(requests.splice(0), [`PUT /api/inbox/repos ${JSON.stringify(sent)}`]);
   assert.equal(words($("#inbox-repo-save")), "Saving…");
-  assert.equal($("#inbox-repo-save").disabled, true);
+  assert.equal($("#inbox-repo-save").getAttribute("aria-disabled"), "true");
   release({ status: 400, body: { error: "\"acme/tracker\" isn't reachable with this account", field: "repo" } });
   await submitted;
   assert.equal(words($("#inbox-repo-error")), "\"acme/tracker\" isn't reachable with this account");
   assert.equal(dialog.open, true);
   assert.equal($("#inbox-repo-github").value, "acme/tracker");
   assert.equal(words($("#inbox-repo-save")), "Save changes");
-  assert.equal($("#inbox-repo-save").disabled, false);
+  assert.equal($("#inbox-repo-save").hasAttribute("aria-disabled"), false);
   // One that names a field of the dialog marks and focuses that field (#2564).
   answer = () => ({ status: 400, body: { error: "a keyword is at most 60 characters", field: "keywords" } });
   await fire($("#inbox-repo-form"), "submit");

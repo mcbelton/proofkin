@@ -347,8 +347,8 @@ async function submitPlaybook(e) {
   if (!checkPlaybookVars()) return;
   const vars = Object.fromEntries([...document.querySelectorAll("#playbook-vars [name]")].map((i) => [i.name, i.value]));
   const button = $("#playbook-submit");
-  button.disabled = true;
-  button.textContent = "Filling in…";
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Filling in…");
   try {
     const res = await api(`/api/playbooks/${encodeURIComponent(name)}`, { method: "POST", body: JSON.stringify({ vars }) });
     $("#composer-input").value = res.text;
@@ -376,7 +376,7 @@ async function submitPlaybook(e) {
       error.textContent = err.message;
     }
   } finally {
-    button.disabled = false;
+    restore();
     button.textContent = playbookPicker.step === "pick" ? "Next: who and where" : "Fill in the plan";
   }
 }
@@ -1117,8 +1117,7 @@ async function submitPlanDraft(e) {
   // The plan to change goes with what should change in it: the note, the answers, or both.
   if (note || answers.length) Object.assign(body, { plan }, note ? { note } : {}, answers.length ? { answers } : {});
   planDrafting = true;
-  button.disabled = true;
-  button.textContent = "Drafting…";
+  const restore = markBusy(button, "Drafting…");
   images?.disable(true);
   $("#plan-draft-status").textContent = "Your profile's model is writing the plan…";
   try {
@@ -1164,6 +1163,7 @@ async function submitPlanDraft(e) {
   } finally {
     planDrafting = false;
     images?.disable(false);
+    restore();
     button.disabled = $("#plan-draft-provider").disabled;
     button.textContent = "Draft plan";
     $("#plan-draft-status").textContent = "";
@@ -1240,10 +1240,10 @@ function showPlanDraftOffers(offers, attached) {
     decline.addEventListener("click", () => settle(
       `Not saved. The steps that name context=${offer.topic} won't get it: remove that from them, or save a topic of that name before you run the plan.`));
     save.addEventListener("click", async () => {
+      if (buttonBusy(save)) return;
       error.textContent = "";
-      save.disabled = true;
-      decline.disabled = true;
-      save.textContent = "Saving…";
+      const restore = markBusy(save, "Saving…");
+      const release = holdButtons([decline]);
       try {
         const saved = await api("/api/attachments/topic", {
           method: "POST",
@@ -1252,9 +1252,8 @@ function showPlanDraftOffers(offers, attached) {
         settle(`Saved as knowledge topic ${saved.topic}. The steps that name context=${saved.topic} get it within its sharing.`);
       } catch (err) {
         error.textContent = err.message;
-        save.disabled = false;
-        decline.disabled = false;
-        save.textContent = "Save as topic";
+        restore();
+        release();
         scope.focus();
       }
     });

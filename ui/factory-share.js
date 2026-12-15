@@ -70,7 +70,8 @@ function factoryWatchForm(agent, w) {
       failAfter.focus();
       return;
     }
-    button.disabled = true;
+    if (buttonBusy(button)) return;
+    const restore = markBusy(button);
     try {
       const set = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/watch`, {
         method: "PUT", body: JSON.stringify({ when: when.value.trim(), fail_after: n.value, enabled }),
@@ -80,7 +81,7 @@ function factoryWatchForm(agent, w) {
       ($("#factory-watch-pause") ?? $("#factory-watch-btn"))?.focus();
     } catch (err) {
       error.textContent = err.message;
-      button.disabled = false;
+      restore();
       if (/schedule/.test(err.message)) {
         when.setAttribute("aria-invalid", "true");
         when.focus();
@@ -184,9 +185,9 @@ function renderFactoryImprove() {
     el("div", { class: "factory-actions" }, go));
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (buttonBusy(go)) return;
     error.textContent = "";
-    go.disabled = true;
-    go.textContent = "Your model is writing it…";
+    const restore = markBusy(go, "Your model is writing it…");
     status.textContent = "Your model reads what failed and writes the new version, read-only in an empty folder; it takes a minute.";
     try {
       const body = { cases: factoryTicked(form, "improve-cases"), evaluate: evaluate.checked };
@@ -202,8 +203,7 @@ function renderFactoryImprove() {
       ($("#factory-proposals [data-proposal] summary") ?? $("#factory-improve-btn"))?.focus();
     } catch (err) {
       error.textContent = err.message;
-      go.disabled = false;
-      go.textContent = "Propose an improvement";
+      restore();
       status.textContent = "";
       (/note/.test(err.message) ? note : go).focus();
     }
@@ -302,8 +302,9 @@ function renderFactoryShare() {
     error,
     el("div", { class: "factory-actions" }, unpublish, peers.length ? publish : null));
   const put = async (body, button, done) => {
+    if (buttonBusy(button)) return;
     error.textContent = "";
-    button.disabled = true;
+    const restore = markBusy(button);
     try {
       const set = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/publication`, { method: "PUT", body: JSON.stringify(body) });
       toast(done(set));
@@ -311,7 +312,7 @@ function renderFactoryShare() {
       ($("#factory-unpublish-btn") ?? $("#factory-publish-btn"))?.focus();
     } catch (err) {
       error.textContent = err.message;
-      button.disabled = false;
+      restore();
       button.focus();
     }
   };
@@ -451,12 +452,13 @@ async function importFactoryEntry(e, accept, button, error) {
       title: `Accept ${e.publisher}'s report for ${e.name} ${e.version}?`,
       body: `It becomes active without an evaluation on your accounts: its models, folders and grants were ${e.publisher}'s when it passed. This is kept in its history. What it asks for beyond read-only access still needs your sign-off.`,
       confirm: "Import and accept report",
+      irreversible: true,
       focusFallback: () => factoryCatalogControl(entry, "button"),
     });
     if (!ok) return;
   }
-  button.disabled = true;
-  button.textContent = "Importing…";
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Importing…");
   try {
     const imported = await api("/api/factory/imports", {
       method: "POST", body: JSON.stringify({ peer: e.publisher, name: e.name, version: e.version, accept_publisher_report: accept }),
@@ -468,8 +470,7 @@ async function importFactoryEntry(e, accept, button, error) {
     openFactoryAgent(e.name, $("#factory-catalog-btn"), imported.state === "active" ? "overview" : "share");
   } catch (err) {
     error.textContent = err.message;
-    button.disabled = false;
-    button.textContent = "Import";
+    restore();
     button.focus();
   }
 }

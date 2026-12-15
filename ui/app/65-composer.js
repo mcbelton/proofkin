@@ -246,9 +246,11 @@ function updateComposer() {
       : "Describe the task, e.g. “Add unit tests for the parser module”";
   $("#composer-label").textContent = plan ? "Plan" : "Task prompt";
   if (!asking) {
-    $("#send-btn").querySelector("span").textContent = plan ? "Run plan" : task ? "Run"
+    const send = $("#send-btn");
+    send.querySelector("span").textContent = plan ? "Run plan" : task ? "Run"
       : composerBusy ? "Sending…" : "Send";
-    $("#send-btn").disabled = authLost || composerBusy || noProviders || (task && !$("#target").value) || Boolean(developWhy);
+    setButtonBusy(send, composerBusy,
+      authLost || noProviders || (task && !$("#target").value) || Boolean(developWhy));
   }
   if (chatting) {
     renderChatPicker();
@@ -338,13 +340,38 @@ function composerImagesToSend(box) {
   return box.payload();
 }
 
+/** Sets `button`, whose busy state its own code keeps (the composer's Send, #2670): busy, it
+ * stays enabled and focusable, aria-disabled, and its code does nothing with it; disabled only
+ * while it can't act at all, `off` (signed out, no one to send to, nothing to save). */
+function setButtonBusy(button, busy, off) {
+  button.disabled = !busy && Boolean(off);
+  if (busy) {
+    button.setAttribute("aria-disabled", "true");
+    button.setAttribute("data-busy", "");
+  } else {
+    button.removeAttribute("aria-disabled");
+    button.removeAttribute("data-busy");
+  }
+}
+
+/** The id a public or private chat message `text` to `to` goes with (send_id): the one it went
+ * with before when it is sent again, as after a send that failed but may have reached the agent,
+ * so that it goes once; else a new one. */
+function chatMessageSendId(text, to) {
+  if (chat.unsentMessage?.text !== text || chat.unsentMessage?.to !== to) {
+    chat.unsentMessage = { text, to, id: chatUlid() };
+  }
+  return chat.unsentMessage.id;
+}
+
 async function submitComposer(e) {
   e?.preventDefault();
   const chatting = state.mode === "chat";
   const developing = state.mode === "develop";
   const input = $(chatting ? "#chat-input" : developing ? "#develop-input" : "#composer-input");
   const text = input.value.trim();
-  if (!text || composerBusy || $("#send-btn").disabled) return;
+  const send = $("#send-btn");
+  if (!text || composerBusy || buttonBusy(send) || send.disabled) return;
   // An existing issue chosen without its number: the choice asks for it.
   if (state.mode === "plan" && !planTrack.ready()) return;
   const audience = chat.active;
@@ -421,12 +448,16 @@ async function submitComposer(e) {
         // The question shows in its conversation, and its answer as it comes.
         if (!authLost && thread === chat.thread) askAsked(thread, task, chosen, conversation, archived, question);
       } else if (audience === "all") {
-        const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ text }) });
+        const sendId = chatMessageSendId(text, "all");
+        const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ text, send_id: sendId }) });
+        if (chat.unsentMessage?.id === sendId) chat.unsentMessage = null;
         if (res.sent === 0) $("#chat-error").textContent = "No peers were connected, so nobody received the message.";
       } else {
+        const sendId = chatMessageSendId(text, chatKey(privateMessage.recipients));
         const res = await api(PRIVATE_CHAT, {
-          method: "POST", body: JSON.stringify({ text, recipients: privateMessage.recipients }),
+          method: "POST", body: JSON.stringify({ text, recipients: privateMessage.recipients, send_id: sendId }),
         });
+        if (chat.unsentMessage?.id === sendId) chat.unsentMessage = null;
         rememberPrivate([res.item]);
         if (audience === "new" && !authLost) {
           input.value = "";
@@ -626,7 +657,7 @@ function openGrantDialog(peer, opener) {
 async function submitAdd(e) {
   e.preventDefault();
   const button = $("#add-submit");
-  if (button.disabled) return;
+  if (buttonBusy(button)) return;
   const dialog = $("#add-dialog");
   const errorBox = $("#add-error");
   const labelsInput = $("#add-m365-labels");
@@ -667,63 +698,60 @@ async function submitAdd(e) {
     }
     m365 = { labels, tools: $("#add-m365-tools").checked };
   }
-  button.disabled = true;
-  button.textContent = peer ? "Saving…" : "Adding…";
-  try {
-    if (peer) {
-      const upgrade = $("#add-upgrade").checked;
-      // What its control grant covers (#1107): its availability, its limits or both.
-      const availability = $("#add-control").checked;
-      const limits = $("#add-control-limits").checked;
-      const control = availability || limits;
-      const had = {
-        availability: !!peer.can_control && peer.control_scope?.availability !== false,
-        limits: !!peer.can_control && peer.control_scope?.limits !== false,
-      };
-      const scopeChanged = availability !== had.availability || limits !== had.limits;
-      const readings = grant.machine_readings;
-      const hadReadings = !!peer.other_person && !!peer.machine_readings;
-      const followUps = grant.follow_ups;
-      const hadFollowUps = peer.follow_ups !== false;
-      const saved = await confirmAsYou((confirm) => api(`/api/trust/${encodeURIComponent(peer.id)}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          ...grant, m365, github, own, confirm,
-          // Don't overwrite a CLI change to a permission that wasn't edited here.
-          can_upgrade: upgrade !== !!peer.can_upgrade ? upgrade : undefined,
-          can_control: control !== !!peer.can_control ? control : undefined,
-          control_scope: control && scopeChanged ? { availability, limits } : undefined,
-          machine_readings: readings !== hadReadings ? readings : undefined,
-          follow_ups: followUps !== hadFollowUps ? followUps : undefined,
-        }),
-      }));
-      if (!saved) return;
-      if (dialog.open) dialog.close();
-      toast(`Saved what ${peerShown(peer.name)} may do`);
-    } else {
-      // Ticked, adding a peer again keeps what it had: chat follow-ups you turned off for it
-      // stay off until Change… turns them on (#2061).
-      const followUps = grant.follow_ups ? undefined : false;
-      const res = await confirmAsYou((confirm) => api("/api/trust", {
-        method: "POST",
-        body: JSON.stringify({
-          ticket, name: $("#add-name").value.trim() || null, github: github || null, own, m365, confirm, ...grant,
-          follow_ups: followUps,
-        }),
-      }));
-      if (!res) return;
-      if (dialog.open) dialog.close();
-      toast(`${res.name} added to the allowlist`);
+  await busyButton(button, peer ? "Saving…" : "Adding…", async () => {
+    try {
+      if (peer) {
+        const upgrade = $("#add-upgrade").checked;
+        // What its control grant covers (#1107): its availability, its limits or both.
+        const availability = $("#add-control").checked;
+        const limits = $("#add-control-limits").checked;
+        const control = availability || limits;
+        const had = {
+          availability: !!peer.can_control && peer.control_scope?.availability !== false,
+          limits: !!peer.can_control && peer.control_scope?.limits !== false,
+        };
+        const scopeChanged = availability !== had.availability || limits !== had.limits;
+        const readings = grant.machine_readings;
+        const hadReadings = !!peer.other_person && !!peer.machine_readings;
+        const followUps = grant.follow_ups;
+        const hadFollowUps = peer.follow_ups !== false;
+        const saved = await confirmAsYou((confirm) => api(`/api/trust/${encodeURIComponent(peer.id)}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            ...grant, m365, github, own, confirm,
+            // Don't overwrite a CLI change to a permission that wasn't edited here.
+            can_upgrade: upgrade !== !!peer.can_upgrade ? upgrade : undefined,
+            can_control: control !== !!peer.can_control ? control : undefined,
+            control_scope: control && scopeChanged ? { availability, limits } : undefined,
+            machine_readings: readings !== hadReadings ? readings : undefined,
+            follow_ups: followUps !== hadFollowUps ? followUps : undefined,
+          }),
+        }));
+        if (!saved) return;
+        if (dialog.open) dialog.close();
+        toast(`Saved what ${peerShown(peer.name)} may do`);
+      } else {
+        // Ticked, adding a peer again keeps what it had: chat follow-ups you turned off for it
+        // stay off until Change… turns them on (#2061).
+        const followUps = grant.follow_ups ? undefined : false;
+        const res = await confirmAsYou((confirm) => api("/api/trust", {
+          method: "POST",
+          body: JSON.stringify({
+            ticket, name: $("#add-name").value.trim() || null, github: github || null, own, m365, confirm, ...grant,
+            follow_ups: followUps,
+          }),
+        }));
+        if (!res) return;
+        if (dialog.open) dialog.close();
+        toast(`${res.name} added to the allowlist`);
+      }
+    } catch (err) {
+      // Closed while it ran: the error is the toast's.
+      if (dialog.open) errorBox.textContent = err.message;
+      else toast(err.message, "error");
     }
-  } catch (err) {
-    // Closed while it ran: the error is the toast's.
-    if (dialog.open) errorBox.textContent = err.message;
-    else toast(err.message, "error");
-  } finally {
-    button.disabled = false;
-    button.textContent = grantPeer ? "Save" : "Add peer";
-    if (dialog.open && focusLost()) button.focus();
-  }
+  });
+  if (dialog.open && focusLost()) button.focus();
 }
 
 async function removePeer(t) {
@@ -732,6 +760,7 @@ async function removePeer(t) {
     body: "It is disconnected and can no longer connect or run tasks here. You can add it again with its ticket.",
     confirm: "Remove peer",
     danger: true,
+    irreversible: true,
   });
   if (!ok) return;
   try {
@@ -784,11 +813,13 @@ async function loadInvites() {
 }
 
 async function revokeInvite(name, button) {
+  if (buttonBusy(button)) return;
   const ok = await confirmDialog({
     title: `Revoke the invite for ${name}?`,
     body: "The join command will stop working. If the machine has already joined, it stays on the allowlist.",
     confirm: "Revoke invite",
     danger: true,
+    irreversible: true,
   });
   if (!ok) {
     if (!button.isConnected && focusLost()) $("#invite-open").focus();
@@ -796,19 +827,16 @@ async function revokeInvite(name, button) {
   }
   const error = $("#invite-list-error");
   error.textContent = "";
-  button.disabled = true;
-  button.textContent = "Revoking…";
-  try {
-    await api(`/api/invites/${encodeURIComponent(name)}`, { method: "DELETE" });
-    await loadInvites();
-    toast(`Revoked the invite for ${name}`);
-  } catch (err) {
-    error.textContent = err.message;
-  } finally {
-    button.disabled = false;
-    button.textContent = "Revoke";
-    if (focusLost()) (button.isConnected ? button : $("#invite-open")).focus();
-  }
+  await busyButton(button, "Revoking…", async () => {
+    try {
+      await api(`/api/invites/${encodeURIComponent(name)}`, { method: "DELETE" });
+      await loadInvites();
+      toast(`Revoked the invite for ${name}`);
+    } catch (err) {
+      error.textContent = err.message;
+    }
+  });
+  if (focusLost()) (button.isConnected ? button : $("#invite-open")).focus();
 }
 
 function addInviteRow(kind, opener) {
@@ -871,7 +899,7 @@ function clearInviteCommand() {
 async function submitInvite(e) {
   e.preventDefault();
   const button = $("#invite-submit");
-  if (button.disabled) return;
+  if (buttonBusy(button)) return;
   const dialog = $("#invite-dialog");
   $("#invite-error").textContent = "";
   for (const field of e.currentTarget.querySelectorAll("[aria-invalid]")) field.removeAttribute("aria-invalid");
@@ -891,34 +919,31 @@ async function submitInvite(e) {
     name: name || null, shares, checks, model: $("#invite-model").value.trim() || null,
     effort: $("#invite-effort").value || null, expires: $("#invite-expires").value.trim() || null,
   };
-  button.disabled = true;
-  button.textContent = "Creating…";
-  try {
-    const { code } = await api("/api/invites", { method: "POST", body: JSON.stringify(body) });
-    form.reset();
-    $("#invite-folders").replaceChildren();
-    $("#invite-checks").replaceChildren();
-    if (dialog.open) {
-      $("#invite-command").value = `proofkin join ${code}`;
-      form.hidden = true;
-      $("#invite-result").hidden = false;
-      dialog.setAttribute("aria-labelledby", "invite-result-h");
-      $("#invite-copy").focus();
-    } else if (!authLost) {
-      toast("Invite created after you closed the dialog. Revoke it and create another to get a new join command.");
+  await busyButton(button, "Creating…", async () => {
+    try {
+      const { code } = await api("/api/invites", { method: "POST", body: JSON.stringify(body) });
+      form.reset();
+      $("#invite-folders").replaceChildren();
+      $("#invite-checks").replaceChildren();
+      if (dialog.open) {
+        $("#invite-command").value = `proofkin join ${code}`;
+        form.hidden = true;
+        $("#invite-result").hidden = false;
+        dialog.setAttribute("aria-labelledby", "invite-result-h");
+        $("#invite-copy").focus();
+      } else if (!authLost) {
+        toast("Invite created after you closed the dialog. Revoke it and create another to get a new join command.");
+      }
+      loadInvites();
+    } catch (err) {
+      if (dialog.open) showInviteError(err.message);
+      else if (!authLost) {
+        $("#invite-error").textContent = err.message;
+        toast(err.message, "error");
+      }
     }
-    loadInvites();
-  } catch (err) {
-    if (dialog.open) showInviteError(err.message);
-    else if (!authLost) {
-      $("#invite-error").textContent = err.message;
-      toast(err.message, "error");
-    }
-  } finally {
-    button.disabled = false;
-    button.textContent = "Create invite";
-    if (dialog.open && !form.hidden && focusLost()) button.focus();
-  }
+  });
+  if (dialog.open && !form.hidden && focusLost()) button.focus();
 }
 
 async function copyInviteCommand() {

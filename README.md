@@ -10430,9 +10430,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   ones stay). Failed ones stay until you clear them: a task that failed, and a plan whose
   newest run failed (see below), so you can look at them first, or while the boss waits to
   resume them. The button stays in the **Tasks** head; while nothing that didn't fail can
-  go it is disabled and says why ("Nothing finished to clear: plans that run, wait or are
-  being resumed stay", as its tooltip and to screen readers), and its confirmation says the
-  failed ones stay. While failed plans or tasks can be cleared, the head says how many ("2
+  go it is aria-disabled (it keeps the focus, and pressing it does nothing) and says why
+  ("Nothing finished to clear: plans that run, wait or are being resumed stay", as its
+  tooltip and to screen readers). It clears at once, with no question: an **Undo** under the
+  **Tasks** head ("Cleared 3 finished tasks; failed ones stay: Undo brings it back for 10
+  minutes.") brings them back, where they were, for 10 minutes. While failed plans or tasks can be cleared, the head says how many ("2
   failed, kept until you clear them") and offers **Select failed**, which ticks them and
   shows the bar below. A plan that failed while a run resuming it goes on has no box: once
   you select something, the bar says "Plan N is resumed in plan M: clear it with that run".
@@ -10440,14 +10442,20 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   included, tick
   the box on each finished plan or task card (done, failed or cancelled; running and waiting
   ones have none): a bar then offers **Select failed**, **Select all finished** and **Clear
-  selected (N)**, which asks once, saying how many plans and tasks go. A plan goes with its
+  selected (N)**, which runs at once, offering an inline **Undo** for ten minutes in place of
+  a question. While a clear is sent, its button says "Clearing…" and does nothing more if
+  pressed again. A plan goes with its
   steps, and evidence runs stay either way. The boxes are labeled for screen readers, the
   bar's buttons are reached with Tab, and once nothing is selected focus goes back to the
   **Tasks** heading. The page clears them with `DELETE /api/tasks` and a body such as
   `{"plans": [7], "tasks": [3, 5]}`: only those go, failed or not, and it refuses the whole
   list, clearing nothing, if one of them hasn't finished (409), isn't in the list (404) or is
   a plan's step (400: clear its plan). Without a body it clears every finished one but the
-  failed ones, as **Clear finished** does.
+  failed ones, as **Clear finished** does. Its answer's `undo` (`{"cleared": ID, "undo_ms":
+  600000}`, or null when nothing was cleared) names what `POST /api/tasks/restore` with
+  `{"cleared": ID}` brings back; after 10 minutes that is refused (404). The plans and tasks
+  go back once, and their images stay until that window ends. The window is kept in memory,
+  so restarting the agent ends it early, and then they are gone.
   A plan and the runs that resume it go together: they show as one card (see
   [Resume…](#web-ui-resume)) with one box, on the outer card, offered once the newest run
   has finished, and both **Clear finished** and **Clear selected** clear the whole family
@@ -10838,7 +10846,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   windows, honours reduced motion. From 1180 px wide down the page scrolls instead of
   squeezing the composer, while the conversation and its composer stay in view. On phones
   the feed scrolls in itself and the composer is shorter, so both fit the first screen.
-  Anything that deletes or withdraws something asks first, in the page, saying what stays.
+  Friction follows recoverability: what can be undone (clearing finished tasks, removing a
+  handler, deleting a conversation) runs at once, with a timed **Undo** on the row or card it
+  changed; anything that can't be undone, or leads to a merge, asks first, in the page, saying
+  what is lost and what stays. [The UX guidelines](docs/ux-guidelines.md#audit-of-confirmdialog-callers)
+  list each action's tier. While a button's request runs it is `aria-disabled` and says so
+  (*Saving…*), keeps its focus and ignores a second click, and a form that isn't complete yet
+  keeps its main button enabled and shows what is missing.
 - **Your layout**: the peers pane (left) and the tasks pane (right) each have a head with
   their counts ("3 online", "1 running"), a **Maximize** button and a collapse button.
   Collapsed, a pane is a slim rail with its title and counts, and the conversation takes the
@@ -11242,7 +11256,11 @@ The web UI's API has the routes, for the owner only, as Develop's are:
 `POST /api/chat/ask` goes on in a kept conversation given its id as `conversation`, and
 starts a new one without it. Its answer names the `conversation`, and the
 `archived_conversation` archived to make room, if one was. A private message's item names its
-`conversation`. Live updates come on the page's event stream as
+`conversation`. A message to every peer (`POST /api/chat`) or a private one
+(`POST /api/private-chat`) may carry a `send_id`, a ULID the page makes once per message: sent
+again with the same id, as after a lost answer, it goes no further and gets the first send's
+answer (409 while that send is still going; the agent keeps the ids of its latest sends until it
+restarts). Live updates come on the page's event stream as
 `{"type": "chats", "conversation"}`, with `"deleted": true` once it is deleted, and as
 `{"type": "chats"}` when the retention changes; a conversation's working memory as
 `{"type": "chat-memory", "conversation"}` once you change it or an update of it ends, by its
@@ -11611,15 +11629,29 @@ sharing and hold one live stream at most; a hidden tab closes its stream and, sh
 shows a change made meanwhile, in its open private chat too; and a save the agent never
 answers gives its button back with the message once the page's clock passes 15 s.
 The `dialogs` project (`e2e/tests/dialog-contract.spec.mjs`) checks the dialog contract
-(#2565). Rule 8 reads every confirmation in the scripts the page serves, and fails one whose
-title or button says "Are you sure?", "OK" or "Confirm", whose action label doesn't name a verb
-and its object ("Turn off" fails, "Stop connections" passes), or that leads to a merge without
-opening on Cancel. Each one is then shown through the page's own `confirmDialog`: an
-alertdialog named by its title, whose first focus is Cancel exactly when it can't be undone.
+(#2565), with friction by how recoverable an action is (#2672). Rule 8 reads every
+confirmation in the scripts the page serves and sorts it into a tier
+([e2e/ux/tiers.mjs](e2e/ux/tiers.mjs)): a recoverable action, such as removing an inbox handler
+or clearing finished tasks, fails if it confirms at all, as it runs at once with an Undo
+instead; one that leads to a merge, or can't be undone, fails unless it opens on Cancel (or on
+the field where its object's name is typed). Any confirmation fails if its title or button says
+"Are you sure?", "OK" or "Confirm", or its action label doesn't name a verb and its object
+("Turn off" fails, "Stop connections" passes). Each one left is then shown through the page's
+own `confirmDialog`: an alertdialog named by its title, whose first focus is Cancel exactly
+when it can't be undone, and that Escape and Cancel each close without doing anything.
 **Release all merges** is opened from Settings as a person opens it, and Escape keeps every
 merge held. Rule 9 opens each form dialog: unchanged, Escape and its Cancel close it at once;
 changed, each asks "Discard …?" with **Keep editing** focused, Keep editing goes back to the
 field with the edit kept, and **Discard** closes it.
+The `recoverable-light` and `recoverable-dark` projects (`e2e/tests/recoverable.spec.mjs`)
+check an Undo and busy buttons (#2672, #2670) in Settings › Inbox, on agents of their own.
+**Remove** on a handler removes it at once, with no confirm; an **Undo** shows on the Inbox
+actions card, is said in a polite status, passes the checks above and axe, and brings the
+handler back. Once the window the agent answers ends (on the page's clock), the Undo goes and
+the handler stays removed. While **Turn off** or **Undo** waits on the agent, its button says
+so ("Turning off…"), is `aria-disabled` but keeps the focus, and a click, Enter or Space sends
+nothing more; it is as it was after the agent refuses, with the agent's words shown, and after
+it succeeds.
 The `standin-setup-light` and `standin-setup-dark` projects
 (`e2e/tests/standin-setup.spec.mjs`) walk the stand-in's
 [Set up answering here](docs/stand-in.md) (#1847) with the keyboard alone, at the three widths
@@ -11663,6 +11695,7 @@ npx playwright test                 # all: the self-test and every screen in bot
 npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
+npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
 npx playwright test --project inbox-settings-light --project inbox-settings-dark    # Inbox settings and Assigned work
 npx playwright test --project light -g "Plan table"

@@ -298,13 +298,15 @@ const docsView = (() => {
     e?.preventDefault();
     const error = $("#docs-error");
     const submit = $("#docs-submit");
+    // Busy, it ignores another press: aria-disabled (#2670), so that it keeps its focus.
+    if (submit.getAttribute("aria-disabled") === "true") return;
     const body = request();
     error.textContent = "";
     if (!body) {
       error.textContent = "Choose where the documents are: there is none of this kind here.";
       return;
     }
-    submit.disabled = true;
+    submit.setAttribute("aria-disabled", "true");
     submit.textContent = "Opening…";
     $("#docs-status").textContent = "";
     const ticket = ++generation;
@@ -336,7 +338,7 @@ const docsView = (() => {
       error.textContent = err.message;
     } finally {
       if (ticket === showing) {
-        submit.disabled = false;
+        submit.removeAttribute("aria-disabled");
         submit.textContent = "Show documents";
       }
     }

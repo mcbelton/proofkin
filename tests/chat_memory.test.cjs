@@ -10,6 +10,8 @@
 // own code on the small fake page of tests/fake-page.cjs, the agent played by a fake fetch that
 // answers the panel's routes as src/ui/chat_memory.rs does, and timers the cases run themselves.
 const assert = require("node:assert/strict");
+// A button busy while its request runs (#2670): aria-disabled, never disabled.
+const busyHeld = (b) => Boolean(b) && b.getAttribute("aria-disabled") === "true" && !b.disabled;
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -504,7 +506,7 @@ async function editCases() {
   await fire($("#chat-memory-i1-text"), "keydown", { key: "Enter" });
   const save = item("i1").querySelector('button[type="submit"]');
   assert.equal(save.textContent, "Saving…");
-  assert.ok(save.disabled);
+  assert.ok(busyHeld(save), "busy, it keeps its focus (#2670)");
   release();
   await tick();
   assert.deepEqual(posts("/memory/items/i1").at(-1).body, { text: "Hold the launch review on Thursday at 4 PM", kind: "decision" });
@@ -546,7 +548,7 @@ async function pinForgetCases() {
   const unpinning = fire(action(item("i2"), "Unpin"), "click");
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(item("i2").querySelector('[data-focus="i2:pin"]').textContent, "Unpinning…");
-  assert.ok(action(item("i2"), "Edit").disabled, "nothing else runs for it meanwhile");
+  assert.ok(busyHeld(action(item("i2"), "Edit")), "nothing else runs for it meanwhile");
   release();
   await unpinning;
   await tick();

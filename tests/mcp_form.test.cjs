@@ -21,7 +21,7 @@ const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
 const toasts = [];
-const sandbox = Object.assign(loadApp({}), {
+const sandbox = Object.assign(loadApp({ crypto: require("node:crypto").webcrypto }), {
   document,
   Node,
   HTMLElement: Element,
@@ -59,14 +59,14 @@ async function offered() {
 }
 
 /** Offers the server from the form's button: while the agent checks, installs and offers it,
- * the button is disabled and says so. */
+ * the button is busy (aria-disabled, so it keeps its focus) and says so. */
 async function offer() {
   const f = page.tools.f;
   const done = fire(f.submit.closest("form"), "submit");
-  assert.ok(f.submit.disabled, "the button is disabled while the agent answers");
+  assert.deepEqual([f.submit.getAttribute("aria-disabled"), f.submit.disabled], ["true", false], "the button is busy while the agent answers");
   assert.equal(f.submit.textContent, "Installing…");
   await done;
-  assert.ok(!f.submit.disabled);
+  assert.ok(!f.submit.hasAttribute("aria-disabled") && !f.submit.disabled);
   assert.equal(f.submit.textContent, "Offer server");
 }
 

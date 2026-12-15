@@ -56,7 +56,7 @@ function taskAskAgainNodes(t) {
   else if (offer) {
     const busy = taskAskAgainBusy.has(t.id);
     nodes.push(el("div", { class: "task-actions" }, el("button", {
-      type: "button", class: "btn small", "data-ask-again": t.id, "data-icon": "refresh", disabled: busy,
+      type: "button", class: "btn small", "data-ask-again": t.id, "data-icon": "refresh", ...drawnBusy(busy),
       title: "Ask the same responder this question again, with the same provider, model and effort",
       "aria-label": busy ? null : `Ask again: task #${t.id}'s question`,
       onclick: () => askTaskAgain(t),
@@ -74,9 +74,13 @@ function taskAskAgainNodes(t) {
 async function askTaskAgain(t) {
   const offer = taskAskAgainOffer(t);
   if (!offer?.body || taskAskAgainBusy.has(t.id)) return;
+  const button = () => document.querySelector(`[data-ask-again="${t.id}"]`);
+  // Drawn again, busy (#2670): the button keeps the focus it had.
+  const focused = document.activeElement === button();
   taskAskAgainBusy.add(t.id);
   taskAskAgainErrors.delete(t.id);
   renderTasks();
+  if (focused) button()?.focus();
   let asked = null;
   try {
     const { context, ...task } = await api("/api/chat/ask", { method: "POST", body: JSON.stringify(offer.body) });
@@ -92,6 +96,6 @@ async function askTaskAgain(t) {
     taskAskAgainBusy.delete(t.id);
     renderTasks();
     if (asked) showStep(asked.id);
-    else document.querySelector(`[data-ask-again="${t.id}"]`)?.focus();
+    else button()?.focus();
   }
 }

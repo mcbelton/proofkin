@@ -322,7 +322,7 @@ async function answer(method, p, body) {
 const requests = [];
 const toasts = [];
 const sandbox = Object.assign(loadApp({}), {
-  document, Node, HTMLElement: Element,
+  document, Node, HTMLElement: Element, crypto: globalThis.crypto,
   CSS: { escape: (s) => String(s) },
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
@@ -399,7 +399,8 @@ const setupOf = (name) => rowOf(name)?.querySelector("button.standin-setup-open"
 async function save(busy = "Saving…") {
   const done = fire($("#standin-setup-form"), "submit");
   assert.equal($("#standin-setup-submit").textContent, busy);
-  assert.ok($("#standin-setup-submit").disabled && $("#standin-setup-skip").disabled, "its buttons are off while it sends");
+  const held = (b) => b.getAttribute("aria-disabled") === "true" && !b.disabled;
+  assert.ok(held($("#standin-setup-submit")) && held($("#standin-setup-skip")), "its buttons are held, keeping focus, while it sends (#2670)");
   await done;
 }
 

@@ -217,7 +217,8 @@ async function cardCases() {
   assert.equal(auto.querySelector(".form-error").getAttribute("role"), "alert");
   assert.equal(card(10).querySelector(".plan-children").children.length, 1);
 
-  // Two quick clicks make one request; meanwhile the button says so and is disabled.
+  // Two quick clicks make one request; meanwhile the button says so and is busy: aria-disabled,
+  // never disabled, so that it keeps the focus (#2670).
   let open;
   gate = new Promise((resolve) => { open = resolve; });
   answer = (r) => {
@@ -227,9 +228,12 @@ async function cardCases() {
     return { body: { plan: 30, run: "r30", steps: {} } };
   };
   const clicked = now();
+  clicked.focus();
   const firstClick = fire(clicked, "click");
   assert.equal(now().textContent, "Resuming…");
-  assert.ok(now().disabled);
+  assert.equal(now().getAttribute("aria-disabled"), "true");
+  assert.ok(!now().disabled);
+  assert.equal(document.activeElement, now(), "the busy button keeps the focus");
   const again = [fire(clicked, "click"), fire(now(), "click")];
   open();
   await Promise.all([firstClick, ...again]);
@@ -249,6 +253,7 @@ async function cardCases() {
   assert.equal(card(20).querySelector(".plan-auto .form-error").textContent, refusal);
   assert.equal(now().textContent, "Resume now");
   assert.ok(!now().disabled);
+  assert.equal(now().getAttribute("aria-disabled"), null);
   assert.equal(document.activeElement, now(), "focus stays on the button");
 
   // Two resumes: the second inside the first.

@@ -89,6 +89,8 @@ const tuesdays = line("Release on Tuesdays only.", "2026-12-01 09:00:00", "on th
 const feed = $("#develop-feed");
 const card = () => feed.querySelectorAll(".develop-approval").at(-1);
 const button = (root, text) => root.querySelectorAll("button").find((b) => b.textContent === text);
+// A button held while a request runs (#2670): aria-disabled, never disabled, so it keeps its focus.
+const held = (b) => b.getAttribute("aria-disabled") === "true" && !b.disabled;
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 /** A card's facts: each term with what its description says, a line each. */
 const facts = (root) => {
@@ -181,7 +183,7 @@ async function rememberCases() {
   await fire(form, "submit");
   assert.equal(error.textContent, "the session is busy: try again");
   assert.equal(input.value, mine);
-  assert.ok(card().querySelectorAll("button").every((b) => !b.disabled));
+  assert.ok(card().querySelectorAll("button").every((b) => !b.disabled && !held(b)));
   assert.equal(document.activeElement, button(form, "Approve as edited"));
 
   // Approved as the owner worded it: it says so while it runs, and the card then says what
@@ -198,8 +200,8 @@ async function rememberCases() {
   };
   const approving = fire(form, "submit");
   await tick();
-  assert.ok(button(card(), "Approving…").disabled, "it says so while it runs");
-  assert.ok(button(card(), "Approve").disabled && button(card(), "Reject…").disabled);
+  assert.ok(held(button(card(), "Approving…")), "it says so while it runs, keeping its focus (#2670)");
+  assert.ok(held(button(card(), "Approve")) && held(button(card(), "Reject…")));
   open();
   await approving;
   gate = Promise.resolve();
@@ -298,7 +300,7 @@ async function retryCases() {
     },
   };
   await fire(card().querySelector(".develop-reword"), "submit");
-  assert.ok(button(card(), "Approving…").disabled);
+  assert.ok(held(button(card(), "Approving…")));
   assert.equal(toasts.at(-1), "Approving: the change is being made, and the lead is told what came of it");
   const already = "the owner decided that already";
   const failed = { ...request, error: already };
@@ -318,7 +320,7 @@ async function retryCases() {
   };
   await fire(again, "click");
   assert.equal(card().querySelector(".form-error").textContent, "", "no stale failure while it runs again");
-  assert.ok(button(card(), "Approving…").disabled);
+  assert.ok(held(button(card(), "Approving…")));
 
   // A page that didn't send that approval (opened since) doesn't know the owner's words: the
   // card offers Approve, as the lead proposed it, and Edit decision… with the lead's words.
@@ -344,7 +346,7 @@ async function retryCases() {
   assert.equal(again.getAttribute("aria-describedby"), "develop-approval-r5-h", "no words of yours to say");
   assert.equal(card().querySelector(".develop-reword input").value, words);
   await fire(again, "click");
-  assert.ok(button(card(), "Approving…").disabled);
+  assert.ok(held(button(card(), "Approving…")));
 
   // A request with no words to edit is approved again as it is, whichever page sent it.
   const forget = {
@@ -363,7 +365,7 @@ async function retryCases() {
     },
   };
   await fire(button(card(), "Try again"), "click");
-  assert.ok(button(card(), "Approving…").disabled);
+  assert.ok(held(button(card(), "Approving…")));
 }
 
 function textCases() {

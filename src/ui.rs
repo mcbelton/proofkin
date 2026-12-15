@@ -50,6 +50,7 @@ mod chat_recall;
 mod chat_tools;
 mod chats;
 mod checks;
+mod cleared_tasks;
 mod connect;
 mod decisions;
 mod develop;
@@ -63,6 +64,7 @@ pub mod hosts;
 mod idea_check;
 mod idea_preview;
 mod ideas;
+mod idempotency;
 mod images;
 mod inbox;
 mod invites;
@@ -685,6 +687,9 @@ struct Shared {
     /// The owner's kept chat conversations' answers coming (see [`chats`]).
     chats: chats::Chats,
     tasks: Mutex<Vec<TaskView>>,
+    /// The tasks cleared less than [`cleared_tasks::UNDO_MS`] ago, which the owner can still
+    /// bring back (#2672).
+    cleared: Mutex<cleared_tasks::ClearedTasks>,
     /// How to cancel each running task, for `DELETE /api/tasks/{id}`.
     running: Mutex<HashMap<u64, TaskControl>>,
     /// How to pause and resume each running plan and its steps, by plan ID (#1035).
@@ -1730,6 +1735,7 @@ async fn start_inner(
         workiq_chat: Arc::default(),
         chats: chats::Chats::default(),
         tasks: Mutex::new(tasks),
+        cleared: Mutex::default(),
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
         plans: Mutex::default(),
@@ -2217,6 +2223,7 @@ async fn start_inner(
                 .layer(attached_limit())
                 .delete(clear_tasks),
         )
+        .route("/api/tasks/restore", post(cleared_tasks::restore))
         .route("/api/tasks/{id}", delete(cancel_task))
         .route("/api/tasks/{id}/images/{at}", get(images::task_image))
         .route("/api/images/takes", get(images::takes))
@@ -2716,6 +2723,10 @@ async fn start_inner(
             "/api/inbox/actions/{kind}",
             put(inbox::set_handler).delete(inbox::remove_handler),
         )
+        .route(
+            "/api/inbox/actions/{kind}/restore",
+            post(inbox::restore_handler),
+        )
         .route("/api/inbox/runs", get(inbox::list_runs))
         .route(
             "/api/inbox/runs/{run}/proposals/{n}/grade",
@@ -2864,6 +2875,11 @@ async fn start_inner(
         )
         // Remote access: for this computer alone, never through an allowed host.
         .merge(tunnel::routes(&shared))
+        // Approve, Merge and Send act once for their Idempotency-Key (#2670), once signed in.
+        .route_layer(middleware::from_fn_with_state(
+            idempotency::Replies::default(),
+            idempotency::once,
+        ))
         .route_layer(middleware::from_fn_with_state(
             shared.clone(),
             sessions::require_token,
