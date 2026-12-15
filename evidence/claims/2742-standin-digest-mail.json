@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STAND-DIGEST-MAIL-LAYOUT",
+      "area": "stand-in",
+      "claim": "The stand-in's digest by mail to the owner's own address is laid out to scan (#2742, Digest::mail_text in src/standin/digest.rs), in plain text as the mail is sent. After the line naming the period, each section has its title in capitals, underlined, with how many items it lists (SUMMARY, then WAITING FOR YOU first, then REPLIES WHOSE POST FAILED, KNOWLEDGE GAPS, ANSWERED, REACTIONS TO QUESTIONS THAT MENTION YOU, BY PLACE, AGENT NOT RUNNING and WORK IQ BUDGET SPENT), two blank lines before it and what to do about its items below it. Each item is numbered, a blank line apart, with a label on each line: Question with the cleaned gist of at most 120 characters, one line with its secrets redacted, then From, Asked, In, Topic, Source, Confidence, Draft, Marked, Reaction, Not posted, Failed as they apply, and ID. A question sent with paragraphs, numbered and bulleted lists or a table shows only as that gist, never its raw lines. The watcher sends this text by mail; proofkin standin digest prints the digest as before, and the Teams digest, the subject, who receives it and when are unchanged: the Teams digest still holds only the counts.",
+      "tests": [
+        "lib::standin::digest::the_digest_by_mail_has_headings_and_labeled_items_with_the_waiting_ones_first",
+        "lib::standin::digest::when_the_owner_is_back_the_digest_goes_by_mail_in_full_once"
+      ]
+    }
+  ]
+}

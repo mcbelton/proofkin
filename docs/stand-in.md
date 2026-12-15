@@ -432,6 +432,7 @@ is still its own. The owner gets a digest, built from the log alone, without the
 - and by mail or Teams, through the existing
   [sign-off notice setting](../README.md#sign-off-notices-in-teams-or-mail). By mail, to the
   owner's own address, it has the full detail, with the places and the knowledge gaps below.
+  Its layout is described under [The digest mail](#the-digest-mail).
   In a Teams chat, which may have other members, it has only the counts and a pointer to the
   web UI: the questions by decision, how many messages wait, how many messages taken had no
   source, and how many posts failed, times the agent wasn't running and days the budget was
@@ -501,6 +502,31 @@ the period that still waits. `proofkin standin digest` and the web UI's **Stand-
 the period in progress so far, else the last one (`--since` for another time), and where the
 last digest went.
 
+#### The digest mail
+
+Since [#2742](https://github.com/mcbelton/proofkin/issues/2742) the mail is laid out to be
+scanned, not read through:
+
+- Each section has its own heading in capitals, underlined, with how many items it lists, and
+  two blank lines before it: SUMMARY (the counts), then WAITING FOR YOU, which matter most, then
+  the replies whose post failed, the knowledge gaps, the answered questions, the reactions, BY
+  PLACE, the times the agent wasn't running and the days the Work IQ budget was spent. Under a
+  heading is what to do about its items, such as the command that marks one done.
+- Each question is a numbered item, a blank line apart from the next, not a run of text: its
+  gist (`Question:`), who asked (`From:`), when (`Asked:`), where (`In:`), then its topic,
+  sources, confidence, a `Draft:` line when the stand-in's draft answer waits too, the mark,
+  the reaction and why it wasn't posted, as they apply, and its `ID:` last, each on a line of
+  its own, so the eye finds them in the same place every time.
+- The gist is unchanged: one line of at most 120 characters, with secrets redacted. The mail
+  is plain text and doesn't carry a question's paragraphs, lists or tables: they are in the web
+  UI (see [How a question reads](#how-a-question-reads)).
+
+Nothing else about the digest changes: what it counts, its redaction, when and whether it is
+sent (the sign-off notice setting, once, the daily digest) and where it goes (the owner's own
+address). The digest in a Teams chat is still only the counts and a pointer to the web UI. The
+mail's subject still has only the counts, and `proofkin standin digest` prints the digest as
+before.
+
 ### Answering from the queue
 
 The owner can mark a queued question done (`proofkin standin queue done <id>`, or **Done** in
@@ -537,9 +563,9 @@ the web UI's **Stand-in** card), or answer it
   before it did, the name comes from the entry: a Teams channel, or a chat, group chat or
   meeting chat with the asker. The web API's queue and log entries give it as `chat_name`,
   next to the raw ID in `where`. They also give the question as the owner reads it, as
-  `question_shown`. A Teams message's text keeps one blank line between paragraphs, whatever
-  empty paragraphs and line breaks it was sent with, and one line for each list item. The
-  digest gives each question's place on an `in:` line, and as `chat_name` in its JSON.
+  `question_shown`, which keeps the message's paragraphs, lists and tables (see [How a
+  question reads](#how-a-question-reads)). The digest gives each question's place on an `in:`
+  line (`In:` in the mail), and as `chat_name` in its JSON.
 - **Save to topic** appends the question and answer to the first knowledge base topic of the
   chosen stand-in topic as an FAQ entry, which the stand-in answers from from then on:
 
@@ -571,6 +597,45 @@ The answer dialog names where the question was asked (`chat_name`) and quotes it
 reads it (`question_shown`). A long question's quote is capped in height and scrolls on its
 own, a Tab stop for the keyboard, and the dialog's error and buttons stay at its bottom, so
 **Your answer** and **Send to asker** stay in view.
+
+#### How a question reads
+
+The same question reads the same way everywhere the web UI shows it
+([#2742](https://github.com/mcbelton/proofkin/issues/2742)): in **Waiting for you**, in the
+log and in a suggested reaction's card under "Suggested reactions". Before, the log ran a long
+question into one paragraph after "Question:", and the reaction cards put it into ordinary
+paragraphs. Now each card sets the question apart from who asked, when and where, and from the
+reply, and shows `question_shown`:
+
+- **Paragraphs** stay paragraphs: one blank line between them, whatever empty paragraphs and
+  line breaks the message was sent with. Surplus blank lines are collapsed, and a line's
+  trailing spaces are dropped.
+- **Lists** keep one line for each item, numbered or bulleted, with its marker as written. A
+  Teams numbered list keeps its numbers (`1.`, `2.`, from its start) and a bulleted one reads
+  `- `, as the watcher saves them.
+- **Tables** show as tables: the watcher saves a Teams table a row a line, each cell's text on
+  one line and the cells apart by tabs (an empty cell kept in its place), and the card shows
+  those rows and cells, as it does rows typed between `|`s (a row of only dashes making the
+  rows above it the header).
+- **Long text is clamped.** A long question shows its first lines in a box of limited height,
+  with its full text one press away (a control on the card opens it, and closes it again): the
+  whole text is in the page and reachable from the keyboard and a screen reader, not cut. A
+  long word, such as a link or an ID, wraps instead of widening the card.
+- **Plain text stays inert.** The question is shown as text, never as HTML or markdown: a tag,
+  a link or a `*star*` in it is shown as typed, and no part of it is run, opened or styled.
+- **Breaks are never guessed.** The text shows the breaks Teams sent, and no others. A question
+  sent as one line, such as "Can you check 1. the build 2. the tests?", stays one line: the
+  stand-in doesn't split it at numbers or dashes in prose.
+
+This covers entries already in the log too: any entry that was saved with its line breaks
+shows them, with no change to the log. An entry saved as one line shows as one line, and a
+Teams table or numbered list saved before #2742 keeps the text it was saved with (its rows on
+their own lines, its cells run together; its items with `- `).
+
+It changes only how the owner reads a question, and how a new Teams question's numbered lists
+and tables are saved as text (before, a numbered item read `- ` and a row's cells ran together;
+the model reads the question as saved). What the stand-in decides, what it posts and to whom
+are unchanged.
 
 #### Drafting the answer with the stand-in's model
 
@@ -2126,8 +2191,9 @@ Since [#2038](https://github.com/mcbelton/proofkin/issues/2038) (see
   why the template went instead. `POST /api/standin/try` gives `writing` (`tone`, `html` or
   `template`, `parts`, `shown`, `tone_shown`).
 - **Waiting for you** lists, under "Suggested reactions", each reaction the stand-in suggested
-  for a question that mentions the owner, with who asked, when and where, the question, the
-  reaction, what it means and why it fits, and why it wasn't added when Work IQ refused it.
+  for a question that mentions the owner, with who asked, when and where, the question (read
+  as in [How a question reads](#how-a-question-reads)), the reaction, what it means and why it
+  fits, and why it wasn't added when Work IQ refused it.
   **Dismiss** takes one off (`POST /api/standin/log/{id}/reaction/dismiss`); the log keeps it.
   `GET /api/standin/queue` gives them as `reactions`.
 - **The log** shows each written reply as posted, what the writing step did, and the reaction,

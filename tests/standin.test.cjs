@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop|a-topic-is-added-with-no-knowledge-then-given-sources|the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits|a-knowledge-refusal-shows-the-web-apis-words|a-topic-with-knowledge-keeps-its-card-and-change> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop|a-topic-is-added-with-no-knowledge-then-given-sources|the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits|a-knowledge-refusal-shows-the-web-apis-words|a-topic-with-knowledge-keeps-its-card-and-change|questions> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -19,7 +19,7 @@ const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "
   "digest", "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources", "writing",
   "practice", "going-live", "evals", "learning", "learning-stop", "a-topic-is-added-with-no-knowledge-then-given-sources",
   "the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits", "a-knowledge-refusal-shows-the-web-apis-words",
-  "a-topic-with-knowledge-keeps-its-card-and-change"];
+  "a-topic-with-knowledge-keeps-its-card-and-change", "questions"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -800,7 +800,7 @@ async function logCases() {
     const entry = queue[i];
     const asker = entry.asker.id === entry.asker.name ? entry.asker.name : `${entry.asker.name} (${entry.asker.id})`;
     assert.equal(entry.chat_name, chats[entry.id]);
-    assert.equal(words(li), `${asker} Asked ${stamp(entry.at_ms)} in ${chats[entry.id]} ${entry.question} ${goes[entry.id]} Answer… Done`);
+    assert.equal(words(li), `${asker} Asked ${stamp(entry.at_ms)} in ${chats[entry.id]} Question: ${entry.question} ${goes[entry.id]} Answer… Done`);
     const done = li.querySelector(".standin-done");
     assert.equal(done.getAttribute("type"), "button");
     assert.equal(done.getAttribute("aria-label"), `Done: ${entry.asker.name}'s question, asked ${stamp(entry.at_ms)}`);
@@ -2388,7 +2388,7 @@ async function draftsCases() {
   // Send, Edit…, Answer… and Discard in place of Answer… and Done.
   const f6 = entry("f6f6f6f6");
   const shown = words(itemOf("f6f6f6f6"));
-  assert.ok(shown.startsWith(`Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in a group chat with Megan Bowen ${f6.question} `
+  assert.ok(shown.startsWith(`Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in a group chat with Megan Bowen Question: ${f6.question} `
     + `The stand-in's draft answer, from the topic payments-release: ${f6.draft.answer} Payments release plan · Dates `
     + `Confidence ${f6.confidence.score} of 100 (${f6.confidence.level})`), shown);
   assert.ok(shown.endsWith("Send posts it in a group chat with Megan Bowen, quoting their question, with the stand-in's label "
@@ -3360,7 +3360,7 @@ async function writingCases() {
   const item = (id) => $(`#standin-reactions li[data-id="${id}"]`);
   const f6 = suggested[0];
   assert.ok(!f6.chat_name.startsWith("19:"), f6.chat_name);
-  assert.equal(words(item("f6f6f6f6")), `Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in ${f6.chat_name} ${f6.question} `
+  assert.equal(words(item("f6f6f6f6")), `Megan Bowen (megan@contoso.com) Asked ${stamp(f6.at_ms)} in ${f6.chat_name} Question: ${f6.question} `
     + "Suggested reaction: 🎉 (congratulations): the message congratulates you or shares good news. Dismiss");
   const a7 = words(item("a7a7a7a7"));
   assert.ok(a7.includes("Suggested reaction: ✅ (answered or done): the stand-in answered it. Not added: Work IQ refused it "
@@ -3913,6 +3913,147 @@ async function aTopicWithKnowledgeKeepsItsCardAndChange() {
   assert.equal(words(card()), shown);
 }
 
+// ---------- a question as it was asked, in the queue, the log and the reactions (#2742) ----------
+async function questionsCases() {
+  const Q = vm.runInContext("({ renderStandinReactions, standinQuestionBlocks })", sandbox);
+  const { audit } = auditing();
+  // Each element's tag and class with its children, or a text node's text: what a block shows.
+  const shape = (n) => (n.childNodes
+    ? [n.localName, n.getAttribute("class") ?? "", ...n.childNodes.map(shape)]
+    : n.textContent);
+  const quoteIn = (sel, id) => $(`${sel} li[data-id="${id}"] .standin-question-text`);
+  const moreIn = (sel, id) => $(`${sel} li[data-id="${id}"] .standin-question-more`);
+  const injection = '<img src=x onerror="alert(1)"> <script>alert(2)</script> **bold** [link](https://evil.example) javascript:alert(3) &lt;b&gt;';
+  const token = `https://example.com/${"a".repeat(300)}`;
+  // A question from Teams as saved, with its paragraphs, lists, tables, runs of blank lines
+  // (one with an invisible character), an HTML injection and numbers in prose.
+  const asked = [
+    "Hi Alice,", "", "", "", "Two things for the release:", "1. the date", "2) the owner", "",
+    "- the runbook", "* the rollback plan", "• the sign-off", "",
+    "Region\tOwner\tDate", "EU\tMegan\t1 March", "US\tAdele\t2 March", "",
+    "| Step | Who |", "| --- | :-: |", "| Build | Bob |", "",
+    "See items 1. and 2. above before step 3. happens, and 4) too.", "", injection, "",
+    "Kind regards,   ", "Megan", " \u200b ", "", "",
+  ].join("\r\n");
+  const entry = (id, question, extra = {}) => ({
+    id, at_ms: 1_700_000_000_000, asker: { id: "megan@contoso.com", name: "Megan Bowen" }, chat_name: "Release chat",
+    where: "19:release@thread.v2", decision: "take-message", rule: "no-topic", reason: "No topic covers it", waits: true,
+    question, ...extra,
+  });
+  const multiline = entry("q1q1q1q1", asked.replace(/\r\n/g, " "), {
+    question_shown: asked, reaction: { emoji: "eyes", why: "the message asks you to look", reacted: { state: "suggested" } },
+  });
+  // An entry logged before question_shown, its saved line breaks only in its question.
+  const legacy = entry("q2q2q2q2", "Before the cut-off:\n\n\n\n1. tests\n2. docs\n\n\nThanks");
+  const long = entry("q3q3q3q3", Array.from({ length: 12 }, (_, i) => `Line ${i + 1} of a long question.`).concat(token).join("\n"));
+  const prose = entry("q4q4q4q4", `Please check items 1. and 2. of the list, then 3) the budget; ${"words in a long paragraph ".repeat(30)}`);
+  const short = entry("q5q5q5q5", "When is the release?\nThanks");
+  const all = [multiline, legacy, long, prose, short];
+  S.standinState.queue = all;
+  S.standinState.reactions = [multiline];
+  S.standinState.log = { log: all, queue_days: 7 };
+  S.standinState.logShown = 20;
+  S.renderStandinQueue();
+  Q.renderStandinReactions();
+  S.renderStandinLog();
+
+  // The question is a block of its own under "Question:", after when and where it was asked.
+  const item = $('#standin-queue li[data-id="q1q1q1q1"]');
+  const question = item.querySelector(".standin-question");
+  assert.deepEqual(question.children.map((n) => [n.localName, said(n)]).slice(0, 1), [["p", "Question:"]]);
+  assert.equal(question.previousElementSibling.textContent, `Asked ${stamp(multiline.at_ms)} in Release chat`);
+  assert.ok(question.children[1].matches("blockquote.standin-quote.standin-question-text"));
+
+  // Paragraphs keep their saved line breaks, lists their items and markers, tables their rows
+  // and cells; surplus blank lines are gone, and a number in prose starts nothing.
+  const quote = quoteIn("#standin-queue", "q1q1q1q1");
+  const td = (...cells) => ["tr", "", ...cells.map((c) => ["td", "", c])];
+  const li = (marker, text) => ["li", "", ["span", "standin-question-marker", marker], ["span", "standin-question-item", text]];
+  assert.deepEqual(quote.childNodes.map(shape), [
+    ["p", "", "Hi Alice,"],
+    ["p", "", "Two things for the release:"],
+    ["ol", "standin-question-list", li("1.", "the date"), li("2)", "the owner")],
+    ["ul", "standin-question-list", li("-", "the runbook"), li("*", "the rollback plan"), li("•", "the sign-off")],
+    ["div", "standin-question-table", ["table", "", ["tbody", "", td("Region", "Owner", "Date"), td("EU", "Megan", "1 March"), td("US", "Adele", "2 March")]]],
+    ["div", "standin-question-table", ["table", "",
+      ["thead", "", ["tr", "", ["th", "", "Step"], ["th", "", "Who"]]], ["tbody", "", td("Build", "Bob")]]],
+    ["p", "", "See items 1. and 2. above before step 3. happens, and 4) too."],
+    ["p", "", injection],
+    ["p", "", "Kind regards,\nMegan"],
+  ]);
+  assert.deepEqual(quote.querySelectorAll("ul, ol").map((n) => n.getAttribute("role")), ["list", "list"]);
+  assert.deepEqual(quote.querySelectorAll(".standin-question-marker").map((n) => n.getAttribute("aria-hidden")),
+    [null, null, "true", "true", "true"], "a number is read out, a bullet isn't");
+  assert.deepEqual(quote.querySelectorAll("th").map((n) => n.getAttribute("scope")), ["col", "col"]);
+  // HTML, Markdown and link-like text stay text: no element or link comes from the message.
+  const tags = new Set(quote.querySelectorAll("*").map((n) => n.localName));
+  assert.deepEqual([...tags].filter((t) => !["p", "ol", "ul", "li", "span", "div", "table", "thead", "tbody", "tr", "th", "td"].includes(t)), []);
+  assert.equal(item.querySelectorAll("a, img, script, b").length, 0);
+  // A long question shows clamped; a short one shows whole, with no button.
+  assert.ok(quote.className.split(" ").includes("clamped"));
+  assert.equal(moreIn("#standin-queue", "q1q1q1q1").getAttribute("aria-controls"), quote.id);
+  assert.equal(moreIn("#standin-queue", "q5q5q5q5"), null);
+  assert.ok(!quoteIn("#standin-queue", "q5q5q5q5").className.includes("clamped"));
+  assert.deepEqual(quoteIn("#standin-queue", "q5q5q5q5").childNodes.map(shape), [["p", "", short.question]]);
+
+  // The log and the reactions show it the same way, under the same label.
+  for (const sel of ["#standin-log", "#standin-reactions"]) {
+    assert.deepEqual(shape(quoteIn(sel, "q1q1q1q1")), shape(quote), sel);
+    assert.equal(said($(`${sel} li[data-id="q1q1q1q1"] .standin-question`).firstElementChild), "Question:", sel);
+  }
+  const log = words($('#standin-log li[data-id="q1q1q1q1"]'));
+  assert.ok(log.includes(`rule no-topic Question: Hi Alice, Two things for the release: 1. the date`), log);
+  assert.ok(log.includes("Kind regards, Megan Show the whole question No reply: the asker saw nothing from the stand-in."), log);
+
+  // An entry logged before question_shown, with its line breaks saved, reads the same way.
+  assert.deepEqual(quoteIn("#standin-log", "q2q2q2q2").childNodes.map(shape), [
+    ["p", "", "Before the cut-off:"], ["ol", "standin-question-list", li("1.", "tests"), li("2.", "docs")], ["p", "", "Thanks"],
+  ]);
+  // No break is guessed: numbers in a long paragraph keep it one paragraph.
+  const one = quoteIn("#standin-queue", "q4q4q4q4");
+  assert.deepEqual(one.childNodes.map(shape), [["p", "", prose.question.trimEnd()]]);
+  assert.equal(JSON.stringify(Q.standinQuestionBlocks("Ship 1. first\nthen 2. after")), JSON.stringify([{ kind: "p", lines: ["Ship 1. first", "then 2. after"] }]));
+  // A table's empty cell keeps its column, as the watcher saves a Teams table's rows.
+  assert.equal(JSON.stringify(Q.standinQuestionBlocks("Region\tOwner\tDate\nEU west\t\t1 March")[0].rows),
+    JSON.stringify([["Region", "Owner", "Date"], ["EU west", "", "1 March"]]));
+
+  // A long question shows clamped, with a button, reached by keyboard, that shows it whole and
+  // folds it again; its long token stays whole and wraps.
+  const cut = quoteIn("#standin-log", "q3q3q3q3");
+  const more = moreIn("#standin-log", "q3q3q3q3");
+  assert.ok(cut.className.split(" ").includes("clamped"));
+  assert.equal(cut.querySelector("p").textContent.split("\n").at(-1), token, "the token is never cut or broken by the page");
+  assert.equal(more.getAttribute("type"), "button");
+  assert.equal(more.textContent, "Show the whole question");
+  assert.equal(more.getAttribute("aria-expanded"), "false");
+  assert.equal(document.getElementById(more.getAttribute("aria-controls")), cut);
+  assert.ok(stops($("#standin-log")).includes(more), "the keyboard reaches it");
+  await fire(more, "click");
+  assert.ok(!cut.className.includes("clamped"));
+  assert.equal(more.textContent, "Show less");
+  assert.equal(more.getAttribute("aria-expanded"), "true");
+  // A redraw keeps it whole, and gives the button back its focus.
+  more.focus();
+  S.renderStandinLog();
+  const again = moreIn("#standin-log", "q3q3q3q3");
+  assert.notEqual(again, more, "the log was drawn again");
+  assert.equal(document.activeElement, again);
+  assert.equal(again.getAttribute("aria-expanded"), "true");
+  assert.ok(!quoteIn("#standin-log", "q3q3q3q3").className.includes("clamped"));
+  // The queue's copy of it has its own button and stays clamped.
+  assert.equal(moreIn("#standin-queue", "q3q3q3q3").getAttribute("aria-expanded"), "false");
+  assert.notEqual(moreIn("#standin-queue", "q3q3q3q3").getAttribute("aria-controls"), again.getAttribute("aria-controls"));
+  await fire(again, "click");
+  assert.ok(quoteIn("#standin-log", "q3q3q3q3").className.includes("clamped"));
+  assert.equal(again.textContent, "Show the whole question");
+  // Long text wraps rather than widen the card.
+  const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
+  assert.match(css, /\.standin-quote \{[^}]*white-space: pre-wrap;[^}]*overflow-wrap: anywhere;/);
+  assert.match(css, /\.standin-question-item \{[^}]*overflow-wrap: anywhere;/);
+
+  for (const sel of ["#standin-queue", "#standin-log", "#standin-reactions"]) audit($(sel));
+}
+
 const cases = {
   card: cardCases, general: generalCases, "general-kept": generalKeptCases, "general-name": generalNameCases,
   skills: skillsCases, try: tryCases, "try-missing": tryMissingCases,
@@ -3924,6 +4065,7 @@ const cases = {
   "the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits": theKnowledgeFieldOffersAnImportNamedForTheTopicWhenNoneFits,
   "a-knowledge-refusal-shows-the-web-apis-words": aKnowledgeRefusalShowsTheWebApisWords,
   "a-topic-with-knowledge-keeps-its-card-and-change": aTopicWithKnowledgeKeepsItsCardAndChange,
+  questions: questionsCases,
 };
 cases[section]().then(
   () => console.log(`ok: the Stand-in card's ${section} cases pass`),

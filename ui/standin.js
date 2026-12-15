@@ -3238,6 +3238,145 @@ function standinQuestion(entry) {
   return entry.question_shown ?? entry.question;
 }
 
+// ---------- a question as it was asked, in the queue, the log and the reactions (#2742) ----------
+
+// A question over this many lines, or characters, shows clamped, with a button that shows it
+// whole.
+const STANDIN_QUESTION_LINES = 8;
+const STANDIN_QUESTION_CHARS = 600;
+// The questions shown whole, by where they show and their entry's ID, so a redraw keeps them so.
+const standinQuestionsOpen = new Set();
+// A blank line: only whitespace or invisible formatting characters.
+const STANDIN_BLANK = /^[\s\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]*$/u;
+
+/// What a saved line of a question is: a bulleted item ("- ", "* ", "• "...), a numbered item
+/// ("1. ", "2) "), a table row (cells apart by tabs, or between `|`s), or text. Only the start
+/// of a saved line makes an item: a number further on in it is text.
+function standinQuestionLine(line) {
+  const bullet = /^\s*([-*\u2022\u25e6\u25aa\u2023])\s+(\S.*)$/u.exec(line);
+  if (bullet) return { kind: "ul", marker: bullet[1], text: bullet[2] };
+  const numbered = /^\s*(\d{1,3}[.)])\s+(\S.*)$/u.exec(line);
+  if (numbered) return { kind: "ol", marker: numbered[1], text: numbered[2] };
+  const trimmed = line.trim();
+  if (trimmed.includes("\t")) return { kind: "table", cells: trimmed.split("\t").map((cell) => cell.trim()) };
+  const piped = /^\|(.*\|.*)\|$/u.exec(trimmed);
+  if (piped) {
+    const cells = piped[1].split("|").map((cell) => cell.trim());
+    return { kind: "table", cells, rule: cells.every((cell) => /^:?-+:?$/u.test(cell)) };
+  }
+  return { kind: "p", text: line };
+}
+
+/// `text`, a question as saved, as its blocks, in order: paragraphs with their lines, lists
+/// with their items (one a line, their markers as written; a blank line between two items of
+/// the same kind of list keeps one list), and tables with their rows of cells (a row of only
+/// dashes between `|`s makes the rows above it the header). Each run of blank lines is one
+/// break, blank lines at either end go, and no break is added where none was saved.
+function standinQuestionBlocks(text) {
+  const blocks = [];
+  let gap = false;
+  for (const raw of String(text ?? "").replace(/\r\n?/g, "\n").split("\n")) {
+    if (STANDIN_BLANK.test(raw)) {
+      gap = blocks.length > 0;
+      continue;
+    }
+    const line = standinQuestionLine(raw.trimEnd());
+    const last = blocks.at(-1);
+    const list = line.kind === "ul" || line.kind === "ol";
+    if (last?.kind === line.kind && (!gap || list)) {
+      if (list) last.items.push(line);
+      else if (line.kind === "table") last.rows.push(line);
+      else last.lines.push(line.text);
+    } else if (list) {
+      blocks.push({ kind: line.kind, items: [line] });
+    } else if (line.kind === "table") {
+      blocks.push({ kind: "table", rows: [line] });
+    } else {
+      blocks.push({ kind: "p", lines: [line.text] });
+    }
+    gap = false;
+  }
+  for (const block of blocks.filter((b) => b.kind === "table")) {
+    const rule = block.rows.findIndex((row) => row.rule);
+    block.head = rule > 0 ? block.rows.slice(0, rule).map((row) => row.cells) : [];
+    block.rows = block.rows.slice(rule > 0 ? rule + 1 : 0).filter((row) => !row.rule).map((row) => row.cells);
+  }
+  return blocks;
+}
+
+/// How many lines `blocks` take, at least: each paragraph's lines, list item and table row, and
+/// a line between blocks.
+function standinQuestionLines(blocks) {
+  return blocks.reduce((n, block) => n + (block.lines ?? block.items ?? [...block.head, ...block.rows]).length, 0)
+    + Math.max(blocks.length - 1, 0);
+}
+
+/// `blocks` as the page's own elements, their text only in text nodes, so HTML, Markdown and
+/// links in a question stay as text: a paragraph keeps its saved line breaks, a list its markers
+/// as written (a bullet hidden from screen readers, which say it is a list), and a table its
+/// rows and cells, its header's cells headers of their columns.
+function standinQuestionNodes(blocks) {
+  return blocks.map((block) => {
+    if (block.kind === "p") return el("p", { text: block.lines.join("\n") });
+    if (block.kind === "table") {
+      const row = (cells, tag) => el("tr", {}, ...cells.map((cell) => el(tag, tag === "th" ? { scope: "col", text: cell } : { text: cell })));
+      return el("div", { class: "standin-question-table", role: "region", "aria-label": "A table in the question", tabindex: "0" }, el("table", {},
+        block.head.length ? el("thead", {}, ...block.head.map((cells) => row(cells, "th"))) : null,
+        el("tbody", {}, ...block.rows.map((cells) => row(cells, "td")))));
+    }
+    return el(block.kind, { class: "standin-question-list", role: "list" }, ...block.items.map((item) => el("li", {},
+      el("span", { class: "standin-question-marker", "aria-hidden": block.kind === "ul" ? "true" : null, text: item.marker }),
+      el("span", { class: "standin-question-item", text: item.text }))));
+  });
+}
+
+/// The question of `entry` as the queue, the log and the reactions show it (`where`): under
+/// "Question:", in a block of its own apart from what was asked when and the reply, laid out as
+/// it was asked (see [`standinQuestionBlocks`]). A long one shows clamped, with a button that
+/// shows it whole and folds it again, which a redraw keeps; where it fits, the button goes.
+function standinQuestionShown(entry, where) {
+  const text = standinQuestion(entry) ?? "";
+  const blocks = standinQuestionBlocks(text);
+  const id = `standin-question-${where}-${String(entry.id).replace(/[^\w-]/g, "_")}`;
+  const body = el("blockquote", { class: "standin-quote standin-question-text", id }, ...standinQuestionNodes(blocks));
+  const box = el("div", { class: "standin-question" }, el("p", { class: "muted small", text: "Question:" }), body);
+  if (standinQuestionLines(blocks) <= STANDIN_QUESTION_LINES && text.length <= STANDIN_QUESTION_CHARS) return box;
+  const key = `${where} ${entry.id}`;
+  const more = el("button", {
+    type: "button", class: "btn small link standin-question-more", "aria-controls": id, "data-question": key,
+  });
+  const show = (open) => {
+    body.classList.toggle("clamped", !open);
+    more.setAttribute("aria-expanded", String(open));
+    more.textContent = open ? "Show less" : "Show the whole question";
+    if (open) standinQuestionsOpen.add(key);
+    else standinQuestionsOpen.delete(key);
+  };
+  show(standinQuestionsOpen.has(key));
+  more.addEventListener("click", () => show(more.getAttribute("aria-expanded") !== "true"));
+  // Keyboard focus never stays on something clipped out of sight, such as a table.
+  body.addEventListener("focusin", () => show(true));
+  // Once laid out, a question that fits after all shows whole, with no button.
+  if (!standinQuestionsOpen.has(key) && typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      if (!body.isConnected || !body.clientHeight || body.scrollHeight > body.clientHeight + 1) return;
+      body.classList.toggle("clamped", false);
+      if (document.activeElement !== more) more.remove();
+    });
+  }
+  box.append(more);
+  return box;
+}
+
+/// Runs `draw`, which redraws `list`, then gives focus back to the button that shows or folds
+/// a question there if it had it, so a redraw doesn't lose the owner's place.
+function standinKeepQuestionFocus(list, draw) {
+  const focused = list.contains(document.activeElement) ? document.activeElement?.dataset?.question : undefined;
+  draw();
+  if (focused === undefined) return;
+  [...list.querySelectorAll(".standin-question-more")].find((button) => button.dataset.question === focused)?.focus();
+}
+
 /// The queue's count, by the card's title: none when nothing waits.
 function renderStandinCount() {
   const n = standinState.queue?.length ?? 0;
@@ -3264,7 +3403,7 @@ function renderStandinQueue() {
     return el("li", { class: "standin-entry", "data-id": entry.id },
       el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
       el("p", { class: "muted small", text: `Asked ${asked} in ${standinPlace(entry)}` }),
-      el("p", { text: standinQuestion(entry) }),
+      standinQuestionShown(entry, "queue"),
       practice ? standinPractice(entry) : null,
       held ? standinDraft(entry) : null,
       held && entry.confidence ? standinScoreDetails(`queue ${entry.id}`, entry.confidence, entry.thresholds) : null,
@@ -3275,10 +3414,10 @@ function renderStandinQueue() {
       standinAnswers(entry),
       el("div", { class: "standin-entry-actions" }, ...actions));
   });
-  $("#standin-queue").replaceChildren(...(items.length ? items : [el("li", {
+  standinKeepQuestionFocus($("#standin-queue"), () => $("#standin-queue").replaceChildren(...(items.length ? items : [el("li", {
     class: "empty muted small",
     text: "Nothing waits for you. When the stand-in takes a message, holds an answer as a draft, a reply fails to post, or it would have answered where it practices, the question shows here until you deal with it.",
-  })]));
+  })])));
   renderStandinCount();
 }
 
@@ -3468,7 +3607,7 @@ function renderStandinReactions() {
   const list = $("#standin-reactions");
   $("#standin-reactions-h").hidden = !suggested.length;
   list.hidden = !suggested.length;
-  list.replaceChildren(...suggested.map((entry) => {
+  standinKeepQuestionFocus(list, () => list.replaceChildren(...suggested.map((entry) => {
     const asked = stamp(entry.at_ms);
     const who = entry.asker.name || entry.asker.id;
     const { emoji, means } = standinEmoji(entry.reaction.emoji);
@@ -3482,11 +3621,11 @@ function renderStandinReactions() {
     return el("li", { class: "standin-entry", "data-id": entry.id },
       el("div", { class: "standin-entry-head", text: standinAsker(entry) }),
       el("p", { class: "muted small", text: `Asked ${asked} in ${standinPlace(entry)}` }),
-      el("p", { text: standinQuestion(entry) }),
+      standinQuestionShown(entry, "reactions"),
       el("p", { class: "standin-reaction", text: `Suggested reaction: ${emoji} (${means}): ${entry.reaction.why}.` }),
       reacted.state === "not-added" ? el("p", { class: "muted small", text: `Not added: ${reacted.why}.` }) : null,
       el("div", { class: "standin-entry-actions" }, dismiss));
-  }));
+  })));
 }
 
 /// Dismisses the reaction suggested for `entry`: it leaves Waiting for you and stays in the
@@ -3854,7 +3993,7 @@ function standinLogItem(entry, data) {
   return el("li", { class: "standin-entry", "data-id": entry.id },
     el("div", { class: "standin-entry-head" }, el("span", { class: cls, text: word }), standinAsker(entry)),
     el("p", { class: "muted small", text: meta.join(" · ") }),
-    el("p", {}, el("span", { class: "muted", text: "Question: " }), standinQuestion(entry)),
+    standinQuestionShown(entry, "log"),
     entry.reply && entry.writing?.parts?.length
       ? el("div", {}, el("p", { class: "muted small", text: "Reply:" }), standinReplyShown(entry))
       : entry.reply
@@ -3900,9 +4039,9 @@ function renderStandinLog() {
   const kind = $("#standin-log-kind").value;
   const all = kind ? data.log.filter((entry) => entry.decision === kind) : data.log;
   const shown = all.slice(0, standinState.logShown);
-  $("#standin-log").replaceChildren(...(shown.length
+  standinKeepQuestionFocus($("#standin-log"), () => $("#standin-log").replaceChildren(...(shown.length
     ? shown.map((entry) => standinLogItem(entry, data))
-    : [el("li", { class: "empty muted small", text: STANDIN_LOG_NONE[kind] ?? STANDIN_LOG_NONE[""] })]));
+    : [el("li", { class: "empty muted small", text: STANDIN_LOG_NONE[kind] ?? STANDIN_LOG_NONE[""] })])));
   const more = $("#standin-log-more");
   const left = all.length - shown.length;
   more.hidden = left <= 0;
