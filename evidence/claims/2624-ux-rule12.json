@@ -1,0 +1,19 @@
+{
+  "claims": [
+    {
+      "id": "UI-UX-RULE12-UNTRUSTED-2624",
+      "area": "web ui",
+      "claim": "Rule 12 of #2565 (untrusted rendering, #2624) gates the UX check: a failing finding of it fails the test (e2e/ux/rules.mjs). The test agent's Inbox holds a request from outside whose text has an <img> with onerror, a remote Markdown image, zero-width and bidi characters, an HTML comment and a link whose text hides its host (UNTRUSTED in e2e/agent/seed.mjs, kept as it came, which start.mjs --check verifies). The screen Inbox: a request from outside watches every request the page sends from its load on and fails when one goes to a host other than the app's own (one the page's Content-Security-Policy blocks never leaves the browser and doesn't count; one that does is aborted, so nothing reaches another host), when the request's row shows no count of its hidden characters without a click, or when the page's Content-Security-Policy header is missing or its img-src isn't 'self' data: (e2e/ux/untrusted.mjs). The self-test proves the watch catches a remote image, naming its host, and passes it when a CSP blocks it; the marker check catches a row without a count next to hidden and passes one with it; and the CSP check fails no policy, one without img-src and ones allowing remote images, and passes img-src 'self' data:.",
+      "live": [
+        {
+          "check": "e2e/tests/self-test.spec.mjs untrusted rendering (rule 12)*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Inbox: a request from outside*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

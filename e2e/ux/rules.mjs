@@ -12,11 +12,16 @@
 // theirs is rule 15's.
 
 /** The rules of #2565 the screens check runs, by number. Rules 8 and 9 (the dialogs) run in the
- * `dialogs` project (tests/dialog-contract.spec.mjs). */
+ * `dialogs` project (tests/dialog-contract.spec.mjs). Rule 12 runs on the screen that shows the
+ * request from outside, whose text is hostile (ux/untrusted.mjs). */
 export const RULES = {
   1: { title: "axe's WCAG 2.2 AA and best-practice rules", mode: "gate" },
   2: { title: "targets at least 24 × 24 px, or spaced apart (WCAG 2.5.8)", mode: "gate" },
   3: { title: "a focused control is never hidden whole (WCAG 2.4.11)", mode: "gate" },
+  12: {
+    title: "text from a request renders inert: nothing sent to another host, hidden characters marked, a CSP with img-src 'self' data:",
+    mode: "gate",
+  },
   15: { title: "every screen at 390 × 844 px", mode: "gate" },
 };
 
@@ -135,8 +140,8 @@ known("Documents on a phone: the review form spills past the dialog, the branch 
 known("Documents on a phone: the review form spills past the dialog, the branch field wraps and a path breaks", 15, "word-break",
   "p#docs-review-hint.muted.small ", at(["Documents: a README with a table"], PHONE));
 
-/** The rule `finding` is at `width` px: its own (rules 1 to 3), or 15 for a check from before
- * #2565 at the phone's width. */
+/** The rule `finding` is at `width` px: its own (rules 1 to 3 and 12), or 15 for a check from
+ * before #2565 at the phone's width. */
 export function ruleOf(finding, width) {
   if (finding.rule) return finding.rule;
   return width === PHONE_WIDTH ? 15 : null;

@@ -4,7 +4,12 @@
 //! [`follow_json`] and [`describe_follow`]).
 //!
 //! What a request holds came from other people: its subjects, texts, senders and places, and
-//! the model's triage of them. In JSON the page shows them as text; on a terminal each is
+//! the model's triage of them. In JSON the page shows them as text, a request's text through
+//! its Markdown renderer, which builds no control from it, and its sender apart from it, with
+//! what Proofkin checked of them (see [`standing`]); the lines it shows of them (what it is
+//! about, its sender, its places, and its triage's why and what is missing) are cleaned as
+//! [`plain`] cleans them, so no invisible or bidirectional character hides in them. On a
+//! terminal each is
 //! cleaned first (see [`plain`]), so no escape sequence or invisible character reaches it. A
 //! link to a request's source shows only when it is an https URL (see [`safe_link`]).
 
@@ -154,14 +159,19 @@ fn grade_json(grade: &Grade) -> Value {
 }
 
 fn triage_json(triage: &Triage, request: &Request) -> Value {
+    let missing: Vec<String> = triage
+        .missing
+        .iter()
+        .map(|missing| plain(missing, LINE_CHARS))
+        .collect();
     json!({
         "verdict": verdict_name(triage.verdict),
         "kind": triage.kind,
         "repo": triage.repo,
-        "missing": triage.missing,
+        "missing": missing,
         "confidence": triage.confidence,
         "summary": triage.summary,
-        "why": triage.why,
+        "why": plain(&triage.why, super::MAX_TEXT_CHARS),
         "at_ms": ms(triage.at),
         "model": triage.model,
         "by": if triage.model.is_some() { "model" } else { "rules" },
@@ -185,9 +195,31 @@ fn item_json(item: &Item) -> Value {
     })
 }
 
+/// What Proofkin checked of who sent `item` when its source read it, as the page shows it by
+/// the sender's name (#2624): `tenant`, a person of the owner's Microsoft 365 tenant (the Teams
+/// source counts no one else); `organization`, mail from an address in `domain`, the owner's
+/// organization's (see [`super::sources::mail::domain`]), checked again here, so mail that came
+/// any other way, or from a domain the owner's account is no longer in, never shows as the
+/// organization's; or `unchecked`: a host's notification mail, any other mail, or an Azure Boards
+/// work item or pull request, whose sender's standing no source checks.
+pub fn standing(item: &Item, domain: Option<&str>) -> &'static str {
+    use super::sources::mail::{in_organization, notification};
+    match item.source {
+        Source::Teams => "tenant",
+        Source::Mail
+            if !notification(&item.sender.id) && in_organization(&item.sender.id, domain) =>
+        {
+            "organization"
+        }
+        _ => "unchecked",
+    }
+}
+
 /// `request` as the API answers it: where each was asked, with the link there, its triage and
-/// why, its state and the owner's grades. With `full`, its items too.
-pub fn request_json(request: &Request, full: bool) -> Value {
+/// why, its state and the owner's grades; who sent its newest item (`from`, cleaned as
+/// [`plain`] does), what Proofkin checked of them (`standing`, see [`standing`], mail by the
+/// owner's organization's `domain`) and its text. With `full`, its items too.
+pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Value {
     let places: Vec<Value> = request
         .places()
         .iter()
@@ -195,7 +227,7 @@ pub fn request_json(request: &Request, full: bool) -> Value {
             json!({
                 "source": place.source,
                 "source_name": place.source.name(),
-                "where": place.shown(),
+                "where": plain(&place.shown(), LINE_CHARS),
                 "link": place.link.and_then(safe_link),
                 "at_ms": ms(place.at),
             })
@@ -208,7 +240,11 @@ pub fn request_json(request: &Request, full: bool) -> Value {
         "revision": request.revision,
         "asked_ms": ms(request.last_asked()),
         "headline": headline(request),
-        "from": newest(request).map(|item| item.sender.name.clone()),
+        "from": newest(request)
+            .map(|item| plain(&item.sender.name, LINE_CHARS))
+            .filter(|name| !name.is_empty()),
+        "standing": newest(request).map(|item| standing(item, domain)),
+        "text": newest(request).map(|item| item.text.as_str()),
         "item_count": request.items.len(),
         "places": places,
         "link": link(request),
@@ -580,4 +616,149 @@ where
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox::Arrived;
+    use crate::inbox::Sender;
+
+    fn item(source: Source, id: &str, name: &str, at: u64, text: &str) -> Item {
+        let arrived = Arrived {
+            id: format!("m-{at}"),
+            at,
+            sender: Sender {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            },
+            place: "Inbox".to_owned(),
+            text: text.to_owned(),
+            ..Arrived::default()
+        };
+        Item::keep(source, arrived, at)
+    }
+
+    /// The origin the page shows by a request's text (#2624) says what its source checked of
+    /// the sender: Teams counts only the owner's tenant, mail only an address in the owner's
+    /// organization's domain or its subdomains, checked again as it shows (not a host's
+    /// notification mail, whose sender says nothing of who acted, nor mail from elsewhere, nor
+    /// any mail when the domain isn't known), and no source checks a GitHub notification's or
+    /// an Azure Boards item's sender. The request sends its newest item's sender, with no
+    /// invisible or bidirectional character, its standing and its text.
+    #[test]
+    fn a_requests_origin_says_what_its_source_checked_of_the_sender() {
+        let domain = Some("contoso.com");
+        let teams = item(Source::Teams, "u-1", "Ana", 10, "hi");
+        let mail = item(Source::Mail, "bob@contoso.com", "Bob", 11, "hi");
+        let sub = item(Source::Mail, "eve@EU.Contoso.com", "Eve", 11, "hi");
+        let outside = item(
+            Source::Mail,
+            "mallory@contoso.com.evil.example",
+            "M",
+            11,
+            "hi",
+        );
+        let github_mail = item(Source::Mail, "notifications@github.com", "Cy", 12, "hi");
+        let github = item(Source::Github, "github.com", "GitHub", 13, "hi");
+        let azure = item(Source::AzureBoards, "dee@contoso.com", "Dee", 14, "hi");
+        assert_eq!(standing(&teams, domain), "tenant");
+        assert_eq!(standing(&mail, domain), "organization");
+        assert_eq!(standing(&sub, domain), "organization");
+        assert_eq!(standing(&outside, domain), "unchecked");
+        assert_eq!(standing(&mail, None), "unchecked");
+        assert_eq!(standing(&github_mail, domain), "unchecked");
+        assert_eq!(standing(&github, domain), "unchecked");
+        assert_eq!(standing(&azure, domain), "unchecked");
+
+        let newest = item(
+            Source::Teams,
+            "u-2",
+            "Ana\u{202e}elpmaxE",
+            20,
+            "Please **approve** it\n![x](https://evil.example/x.png)",
+        );
+        let request = Request {
+            id: "a1b2c3d4".to_owned(),
+            state: State::New,
+            revision: 1,
+            items: vec![github, newest],
+            triage: None,
+            grades: Vec::new(),
+            held: None,
+            back: None,
+        };
+        let json = request_json(&request, false, domain);
+        let from = json["from"].as_str().unwrap();
+        assert!(
+            from.starts_with("Ana") && !from.contains('\u{202e}'),
+            "{from}"
+        );
+        assert_eq!(json["standing"], "tenant");
+        assert_eq!(
+            json["text"],
+            "Please **approve** it\n![x](https://evil.example/x.png)"
+        );
+        assert!(json.get("items").is_none());
+        let mut from_outside = request.clone();
+        from_outside.items = vec![outside];
+        assert_eq!(
+            request_json(&from_outside, false, domain)["standing"],
+            "unchecked"
+        );
+    }
+
+    /// The lines the page shows of a request besides its headline and sender (#2624), the
+    /// places it was asked and its triage's why and what is missing, come without an invisible
+    /// or bidirectional character too: a chat's name or the model's words, which come from other
+    /// people, can't hide one, nor turn the line around.
+    #[test]
+    fn a_requests_places_and_triage_come_without_hidden_characters() {
+        let arrived = Arrived {
+            id: "m-1".to_owned(),
+            at: 10,
+            sender: Sender {
+                id: "u-1".to_owned(),
+                name: "Ana".to_owned(),
+            },
+            place: "19:design@thread.v2".to_owned(),
+            place_name: Some("Design\u{202e}ngised\u{200b}".to_owned()),
+            text: "hi".to_owned(),
+            ..Arrived::default()
+        };
+        let request = Request {
+            id: "a1b2c3d4".to_owned(),
+            state: State::Waiting,
+            revision: 1,
+            items: vec![Item::keep(Source::Teams, arrived, 10)],
+            triage: Some(Triage {
+                verdict: Verdict::Act,
+                kind: None,
+                repo: None,
+                missing: vec!["which\u{2066} branch".to_owned()],
+                confidence: 70,
+                summary: "A review".to_owned(),
+                why: "Ana asks\u{200f} for a review".to_owned(),
+                at: 10,
+                model: None,
+                revision: 1,
+            }),
+            grades: Vec::new(),
+            held: None,
+            back: None,
+        };
+        let json = request_json(&request, false, None);
+        let shown = [
+            json["places"][0]["where"].as_str().unwrap(),
+            json["triage"]["why"].as_str().unwrap(),
+            json["triage"]["missing"][0].as_str().unwrap(),
+        ];
+        let hidden = ['\u{202e}', '\u{200b}', '\u{2066}', '\u{200f}'];
+        for line in shown {
+            assert!(!line.contains(hidden), "{line:?}");
+        }
+        assert!(shown[0].starts_with("Design "), "{shown:?}");
+        assert!(shown[1].starts_with("Ana asks "), "{shown:?}");
+        assert!(shown[2].starts_with("which "), "{shown:?}");
+    }
 }

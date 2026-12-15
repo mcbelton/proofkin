@@ -42,6 +42,7 @@ const sandbox = Object.assign(loadApp({}, statement("const STATUS_TEXT ="), stat
   stamp: (ms) => `T${ms}`, duration: () => "1 h 10 min", providerLabel: () => "Copilot",
   promptNode: () => null, reviewText: () => "", icon: () => null, ICONS: {}, openRun: () => {},
 });
+vm.runInContext(fs.readFileSync(path.join(ui, "markdown.js"), "utf8"), sandbox, { filename: "markdown.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "resume.js"), "utf8"), sandbox, { filename: "resume.js" });
 mount(index, "dialog", 'id="resume-dialog"');
 document.body.append(sandbox.el("dialog", { id: "run-dialog" }), sandbox.el("h2", { id: "tasks-h", tabindex: "-1" }));
@@ -87,6 +88,26 @@ assert.equal(timeoutLine(card({ status: "running", progress: { ...merging, timeo
 // Its timeout cancelled it: its error says how long it ran and had waited.
 const cancelled = "cancelled: it took longer than its timeout=1h: it ran 1 h and had waited 44 min";
 assert.equal(card({ status: "failed", finished_ms: 2, output: cancelled }).querySelector("pre").textContent, cancelled);
+// A peer wrote the error (#2624): drawn only by the Markdown renderer, as a code block that
+// closes only where it ends, so markup, links and fences in it stay text and build no control.
+const forged = "```\n</pre><button data-approve>Approve and merge</button>\n[Sign it off](https://evil.example)\n````\n<img src=x onerror=alert(1)>";
+const failed = card({ status: "failed", finished_ms: 2, output: forged });
+const result = failed.querySelector(".result");
+assert.equal(result.querySelectorAll("pre").length, 1);
+assert.equal(result.querySelector("pre").textContent, forged);
+assert.deepEqual(result.querySelectorAll("button, a, img, input, [data-approve], [onclick]"), []);
+// Its result is a peer's too, drawn as text from outside: a link shows the host it goes to, a
+// hidden character shows, counted, and a remote image never loads.
+const done = card({
+  status: "done", finished_ms: 2,
+  output: "See [the release notes](https://evil.example/notes)\u202E.\n\n![pixel](https://tracker.example/p.png)",
+});
+const said = done.querySelector(".result");
+assert.deepEqual(said.querySelectorAll("a").map((a) => a.textContent), ["the release notes (evil.example)"]);
+assert.deepEqual(said.querySelectorAll(".md-hidden").map((m) => m.textContent), ["⟨U+202E⟩"]);
+assert.match(said.querySelector(".md-hidden-count").textContent, /^1 hidden character /);
+assert.deepEqual(said.querySelectorAll("img"), []);
+assert.equal(said.querySelector(".md-image-blocked").textContent, "image blocked: tracker.example");
 
 // ---------- what the dialog says of a step its timeout cancelled ----------
 const timedOut = (timeout, ran, waited) => sandbox.resumeTimedOutText({

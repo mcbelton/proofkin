@@ -4575,6 +4575,82 @@ async fn ui_of(home: &std::path::Path, name: &str) -> (Agent, u16, String) {
     (agent, port.parse().unwrap(), token.to_owned())
 }
 
+/// #2624: the web UI's page and every script and stylesheet it loads carry one CSP whose img-src
+/// allows only the page's own images and data: URLs, so Markdown in a request or a peer's output
+/// can't fetch a remote image, and whose other directives still let the page load its own
+/// scripts and styles. The documents sandbox, which draws the Markdown a run's steps wrote with
+/// the same renderer, loads images from nowhere else either.
+#[tokio::test]
+async fn the_web_ui_is_served_with_a_csp_that_allows_images_only_from_itself_and_data_urls() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, _) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let policy_of = |served: &Response, path: &str| -> String {
+        let policies: Vec<&str> = served
+            .headers
+            .lines()
+            .filter_map(|l| l.strip_prefix("content-security-policy: "))
+            .collect();
+        assert_eq!(policies.len(), 1, "{path}: {}", served.headers);
+        policies[0].to_owned()
+    };
+    let sources = |policy: &str, name: &str, path: &str| -> Vec<String> {
+        let named: Vec<&str> = policy
+            .split(';')
+            .map(str::trim)
+            .filter(|d| d.split_whitespace().next() == Some(name))
+            .collect();
+        assert_eq!(named.len(), 1, "{path}: one {name} in {policy}");
+        named[0]
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_owned)
+            .collect()
+    };
+    // The page, then each script and stylesheet it names (`src="/…"`, `href="/…"`).
+    let page = request(port, "GET", "/", &host, None, None).await;
+    let mut paths = vec!["/".to_owned()];
+    for attr in ["src=\"/", "href=\"/"] {
+        for (at, _) in page.body.match_indices(attr) {
+            let named = &page.body[at + attr.len() - 1..];
+            paths.push(named[..named.find(['"', '?']).unwrap()].to_owned());
+        }
+    }
+    for path in [
+        "/app.css",
+        "/app.js",
+        "/markdown.js",
+        "/md-preview.js",
+        "/inbox.js",
+    ] {
+        assert!(paths.iter().any(|p| p == path), "{path} in {paths:?}");
+    }
+    for path in &paths {
+        let served = request(port, "GET", path, &host, None, None).await;
+        assert_eq!(served.status, 200, "{path}");
+        let policy = policy_of(&served, path);
+        assert_eq!(
+            sources(&policy, "img-src", path),
+            ["'self'", "data:"],
+            "{path}"
+        );
+        for name in ["default-src", "script-src", "style-src"] {
+            assert_eq!(sources(&policy, name, path), ["'self'"], "{path}: {name}");
+        }
+        assert_eq!(
+            sources(&policy, "frame-ancestors", path),
+            ["'none'"],
+            "{path}"
+        );
+    }
+    let path = "/docs-sandbox/markdown.js";
+    let served = request(port, "GET", path, &host, None, None).await;
+    assert_eq!(served.status, 200, "{path}");
+    let policy = policy_of(&served, path);
+    assert_eq!(sources(&policy, "img-src", path), ["'self'", "data:"]);
+    agent.shutdown().await;
+}
+
 // Unix only: on Windows, listening on every address can ask the user about the firewall.
 #[cfg(unix)]
 #[tokio::test]
@@ -18785,6 +18861,8 @@ fn chat_markdown_cases(section: &str) {
 /// Peers' chat messages (and yours, public and private) show in the feed as Markdown,
 /// drawn by renderMarkdown through feedNode: bold, code, lists, code blocks and the
 /// message's own line breaks, inside its bubble; a message without text is an empty bubble.
+/// A peer's message is drawn as text from outside (#2624): its links show their host and its
+/// hidden characters show; yours shows as you wrote it.
 #[test]
 fn peers_chat_messages_show_as_markdown_in_the_feed() {
     chat_markdown_cases("feed");
@@ -18800,8 +18878,9 @@ fn mentions_of_known_peers_are_chips_in_their_avatar_color_and_meet_wcag_aa() {
 }
 
 /// #N in a message links to issue N of the linked tracker's repository, opening a new tab
-/// and named for the issue; without a linked tracker, or with a repository name that isn't
-/// one, #N stays text, and messages redraw when the tracker is linked.
+/// and named for the issue (in a peer's message with its host, github.com, after it, #2624);
+/// without a linked tracker, or with a repository name that isn't one, #N stays text, and
+/// messages redraw when the tracker is linked.
 #[test]
 fn issue_numbers_in_chat_link_to_the_linked_trackers_issues() {
     chat_markdown_cases("issues");
@@ -19761,6 +19840,27 @@ fn task_text_shows_as_markdown_and_markup_stays_text() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Text from outside (a request, a peer's output) is drawn inert (#2624): an <img onerror>, a
+/// script and HTML comments stay text, a remote Markdown image is never loaded and shows as
+/// "image blocked: <host>", zero-width and bidi characters show as markers with their count,
+/// and a link, an issue's or pull request's #N too, shows its destination host. The cases
+/// (tests/markdown_inert.test.cjs) run in node, which loads ui/markdown.js as the page does.
+#[test]
+fn untrusted_markdown_blocks_remote_images_shows_link_hosts_and_reveals_hidden_characters() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/markdown_inert.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Markdown tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.matches("ok: ").count(), 4, "{stdout}");
+}
+
 /// The Run task form and the plan builder offer what a worker lets peers pick: the
 /// models it allows, else all its account offers (by name only when it lists none), what
 /// several allow together, and the reasoning levels it allows that the model supports,
@@ -19975,6 +20075,9 @@ fn the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on()
 /// work back takes none, and a refusal shows in the agent's words keeping what was typed. A
 /// cancelled step and a failed one are offered one too (#2535), filled in with the timeout
 /// each ran with, and say what they took last time; an availability step is offered none.
+/// A step's error and result, which a peer wrote, are drawn as text from outside (#2624): an
+/// error as one code block that markup and fences in it can't close, a result with each link's
+/// host shown, its hidden characters shown and counted and its remote images blocked.
 /// The cases (tests/step_timeout.test.cjs) run in node on the small fake page of
 /// tests/fake-page.cjs.
 #[test]
@@ -21194,7 +21297,8 @@ fn the_peers_card_badges_peers_that_approve_automatically_or_by_asking() {
 
 /// A peer's request to approve a pull request waits in the owner's Approvals (#1128) with
 /// what code checked and a link to it, answered with Approve or Decline, a note optional. An
-/// answer the agent refuses because it restarts in a moment shows as a notice (#1800).
+/// answer the agent refuses because it restarts in a moment shows as a notice (#1800). What
+/// the peer wrote is drawn as text from outside (#2624).
 #[test]
 fn approval_requests_from_peers_wait_in_approvals_for_approve_or_decline() {
     peer_approval_ui_cases("approvals");
@@ -35785,8 +35889,9 @@ fn an_ignored_request_back_says_why_and_the_ignored_fold_offers_stop_ignoring_an
 /// edited in its place (its sign-off disabled meanwhile), declined, or signed off by the SHA-256
 /// of exactly the change shown, its button saying so while it is made; a refusal says why and
 /// shows the change as it is now; a change made offers Undo, asking first, where its host allows,
-/// and says why not where it doesn't. Focus goes to how a proposal ended once its buttons go
-/// (tests/inbox_runs.test.cjs, run in node).
+/// and says why not where it doesn't. Focus goes to how a proposal ended once its buttons go.
+/// A proposal's text and its exact change show each hidden character a model drafted from what
+/// other people wrote as a marker (#2624) (tests/inbox_runs.test.cjs, run in node).
 #[test]
 fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_runs.test.cjs");

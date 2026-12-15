@@ -15,6 +15,15 @@
 // node }, with the heading at the level it was written (# to ######); and `link(target,
 // label)` makes a link to anything but a web address (another document) the node it returns,
 // or leaves it as written when it returns null.
+//
+// Text from outside (a request in the Inbox, a peer's output, #2624) is drawn inert. Raw HTML
+// is always text: an <img onerror>, a <script> or an HTML comment shows as written and never
+// runs. A Markdown image ![alt](src) shows only from this page's own server (a path that starts
+// with one /) or a data:image address; any other image is never loaded, and shows as "image
+// blocked: <host>". With `untrusted: true` in refs, every web link, a #N one too, also shows its
+// destination host after its text (so "[https://good.example](https://evil.example)" can't hide
+// where it goes), and every zero-width, other invisible and bidi (text direction) control character shows
+// as a ⟨U+XXXX⟩ marker, with the count of them in the whole text in a note above it.
 "use strict";
 
 // GitHub's owner/repo, as a tracker's repository is named: nothing else becomes a link.
@@ -34,6 +43,60 @@ function mdEl(tag, attrs = {}, ...children) {
   return node;
 }
 
+// Characters that don't show, or that reorder the text around them: bidi (text direction)
+// controls, then zero-width and other invisible characters, Unicode tags (which can spell out
+// hidden ASCII) and variation selectors, which can hide bytes after any character. A zero-width
+// joiner counts unless it joins two emoji (as in 👩‍💻), and the emoji and text presentation
+// selectors (U+FE0F, U+FE0E) unless they follow a character that has an emoji form (as in ❤️).
+const MD_BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
+const MD_HIDDEN = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180E\u200B\u200C\u2060-\u2064\u206A-\u206F\u3164\uFE00-\uFE0D\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]|(?<!\p{Emoji})[\uFE0E\uFE0F]|(?<![\p{Extended_Pictographic}\p{Emoji_Modifier}]\uFE0F?)\u200D|\u200D(?!\p{Extended_Pictographic})/gu;
+
+/// How many hidden characters `text` holds (MD_HIDDEN).
+function mdHiddenCount(text) {
+  return (String(text).match(MD_HIDDEN) || []).length;
+}
+
+/// The marker a hidden character shows as: ⟨U+200B⟩.
+function mdHiddenMarker(ch) {
+  return `⟨U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}⟩`;
+}
+
+/// `text` as it shows: with refs.untrusted, each hidden character as a marker that names it
+/// (the nodes), otherwise the text as is.
+function mdShow(text, refs) {
+  if (!refs.untrusted || !mdHiddenCount(text)) return [text];
+  const nodes = [];
+  let last = 0;
+  for (const m of String(text).matchAll(MD_HIDDEN)) {
+    if (m.index > last) nodes.push(text.slice(last, m.index));
+    const kind = MD_BIDI.test(m[0]) ? "text direction control" : "invisible character";
+    const marker = mdHiddenMarker(m[0]);
+    nodes.push(mdEl("span", { class: "md-hidden", title: `Hidden ${kind} ${marker.slice(1, -1)}`, text: marker }));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
+/// The words `text` shows as (mdShow), for an accessible name that matches them.
+function mdShownText(text, refs) {
+  return refs.untrusted ? String(text).replace(MD_HIDDEN, mdHiddenMarker) : text;
+}
+
+/// The host a web address `url` goes to, as the browser reads it: after any user:password@
+/// part, with \ read as /. Empty when it names none.
+function mdHost(url) {
+  if (/^https?:/i.test(url) && typeof URL === "function") {
+    try {
+      return new URL(url).hostname;
+    } catch {
+      // Not an address the browser takes: read its host from the text below.
+    }
+  }
+  const m = /^(?:[a-z][a-z0-9+.-]*:)?[/\\]+(?:[^/\\?#]*@)?(\[[^\]/\\?#]*\]|[^/\\?#:@]*)/i.exec(url);
+  return m ? m[1].toLowerCase() : "";
+}
+
 /// `text` with the @names of the peers in refs.mentions as chips (the name kept as text, so
 /// the color never says it alone) and #N as links to issue N of refs.issues, named and linked
 /// as pull request N when refs.pulls has N (GitHub numbers both in one sequence); the rest, and
@@ -41,7 +104,7 @@ function mdEl(tag, attrs = {}, ...children) {
 function mdRefs(text, refs) {
   const mentions = refs.mentions instanceof Map && refs.mentions.size ? refs.mentions : null;
   const repo = typeof refs.issues === "string" && MD_REPO.test(refs.issues) ? refs.issues : null;
-  if (!mentions && !repo) return [text];
+  if (!mentions && !repo) return mdShow(text, refs);
   const nodes = [];
   let last = 0;
   for (const m of text.matchAll(MD_REFS)) {
@@ -62,49 +125,73 @@ function mdRefs(text, refs) {
       }
     } else if (issue && repo) {
       const pull = refs.pulls instanceof Set && refs.pulls.has(Number(issue));
-      node = mdEl("a", {
-        class: "md-issue", href: `https://github.com/${repo}/${pull ? "pull" : "issues"}/${issue}`, target: "_blank", rel: "noopener",
-        "aria-label": `${pull ? "Pull request" : "Issue"} #${issue} of ${repo} on GitHub (opens a new tab)`, text: `#${issue}`,
-      });
+      const href = `https://github.com/${repo}/${pull ? "pull" : "issues"}/${issue}`;
+      const kind = pull ? "Pull request" : "Issue";
+      const attrs = { class: "md-issue", href, target: "_blank", rel: "noopener" };
+      if (refs.untrusted) {
+        // As any link in text from outside, its host shows after its text (mdLink).
+        const host = mdHost(href);
+        node = mdEl("a", { ...attrs, "aria-label": `${kind} #${issue} (${host}) of ${repo} (opens a new tab)` },
+          `#${issue}`, mdEl("span", { class: "md-host", text: ` (${host})` }));
+      } else {
+        node = mdEl("a", { ...attrs, "aria-label": `${kind} #${issue} of ${repo} on GitHub (opens a new tab)`, text: `#${issue}` });
+      }
     }
     if (!node) continue;
-    if (m.index > last) nodes.push(text.slice(last, m.index));
+    if (m.index > last) nodes.push(...mdShow(text.slice(last, m.index), refs));
     nodes.push(node);
     last = m.index + length;
   }
-  if (last < text.length) nodes.push(text.slice(last));
+  if (last < text.length) nodes.push(...mdShow(text.slice(last), refs));
   return nodes;
 }
 
-// Inline Markdown: `code`, [text](https://…) and <https://…> (a web address only: any other
-// target, such as a path, becomes a link only through `refs.link(target, label)`, which returns
-// its node or null), **bold** and *italic* (its stars next to its words, so 2 * 3 * 4 stays
-// text), whose text may hold code and links.
-const MD_INLINE = /`[^`]+`|\[(?<label>[^\]\n]+)\]\((?<url>[^\s()<>"]+)\)|<(?<auto>https?:\/\/[^\s<>"]+)>|\*\*[^*]+\*\*|(?<![\w*])\*(?![\s*])(?:[^*]*?[^\s*])?\*(?![\w*])/g;
+// Inline Markdown: `code`, ![alt](src) (mdImage), [text](https://…) and <https://…> (a web
+// address only: any other target, such as a path, becomes a link only through
+// `refs.link(target, label)`, which returns its node or null), **bold** and *italic* (its stars
+// next to its words, so 2 * 3 * 4 stays text), whose text may hold code and links.
+const MD_INLINE = /`[^`]+`|!\[(?<alt>[^\]\n]*)\]\((?<src>[^\s()<>"]+)\)|\[(?<label>[^\]\n]+)\]\((?<url>[^\s()<>"]+)\)|<(?<auto>https?:\/\/[^\s<>"]+)>|\*\*[^*]+\*\*|(?<![\w*])\*(?![\s*])(?:[^*]*?[^\s*])?\*(?![\w*])/g;
 
-function mdLink(label, url) {
-  return mdEl("a", {
-    class: "md-link", href: url, target: "_blank", rel: "noopener noreferrer",
-    "aria-label": `${label} (opens a new tab)`, text: label,
-  });
+/// A link to the web address `url`. With refs.untrusted its host shows after its text, in the
+/// link and its accessible name.
+function mdLink(label, url, refs) {
+  const attrs = { class: "md-link", href: url, target: "_blank", rel: "noopener noreferrer" };
+  if (!refs.untrusted) return mdEl("a", { ...attrs, "aria-label": `${label} (opens a new tab)`, text: label });
+  const host = mdHost(url);
+  return mdEl("a", { ...attrs, "aria-label": `${mdShownText(label, refs)} (${host}) (opens a new tab)` },
+    mdShow(label, refs), mdEl("span", { class: "md-host", text: ` (${host})` }));
+}
+
+/// A Markdown image: drawn only from this page's server (a path that starts with one /, as the
+/// Content-Security-Policy's img-src 'self' allows) or a data:image address, which fetch nothing
+/// from anywhere else. Any other image is never loaded: it shows as "image blocked: <host>".
+function mdImage(alt, src, refs) {
+  if (/^data:image\/[\w.+-]+[;,]/i.test(src) || /^\/(?![/\\])[^\\\x00-\x20\x7f]*$/.test(src)) {
+    return mdEl("img", { class: "md-image", src, alt: mdShownText(alt, refs) });
+  }
+  const host = mdHost(src) || "not a web address";
+  return mdEl("span", { class: "md-image-blocked" }, mdShow(`image blocked: ${host}`, refs));
 }
 
 function inlineMd(text, refs = {}) {
   const nodes = [];
   const re = new RegExp(MD_INLINE);
+  // Text from outside links only to an address whose host shows, with nothing hidden in it.
+  const linkable = (url) => !refs.untrusted || (!mdHiddenCount(url) && mdHost(url) !== "");
   let last = 0;
   let m;
   while ((m = re.exec(text))) {
     const t = m[0];
-    const { label, url, auto } = m.groups;
+    const { alt, src, label, url, auto } = m.groups;
     let node;
     // Code stays as written: an @name or #N in it is code.
-    if (t.startsWith("`")) node = mdEl("code", { text: t.slice(1, -1) });
-    else if (auto) node = mdLink(auto, auto);
-    else if (url && /^https?:\/\/./.test(url)) node = mdLink(label, url);
-    else if (url) {
-      node = typeof refs.link === "function" ? refs.link(url, inlineMd(label, refs)) : null;
-      // No one takes it: its text stays as written, read on from just after its "[".
+    if (t.startsWith("`")) node = mdEl("code", {}, mdShow(t.slice(1, -1), refs));
+    else if (src !== undefined) node = mdImage(alt, src, refs);
+    else if (auto && linkable(auto)) node = mdLink(auto, auto, refs);
+    else if (url && /^https?:\/\/./.test(url) && linkable(url)) node = mdLink(label, url, refs);
+    else if (url || auto) {
+      node = url && typeof refs.link === "function" ? refs.link(url, inlineMd(label, refs)) : null;
+      // No one takes it: its text stays as written, read on from just after its "[" or "<".
       if (!node) {
         re.lastIndex = m.index + 1;
         continue;
@@ -123,15 +210,28 @@ function mdTable(rows, refs = {}) {
   const cells = (row) => row.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
   const [head, ...body] = rows.filter((r) => !/^\s*\|?\s*:?-{3,}/.test(r));
   // Not a real table (e.g. only a separator line): show the text as is.
-  if (head === undefined) return mdEl("p", { text: rows.join("\n") });
+  if (head === undefined) return mdEl("p", {}, mdShow(rows.join("\n"), refs));
   return mdEl("div", { class: "table-wrap" }, mdEl("table", {},
     mdEl("thead", {}, mdEl("tr", {}, ...cells(head).map((c) => mdEl("th", { scope: "col" }, inlineMd(c, refs))))),
     mdEl("tbody", {}, ...body.map((r) => mdEl("tr", {}, ...cells(r).map((c) => mdEl("td", {}, inlineMd(c, refs))))))));
 }
 
 function renderMarkdown(text, refs = {}) {
-  const join = refs.breaks ? "\n" : " ";
   const root = mdEl("div", { class: "md" });
+  // Text from outside says first how many hidden characters it holds, all of it counted.
+  const hidden = refs.untrusted ? mdHiddenCount(text) : 0;
+  if (hidden) {
+    root.append(mdEl("p", {
+      class: "md-hidden-count", role: "note",
+      text: `${hidden} hidden character${hidden === 1 ? "" : "s"} (invisible or text direction controls) in this text, shown as ⟨U+…⟩ markers.`,
+    }));
+  }
+  return mdBlocks(text, refs, root);
+}
+
+/// The blocks of Markdown `text`, appended to `root`.
+function mdBlocks(text, refs, root) {
+  const join = refs.breaks ? "\n" : " ";
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   let list = null;
   let listType = null;
@@ -149,7 +249,8 @@ function renderMarkdown(text, refs = {}) {
       flushPara(); endList();
       const inner = [];
       for (i++; i < lines.length && lines[i].trim() !== "</details>"; i++) inner.push(lines[i]);
-      root.append(mdEl("details", {}, mdEl("summary", { text: details[1] }), renderMarkdown(inner.join("\n"), refs)));
+      root.append(mdEl("details", {}, mdEl("summary", {}, mdShow(details[1], refs)),
+        mdBlocks(inner.join("\n"), refs, mdEl("div", { class: "md" }))));
       continue;
     }
     if (/^\s*\|/.test(line)) {
@@ -170,7 +271,7 @@ function renderMarkdown(text, refs = {}) {
       for (i++; i < lines.length && !closes(lines[i]); i++) code.push(lines[i]);
       const lang = line.trim().slice(fence[1].length).trim().split(/\s+/)[0];
       const drawn = lang && typeof refs.fence === "function" ? refs.fence(lang, code.join("\n")) : null;
-      root.append(drawn ?? mdEl("pre", {}, mdEl("code", { text: code.join("\n") })));
+      root.append(drawn ?? mdEl("pre", {}, mdEl("code", {}, mdShow(code.join("\n"), refs))));
       continue;
     }
     // A rule (---, *** or ___) on its own line; right under a text line it stays text.

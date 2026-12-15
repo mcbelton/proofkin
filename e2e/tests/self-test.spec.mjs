@@ -11,6 +11,7 @@ import { graphFit } from "../ux/plan-graph.mjs";
 import { tableFit } from "../ux/plan-table.mjs";
 import { planEditorFooter } from "../ux/plan-editor.mjs";
 import { standinLayout } from "../ux/standin.mjs";
+import { cspFailures, hiddenMarker, outboundFailures, watchOutbound } from "../ux/untrusted.mjs";
 
 test.use({ viewport: { width: 1024, height: 768 } });
 
@@ -239,6 +240,53 @@ test.describe("rules: what fails, what is known and what only reports", () => {
     const sorted = classify([], where, { known: [pin] });
     expect(sorted.failing).toEqual([]);
     expect(describeNotFailing(sorted, "Tasks at 390 px, light")).toMatch(/^known finding not seen, rule 2, Tasks at 390 px, light: Pin is 16 px\./);
+  });
+});
+
+test.describe("untrusted rendering (rule 12)", () => {
+  const APP = "http://127.0.0.1:9";
+  const IMAGE = '<img alt="build status" src="https://tracker.example/pixel.png">';
+
+  /** The requests to other hosts a page made of `head` and `body` sends as it loads. */
+  async function sent(page, head, body) {
+    const urls = await watchOutbound(page, APP);
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>${head}</head><body><main>${body}</main></body></html>`);
+    return outboundFailures(urls);
+  }
+
+  test("catches a remote image the page loads, naming its host, and aborts it", async ({ page }) => {
+    const failures = await sent(page, "", IMAGE);
+    expect(failures).toEqual([{
+      check: "outbound", rule: 12, element: "tracker.example",
+      measurement: "the page sent a request to https://tracker.example/pixel.png, a host other than the app's own",
+    }]);
+  });
+
+  test("leaves alone a remote image the page's CSP blocks", async ({ page }) => {
+    const csp = `<meta http-equiv="Content-Security-Policy" content="img-src 'self' data:">`;
+    expect(await sent(page, csp, IMAGE)).toEqual([]);
+  });
+
+  test("catches a request's row without its hidden characters' marker, and leaves one with it alone", async ({ page }) => {
+    const row = (text) => page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body><main>
+      <ul><li data-request="5e6f7a8b"><p>Triage: for your information. 70% sure.</p><p>${text}</p></li></ul></main></body></html>`);
+    await row("Hi Alice, the passkey review is done.");
+    expect(await page.evaluate(hiddenMarker, "5e6f7a8b")).toEqual([expect.objectContaining({ check: "hidden-characters", rule: 12, element: 'li[data-request="5e6f7a8b"]' })]);
+    await row('Hi Alice, the passkey review is done. <span class="chip">6 hidden characters</span>');
+    expect(await page.evaluate(hiddenMarker, "5e6f7a8b")).toEqual([]);
+    expect(await page.evaluate(hiddenMarker, "0000aaaa")).toEqual([expect.objectContaining({ measurement: "the request with hidden characters isn't on the screen" })]);
+  });
+
+  test("catches a page without a CSP, or one whose img-src allows remote images", () => {
+    expect(cspFailures([])).toEqual([expect.objectContaining({ check: "csp", rule: 12, measurement: expect.stringContaining("has none") })]);
+    for (const policy of ["default-src 'self'", "default-src 'self'; img-src *", "img-src 'self' data: https:"]) {
+      expect(cspFailures([policy]), policy).toEqual([expect.objectContaining({ check: "csp", rule: 12, measurement: expect.stringContaining(policy) })]);
+    }
+  });
+
+  test("leaves alone a CSP whose img-src is 'self' data:", () => {
+    expect(cspFailures(["default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'"])).toEqual([]);
+    expect(cspFailures(["frame-ancestors 'none'", "img-src data: 'SELF'"])).toEqual([]);
   });
 });
 

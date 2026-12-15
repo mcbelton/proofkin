@@ -10228,7 +10228,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 
   Messages, yours and peers', public and private, show as Markdown (bold, *italics*, code,
   [links](https://...), lists, tables, code blocks; the line breaks you typed stay; HTML in
-  a message stays text). In
+  a message stays text). A peer's message shows as text from outside: each link shows the
+  host it goes to after its text, and each hidden character shows as a marker such as
+  `⟨U+200B⟩`. In
   a message, **@name** of a peer this page knows (an allowlisted name, a connected peer's
   name or your agent's) shows as a chip with the name, tinted in that peer's avatar color;
   other @names stay text. **#N** links to issue N of the linked tracker's repository on
@@ -10403,7 +10405,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   a paste or a drop sends [images, documents, knowledge topics and links](#attachments-in-a-message)
   with the task, to the peer that runs it only.
   The **Tasks** panel shows status and elapsed time, what the peer is doing right now
-  ([live status](#live-status)), renders results as Markdown, can copy
+  ([live status](#live-status)), renders results as Markdown, inert, as text from outside (a
+  peer wrote them, [#2624](https://github.com/mcbelton/proofkin/issues/2624)): an image from
+  anywhere but this agent never loads and shows as "image blocked: *host*", each link shows
+  the host it goes to after its text, and each zero-width, invisible or text direction
+  character shows as a marker such as `⟨U+200B⟩`, counted above the text. So do a peer's
+  answers in Chat, the steps a team step's lead reports, a pull request step's last
+  maintenance round, an evidence run's report and what a peer asks you to approve. It can copy
   results and errors, has a **Cancel** button on running tasks, and links each plan step,
   and each task kept as evidence, to its **Evidence run**. A plan is one card with a bar of
   its steps, its steps in the order they run, **View graph** (its steps as a
@@ -11486,7 +11494,8 @@ issue on the board, a one-row plan, a lead session, three
 coming, a private chat, and an archived private chat; and the
 [stand-in](docs/stand-in.md)'s topic (its knowledge added before the agent starts), two mention
 names and three places it listens in. Before it starts, it gets the
-Inbox's requests (two waiting, one graded and one ignored, all triaged), the made-up
+Inbox's requests (two waiting, one graded, one from outside whose text is hostile, and one
+ignored, all triaged), the made-up
 repository connected with its Inbox settings, off, so nothing looks for more, and two Inbox
 handlers: one off, and one whose run left a practice draft, a sign-off and a change made, and
 whose follow looks next an hour later. It also gets the ledgers of two earlier plan runs, and
@@ -11512,7 +11521,8 @@ It opens these screens and dialogs:
   check's own ([e2e/ux/chat-memory.mjs](e2e/ux/chat-memory.mjs)), in the shape the agent's API
   gives;
 - Tasks, the Inbox panel (its ignored requests shown and a grade form open; what a handler did
-  with a request, a practice draft's grade form and a sign-off's edit form open), the
+  with a request, a practice draft's grade form and a sign-off's edit form open; the request
+  from outside), the
   repository's Inbox settings, a handler's form under Settings › Inbox, the running plan's
   graph and table, and the one-row plan's graph;
 - Run performance ([#2267](https://github.com/mcbelton/proofkin/issues/2267)), opened with
@@ -11558,10 +11568,19 @@ and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
   a sentence is left alone; `e2e/ux/target-size.mjs`);
 - a control that takes the focus, as Tab moves through the screen, is hidden whole under
   something the page draws, such as a sticky footer (WCAG 2.4.11;
-  `e2e/ux/focus-obscured.mjs`, run after the screenshot).
+  `e2e/ux/focus-obscured.mjs`, run after the screenshot);
+- on the Inbox's request from outside, whose text holds an `<img onerror>`, a remote Markdown
+  image, zero-width and bidi characters, an HTML comment and a link whose text hides its host
+  (`UNTRUSTED` in [e2e/agent/seed.mjs](e2e/agent/seed.mjs)): the page sends a request to a
+  host other than its own (one its Content-Security-Policy blocks never leaves the browser, so
+  it doesn't count; one that does is aborted), the request's row shows no count of its hidden
+  characters (such as "6 hidden characters") without a click, or the page's
+  Content-Security-Policy header is missing or has no `img-src 'self' data:`
+  (`e2e/ux/untrusted.mjs`).
 
 The checks are rules of #2565 ([e2e/ux/rules.mjs](e2e/ux/rules.mjs)): axe's WCAG 2.2 AA and
-best practice issues are rule 1, small targets rule 2, a hidden focus rule 3, and a finding of
+best practice issues are rule 1, small targets rule 2, a hidden focus rule 3, the request from
+outside rule 12 ([#2624](https://github.com/mcbelton/proofkin/issues/2624)), and a finding of
 the checks above at 390 px rule 15. Each finding is one of three kinds, and the test's output
 says which: a gating rule's finding fails the test; a **known finding**, one a gating rule
 raises on today's UI that no small fix clears, is listed by name in `KNOWN` in that file and

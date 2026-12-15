@@ -79,7 +79,8 @@ fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
     Ok(!repos.on(&accounts).is_empty())
 }
 
-/// The requests, those waiting for the owner first, without their messages; how many are in
+/// The requests, those waiting for the owner first, each with its newest message's sender and
+/// text, not all its messages; how many are in
 /// each state; how often triage was right per kind, by the owner's grades; whether the Inbox
 /// is on; why a request not triaged yet waits, when the next look can't triage it
 /// (`untriaged`, see [`triage::status`]), and why the last look failed (`triage_error`); and
@@ -88,9 +89,10 @@ fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
 pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let requests = Requests::load(&profile).map_err(failed)?;
+    let domain = inbox::sources::mail::domain(&profile);
     let listed: Vec<Value> = view::sorted(&requests.requests)
         .into_iter()
-        .map(|request| view::request_json(request, false))
+        .map(|request| view::request_json(request, false, domain.as_deref()))
         .collect();
     let mut counts = Map::new();
     for state in [
@@ -150,7 +152,8 @@ pub(super) async fn get_request(
         Some(request) => {
             let runs = Runs::load(&profile).map_err(failed)?;
             let follows = Follows::load(&profile).map_err(failed)?;
-            let mut value = view::request_json(request, true);
+            let domain = inbox::sources::mail::domain(&profile);
+            let mut value = view::request_json(request, true, domain.as_deref());
             value["runs"] = runs.of_request(&id).into_iter().map(run_json).collect();
             value["follows"] = follows
                 .of_request(&id)
@@ -182,8 +185,9 @@ fn change_request(
     let Some(request) = requests.get(id) else {
         return Err(no_request(id));
     };
+    let domain = inbox::sources::mail::domain(&profile);
     Ok(Json(json!({
-        "request": view::request_json(request, true),
+        "request": view::request_json(request, true, domain.as_deref()),
         "tallies": triage::tallies(&requests),
     })))
 }
