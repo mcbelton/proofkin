@@ -599,15 +599,43 @@ fn proposal_at<'a>(runs: &'a mut Runs, id: &str, at: usize) -> Option<&'a mut Pr
 
 /// `change` as it is kept, and made: its text and title with secrets redacted, and cut, its
 /// text to what its action keeps (see [`ActionKind::max_text_chars`]), and the texts it posts
-/// on a pull request's lines with secrets redacted (see [`redacted_at`]).
+/// on a pull request's lines with secrets redacted (see [`redacted_at`]). What an action posts
+/// as Markdown (see [`ActionKind::posts_markdown`]) also goes through the outbound filter
+/// (#2711, see [`outbound_filtered`]), so that practice shows, the owner signs off and Proofkin
+/// posts the same filtered text.
 fn kept(mut change: Change) -> Change {
-    change.text = cut(&redacted(&change.text), change.action.max_text_chars());
+    let max = change.action.max_text_chars();
+    change.text = cut(&redacted(&change.text), max);
     change.title = change
         .title
         .map(|title| cut(&redacted(&title), MAX_TITLE_CHARS))
         .filter(|title| !title.is_empty());
     change.at = redacted_at(change.at);
+    if change.action.posts_markdown() {
+        change.text = outbound_filtered(&change.text, max);
+        for key in ["threads", "answer", "resolve"] {
+            let listed = change
+                .at
+                .get_mut(key)
+                .and_then(serde_json::Value::as_array_mut);
+            for thread in listed.into_iter().flatten() {
+                let text = thread.get("text").and_then(serde_json::Value::as_str);
+                if let Some(text) = text.map(|text| outbound_filtered(text, act::MAX_THREAD_CHARS))
+                {
+                    thread["text"] = serde_json::Value::String(text);
+                }
+            }
+        }
+    }
     change
+}
+
+/// `text`, which an action posts as Markdown, through the outbound filter (#2711, see
+/// [`crate::outbound`]): its images and HTML media replaced, its HTML comments removed, the
+/// hosts of its links shown, with a note when it removed any; and cut first, as Proofkin cuts
+/// a text, so that it stays within `max` characters with the filter's words.
+fn outbound_filtered(text: &str, max: usize) -> String {
+    crate::outbound::fitted(text, max, cut)
 }
 
 /// `clock`'s time, in seconds since the Unix epoch.
@@ -835,8 +863,12 @@ pub fn edit(profile: &Profile, run: &str, n: usize, edit: &Edit) -> Result<Propo
             return Err(Refusal::Bad("title", why));
         }
         if let Some(text) = &text {
-            within("text", text, change.action.max_text_chars())?;
+            let max = change.action.max_text_chars();
+            within("text", text, max)?;
             change.text = redacted(text);
+            if change.action.posts_markdown() {
+                change.text = outbound_filtered(&change.text, max);
+            }
         }
         if let Some(title) = &title {
             change.title = Some(redacted(title));
@@ -989,4 +1021,56 @@ pub fn settle(profile: &Profile, audit: &AuditLog, now: u64) -> Result<usize> {
         audit.record_inbox_act(record.clone());
     }
     Ok(settled.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// #2711: a review's thread texts (those it posts on lines, answers and resolutions) go
+    /// through the outbound filter as it is drafted, each within what a thread keeps, so that
+    /// making it cuts nothing more; a reply in Teams isn't Markdown on a repository, and stays.
+    #[test]
+    fn a_reviews_thread_texts_are_filtered_within_what_a_thread_keeps() {
+        let image = "![x](https://evil.example/i.png)";
+        let long = format!("{} {image} {}", "word ".repeat(300), "more ".repeat(100));
+        let change = |action, text: &str| Change {
+            action,
+            target: "pull request github.com/contoso-labs/widgets#12".into(),
+            repo: Some("github.com/contoso-labs/widgets".into()),
+            at: json!({
+                "threads": [{ "path": "src/a.rs", "line": 3, "text": format!("Fix {image}") }],
+                "answer": [{ "comment": 1, "node": "N1", "path": "a", "line": 1, "text": long }],
+                "resolve": [{ "thread": 2, "path": "b", "line": 2, "text": "<!-- x -->Fixed" }],
+            }),
+            title: None,
+            text: text.to_owned(),
+        };
+        let note = "(Proofkin removed 1 image from this text, so that it loads nothing from \
+                    another server when it is shown.)";
+        let kept_review = kept(change(ActionKind::Review, image));
+        assert_eq!(
+            kept_review.text,
+            format!("(image removed: evil.example)\n\n{note}")
+        );
+        let at = &kept_review.at;
+        assert_eq!(
+            at["threads"][0]["text"],
+            format!("Fix (image removed: evil.example)\n\n{note}")
+        );
+        let answer = at["answer"][0]["text"].as_str().unwrap();
+        assert!(answer.chars().count() <= act::MAX_THREAD_CHARS, "{answer}");
+        assert!(answer.ends_with(note), "{answer}");
+        assert!(
+            at["resolve"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Fixed\n\n")
+        );
+        let reply = kept(change(ActionKind::Reply, image));
+        assert_eq!(reply.text, image);
+        assert_eq!(reply.at["threads"][0]["text"], format!("Fix {image}"));
+    }
 }

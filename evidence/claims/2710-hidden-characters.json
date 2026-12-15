@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "HIDDEN-CHARACTERS-REMOVED-FROM-EXTERNAL-CONTENT",
+      "area": "security",
+      "claim": "Content in the <external_content> envelope (boundary::wrap and wrap_limited) reaches the model without hidden characters: Unicode's invisible format characters (category Cf: tag characters, zero-width and bidi characters and the rest), removed before the envelope's tags are escaped and before the content is cut, so a closing tag split by a zero-width character, or by a joiner that stays, is still escaped. A single zero-width joiner or non-joiner between two visible characters (neither Cf nor whitespace) stays, so emoji sequences and Persian text are unchanged; any other joiner and any run of two or more hidden characters go. Only the England, Scotland and Wales flags keep their tag characters; any other tag sequence after U+1F3F4 goes, and a cut keeps no part of a flag, nor a joiner it leaves with nothing after it. When any were removed, a note after the envelope says how many, and how many were tag characters, counting exactly what is gone: a joiner that stays but sits in a forged tag goes with the tag it is escaped as, and counts; plain text, other scripts, emoji and the three flags get none (#2710).",
+      "tests": [
+        "lib::boundary::instructions_in_tag_characters_reach_the_prompt_without_them_and_with_a_note",
+        "lib::boundary::a_zero_width_character_inside_a_word_is_removed_and_counted",
+        "lib::boundary::a_closing_tag_split_by_a_hidden_character_or_a_kept_joiner_stays_escaped",
+        "lib::boundary::text_scripts_emoji_joined_sequences_and_three_flags_are_unchanged_without_a_note",
+        "lib::boundary::lone_joiners_and_runs_of_hidden_characters_are_removed_and_counted",
+        "lib::boundary::tag_letters_after_a_black_flag_that_are_not_a_kept_flag_are_removed_with_a_note",
+        "lib::boundary::a_cut_keeps_no_part_of_a_flag_nor_a_joiner_it_leaves_alone"
+      ]
+    },
+    {
+      "id": "HIDDEN-CHARACTERS-ONE-LIST",
+      "area": "security",
+      "claim": "One list of hidden characters (src/hidden.rs) serves the envelope, lesson checks and the stand-in's text, and the bridge's copy for Claude's MCP results and review files is checked against it and strips them the same way (whitespace as Rust's char::is_whitespace reads it, U+0085 included), with the same note, which counts a joiner a forged tag took too. Lesson checks drop every character of the list before matching unsafe instructions. In the stand-in's replies, plain text and Teams HTML alike, tag characters and soft hyphens become spaces as zero-width characters do, while the England, Scotland and Wales flags stay whole. A knowledge topic's size and hash are taken of its text as its envelope holds it, so a peer still finds a topic with hidden characters in a step's prompt (#2710).",
+      "tests": [
+        "lib::hidden::the_hidden_character_list_is_sorted_and_the_bridge_has_the_same_one",
+        "bridge::claude_tool_policy_confines_paths_and_tools",
+        "lib::repo_lessons::merge::the_lesson_checks_refuse_unsafe_instructions_but_not_their_negations",
+        "lib::standin::text::tag_characters_and_soft_hyphens_in_a_reply_become_spaces_but_three_flags_stay",
+        "lib::standin::teams_html::tag_characters_in_a_reply_become_spaces_but_three_flags_stay",
+        "lib::knowledge::a_topic_with_hidden_characters_is_found_in_a_steps_prompt_as_the_prompt_has_it"
+      ]
+    },
+    {
+      "id": "HIDDEN-CHARACTERS-NOTE-ON-CHAT-CARDS",
+      "area": "ui",
+      "claim": "A Chat card that shows what a read-only tool answered or a digital worker brought back, which the agent keeps in its external-content envelope, still reads that envelope when the note of the hidden characters removed from it follows: it shows the answer and its source as before, and the note under them, never the envelope's tags (#2710).",
+      "tests": [
+        "ui::chat_tool_cards_show_exactly_what_they_make_and_read_only_on_click"
+      ]
+    }
+  ]
+}

@@ -603,13 +603,103 @@ export function argRefusal(name, server, tool, input) {
 // Same envelope as src/boundary.rs: MCP results are external content.
 const TAG = "external_content";
 
-/** `body` in an `<external_content source="...">` envelope it can't close or reopen. */
+// The hidden characters of src/hidden.rs, which a test there checks this list against: Unicode's
+// invisible format characters (general category Cf), with the whole tag block and U+2065.
+const HIDDEN = [
+  [0x00AD, 0x00AD],
+  [0x0600, 0x0605],
+  [0x061C, 0x061C],
+  [0x06DD, 0x06DD],
+  [0x070F, 0x070F],
+  [0x0890, 0x0891],
+  [0x08E2, 0x08E2],
+  [0x180E, 0x180E],
+  [0x200B, 0x200F],
+  [0x202A, 0x202E],
+  [0x2060, 0x206F],
+  [0xFEFF, 0xFEFF],
+  [0xFFF9, 0xFFFB],
+  [0x110BD, 0x110BD],
+  [0x110CD, 0x110CD],
+  [0x13430, 0x1343F],
+  [0x1BCA0, 0x1BCA3],
+  [0x1D173, 0x1D17A],
+  [0xE0000, 0xE007F],
+];
+const JOINERS = [0x200c, 0x200d];
+// The England, Scotland and Wales flags, the only subdivision flags kept.
+const FLAGS = ["gbeng", "gbsct", "gbwls"].map((code) =>
+  String.fromCodePoint(0x1f3f4, ...[...code].map((c) => 0xe0000 + c.codePointAt(0)), 0xe007f));
+
+const isHidden = (c) => {
+  const code = c.codePointAt(0);
+  return HIDDEN.some(([first, last]) => code >= first && code <= last);
+};
+const isTag = (c) => c.codePointAt(0) >= 0xe0000 && c.codePointAt(0) <= 0xe007f;
+// How many hidden characters, and tag characters, `text` has.
+const hiddenIn = (text) => Array.from(text).filter(isHidden).length;
+const tagsIn = (text) => Array.from(text).filter(isTag).length;
+
+/** `text` without hidden characters, as `strip` in src/hidden.rs: a single joiner between two
+ * visible characters (neither hidden nor whitespace, as Rust's `char::is_whitespace` says, so
+ * U+0085 too) and the England, Scotland and Wales flags stay; and how many it removed, and how
+ * many of those were tag characters. */
+export function stripHidden(text) {
+  const chars = Array.from(text);
+  if (!chars.some(isHidden)) return { text, removed: 0, tags: 0 };
+  const visible = (c) => c !== undefined && !isHidden(c) && !/[\s\u0085]/u.test(c);
+  let kept = "";
+  let removed = 0;
+  let tags = 0;
+  for (let at = 0; at < chars.length; at++) {
+    const flag = chars[at] === "\u{1F3F4}" && FLAGS.find((f) => chars.slice(at, at + 7).join("") === f);
+    if (flag) {
+      kept += flag;
+      at += 6;
+      continue;
+    }
+    const c = chars[at];
+    const joins = JOINERS.includes(c.codePointAt(0)) && visible(chars[at - 1]) && visible(chars[at + 1]);
+    if (!isHidden(c) || joins) {
+      kept += c;
+    } else {
+      removed++;
+      if (isTag(c)) tags++;
+    }
+  }
+  return { text: kept, removed, tags };
+}
+
+/** The note after an envelope whose content had hidden characters removed, as src/boundary.rs's. */
+function removedNote(removed, tags) {
+  if (removed === 0) return "";
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const hidden = count(removed, "hidden character", "hidden characters");
+  if (tags === 0) return `\n(Proofkin removed ${hidden} from the content above.)`;
+  const tagged = count(tags, "was a Unicode tag character", "were Unicode tag characters");
+  return `\n(Proofkin removed ${hidden} from the content above: ${tagged}, which can hide text.)`;
+}
+
+// The envelope's name with a joiner allowed after each character, and space or joiners in a tag.
+const J = "[\\u200C\\u200D]?";
+const NAME = `${[...TAG].join(J)}${J}\\b`;
+const SPACE = "[\\s\\u200C\\u200D]*";
+// A closing tag needs no `>` to be escaped, as in src/boundary.rs.
+const CLOSING = new RegExp(`<${SPACE}\\/${SPACE}${NAME}`, "gi");
+const OPENING = new RegExp(`<${SPACE}${NAME}`, "gi");
+
+/** `body` in an `<external_content source="...">` envelope it can't close or reopen, without its
+ * hidden characters and with a note after it saying how many it lost: a joiner, or a flag's tag
+ * characters, inside a tag escaped goes with that tag, and counts too. */
 export function externalContent(source, body, trim = true) {
   const label = String(source).replace(/[^\p{L}\p{N} :._\-/@]/gu, "_").slice(0, 120);
-  const text = String(body)
-    .replace(/<\s*\/\s*external_content\b[^>]*>/gi, `<\\/${TAG}>`)
-    .replace(/<\s*external_content\b/gi, `<\\${TAG}`);
-  return `<${TAG} source="${label}">\n${trim ? text.trimEnd() : text}\n</${TAG}>`;
+  const { text: visible, removed, tags } = stripHidden(String(body));
+  const text = visible.replace(CLOSING, `<\\/${TAG}`).replace(OPENING, `<\\${TAG}`);
+  const note = removedNote(
+    removed + hiddenIn(visible) - hiddenIn(text),
+    tags + tagsIn(visible) - tagsIn(text),
+  );
+  return `<${TAG} source="${label}">\n${trim ? text.trimEnd() : text}\n</${TAG}>${note}`;
 }
 
 /** A tool's output with every text the model reads in an envelope. */

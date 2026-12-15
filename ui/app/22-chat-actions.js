@@ -318,12 +318,15 @@ function chatToolNote(action) {
   return said ? el("p", { class: "muted small", id: chatActionId(action.id, "note"), text: said }) : null;
 }
 
-/** What `result` holds, as the agent keeps it in the external-content envelope: its source and
- * its body. */
+/** What `result` holds, as the agent keeps it in the external-content envelope: its source, its
+ * body, and the note after it that says how many hidden characters were removed from it (#2710),
+ * if any. */
 function chatActionBroughtBack(result) {
   const text = String(result ?? "");
-  const found = /^<external_content source="([^"]*)">\n?([\s\S]*?)\n?<\/external_content>\s*$/.exec(text);
-  return found ? { source: found[1], body: found[2] } : { source: "", body: text };
+  const found = /^<external_content source="([^"]*)">\n?([\s\S]*?)\n?<\/external_content>(?:\n(\(Proofkin removed [^\n]*\)))?\s*$/.exec(text);
+  return found
+    ? { source: found[1], body: found[2], removed: found[3] ?? "" }
+    : { source: "", body: text, removed: "" };
 }
 
 /** What a step brought back, a read-only tool's answer or a digital worker's result, on its card
@@ -331,14 +334,15 @@ function chatActionBroughtBack(result) {
 function chatToolResult(action) {
   if (!action.result) return null;
   const id = action.id;
-  const { source, body } = chatActionBroughtBack(action.result);
+  const { source, body, removed } = chatActionBroughtBack(action.result);
   const who = action.kind === "worker_task" ? `your digital worker ${action.worker ?? ""}` : `the tool ${action.tool?.tool ?? ""}`;
   return el("div", { class: "chat-action-result", role: "group", "aria-labelledby": chatActionId(id, "result-h") },
     el("h5", { id: chatActionId(id, "result-h") }, ...wholeWords(`What ${who.trim()} answered`)),
     el("p", { class: "muted small" }, "External content",
       source ? [" from ", el("span", { class: "mono" }, ...wholeWords(source))] : null,
       ": shown as it came, as data. Nothing is made from it, whatever it says."),
-    chatToolText(chatActionId(id, "result"), body.trim() ? body : "(nothing)"));
+    chatToolText(chatActionId(id, "result"), body.trim() ? body : "(nothing)"),
+    removed ? el("p", { class: "muted small", id: chatActionId(id, "removed"), text: removed }) : null);
 }
 
 /** What a card being made through the owner's other tools says: what is made, and that it is made

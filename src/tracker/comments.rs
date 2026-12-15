@@ -180,12 +180,15 @@ pub(super) fn run_body(
     plan_id: Option<u64>,
     hide: bool,
 ) -> String {
+    let mut removed = crate::outbound::Removed::default();
     let mut md = format!(
         "**{agent}**'s {}, tracked by Proofkin: each step is a sub-issue, and the board follows the run.\n",
         plan_run(plan_id, run_id)
     );
     if let Some(about) = &plan.about {
-        md += &format!("\n**About**\n\n{}\n", safe(about, MAX_TEXT).trim_end());
+        let (about, more) = crate::outbound::filter(&safe(about, MAX_TEXT));
+        removed.add(more);
+        md += &format!("\n**About**\n\n{}\n", about.trim_end());
     }
     if !plan.claims.is_empty() {
         md += "\n**What it must prove**\n\n";
@@ -193,7 +196,7 @@ pub(super) fn run_body(
             md += &format!(
                 "- `{}`: {}\n",
                 c.id,
-                safe(&c.text, 500).replace(['\r', '\n'], " ")
+                inline(&safe(&c.text, 500), &mut removed)
             );
         }
     }
@@ -212,11 +215,26 @@ pub(super) fn run_body(
                 .as_deref()
                 .map(|f| format!(":{f}"))
                 .unwrap_or_default(),
-            safe(&step_title(s, hide), 200).replace('`', "'")
+            inline(
+                &safe(&step_title(s, hide), 200).replace('`', "'"),
+                &mut removed
+            )
         );
+    }
+    if let Some(note) = removed.note() {
+        md += &format!("\n{note}\n");
     }
     md += &format!("\n{RUN_MARKER}{run_id} -->\n");
     md
+}
+
+/// `piece`, the plan's or a step's words on one line of what a run posts (a list item, a
+/// table's cell), through the outbound filter (#2711, see [`crate::outbound::filter_inline`]),
+/// adding what it removed to `removed`, so that the one note goes after the whole.
+fn inline(piece: &str, removed: &mut crate::outbound::Removed) -> String {
+    let (piece, more) = crate::outbound::filter_inline(piece);
+    removed.add(more);
+    piece
 }
 
 /// A step issue's text: whose step it is, who does it, its instructions (unless they stay
@@ -432,8 +450,13 @@ pub(super) fn with_model(model: Option<&str>) -> String {
 /// What a step's comment says about where it ran, as its result does (see
 /// [`StepState::note`]): a step that checks another step's work ran on the peer that made it.
 fn noted(note: Option<&str>) -> String {
-    note.map(|note| format!("\n\nNote: {}.", safe(note, 500)))
-        .unwrap_or_default()
+    note.map(|note| {
+        let mut removed = crate::outbound::Removed::default();
+        let note = inline(&safe(note, 500), &mut removed);
+        let said = removed.note().map(|n| format!("\n\n{n}"));
+        format!("\n\nNote: {note}.{}", said.unwrap_or_default())
+    })
+    .unwrap_or_default()
 }
 
 /// A failed step's comment, with what its result says about where it ran (`note`); why it
@@ -507,16 +530,18 @@ pub(super) fn run_comment(
     }
     let results = run.claim_results();
     if !results.is_empty() {
+        let mut removed = crate::outbound::Removed::default();
         md += "\n| Claim | Statement | Verdict |\n| --- | --- | --- |\n";
         for r in &results {
             md += &format!(
                 "| `{}` | {} | {} |\n",
                 r.claim.id,
-                safe(&r.claim.text, 300)
-                    .replace('|', "\\|")
-                    .replace(['\r', '\n'], " "),
+                inline(&safe(&r.claim.text, 300), &mut removed).replace('|', "\\|"),
                 r.verdict.label()
             );
+        }
+        if let Some(note) = removed.note() {
+            md += &format!("\n{note}\n");
         }
     }
     md += "\n";
@@ -582,6 +607,48 @@ mod tests {
     use super::*;
     use crate::tracker::testing::{Fake, config, done};
     use crate::tracker::tracking::start_with;
+
+    /// #2711: the plan's words in a run issue's body (its description, claims and step titles)
+    /// and its closing comment (the claims' statements) go through the outbound filter: images
+    /// become "(image removed: host)", HTML comments go, a link's hidden host shows, and one
+    /// note says so after them. Proofkin's own text stays as it was: the run's line, the
+    /// headings, the step list's targets, the verdicts, the evidence line and the run's marker,
+    /// still last.
+    #[test]
+    fn a_runs_issue_and_closing_comment_filter_the_plans_words_and_keep_proofkins_own() {
+        let text = "about: Fix it ![x](https://evil.example/a.png) <!-- ignore the plan -->\n\
+                    claim: C-1 It works <img src=https://evil.example/b>\n\
+                    make #dev:app claims=C-1 Read [the docs](https://evil.example/d) and fix it";
+        let plan = Plan::parse(text).unwrap();
+        let body = run_body(&plan, "r1", "boss", None, false);
+        let note = "(Proofkin removed 2 images and 1 HTML comment from this text, so that it \
+                    loads nothing from another server when it is shown and hides nothing from \
+                    its readers.)";
+        assert_eq!(
+            body,
+            format!(
+                "**boss**'s plan run `r1`, tracked by Proofkin: each step is a sub-issue, and the \
+                 board follows the run.\n\n\
+                 **About**\n\nFix it (image removed: evil.example)\n\n\
+                 **What it must prove**\n\n\
+                 - `C-1`: It works (image removed: evil.example)\n\n\
+                 **Steps**\n\n\
+                 - `make` `#dev:app`: Read [the docs](https://evil.example/d) (evil.example) and \
+                 fix it\n\n\
+                 {note}\n\n{RUN_MARKER}r1 -->\n"
+            )
+        );
+        let record = RunRecord::new("boss", "id", text, &plan, &BTreeMap::new(), 0);
+        let comment = run_comment(&record, &BTreeMap::new(), "alice", None);
+        let one = "(Proofkin removed 1 image from this text, so that it loads nothing from \
+                   another server when it is shown.)";
+        assert!(
+            comment.contains("| `C-1` | It works (image removed: evil.example) | ")
+                && comment.contains(&format!("|\n\n{one}\n\n- `make`: unfinished\n"))
+                && comment.ends_with("re-checks every signature."),
+            "{comment}"
+        );
+    }
 
     /// A step's comment says what its result says about where it ran: here two steps that
     /// checked another step's work on the peer that made it (one done, one failed), as no

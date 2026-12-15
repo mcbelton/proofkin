@@ -184,6 +184,14 @@ whether the account has **Contribute to pull requests** on the repository, and l
 request it may not review to you, saying why. When Azure DevOps doesn't answer, the handler
 says it couldn't read whether you may review it.
 
+Each reader's browser fetches an image in a pull request thread, so the Inbox removes remote
+images and HTML comments from the Markdown it posts there from a model's words, in the draft
+already, and shows *(image removed: host)* in their place
+([#2711](https://github.com/mcbelton/proofkin/issues/2711); see
+[Hidden text and images in what it posts](inbox.md#hidden-text-and-images-in-what-it-posts)).
+The same goes for the step's or model's words in a pull request step's description on Azure
+Repos; Proofkin's own links, signature and check marks stay as they are.
+
 ### For Azure Boards
 
 Tracking runs in the project's [Azure Boards](#azure-boards) also needs **View work items in
@@ -738,7 +746,8 @@ other agents over MCP and for a lead.
   HTML into plain text (a field or comment in Markdown stays as written), redacts secrets, and
   cuts the whole at 20,000 characters, saying how much it left out. The model gets it as
   external content, wrapped and escaped as an issue's text, so instructions written in it
-  aren't taken as yours.
+  aren't taken as yours. Hidden characters (Unicode tag, zero-width and bidi characters) are
+  removed from it first, and a note says how many.
 - **What it needs**: Proofkin reads the work item with the account of a repository you
   connected in its project, which needs Work Items (Read) there (View work items in this node),
   and changes nothing in Azure Boards. With no repository of the project connected, without

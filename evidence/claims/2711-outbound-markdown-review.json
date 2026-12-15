@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "OUTBOUND-MARKDOWN-FILTER-HTML-LINKS-AND-SIZED-IMAGES",
+      "area": "security",
+      "claim": "Proofkin's outbound filter (#2711, src/outbound.rs) shows the host after an HTML link (<a href>), inline or in an HTML block, whose text isn't its address, as it does for a Markdown link, and filtering its output again changes nothing; a link whose text is its address stays. It removes the <image> element, which HTML parsers read as <img>, also when its tag is split across a blockquote's lines, and counts it. It removes Azure Repos' sized image (![alt](url =WIDTHxHEIGHT), or =WIDTHx), which CommonMark reads as text, also with an empty alt, and counts it, while the same text in a code span stays.",
+      "tests": [
+        "lib::outbound::an_html_link_whose_text_hides_its_address_shows_its_host",
+        "lib::outbound::an_image_tag_split_across_quoted_lines_is_removed",
+        "lib::outbound::an_azure_sized_image_is_removed_outside_code"
+      ]
+    }
+  ]
+}
