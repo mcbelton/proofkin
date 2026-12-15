@@ -1508,7 +1508,7 @@
           <textarea id="plan-editor-text" class="mono" spellcheck="false" autocomplete="off"></textarea>
           <p class="muted small plan-hint" id="plan-editor-text-hint" hidden>Plans are colored as you type · Ctrl+Space suggests what goes at the caret, with what it means · <code>@</code> and <code>#</code> suggest who runs a step, <code>key=</code> (like <code>verify=</code>) suggests its values</p>
           <div id="plan-editor-graph" class="pg-view"></div>
-          <div id="plan-editor-check" class="plan-problems" role="status" aria-live="polite"></div>
+          <div id="plan-editor-check" class="plan-problems" role="status" aria-live="polite" tabindex="0"></div>
         </div>
         <aside class="palette" aria-labelledby="palette-h">
           <h3 id="palette-h" class="visually-hidden">Add to the plan</h3>
@@ -1591,10 +1591,12 @@
           <p class="small">Running this plan approves the lead's request, with your changes: the lead is told what you ran.</p>
           <p class="form-error" id="plan-editor-develop-error" role="alert"></p>
         </div>
-        <p class="form-footer-note" id="plan-editor-unsaved" role="status"></p>
-        <p class="form-error" id="plan-editor-error" role="alert"></p>
-        <button type="button" class="btn" id="plan-editor-schedule" data-icon="schedule">Schedule…</button>
-        <button type="button" class="btn primary" id="plan-editor-run" data-icon="run">Run plan</button>
+        <div class="editor-actions">
+          <p class="form-footer-note" id="plan-editor-unsaved" role="status"></p>
+          <p class="form-error" id="plan-editor-error" role="alert"></p>
+          <button type="button" class="btn" id="plan-editor-schedule" data-icon="schedule">Schedule…</button>
+          <button type="button" class="btn primary" id="plan-editor-run" data-icon="run">Run plan</button>
+        </div>
       </div>
     </div>
   </section>

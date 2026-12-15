@@ -82,7 +82,8 @@ export async function openPlanEditor(page, { view = null, plan = null } = {}) {
     await expect(page.locator("#plan-editor-check")).toBeVisible();
     await expect(page.locator("#plan-editor-check")).not.toContainText("Checking the plan");
   }
-  if (shown === "graph") await expect(page.locator("#plan-editor-graph svg").first()).toBeVisible();
+  // The drawing itself (.pg-svg), not the first icon of its legend, which waits hidden in About.
+  if (shown === "graph") await expect(page.locator("#plan-editor-graph .pg-svg")).toBeVisible();
   // Shown from its top, as a person who opened it sees it.
   await root.evaluate((el) => {
     for (let at = el; at; at = at.parentElement) at.scrollTop = 0;
