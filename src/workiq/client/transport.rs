@@ -18,7 +18,25 @@ pub struct Outgoing {
     pub progress: Option<ProgressSink>,
     /// How long to wait for the response, when not the transport's usual limit.
     pub timeout: Option<Duration>,
+    /// Told whether the message waits for one of the transport's slots, when it has one and
+    /// is being sent, and when it is sent again after the process that had it stopped.
+    pub slot: Option<SlotSink>,
 }
+
+/// Where a message is in its transport. The CLI runs a few reads at once and everything else
+/// alone, so a message may wait; the hosted service takes each at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// Waiting for a slot: the transport has as many messages in flight as it runs at once.
+    Waiting,
+    /// It has a slot and is being sent, or waits for its response.
+    Running,
+    /// It is being sent again, keeping its slot, after the process that had it stopped.
+    Retrying,
+}
+
+/// Where a message's [`Slot`] changes go.
+pub type SlotSink = Arc<dyn Fn(Slot) + Send + Sync>;
 
 /// What Work IQ reported while it works on a request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -122,6 +140,9 @@ pub(crate) fn http_client_builder(timeout: Duration) -> Result<reqwest::ClientBu
 #[async_trait]
 impl Transport for HttpTransport {
     async fn send(&self, outgoing: Outgoing) -> Result<Incoming, WorkIqError> {
+        if let Some(slot) = &outgoing.slot {
+            slot(Slot::Running);
+        }
         let sent_ids = RequestIds {
             client_request_id: Some(outgoing.client_request_id.clone()),
             ..RequestIds::default()

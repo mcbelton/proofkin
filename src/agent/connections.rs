@@ -622,12 +622,21 @@ impl Inner {
 
     /// What `peer` says of task `task_id`, which this agent gave it: for the task's
     /// [`super::Delegation`], and whether it waits in `peer`'s queue (#1839).
-    pub(super) fn progress_from(&self, peer: EndpointId, task_id: u64, progress: Progress) {
+    pub(super) fn progress_from(&self, peer: EndpointId, task_id: u64, mut progress: Progress) {
         if let Some(task) = self.pending.lock().unwrap().get_mut(&task_id)
             && task.peer == peer
             && let Some(tx) = &task.progress
         {
             task.queued = progress.phase == Phase::Queued;
+            // Only a question's answer reports its tool calls (#2757), and only as counts.
+            let question = matches!(
+                &task.request,
+                Some(Message::TaskRequest { task, .. }) if task.question_only
+            );
+            progress.tools = progress
+                .tools
+                .filter(|_| question)
+                .map(crate::tool_progress::ToolSummary::checked);
             let _ = tx.send(progress);
         }
     }

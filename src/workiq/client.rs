@@ -1,9 +1,9 @@
 //! MCP client for Work IQ.
 //!
 //! The [`Client`] owns the MCP session (`initialize`, `Mcp-Session-Id`, renewal when the server
-//! forgets it) and caches `tools/list`. A [`Transport`] carries one JSON-RPC message at a time:
+//! forgets it) and caches `tools/list`. A [`Transport`] carries its JSON-RPC messages:
 //! [`HttpTransport`] here for the hosted endpoint, and [`super::stdio::StdioTransport`] for
-//! Microsoft's CLI.
+//! Microsoft's CLI, which runs a few reads at once and everything else alone.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -26,7 +26,7 @@ mod error;
 mod reported;
 mod transport;
 
-pub use calls::{Client, Tool, ToolResult};
+pub use calls::{CallEvent, CallPhase, CallSink, Client, Tool, ToolResult};
 pub(crate) use error::{ACCEPT_EULA, EULA_MESSAGE};
 pub use error::{Class, Fix, RequestIds, Who, WorkIqError, WorkIqErrorKind};
 use error::{Payload, classify, one_line, without_eula_footer};
@@ -34,7 +34,9 @@ pub(crate) use reported::reported_text;
 use reported::{
     check_tool_result, error_snippet, first_reported_sentence, redacted_line, text_parts,
 };
-pub use transport::{HttpTransport, Incoming, Outgoing, Progress, ProgressSink, Transport};
+pub use transport::{
+    HttpTransport, Incoming, Outgoing, Progress, ProgressSink, Slot, SlotSink, Transport,
+};
 pub(crate) use transport::{http_client, http_client_builder, progress_for};
 
 /// Work IQ's hosted MCP endpoint.

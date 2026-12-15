@@ -175,6 +175,49 @@ has a class, a fix (what to do and who can do it) and the ids, and its message i
 When a tool reports the failure itself (`isError`), the message keeps what it said: redacted,
 at most 300 characters.
 
+**Calls sent together.** Over HTTP each call is its own request, as before. Through the CLI,
+read tools sent together (and `tools/list`) run side by side, at most 3 in flight per client
+(so per account); the CLI's answers are matched to their calls by id, whatever their order.
+Anything else runs alone: a change tool, a tool not in the read list above (`call_function`
+too, though the gateway treats it as a read), and the session handshake. Slots are taken in
+the order calls come, so a change waits for the reads sent before it, and reads sent after it
+wait for it. A crash of the CLI sends the reads in flight once more to a new CLI, which gets
+the handshake again, and their call sink hears they are retrying; a change it may have made
+is reported as uncertain, never sent again. A call's timeout covers starting the CLI, the
+handshake, writing the call and waiting for its answer: a CLI that stops reading its input is
+stopped when the timeout ends, and the call isn't sent again. A call whose caller stops waiting
+before it is written is never sent.
+A call whose caller stopped waiting, or timed out, keeps its slot until the CLI answers it,
+so the CLI never has more than 3 at once; the CLI is stopped when only such calls are left
+and one is past its time, or when it has had nothing in flight for 10 minutes, and the next
+call starts it again. Throttle and back-off waits hold no slot. Budgets are reserved before
+a call is sent, so calls sent together can't overspend them. A client given a call sink
+(`Client::with_calls`) learns each tool call's phase: queued for a slot, running, retrying
+after a throttle or failure, finished, or cancelled when its caller stopped waiting; and what
+it reads (mail, calendar, Teams or Microsoft 365, from its paths or one capability), never its
+arguments.
+
+#### Overlapping independent reads (#2757)
+
+A broad question may need mail, the calendar and several Teams chats, and these reads don't
+depend on one another. When a task or an ask submits them together, they overlap:
+
+| Transport | Independent reads |
+| --- | --- |
+| **CLI** (`workiq mcp` over stdio) | Overlap, **at most three in flight per client**. Each request has its own id and each response is matched to it by that id, so a fast read can finish before a slow one without mixing answers. An idle CLI process is closed. |
+| **Hosted** (streamable HTTP) | Overlap as before. Nothing changed. |
+
+- **Bounded.** A fourth read waits for one of the three to finish. Reads in a different
+  account's or audience's client never share a process or a slot.
+- **Still one at a time.** Writes (`create_entity`, `update_entity`, `delete_entity`,
+  `do_action`: one exchange at a time, after sign-off, never sent again), a tool Proofkin
+  doesn't know to be a read, and a call that needs the result of an earlier one.
+- **Every call is still its own call**: it is held to the budget, audited, subject to
+  throttling and backoff and to its timeout, and stopped when the task or ask is stopped.
+  Proofkin sends no extra query to fill the slots.
+- The model is encouraged to ask for independent reads together where the provider supports
+  that, not to use every source for every question.
+
 ### 3. Content policy
 
 Every result goes through one function before it reaches a prompt (`src/workiq/content.rs`):
@@ -222,6 +265,32 @@ a peer or its shared-notes lookup. Once a browser answer is kept, that question 
 filtered answer, with its citations in the external-content envelope, go to this agent's own
 model, which proposes the answer's next steps ([Actions from chat](#actions-from-chat));
 nothing else of the conversation does.
+
+**Tool progress.** While an **Ask an agent** answer is written, its task's progress carries a
+summary of the turn's tool calls (`progress.tools`, `src/tool_progress.rs`): a `category`
+(`mail`, `calendar`, `teams`, `microsoft365` for Work IQ reads of several sources or none it
+can tell, `tool` when another MCP server's tools are among them), the `sources` when the reads
+were of more than one (mail and calendar), counts of calls `queued` (only through the Work IQ
+CLI, whose 3 slots make calls wait; over HTTP the field is left out), `running` (retrying ones
+too), `complete` and `failed`, and a `state`: `running`, `retrying`, `cancelled` (none left,
+and some stopped before they ended) or `done`. It names no query, path, argument, output, id
+or reasoning, and has no total: the model may make more calls. It comes from the direct
+Microsoft 365 ask's client, from the Work IQ gateway of a question's responder (this agent's
+or a peer's, which sends it with its progress), and from Copilot's events for other MCP
+servers' calls; Claude and Codex report no live MCP events, so their summary has only the
+gateway's calls. Updates come at most every 250 ms while the turn runs, and none after it
+ends. Each turn counts in a new tally, so nothing carries over from an earlier turn or another
+asker's; the progress is cleared when the answer comes, when the turn fails, and on **Stop**.
+When a peer answers, its summary reaches only the task that asked, and the asking agent keeps
+only the counts and the sources of a question's summary, the sources only when it knows them
+all (else the summary names none and says Microsoft 365). The peer also says the counts
+in its progress text (*Tool calls: 1 done, 1 failed*), so an older asking agent still shows
+them; an older peer sends no summary, and its progress text shows as before.
+While the answer runs, one status line updates under the question, from the tool events of
+the turn, for an answer from this agent's model, from a peer, or from Microsoft 365 directly
+(#2757); the README's [Asking Microsoft 365 in chat](../README.md#asking-microsoft-365-in-chat)
+says what it shows. It carries the kind of each call, a count and the elapsed time, never a
+query, an argument, a result, an identifier of a person or an item, or the model's reasoning.
 
 ### 4. Data boundary
 
@@ -385,6 +454,10 @@ token:
 - The server is called `workiq`, so a plan knows a step with `mcp=workiq` reads Microsoft
   365 content whose labels it never learns: the step is marked `unknown`, and nothing made
   from it goes to a peer.
+- Its `initialize` answer tells the model to look up only what the task needs, and to request
+  lookups that don't depend on each other (mail, the calendar, separate chats) together in
+  one turn, so they run side by side ([calls sent together](#2-client)). A chat question's
+  responder with Work IQ is told the same.
 - Peers' tasks get it only with the `--m365-tools` grant, within that peer's labels, and only
   while this agent's machine is company-managed, as its hello tells: on a personal machine, or
   one not known to be managed, it refuses every peer's task that asks for it, its owner's own
@@ -882,6 +955,11 @@ The step-by-step guide, with a check after each step and troubleshooting, is in 
 
 - Tests against a fake Work IQ server (sessions, SSE, `structuredContent`, every error class,
   delays), fake Entra endpoints, and a fake stdio server for the CLI connection.
+- Reads sent together through the CLI (`tests/workiq_overlap.rs`), against a fake CLI whose
+  reads take time and are answered out of order, can be throttled, fail, or crash it
+  (`tests/fixtures/workiq_slow_mcp.py`). Its timing test reads mail, calendar and three chats
+  together, then the same reads one at a time as before #2757, and prints both: 2134 ms one at
+  a time on the commit before #2757, about 810 ms together now.
 - The commands through the program itself (`tests/workiq_e2e.rs`): sign-in, `workiq doctor`,
   `workiq agents`, `workiq notices`, `kb import workiq`, and a plan's `@workiq` and `workiq=`
   steps run by `proofkin`'s own agent, against the fakes. The test-only settings

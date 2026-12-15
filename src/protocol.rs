@@ -1786,6 +1786,10 @@ pub struct Progress {
     /// What the model did in this attempt, for workers that report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<Activity>,
+    /// What an answer's tool calls are doing in this turn (Microsoft 365 reads, MCP tools),
+    /// for responders that report it (#2757): counts and a category, nothing they asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<crate::tool_progress::ToolSummary>,
     /// A check result or the reason an attempt ended, without output or commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retro: Option<crate::retro::Observation>,

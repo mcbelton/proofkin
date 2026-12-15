@@ -3,8 +3,9 @@
 // tabs (WCAG 2.2 SC 2.4.11, Focus Not Obscured (Minimum)). Run in the page (page.evaluate) on a
 // screen's root element, after its other checks and its screenshot: it focuses each control in
 // the tab order in turn, as Tab does (the browser scrolls it into view as it would), looks at
-// what is drawn over it, and then puts the focus and every scroll back as they were. Each
-// failure is
+// what is drawn over it, and then puts the focus and every scroll back as they were. A control
+// found hidden is focused again from the control before, so a live update that moved the page
+// just then isn't taken for a fault. Each failure is
 //
 //   focus-obscured  a focused control that nothing of shows: another element covers all of it,
 //                   or its container doesn't scroll it into view
@@ -72,43 +73,58 @@ export async function focusNotObscured({ root = "body" } = {}) {
   };
   const mine = (el, hit) => hit && (hit === el || el.contains(hit) || hit.contains(el) || [...(el.labels ?? [])].some((l) => l.contains(hit)));
 
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  /** Focuses `el` and looks: null when it shows or didn't keep the focus, else its failure. */
+  const check = async (el) => {
+    el.focus();
+    if (document.activeElement !== el) return null;
+    // What the page does as focus moves (a menu that closes on focusout) happens first.
+    await tick();
+    if (document.activeElement !== el || !visible(el)) return null;
+    const r = el.getBoundingClientRect();
+    const v = shown(el);
+    if (v.right - v.left < 1 || v.bottom - v.top < 1) {
+      return {
+        check: "focus-obscured", rule: 3, element: describe(el),
+        measurement: `focused, it is out of view: its ${round(r.width)} × ${round(r.height)} px box at (${round(r.left)}, ${round(r.top)}) is outside its container or the ${window.innerWidth} × ${window.innerHeight} px window`,
+      };
+    }
+    // Points across the part that may show: one that hits the control, or what is in it, shows it.
+    const over = new Map();
+    const N = 5;
+    for (let i = 0; i < N; i += 1) {
+      for (let j = 0; j < N; j += 1) {
+        const x = v.left + 0.5 + ((v.right - v.left - 1) * i) / (N - 1);
+        const y = v.top + 0.5 + ((v.bottom - v.top - 1) * j) / (N - 1);
+        const hit = document.elementFromPoint(x, y);
+        if (mine(el, hit)) return null;
+        if (hit) over.set(hit, (over.get(hit) ?? 0) + 1);
+      }
+    }
+    const cover = [...over.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+    return {
+      check: "focus-obscured", rule: 3, element: describe(el),
+      measurement: `focused, it is hidden whole${cover ? ` under ${describe(cover)}` : ""}: its ${round(r.width)} × ${round(r.height)} px box at (${round(r.left)}, ${round(r.top)})`,
+    };
+  };
+
   const failures = [];
   try {
+    let from = before;
     for (const el of controls) {
       if (!el.isConnected) continue;
-      el.focus();
-      if (document.activeElement !== el) continue;
-      // What the page does as focus moves (a menu that closes on focusout) happens first.
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      if (document.activeElement !== el || !visible(el)) continue;
-      const r = el.getBoundingClientRect();
-      const v = shown(el);
-      if (v.right - v.left < 1 || v.bottom - v.top < 1) {
-        failures.push({
-          check: "focus-obscured", rule: 3, element: describe(el),
-          measurement: `focused, it is out of view: its ${round(r.width)} × ${round(r.height)} px box at (${round(r.left)}, ${round(r.top)}) is outside its container or the ${window.innerWidth} × ${window.innerHeight} px window`,
-        });
-        continue;
+      let failure = await check(el);
+      // A live update drawn just as the focus moved (a peer's load, a list drawn again) can carry
+      // the control off after the browser scrolled it in. The move is made again, from the
+      // control before, so it fails only when the move hides it every time.
+      if (failure) {
+        if (from && from !== document.body && from.isConnected && typeof from.focus === "function") from.focus();
+        else document.activeElement?.blur?.();
+        await tick();
+        failure = await check(el);
       }
-      // Points across the part that may show: one that hits the control, or what is in it, shows it.
-      const over = new Map();
-      let seen = false;
-      const N = 5;
-      for (let i = 0; i < N && !seen; i += 1) {
-        for (let j = 0; j < N && !seen; j += 1) {
-          const x = v.left + 0.5 + ((v.right - v.left - 1) * i) / (N - 1);
-          const y = v.top + 0.5 + ((v.bottom - v.top - 1) * j) / (N - 1);
-          const hit = document.elementFromPoint(x, y);
-          if (mine(el, hit)) seen = true;
-          else if (hit) over.set(hit, (over.get(hit) ?? 0) + 1);
-        }
-      }
-      if (seen) continue;
-      const cover = [...over.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-      failures.push({
-        check: "focus-obscured", rule: 3, element: describe(el),
-        measurement: `focused, it is hidden whole${cover ? ` under ${describe(cover)}` : ""}: its ${round(r.width)} × ${round(r.height)} px box at (${round(r.left)}, ${round(r.top)})`,
-      });
+      if (failure) failures.push(failure);
+      if (document.activeElement === el) from = el;
     }
   } finally {
     if (before && before !== document.body && before.isConnected && typeof before.focus === "function") before.focus({ preventScroll: true });

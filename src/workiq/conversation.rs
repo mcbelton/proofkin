@@ -124,9 +124,23 @@ impl Conversation {
         question: &str,
         progress: Option<ProgressSink>,
     ) -> Result<Section> {
+        self.ask_counted(holder, question, progress, None).await
+    }
+
+    /// [`Conversation::ask_with_progress`], counting its tool calls in `tools` (#2757).
+    pub async fn ask_counted(
+        &mut self,
+        holder: &Profile,
+        question: &str,
+        progress: Option<ProgressSink>,
+        tools: Option<&crate::tool_progress::ToolTally>,
+    ) -> Result<Section> {
         let mut client = client_for_profile(holder)?;
         if let Some(sink) = progress {
             client = client.with_progress(sink);
+        }
+        if let Some(tools) = tools {
+            client = client.counting_in(tools);
         }
         let call = CallContext::local(Purpose::ChatAsk);
         let id = self.agent.as_deref();

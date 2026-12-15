@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "ASK-TOOL-PROGRESS-SUMMARY",
+      "area": "work-iq",
+      "claim": "An Ask an agent turn's tool calls are counted in a tally of their own and summarized for the asker as a category (mail, calendar or Teams from a Work IQ fetch's or call_function's paths or a retrieve's one capability, microsoft365 for several sources or none, tool when other MCP servers' calls are among them), the sources when there are several, and counts of queued (only where the transport says: the Work IQ CLI), running (retrying ones too), complete and failed calls, with a state of running, retrying, cancelled or done. A call stopped before it ended is neither complete nor failed. The summary names no query, path, argument, output or id and has no total; a newer peer's unknown category or state reads as other. Summaries are sent while the turn runs, at most one every 250 ms, and none after it ends. Copilot's MCP tool events count, except its own tools and the Work IQ gateway's, which its client counts; a recorder counting tools passes them to the turn's tally.",
+      "tests": [
+        "lib::tool_progress::work_iq_calls_are_categorized_by_the_paths_and_capability_they_read_only",
+        "lib::tool_progress::a_summary_counts_calls_by_phase_and_names_their_sources_but_no_total",
+        "lib::tool_progress::cancelled_calls_are_neither_complete_nor_failed_and_one_source_has_no_list",
+        "lib::tool_progress::copilot_mcp_calls_count_as_tools_but_not_its_own_tools_or_servers_counted_elsewhere",
+        "lib::tool_progress::two_clients_calls_of_the_same_number_are_counted_apart",
+        "lib::tool_progress::during_sends_changes_spaced_out_while_the_turn_runs_and_nothing_after",
+        "lib::llm::timing::a_recorder_counting_tools_passes_mcp_calls_to_the_turns_tally_as_they_run"
+      ]
+    },
+    {
+      "id": "ASK-TOOL-PROGRESS-LIVE",
+      "area": "work-iq",
+      "claim": "Against the synthetic fake Work IQ CLI (no Microsoft 365), mail, calendar and three chats fetched together in one turn send summaries before their reads all finish, with never more running than the CLI's 3 slots, 3 running while others are queued, and at the end mail, calendar and Teams as sources with 5 complete; nothing of their paths is in what is sent. A throttled read shows as retrying and still running, a failing read as failed, and a turn stopped while a read runs as cancelled. The next turn's tally, with its own client, starts empty and gets nothing of the earlier turn, nor the stopped read's late answer. A direct Microsoft 365 ask in the web UI shows its tool calls in the task's progress beside Work IQ's step while it runs, and its progress is cleared when the answer comes and when it is stopped.",
+      "tests": [
+        "workiq_overlap::a_turns_tool_summary_counts_reads_by_source_running_and_queued_before_they_finish",
+        "workiq_overlap::each_turns_tool_summary_starts_clean_says_retrying_and_counts_failed_and_stopped_reads",
+        "ui::microsoft_365_ask_runs_as_a_task_that_shows_work_iq_progress_until_the_answer",
+        "ui::stopping_a_microsoft_365_ask_cancels_it_and_keeps_the_earlier_turns"
+      ]
+    },
+    {
+      "id": "ASK-TOOL-PROGRESS-PEER",
+      "area": "work-iq",
+      "claim": "When Ask an agent runs on a peer, the peer's tool summary for that question reaches the asking chat while the answer is still being written, through the asking task's own progress. It goes only to the requester and task that asked: a second requester's question on the same peer gets only its own counts, and the asker's next question starts from its own first call. The peer also puts the counts in its progress text (such as 'Tool calls: 1 done, 1 failed'), so an older requester that does not read the summary still sees them. The requester keeps a summary only for a question task, and keeps only the counts and the Microsoft 365 sources (two or more), the sources only when it knows them all. An older peer that sends no summary keeps working with its text. The progress is cleared when the answer comes, when the peer reports a failure and when the asker stops the task (the peer is told to cancel), and progress that arrives after the task ended is dropped. Nothing of the prompt or of the calls' names reaches the requester.",
+      "tests": [
+        "agents::a_peers_tool_calls_reach_only_the_requester_and_turn_that_asked_while_it_answers",
+        "ui::a_peers_tool_summary_shows_live_in_the_asking_chat_and_goes_with_its_turn"
+      ]
+    }
+  ]
+}
