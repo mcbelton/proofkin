@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-RECOVERED",
+      "area": "fix main first",
+      "claim": "Issue #2617: before the triage calls a P0 issue's failed run on the default branch real, and again right before the boss drafts its plan, it reads the completed runs of the same workflow on that branch. If the newest of them on a commit that comes after the failing one in the branch's history passed, main has recovered: the boss closes the issue as recovered with a comment naming that run, its link and its commit, drafts no plan and holds no merge. It does so whether the failed run is at attempt 1 or another agent or a person re-ran it, and also when main recovers only between the triage and the plan, after the Real comment.",
+      "tests": [
+        "fix_main::an_issue_taken_after_main_passed_on_a_later_commit_is_closed_as_recovered",
+        "fix_main::main_recovering_before_the_plan_is_drafted_closes_the_issue_with_no_plan",
+        "lib::fix_main::recovered::a_passing_run_on_a_later_commit_shows_main_recovered_whoever_reran_the_failure"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-STILL-FAILING",
+      "area": "fix main first",
+      "claim": "Issue #2617: a newer run on a later commit that failed keeps the failure real, on that run's commit, and a run still in progress, cancelled or skipped says nothing of main; nor does a pass on the failing commit or an earlier one, which still makes the issue flaky. The last pass the urgent plan names is the newest passing run of the workflow before the failing run, also when it came after the issue's failing commit.",
+      "tests": [
+        "fix_main::a_newer_run_that_failed_or_still_runs_keeps_main_failing_and_the_last_pass_newest",
+        "lib::fix_main::recovered::a_later_run_that_failed_or_a_cancelled_one_keeps_main_failing",
+        "lib::fix_main::recovered::the_last_pass_is_the_newest_passing_run"
+      ]
+    }
+  ]
+}

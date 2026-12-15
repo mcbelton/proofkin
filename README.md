@@ -4093,21 +4093,40 @@ the plan that fixes it, and holds other merges until main passes. The details:
 - **The triage.** For an issue a workflow opened about a failed run on main, or a person's that
   links a run of the repository that failed on main: if another of your agents or a person
   already re-ran that run, its newer attempt answers it, and the boss re-runs nothing and waits
-  for that attempt's result. Else the boss looks for a newer run of that workflow on main that
+  for that attempt's result. Else the boss checks whether main has recovered (below), then
+  looks for a newer run of that workflow on the failing commit, or an earlier one, that
   passed. Without one, it re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
   waits for the result; if GitHub refuses because a re-run already runs (HTTP 403, *This
   workflow is already running*), it waits for that one. Neither is a verdict by itself: the
   issue is judged from that attempt's result, flaky if it passed and real if it failed. Nor is
   a server error, a rate limit or a timeout: the next look tries again, and finds the attempt
   if GitHub started it.
+  - **Recovered** (a run of that workflow on a newer commit than the failing one passed):
+    before it calls a failure real, and again before it drafts the plan, the boss reads the
+    completed runs of the same workflow on the default branch. Newer is by the branch's
+    history, not by when a run ended: a re-run of the failing commit's run may end after the
+    runs of later commits. If the newest run on a commit that comes after the failing one
+    passed, main has recovered: the boss closes the issue as recovered, naming that run and its
+    commit, drafts no plan and holds no merge (a merge hold it already set is lifted). It does
+    this whoever re-ran the failing run, even when the re-run's attempt failed too. If that
+    newest run failed instead, the break is real on its commit. The last pass it names is the
+    newest passing run, not an older one.
   - **Flaky** (the newer run, or the re-run, passed): it comments so on the issue, labels it
     `flaky`, removes `P0`, and drafts a plan at priority **high** that makes each failing test
     deterministic. The plan fixes why each test fails without a change (a race, a hang, an
     order between tests); it never raises a timeout or adds a retry.
-  - **Real** (the re-run failed again): it comments so, and drafts and starts a plan at
-    priority **urgent**. The plan's first step finds the merge that broke main by testing the
-    merges since main last passed, and ends with `Broke main: #N`; then the plan fixes the
-    break forward, in a pull request that closes the issue.
+  - **Real** (the re-run failed again, and no newer run has passed): it comments so, and drafts
+    and starts a plan at priority **urgent**. The plan's first step, `find`, finds the merge
+    that broke main by testing the merges since main last passed, and ends with `Broke main:
+    #N`; then the plan fixes the break forward, in a pull request that closes the issue.
+    - **The evidence is in the `find` step's text.** Steps can't run `gh` in their sandbox, so
+      the boss reads with its own GitHub account, and puts in that step's text, what the step
+      can't fetch: the names of the failing jobs, the tail of each failing job's log (as a
+      CI-fix round gets it), and, when the UX check failed, the summary of its `ux-report`:
+      the failing screens and their errors. A part it can't read is named there as missing.
+    - **The `fix` step builds on `find`'s result, not on a patch.** `find` only reports, so
+      `fix` runs `after find` without `apply=find` and gets find's result. A later step, such
+      as the review or the pull request, applies the repair's change.
   - **A person's `P0` issue that links no failed run on main** skips the triage: its plan is
     urgent, and it holds no merge, since `P0` also means a release or the boss is blocked.
 

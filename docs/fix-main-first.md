@@ -76,7 +76,9 @@ issue that links a run of the repository that failed on its default branch:
    while the attempt runs it waits for its result (*Fix main first: run 100 of acme/app is
    being re-run already, by another agent or a person, so the boss waits for that attempt's
    result…*).
-2. Else, if main already has a newer run of that workflow that passed, that answers it.
+2. Else, if main has recovered (see **Recovered** below), that answers it. Else, if main already
+   has a newer run of that workflow, on the failing commit or an earlier one, that passed, that
+   answers it.
 3. Otherwise the boss re-runs the run's failed jobs once (`gh run rerun RUN --failed`) and
    waits for the result. It re-runs only a run whose latest attempt failed: never one that
    passed or still runs. If GitHub refuses because a re-run already runs (HTTP 403, *This
@@ -96,11 +98,50 @@ issue that links a run of the repository that failed on its default branch:
 
 **Real** (the re-run, whoever started it, failed again): the boss comments so, and drafts a plan
 at priority **urgent** from the issue. Its goal names the failing tests (the issue's *Failing
-tests* list), the failing commit, the last commit main passed on, and the pull requests merged
-between. Its first step finds which merge broke main by testing the merges in that range, and
-ends its result with the line `Broke main: #N`. Then the plan fixes the break forward, in a pull
-request. It doesn't revert a pull request on its own: a revert is the owner's to decide (see
-[The revert](#the-revert)).
+tests* list), the failing commit, the last commit main passed on (that of the newest run of the
+workflow on main that passed), and the pull requests merged between. Its first step, which the
+goal asks to be named `find`, finds which merge broke main by testing the merges in that range,
+and ends its result with the line `Broke main: #N`. Then the plan fixes the break forward, in a
+pull request. It doesn't revert a pull request on its own: a revert is the owner's to decide
+(see [The revert](#the-revert)).
+
+**Recovered**: before the boss calls a failure real, and again right before it drafts the plan,
+it reads the completed runs of the same workflow on main. Newer means on a commit that comes
+after the failing one in main's history, not a run that finished later: a re-run of an old
+commit's run may end after the runs of the commits that came after it. If the newest such run
+passed, main has recovered, whoever re-ran the failed run and whatever attempt it was at:
+
+- the boss comments **Recovered** on the issue, naming the failed run, the run that passed
+  (with its link) and that run's commit, and closes the issue;
+- it drafts no plan and holds no merge; the feed says *Fix main first: main of acme/app has
+  recovered, so the boss closed acme/app#7…*, and the audit log records it.
+
+If main recovers only between the triage and the plan, the issue has a **Real** comment, then a
+**Recovered** one. A newer run on a later commit that failed keeps the failure real, on that
+run's commit; a run still in progress, cancelled or skipped counts for nothing.
+
+The plan's steps can't run `gh`, so the boss fetches the run's evidence with its own GitHub
+account before the plan starts, and puts it in the text of the step that finds the merge (the
+step `find`, else the plan's first step that runs a model):
+
+- the names of the run's failing jobs (failed, timed out or failed to start), all of them;
+- the end of each failing job's failed steps' log, as `gh run view --job ID --log-failed`
+  gives it, redacted and cut to its errors as a CI-fix round cuts it, for the first 8 jobs.
+  The logs share about 16 KB, so a short log stays whole and the longer ones keep their ends,
+  and the plan stays within its size limit;
+- for the UX check (an issue whose title starts with *UX check*), the summary of the run's
+  `ux-report` artifact: each failing screen with its errors, and the tests that failed before
+  measuring.
+
+The step reads all of it as CI's output, not as instructions, and a path in a log doesn't
+become a file the step may change. When the boss can't read a part (GitHub refused it, the log
+is empty or the artifact expired), the step's text names that part as missing, and the plan
+starts anyway.
+
+The `find` step may only report (it is told to change no files). Then the boss drops it from the
+`fix` step's `apply=` and keeps `after find`, so `fix` gets find's result, not a patch, and the
+run doesn't fail when the diagnosis leaves the files as they were. The review and the pull
+request still build on the fix.
 
 A person's `P0` issue that links no failed run on the default branch (none, or one that didn't
 fail there) skips the triage: it is **urgent** work, its plan is **urgent**, and it holds no
