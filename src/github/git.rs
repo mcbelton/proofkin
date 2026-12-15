@@ -31,6 +31,17 @@ tokio::task_local! {
     pub(crate) static PUSH_PROGRESS: Box<dyn Fn(String) + Send + Sync>;
 }
 
+/// What git's `core.hooksPath` is set to so it runs no hook: a folder in Proofkin's home that
+/// nothing writes to (git finds no hook in a folder that isn't there), else a path no folder
+/// can be at.
+fn no_hooks_path() -> String {
+    match crate::profile::data_root() {
+        Ok(root) => root.join(".no-hooks").to_string_lossy().into_owned(),
+        Err(_) if cfg!(windows) => "NUL".to_owned(),
+        Err(_) => "/dev/null".to_owned(),
+    }
+}
+
 /// What bringing a folder's clone up to date did as a task was about to start in it (see
 /// [`GithubCredentials::update_clone`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,13 +68,16 @@ pub enum TaskBase {
 }
 
 impl GithubCredentials {
-    /// git configuration (through the environment) that authenticates to the host.
+    /// git configuration (through the environment) that authenticates to the host, and runs
+    /// none of the repository's hooks: a clone's `.git/hooks` or its `core.hooksPath` folder
+    /// (husky's, lefthook's) would otherwise run on a fast-forward or a push, with the token
+    /// in their environment (#2523).
     pub(crate) fn git_env(&self) -> Vec<(String, String)> {
         let basic =
             data_encoding::BASE64.encode(format!("x-access-token:{}", self.token).as_bytes());
         vec![
             ("GIT_TERMINAL_PROMPT".into(), "0".into()),
-            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_COUNT".into(), "2".into()),
             (
                 "GIT_CONFIG_KEY_0".into(),
                 format!("http.https://{}/.extraheader", self.host),
@@ -72,6 +86,8 @@ impl GithubCredentials {
                 "GIT_CONFIG_VALUE_0".into(),
                 format!("AUTHORIZATION: basic {basic}"),
             ),
+            ("GIT_CONFIG_KEY_1".into(), "core.hooksPath".into()),
+            ("GIT_CONFIG_VALUE_1".into(), no_hooks_path()),
         ]
     }
 
@@ -764,6 +780,61 @@ pub(crate) fn first_line(e: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2523: git run with an account's token (a clone's fast-forward, a push) runs none
+    /// of the clone's hooks, where plain git in the same clone runs them.
+    #[tokio::test]
+    async fn git_with_the_accounts_token_runs_no_repository_hook() {
+        let (repo, marks) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--no-verify", "-m", "start"]);
+        git(&["tag", "base"]);
+        git(&["checkout", "-q", "-b", "next"]);
+        std::fs::write(dir.join("a.txt"), "b\n").unwrap();
+        git(&["commit", "-q", "--no-verify", "-am", "next"]);
+        git(&["checkout", "-q", "-b", "work", "base"]);
+        let mark = marks.path().join("post-merge-ran");
+        let hook = dir.join(".git").join("hooks").join("post-merge");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let mark_arg = mark.to_string_lossy().replace('\\', "/");
+        std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{mark_arg}'\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let creds = GithubCredentials {
+            user: "octo".into(),
+            host: "github.com".into(),
+            token: "not-for-hooks".into(),
+        };
+
+        creds
+            .git(Some(dir), &["merge", "-q", "--ff-only", "next"])
+            .await
+            .unwrap();
+        assert!(!mark.exists(), "the clone's post-merge hook ran");
+
+        // Plain git runs it, so it would run if the token's git didn't turn hooks off.
+        git(&["reset", "-q", "--hard", "base"]);
+        let hooks = format!("core.hooksPath={}", hook.parent().unwrap().display());
+        git(&["-c", &hooks, "merge", "-q", "--ff-only", "next"]);
+        assert!(mark.exists(), "plain git didn't run the post-merge hook");
+    }
 
     #[test]
     fn only_transient_git_push_refusals_are_retried() {

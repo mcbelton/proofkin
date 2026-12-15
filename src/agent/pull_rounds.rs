@@ -147,6 +147,8 @@ pub(super) struct CheckBaseline<'a> {
     /// The run without the change stops at a time limit from the check's recorded times on
     /// this worker (see [`baseline_limit`]), not the round's check timeout.
     pub(super) limit_from_history: bool,
+    /// The commit message the step's change gets, for check `hooks`'s commit-msg hooks.
+    pub(super) message: Option<&'a str>,
 }
 
 impl CheckBaseline<'_> {
@@ -434,7 +436,9 @@ fn merge_round_note(run: &[String], left: &[String]) -> Option<String> {
 /// checks, each once. Without pull request checks, a CI fix also runs the folder's checks
 /// named like its `failed` CI checks, when the requester may run them. A CI fix leaves the
 /// checks in `ci` to the pull request's CI, which runs them on its push: they come second in
-/// the answer. It runs the tests its logs name instead (see [`failing_tests_check`]).
+/// the answer. It runs the tests its logs name instead (see [`failing_tests_check`]). It never
+/// runs `hooks`: a round has no commit on the base branch to take the hooks from, as the round's
+/// worktree starts from the pull request's head, which has the step's change.
 fn pull_round_checks(
     signed: &Evidence,
     share: &Share,
@@ -445,6 +449,9 @@ fn pull_round_checks(
     let mut names: Vec<String> = Vec::new();
     let mut left: Vec<String> = Vec::new();
     let mut add = |name: &str| {
+        if name == crate::spec::HOOKS {
+            return;
+        }
         if !failed.is_empty() && ci.iter().any(|c| c == name) {
             if !left.iter().any(|n| n == name) {
                 left.push(name.to_owned());
@@ -3281,6 +3288,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             comparisons: &mut retry.check_comparisons,
                             caused: caused.clone(),
                             limit_from_history: is_ci,
+                            message: None,
                         }),
                     )
                     .await;
@@ -3311,6 +3319,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                                 comparisons: &mut retry.check_comparisons,
                                 caused: caused.clone(),
                                 limit_from_history: is_ci,
+                                message: None,
                             }),
                         )
                         .await;
@@ -4035,6 +4044,7 @@ mod tests {
                 in_files.to_owned(),
             )),
             limit_from_history: true,
+            message: None,
         };
         let ran = AtomicBool::new(false);
         let worktrees = tempfile::tempdir().unwrap();

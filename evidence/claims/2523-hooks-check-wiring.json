@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "HOOKS-CHECK-WIRING",
+      "area": "plans",
+      "claim": "hooks is a built-in check (#2523): a step's verify=hooks passes the plan check with no folder check of that name on a worker on v0.56.19 or later with full access in the folder, and the plan check says why on an older worker or with less access. A folder's plan conventions can name hooks in verify:, and drafting gives it to each of the folder's model steps, with their own checks, not to its sign-offs, pull request steps or other folders' steps; a hand-written model step without it is warned, with a fix that adds verify=hooks.",
+      "tests": [
+        "lib::plan::checking::the_plan_check_accepts_the_hooks_check_where_the_folder_can_run_it",
+        "lib::plan::conventions::plan_conventions_with_verify_hooks_give_it_to_the_folders_model_steps"
+      ]
+    }
+  ]
+}

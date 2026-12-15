@@ -77,6 +77,12 @@ pub fn task_for(
                  model's step"
             );
         }
+        if check == crate::spec::HOOKS {
+            bail!(
+                "'{check}' runs the repository's commit hooks on a step's change, so it runs \
+                 only in a model's step"
+            );
+        }
         if !folder.checks.contains(check) && !crate::spec::is_built_in(check) {
             bail!(
                 "folder '{share}' on {} has no check named '{check}' (it has: {})",
@@ -89,7 +95,11 @@ pub fn task_for(
             );
         }
     }
-    if checks.iter().any(|c| folder.checks.contains(c)) && folder.access < Access::Full {
+    if checks
+        .iter()
+        .any(|c| folder.checks.contains(c) || c == crate::spec::HOOKS)
+        && folder.access < Access::Full
+    {
         bail!(
             "its checks run the folder's code, so they need full access; you have {} in '{share}'",
             folder.access
