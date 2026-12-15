@@ -11280,7 +11280,8 @@ ignores the variable), and an agent refuses to start with the stand-ins on a pro
 allowlist has any other peer: they are for a throwaway test profile. GitHub is a
 fake GitHub CLI ([e2e/agent/gh.cjs](e2e/agent/gh.cjs)) with a made-up repository, its files
 and its board. The agent runs it in parallel, so it keeps its state under a lock that names
-its owner: a lock a gh call killed while holding it is taken back by the next call, as is a
+its owner from the moment it is there (the owner's record is hard-linked as the lock): a lock
+a gh call killed while holding it is taken back by the next call, as is a
 break file one killed while taking a lock back left, a running call's lock is waited on, and
 the state is written whole or not at all, so a call stopped
 halfway leaves it as it was (#2698). Nothing reaches a real service, and no account is

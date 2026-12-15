@@ -2,7 +2,8 @@
 // lock left by a gh call stopped while it held it is taken back (as is one that names no owner,
 // once old), a running writer's lock is waited on and its write kept, a write stopped halfway
 // leaves the last state whole JSON, a break file of a call killed while taking back a lock is
-// passed over, and a real filesystem error fails at once, naming its path and code.
+// passed over, a taker delayed while publishing its lock can't take one a call is taking back,
+// and a real filesystem error fails at once, naming its path and code.
 //
 //   node --test tests/ux_fake_gh.test.cjs
 const test = require("node:test");
@@ -90,6 +91,44 @@ function createLabel(file, name) {
 }
 
 const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+
+/** A call that adds the label `label` under the lock, pausing the first time its test hook
+ * `hook` (`taking` or `breaking`) is called until the test lets it `go`. */
+const RACER = `
+const fs = require("node:fs");
+const { lockedState } = require(process.env.FAKE_GH);
+const [file, paused, go, entered, label, hook] = process.argv.slice(1);
+const wait = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+let once = false;
+const pause = () => {
+  if (once) return;
+  once = true;
+  fs.writeFileSync(paused, "");
+  while (!fs.existsSync(go)) wait(10);
+};
+lockedState(file, (state) => {
+  fs.writeFileSync(entered, "");
+  state.labels.push(["LA-" + label, label]);
+}, { [hook]: pause });
+`;
+
+function racer(dir, file, label, hook) {
+  const [paused, go, entered] = ["paused", "go", "entered"].map((name) => path.join(dir, `${label}-${name}`));
+  const child = spawn(process.execPath, ["-e", RACER, file, paused, go, entered, label, hook], {
+    env: { ...process.env, FAKE_GH: GH },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const done = exited(child).then((code) => ({ code, stderr }));
+  return {
+    paused: until(`the ${label} to pause`, () => fs.existsSync(paused) || child.exitCode !== null).then(() =>
+      assert.ok(fs.existsSync(paused), `the ${label} ended before it paused: ${stderr}`)),
+    go: () => fs.writeFileSync(go, ""),
+    entered: () => fs.existsSync(entered),
+    done,
+  };
+}
 
 test("a lock whose owner was killed while holding it is taken back", { timeout: 30000 }, async (t) => {
   const dir = folder(t);
@@ -188,6 +227,40 @@ test("a lock that names no owner is waited on while new and taken back once old"
   assert.equal(code, 0, stderr);
   assert.deepEqual(readJson(file).labels.at(-1), ["LA3", "late"]);
   assert.deepEqual(fs.readdirSync(dir), ["github.json"]);
+});
+
+test("a taker delayed while publishing its lock can't take one a call is taking back", { timeout: 30000 }, async (t) => {
+  const dir = folder(t);
+  const file = path.join(dir, "github.json");
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, "");
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(lock, old, old);
+
+  // The reclaimer has found the lock left behind and checked it is still that one; the
+  // publisher has written its record, and has been stalled long enough to count as left.
+  const reclaimer = racer(dir, file, "reclaimer", "breaking");
+  await reclaimer.paused;
+  const publisher = racer(dir, file, "publisher", "taking");
+  await publisher.paused;
+  const record = fs.readdirSync(dir).find((name) => name.endsWith(".owner"));
+  assert.ok(record, "the publisher's record is written beside the lock");
+  fs.utimesSync(path.join(dir, record), old, old);
+  assert.equal(fs.readFileSync(lock, "utf8"), "", "the publisher's name isn't in the lock being taken back");
+
+  publisher.go();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.ok(!publisher.entered(), "the publisher doesn't take the lock being taken back");
+  assert.equal(fs.readFileSync(lock, "utf8"), "");
+
+  reclaimer.go();
+  for (const call of [reclaimer, publisher]) {
+    const { code, stderr } = await call.done;
+    assert.equal(code, 0, stderr);
+    assert.ok(call.entered());
+  }
+  assert.deepEqual(readJson(file).labels.slice(2).map(([, name]) => name).sort(), ["publisher", "reclaimer"]);
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith("github")), ["github.json"]);
 });
 
 test("a real filesystem error fails at once with its path and code", { timeout: 30000 }, async (t) => {
