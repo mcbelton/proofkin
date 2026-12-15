@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-READING-PANE-REVIEW-2749",
+      "area": "stand-in",
+      "claim": "The Stand-in reading pane (issue #2749, ui/standin.js, tests/standin_reply.test.cjs, each case at a desktop width and at 390 px, every request stubbed) keeps what the owner is doing through actions and refreshes: a held reply's own Send in the bar is disabled while an Edit\u2026 or Answer\u2026 reply to it is being written, hidden too, so only the reply's Send posts what was typed; a refresh that lists newer messages first keeps the row picked and the row focused in the list, extending the rows shown, while another view, the search or the filter list from the first rows again; a reply to a message that left both the queue and the log stays picked as the reply last knew it, nothing of it sendable, listed in All messages with its unsent reply until it is discarded; Done and a held reply's Send that finish after another message was picked leave that message in the pane and focus where it was; taking the mark off an answer that still waits shows it unmarked, the queue's entry keeping only what the queue adds (no_draft) to the server's; and a reply's topic picker follows the topics added and removed while it is written, keeping the one picked while it is still there, and with none left can't be saved.",
+      "tests": [
+        "ui::the_standin_held_replys_send_waits_while_a_reply_to_it_is_written",
+        "ui::a_standin_refresh_keeps_the_picked_row_in_the_list",
+        "ui::a_standin_reply_to_a_message_that_left_the_log_stays_to_read_and_discard",
+        "ui::a_standin_action_finished_after_another_message_is_picked_keeps_the_pane",
+        "ui::taking_the_mark_off_a_waiting_standin_answer_shows_it_unmarked",
+        "ui::a_standin_replys_topics_follow_the_topics_as_they_change"
+      ]
+    }
+  ]
+}

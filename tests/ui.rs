@@ -30087,6 +30087,61 @@ fn the_standin_reading_pane_moves_to_the_next_waiting_message_after_done_and_a_s
     );
 }
 
+/// At both widths, a held reply's own Send in the bar is disabled while an Edit… or Answer…
+/// reply to it is being written, hidden too, so only the reply's Send posts what was typed;
+/// discarded, it sends again.
+#[test]
+fn the_standin_held_replys_send_waits_while_a_reply_to_it_is_written() {
+    standin_reply_case(
+        "A held reply's own Send waits while a reply to it is being written, hidden too",
+    );
+}
+
+/// At both widths, a refresh that lists a newer message first keeps the row picked (the 20th
+/// of All messages) in the list, marked and focused, and Back focuses it; another view lists
+/// from its first rows again.
+#[test]
+fn a_standin_refresh_keeps_the_picked_row_in_the_list() {
+    standin_reply_case(
+        "A refresh that lists newer messages first keeps the row picked, and focused, in the list",
+    );
+}
+
+/// At both widths, a reply to a message that leaves the queue and the log stays picked as the
+/// reply last knew it, nothing of it sendable; All messages lists it with its unsent reply, and
+/// discarded, after asking, it goes. Nothing is sent.
+#[test]
+fn a_standin_reply_to_a_message_that_left_the_log_stays_to_read_and_discard() {
+    standin_reply_case(
+        "A reply to a message that left the queue and the log stays to read and discard, sending \
+         nothing",
+    );
+}
+
+/// At both widths, Done and a held reply's Send that finish after another message was picked
+/// leave that message in the reading pane, focus where it was.
+#[test]
+fn a_standin_action_finished_after_another_message_is_picked_keeps_the_pane() {
+    standin_reply_case(
+        "Done or Send finished after another message is picked leaves the pane and focus on that \
+         one",
+    );
+}
+
+/// At both widths, taking the mark off an answer that still waits (its entry has no mark)
+/// shows Right and Wrong unpressed.
+#[test]
+fn taking_the_mark_off_a_waiting_standin_answer_shows_it_unmarked() {
+    standin_reply_case("Taking the mark off an answer that still waits shows it unmarked");
+}
+
+/// At both widths, a reply started with no topics offers the topics added meanwhile, keeps the
+/// one picked while it is still there, and with none left can't be saved, keeping what was typed.
+#[test]
+fn a_standin_replys_topics_follow_the_topics_as_they_change() {
+    standin_reply_case("A reply's topics follow the topics added and removed while it is written");
+}
+
 /// Runs the case `name` of Set up answering here (tests/standin_setup.test.cjs, #1847) with
 /// `node --test`: the Stand-in dialog's Where it listens and the flow's dialog on the page's own
 /// scripts, with the agent played by a fake fetch that answers /api/standin/setup as the web API

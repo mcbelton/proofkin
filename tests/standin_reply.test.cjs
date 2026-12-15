@@ -766,3 +766,165 @@ atEachWidth("After Done, and after a send, the next message that waits shows, fo
   assert.ok(reading());
   assert.equal(focused(), cardOf("m3m3m3m3").querySelector(".standin-grade"));
 });
+
+atEachWidth("A held reply's own Send waits while a reply to it is being written, hidden too", async () => {
+  const quickSend = () => cardOf("m2m2m2m2").querySelector(".standin-message-bar .standin-draft-send");
+  await open("m2m2m2m2");
+  assert.ok(!quickSend().disabled);
+  // Edit…: only the reply's own Send sends what was typed.
+  await press("m2m2m2m2", ".standin-draft-edit");
+  await type(part("m2m2m2m2", "text"), "On Friday.");
+  assert.ok(quickSend().disabled, "the bar's Send would post the draft as stored, not as edited");
+  await fire(part("m2m2m2m2", "hide"), "click");
+  assert.ok(quickSend().disabled, "hidden, the reply still waits to be sent");
+  await confirming(() => fire(heldOf("m2m2m2m2").querySelector(".standin-compose-drop"), "click"),
+    "Discard your edits to the answer?", "Discard", true);
+  assert.ok(!quickSend().disabled, "discarded, Send posts the draft again");
+  // Answer… too.
+  await press("m2m2m2m2", ".standin-answer");
+  assert.ok(quickSend().disabled);
+  assert.deepEqual(posts(), []);
+});
+
+atEachWidth("A refresh that lists newer messages first keeps the row picked, and focused, in the list", async () => {
+  const older = Array.from({ length: 15 }, (_, i) => message(`o${String(i).padStart(7, "0")}`, 6 + i, LEE,
+    { decision: "skip", reason: "it isn't a question for Alice", question: `Older question ${i}` }));
+  agent.log = [...agent.log, ...older];
+  await refresh();
+  await view("all");
+  assert.equal(rows().length, 20);
+  const last = older.at(-1).id;
+  assert.equal(rows().at(-1), last);
+  await open(last);
+  if (!narrow) rowOf(last).focus();
+  // A newer message comes first: the row picked, 21st now, stays.
+  agent.log = [message("n0n0n0n0", 0, LEE, { decision: "skip", reason: "it isn't a question for Alice" }), ...agent.log];
+  await refresh();
+  assert.equal(rows().length, 21);
+  assert.equal(rows().at(-1), last);
+  assert.equal(rowOf(last).getAttribute("aria-current"), "true");
+  if (narrow) await back();
+  assert.equal(focused(), rowOf(last));
+  // Picking another view lists from its first rows again.
+  await view("waiting");
+  await view("all");
+  assert.equal(rows().length, 20);
+});
+
+atEachWidth("A reply to a message that left the queue and the log stays to read and discard, sending nothing", async () => {
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  await type(part("m4m4m4m4", "text"), "The notes are in the wiki.");
+  agent.queue = agent.queue.filter((e) => e.id !== "m4m4m4m4");
+  agent.log = agent.log.filter((e) => e.id !== "m4m4m4m4");
+  await refresh();
+  // Still picked, as the reply last knew it, nothing of it sendable.
+  assert.equal(S.standinState.selected, "m4m4m4m4");
+  assert.ok(shows(cardOf("m4m4m4m4")));
+  assert.equal(part("m4m4m4m4", "text").value, "The notes are in the wiki.");
+  assert.ok(part("m4m4m4m4", "submit").disabled);
+  assert.ok(!part("m4m4m4m4", "notice").hidden);
+  assert.equal(cardOf("m4m4m4m4").querySelector(".standin-message-bar .standin-entry-actions"), null);
+  // Read away from, All messages lists it with its unsent reply, to come back to.
+  await open("m1m1m1m1");
+  await open("m4m4m4m4");
+  assert.deepEqual(unsent(), ["m4m4m4m4"]);
+  assert.equal(part("m4m4m4m4", "text").value, "The notes are in the wiki.");
+  // Discarded, after asking, it goes from the list.
+  await confirming(() => fire(part("m4m4m4m4", "cancel"), "click"), "Discard your answer?", "Discard", true);
+  assert.equal(rowOf("m4m4m4m4"), null);
+  assert.equal(S.standinState.selected, null);
+  assert.deepEqual(posts(), []);
+});
+
+atEachWidth("Done or Send finished after another message is picked leaves the pane and focus on that one", async () => {
+  const later = (route, finish) => {
+    let release;
+    routes[route] = () => new Promise((resolve) => {
+      release = () => resolve(finish());
+    });
+    return () => release();
+  };
+  const elsewhere = async () => {
+    await open("m4m4m4m4");
+    const answer = cardOf("m4m4m4m4").querySelector(".standin-answer");
+    answer.focus();
+    return answer;
+  };
+  const doneLater = later("POST /api/standin/queue/m1m1m1m1/done", () => {
+    const m1 = agent.queue.find((e) => e.id === "m1m1m1m1");
+    return { queue: agent.queue, done: agentDone("m1m1m1m1", { ...m1, waits: false, done_ms: AT }) };
+  });
+  await open("m1m1m1m1");
+  cardOf("m1m1m1m1").querySelector(".standin-done").focus();
+  const marking = fire(cardOf("m1m1m1m1").querySelector(".standin-done"), "click");
+  await elsewhere();
+  doneLater();
+  await marking;
+  assert.equal(toasts.at(-1), "Marked done: Megan Bowen's question");
+  assert.equal(S.standinState.selected, "m4m4m4m4");
+  assert.equal(focused(), cardOf("m4m4m4m4").querySelector(".standin-answer"));
+
+  const sendLater = later("POST /api/standin/queue/m2m2m2m2/send", () => {
+    const m2 = agent.queue.find((e) => e.id === "m2m2m2m2");
+    return { queue: agent.queue, draft: agentDone("m2m2m2m2", { ...m2, waits: false, done_ms: AT, draft: { ...m2.draft, sent: { at: SECS, result: "posted" } } }) };
+  });
+  await open("m2m2m2m2");
+  cardOf("m2m2m2m2").querySelector(".standin-draft-send").focus();
+  const sending = fire(cardOf("m2m2m2m2").querySelector(".standin-draft-send"), "click");
+  await elsewhere();
+  sendLater();
+  await sending;
+  assert.equal(toasts.at(-1), "Sent the stand-in's answer to Adele Vance");
+  assert.equal(S.standinState.selected, "m4m4m4m4");
+  assert.equal(focused(), cardOf("m4m4m4m4").querySelector(".standin-answer"));
+});
+
+atEachWidth("Taking the mark off an answer that still waits shows it unmarked", async () => {
+  agentChanges("m4m4m4m4", (e) => ({ ...e, mark: "right" }));
+  await refresh();
+  await open("m4m4m4m4");
+  const pressed = () => ["right", "wrong"].filter((v) => cardOf("m4m4m4m4").querySelector(`.standin-mark-${v}`).getAttribute("aria-pressed") === "true");
+  assert.deepEqual(pressed(), ["right"]);
+  // The agent's entry, its mark taken off, has none.
+  routes["POST /api/standin/log/m4m4m4m4/mark"] = ({ mark }) => {
+    assert.equal(mark, null);
+    agentChanges("m4m4m4m4", ({ mark: _, ...e }) => e);
+    return { marked: agent.log.find((e) => e.id === "m4m4m4m4") };
+  };
+  await press("m4m4m4m4", ".standin-mark-right");
+  assert.equal(toasts.at(-1), "Took the mark off Nestor Wilke's answer");
+  assert.deepEqual(pressed(), []);
+  assert.ok(said(cardOf("m4m4m4m4").querySelector(".standin-mark")).startsWith("Was it right?"));
+});
+
+atEachWidth("A reply's topics follow the topics added and removed while it is written", async () => {
+  S.standinState.info = { topics: [] };
+  await open("m1m1m1m1");
+  await press("m1m1m1m1", ".standin-answer");
+  await type(part("m1m1m1m1", "text"), "Yes, by Friday.");
+  assert.ok(part("m1m1m1m1", "save").disabled);
+  assert.deepEqual(part("m1m1m1m1", "topic").querySelectorAll("option").map((o) => o.value), []);
+  // A topic added in Set up…: Save to topic offers it.
+  S.standinState.info = { topics: [{ name: "release" }, { name: "design" }] };
+  await open("m2m2m2m2");
+  await open("m1m1m1m1");
+  assert.ok(!part("m1m1m1m1", "save").disabled);
+  assert.deepEqual(part("m1m1m1m1", "topic").querySelectorAll("option").map((o) => o.value), ["release", "design"]);
+  part("m1m1m1m1", "save").checked = true;
+  await fire(part("m1m1m1m1", "save"), "change");
+  part("m1m1m1m1", "topic").value = "design";
+  await fire(part("m1m1m1m1", "topic"), "change");
+  // Another removed: the one picked stays picked.
+  S.standinState.info = { topics: [{ name: "design" }] };
+  S.renderStandinQueue();
+  assert.deepEqual(part("m1m1m1m1", "topic").querySelectorAll("option").map((o) => o.value), ["design"]);
+  assert.equal(part("m1m1m1m1", "topic").value, "design");
+  assert.equal(part("m1m1m1m1", "text").value, "Yes, by Friday.");
+  // None left: nothing to save to.
+  S.standinState.info = { topics: [] };
+  S.renderStandinQueue();
+  assert.ok(part("m1m1m1m1", "save").disabled);
+  assert.ok(!part("m1m1m1m1", "save").checked);
+  assert.deepEqual(posts(), []);
+});

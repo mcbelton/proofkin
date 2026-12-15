@@ -3586,13 +3586,16 @@ const STANDIN_PREVIEW_CHARS = 200;
 
 /// The messages `view` lists, before the filter and the search: Waiting for you, the queue in
 /// its order; All messages, every message the log keeps, newest first, with a waiting question
-/// the log doesn't hold among them, each once.
+/// the log doesn't hold among them, and a message that left both with a reply to it still
+/// being written, so the reply can be read and discarded; each once.
 function standinViewEntries(view) {
   const queue = standinState.queue ?? [];
   if (view === "waiting") return queue;
   const log = standinState.log?.log ?? [];
   const logged = new Set(log.map((entry) => entry.id));
   const extra = queue.filter((entry) => !logged.has(entry.id));
+  for (const entry of queue) logged.add(entry.id);
+  for (const [id, state] of standinComposers) if (!logged.has(id)) extra.push(state.entry);
   return extra.length ? [...log, ...extra].sort((a, b) => (b.at_ms ?? 0) - (a.at_ms ?? 0)) : log;
 }
 
@@ -3689,8 +3692,10 @@ function standinMessagesStatus(view, total, matched, shown, filtered) {
 
 /// Shows Messages as the queue, the log, the view, the decision and the search are: the views'
 /// buttons with their counts, the rows (at most `logShown`, with Show N more), what the list
-/// holds, and the message picked in the reading pane. A row that had focus keeps it.
-function renderStandinMessages() {
+/// holds, and the message picked in the reading pane. A row that had focus keeps it; unless
+/// the list starts again from its first rows (`keep` false), the rows of the message picked and
+/// of the one focused stay in it when newer messages come first.
+function renderStandinMessages(keep = true) {
   const { queue } = standinState;
   const data = standinState.log;
   if (!standinState.view && queue) standinState.view = queue.length ? "waiting" : "all";
@@ -3716,6 +3721,13 @@ function renderStandinMessages() {
   }
   const total = standinViewEntries(view).length;
   const matched = standinMessagesMatched(view);
+  if (keep) {
+    const had = new Set(standinRowButtons().map((b) => b.dataset.id));
+    for (const id of [standinState.selected, focused]) {
+      const index = id && had.has(id) ? matched.findIndex((entry) => entry.id === id) : -1;
+      if (index >= standinState.logShown) standinState.logShown = (Math.floor(index / STANDIN_LOG_PAGE) + 1) * STANDIN_LOG_PAGE;
+    }
+  }
   const shown = matched.slice(0, standinState.logShown);
   let none = view === "waiting" ? STANDIN_NOTHING_WAITS : STANDIN_LOG_NONE[""];
   if (words.length) none = `No message ${view === "waiting" ? "that waits for you " : ""}matches “${words.join(" ")}”${kind ? " with the decision picked" : ""}.`;
@@ -3804,7 +3816,10 @@ function renderStandinReader() {
   let id = standinState.selected;
   const waiting = id ? (queue ?? []).find((entry) => entry.id === id) : null;
   const logged = id ? (data?.log ?? []).find((entry) => entry.id === id) : null;
-  if (id && !waiting && !logged && queue && data) {
+  // A message that left the log with a reply to it still being written shows as the reply
+  // last knew it, nothing of it sendable, until the reply is discarded.
+  const orphan = id && !waiting && !logged && queue && data ? standinComposers.get(id)?.entry ?? null : null;
+  if (id && !waiting && !logged && !orphan && queue && data) {
     // The message left the log: nothing is picked.
     standinState.selected = null;
     id = null;
@@ -3828,7 +3843,7 @@ function renderStandinReader() {
   const typed = body.querySelector(".standin-compose textarea");
   const typedScroll = typed?.scrollTop ?? 0;
   // The queue's entry is the log's with what waiting adds (where an answer goes, the draft).
-  const entry = waiting ?? logged;
+  const entry = waiting ?? logged ?? orphan;
   const parts = entry ? [standinMessageCard(entry, Boolean(waiting), Boolean(logged), data)]
     : [el("p", { class: "muted small", text: id ? "Loading…" : "Pick a message in the list to read it here." })];
   standinKeepQuestionFocus(body, () => body.replaceChildren(...parts));
@@ -4228,12 +4243,13 @@ function standinDraftSendTo(entry) {
   return `Send posts it in ${entry.send_to.shown}, with the stand-in's label and a note that you reviewed it.`;
 }
 
-/// A held draft's Send (disabled where it can't be sent), Edit… and Discard.
+/// A held draft's Send (disabled where it can't be sent, and while a reply to it is being
+/// written, even hidden, which sends with its own button), Edit… and Discard.
 function standinDraftActions(entry, who, asked) {
   const about = `the stand-in's answer to ${who}'s question, asked ${asked}`;
   const send = el("button", {
     type: "button", class: "btn small standin-draft-send", "data-icon": "send",
-    "aria-label": `Send ${about}`, disabled: !standinSendable(entry), text: "Send",
+    "aria-label": `Send ${about}`, disabled: !standinSendable(entry) || standinComposers.has(entry.id), text: "Send",
   });
   send.addEventListener("click", () => standinDraftSend(entry, send));
   const edit = el("button", {
@@ -4487,21 +4503,25 @@ async function standinDone(entry, button) {
       api(`/api/standin/queue/${encodeURIComponent(entry.id)}/done`, { method: "POST" }));
   } catch (err) {
     $("#standin-queue-error").textContent = err.message;
-    button.focus();
+    if (standinState.selected === entry.id) button.focus();
     return;
   }
+  // Another message picked meanwhile keeps the pane and focus.
+  const shown = standinState.selected === entry.id;
   standinState.queue = answer.queue;
   standinLogReplace(answer.done);
   renderStandinQueue();
-  standinQueueNext(before, entry.id, ".standin-done").focus();
+  if (shown) standinQueueNext(before, entry.id, ".standin-done").focus();
   toast(`Marked done: ${entry.asker.name || entry.asker.id}'s question`);
 }
 
 /// Puts `changed` in the log, and in the queue if it still waits, in place of the entry with
-/// its ID.
+/// its ID. The server leaves out what an entry no longer has (a mark taken off...), so the
+/// queue's entry keeps only what the queue adds to it: why the model gives it no draft.
 function standinLogReplace(changed) {
   if (standinState.queue?.some((e) => e.id === changed.id)) {
-    standinState.queue = standinState.queue.map((e) => (e.id === changed.id ? { ...e, ...changed } : e));
+    standinState.queue = standinState.queue.map((e) => (e.id !== changed.id ? e
+      : "no_draft" in changed ? changed : { ...changed, no_draft: e.no_draft }));
   }
   if (!standinState.log) return;
   const log = standinState.log.log.map((e) => (e.id === changed.id ? changed : e));
@@ -4884,7 +4904,19 @@ function standinComposeSync(state, entry) {
   } else {
     if (!now) parts.send.checked = false;
     parts.send.disabled = state.gone || !now;
-    parts.save.disabled = state.gone || !(standinState.info?.topics ?? []).length;
+    // The topics as they are now (added or removed in Set up… meanwhile), keeping the one
+    // picked while it is still there.
+    const topics = (standinState.info?.topics ?? []).map((t) => t.name);
+    const listed = [...parts.topic.querySelectorAll("option")].map((o) => o.value);
+    if (topics.join("\n") !== listed.join("\n")) {
+      const picked = listed.length ? parts.topic.value : null;
+      const own = state.entry.held_draft?.topic ?? state.entry.topic;
+      parts.topic.replaceChildren(...topics.map((name) => el("option", { value: name, text: name })));
+      const first = [picked, own].find((name) => topics.includes(name)) ?? topics[0];
+      if (first) parts.topic.value = first;
+    }
+    if (!topics.length) parts.save.checked = false;
+    parts.save.disabled = state.gone || !topics.length;
     for (const name of ["draft", "redraft", "undo"]) able(parts[name], state.gone);
     standinComposeDrafted(state);
   }
@@ -5325,11 +5357,13 @@ async function standinDraftSend(entry, button) {
   } catch (err) {
     if (err.body?.field === "send") await standinSendFailed("#standin-queue-error", err.message);
     else $("#standin-queue-error").textContent = err.message;
-    (standinQueueButton(entry.id, ".standin-draft-send") ?? $("#standin-reader")).focus();
+    if (standinState.selected === entry.id) (standinQueueButton(entry.id, ".standin-draft-send") ?? $("#standin-reader")).focus();
     return;
   }
+  // Another message picked meanwhile keeps the pane and focus.
+  const shown = standinState.selected === entry.id;
   standinDraftChanged(answer);
-  standinQueueNext(before, entry.id).focus();
+  if (shown) standinQueueNext(before, entry.id).focus();
   toast(`Sent the stand-in's answer to ${entry.asker.name || entry.asker.id}`);
 }
 
@@ -5498,7 +5532,7 @@ async function standinToggle() {
   // more gives focus to the first row it adds.
   const listFrom = () => {
     standinState.logShown = STANDIN_LOG_PAGE;
-    renderStandinMessages();
+    renderStandinMessages(false);
   };
   for (const view of Object.keys(STANDIN_VIEWS)) {
     $(`#standin-view-${view}`).addEventListener("click", () => {
