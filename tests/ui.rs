@@ -21291,8 +21291,10 @@ fn toasts_meet_wcag_aa_contrast_in_light_and_dark() {
 /// owner; waits on a running writer's lock, never taking it, and keeps its write; leaves the
 /// state whole JSON when a write is killed halfway; passes over the break file of a call killed
 /// while taking back a lock, but not a running one's; publishes a lock only with its owner's
-/// name in it, so a taker delayed while publishing can't take a lock a call is taking back; and
-/// fails a real filesystem error at once, naming its path and code, never as a lock that stayed.
+/// name in it, so a taker delayed while publishing can't take a lock a call is taking back;
+/// publishes a break file the same way, so a call delayed while making one isn't passed over;
+/// and fails a real filesystem error at once, naming its path and code, never as a lock that
+/// stayed.
 #[test]
 fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_whole() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ux_fake_gh.test.cjs");
@@ -21305,8 +21307,8 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(
-        stdout.lines().any(|line| line.trim() == "# pass 7"),
-        "all seven cases must run and pass: {stdout}"
+        stdout.lines().any(|line| line.trim() == "# pass 8"),
+        "all eight cases must run and pass: {stdout}"
     );
 }
 

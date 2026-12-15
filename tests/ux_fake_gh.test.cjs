@@ -3,7 +3,8 @@
 // once old), a running writer's lock is waited on and its write kept, a write stopped halfway
 // leaves the last state whole JSON, a break file of a call killed while taking back a lock is
 // passed over, a taker delayed while publishing its lock can't take one a call is taking back,
-// and a real filesystem error fails at once, naming its path and code.
+// a call delayed while making its break file isn't passed over for a new one, and a real
+// filesystem error fails at once, naming its path and code.
 //
 //   node --test tests/ux_fake_gh.test.cjs
 const test = require("node:test");
@@ -260,6 +261,46 @@ test("a taker delayed while publishing its lock can't take one a call is taking 
     assert.ok(call.entered());
   }
   assert.deepEqual(readJson(file).labels.slice(2).map(([, name]) => name).sort(), ["publisher", "reclaimer"]);
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith("github")), ["github.json"]);
+});
+
+test("a call delayed while making its break file isn't passed over for a new one", { timeout: 30000 }, async (t) => {
+  const dir = folder(t);
+  const file = path.join(dir, "github.json");
+  const lock = `${file}.lock`;
+  fs.writeFileSync(lock, "");
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(lock, old, old);
+  const breakFiles = () => fs.readdirSync(dir).filter((name) => /\.break\d*$/.test(name));
+
+  // The marker has written its break file's record and stalled long enough to count as left;
+  // its break file isn't there yet, so the reclaimer makes the first and, while the lock is
+  // still that one, is about to remove it.
+  const marker = racer(dir, file, "marker", "marking");
+  await marker.paused;
+  const record = fs.readdirSync(dir).find((name) => name.endsWith(".owner"));
+  assert.ok(record, "the marker's record is written beside its break file");
+  fs.utimesSync(path.join(dir, record), old, old);
+  assert.deepEqual(breakFiles(), [], "no nameless break file is there to age out");
+  const reclaimer = racer(dir, file, "reclaimer", "breaking");
+  await reclaimer.paused;
+  const [breaker] = breakFiles();
+  assert.deepEqual(breakFiles(), [breaker]);
+  assert.ok(readJson(path.join(dir, breaker)).token, "the break file names its maker");
+
+  marker.go();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.ok(!marker.entered(), "the marker waits on the running reclaimer");
+  assert.deepEqual(breakFiles(), [breaker], "the marker doesn't make a second break file");
+  assert.equal(fs.readFileSync(lock, "utf8"), "", "the lock being taken back is still there");
+
+  reclaimer.go();
+  for (const call of [reclaimer, marker]) {
+    const { code, stderr } = await call.done;
+    assert.equal(code, 0, stderr);
+    assert.ok(call.entered());
+  }
+  assert.deepEqual(readJson(file).labels.slice(2).map(([, name]) => name).sort(), ["marker", "reclaimer"]);
   assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith("github")), ["github.json"]);
 });
 

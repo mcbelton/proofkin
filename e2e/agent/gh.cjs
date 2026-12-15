@@ -153,33 +153,31 @@ const leftBehind = (held) => (held.nameless ? held.age > NAMELESS_STALE_MS : !ow
 /** The break files of the lock `id`: the first, then one more for each whose maker was gone. */
 const breakerName = (lock, id, n) => `${lock}.${id}.break${n ? n : ""}`;
 
-/** The file a taker writes its owner record to before publishing it as the lock `lock`. */
-const recordName = (lock, owner) => `${lock}.${owner.token}.owner`;
+/** The file a taker writes its owner record to before publishing it as `target` (a lock or a
+ * break file). */
+const recordName = (target, owner) => `${target}.${owner.token}.owner`;
 
 /** Removes the lock left behind (`held`), and the state its owner was writing, for `owner`;
  * false if a running waiter is doing it. Only the waiter that makes a break file of that lock
  * does it, and only while the lock is still the one it found: no other process removes that
  * lock, and no taker writes to a lock once it is there, so it can't change between that look
- * and the removal, and a lock taken since is never removed. A break file names its maker like
- * a lock: one whose maker was stopped (#2698) is passed over for the next, never removed while
- * its lock is there, as a waiter that found it running may be removing that lock now. Once the
- * lock is gone, so are its break files. `breaking`, for tests, is called just before the
- * removal. */
-function breakLock(file, lock, held, owner, breaking) {
+ * and the removal, and a lock taken since is never removed. A break file is published like a
+ * lock, naming its maker from the moment it is there, so a maker delayed while making it is
+ * never taken for one that was stopped. One whose maker was stopped (#2698) is passed over for
+ * the next, never removed while its lock is there, as a waiter that found it running may be
+ * removing that lock now. Once the lock is gone, so are its break files. `marking`, for tests,
+ * is called once a break file's record is written, before it is published; `breaking` just
+ * before the removal. */
+function breakLock(file, lock, held, owner, { marking, breaking } = {}) {
   const id = lockId(held);
   let made = 0;
   for (; ; made++) {
     const breaker = breakerName(lock, id, made);
-    try {
-      fs.writeFileSync(breaker, JSON.stringify(owner), { flag: "wx" });
-      break;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw fsError(error, "make the lock's break file", breaker);
-    }
-    const breaking = lockOwner(breaker);
+    if (publish(breaker, owner, marking, "make the lock's break file")) break;
+    const maker = lockOwner(breaker);
     // Gone: its maker removed it with the lock, so look at the lock again.
-    if (!breaking) return true;
-    if (!leftBehind(breaking)) return false;
+    if (!maker) return true;
+    if (!leftBehind(maker)) return false;
   }
   try {
     if (lockId(lockOwner(lock)) !== id) return true;
@@ -195,50 +193,50 @@ function breakLock(file, lock, held, owner, breaking) {
   }
 }
 
-/** Publishes `owner`'s record as the lock `lock`: written whole to a file of its own, then
- * linked as the lock, which only one process can do. So a lock names its owner from the moment
- * it is there, and no taker, however delayed, writes to a lock another process may be taking
- * back. True if it took the lock, false if there was one. `taking`, for tests, is called once
- * the record is written, before it is published. */
-function publishLock(lock, owner, taking) {
-  const record = recordName(lock, owner);
+/** Publishes `owner`'s record as `target`, a lock or a break file: written whole to a file of
+ * its own, then linked as `target`, which only one process can do. So `target` names its owner
+ * from the moment it is there, and no taker, however delayed, writes to a lock another process
+ * may be taking back. True if it made `target`, false if there was one. `hook`, for tests, is
+ * called once the record is written, before it is published. */
+function publish(target, owner, hook, doing) {
+  const record = recordName(target, owner);
   try {
     fs.writeFileSync(record, JSON.stringify(owner), { flag: "wx" });
   } catch (error) {
     remove(record, "remove the owner record it couldn't write");
-    throw fsError(error, "write the lock's owner to", record);
+    throw fsError(error, "write the owner record", record);
   }
   let linked = false;
   try {
-    taking?.();
+    hook?.();
     try {
-      brief(() => fs.linkSync(record, lock));
+      brief(() => fs.linkSync(record, target));
       linked = true;
     } catch (error) {
       if (error.code === "EEXIST") return false;
-      throw fsError(error, "take the lock", lock);
+      throw fsError(error, doing, target);
     }
   } finally {
     try {
-      remove(record, "remove the lock's owner record");
+      remove(record, "remove the owner record");
     } catch (error) {
-      if (linked) releaseLock(lock, owner);
+      if (linked) releaseLock(target, owner);
       throw error;
     }
   }
   return true;
 }
 
-/** Takes the lock on `file` for `owner` (see publishLock). A lock left behind is removed; one
- * whose owner runs is waited on, for up to `timeoutMs`, and never taken. `taking` and
- * `breaking` are for tests: see publishLock and breakLock. */
-function takeLock(file, lock, owner, timeoutMs, { taking, breaking } = {}) {
+/** Takes the lock on `file` for `owner` (see publish). A lock left behind is removed; one
+ * whose owner runs is waited on, for up to `timeoutMs`, and never taken. `taking`, for tests,
+ * is publish's hook for the lock; `marking` and `breaking` are breakLock's. */
+function takeLock(file, lock, owner, timeoutMs, { taking, marking, breaking } = {}) {
   const until = Date.now() + timeoutMs;
   for (;;) {
-    if (publishLock(lock, owner, taking)) return;
+    if (publish(lock, owner, taking, "take the lock")) return;
     const held = lockOwner(lock);
     const stale = held && leftBehind(held);
-    if (stale && breakLock(file, lock, held, owner, breaking)) continue;
+    if (stale && breakLock(file, lock, held, owner, { marking, breaking })) continue;
     if (Date.now() > until) {
       let by = "";
       if (held?.nameless) by = ", which names no owner,";
@@ -302,11 +300,11 @@ function writeState(file, state, owner, wrote) {
 /** Runs `change` on the state kept in `file` under a lock, and keeps what it changed: the agent
  * runs gh calls in parallel. A gh call stopped while it held the lock (#2698) leaves it to the
  * next call that finds its owner gone. Options: `timeoutMs`, how long to wait for a running
- * owner; `wrote`, see writeState; `taking` and `breaking`, see takeLock. */
-function lockedState(file, change, { timeoutMs = 10000, wrote, taking, breaking } = {}) {
+ * owner; `wrote`, see writeState; `taking`, `marking` and `breaking`, see takeLock. */
+function lockedState(file, change, { timeoutMs = 10000, wrote, taking, marking, breaking } = {}) {
   const lock = `${file}.lock`;
   const owner = thisOwner();
-  takeLock(file, lock, owner, timeoutMs, { taking, breaking });
+  takeLock(file, lock, owner, timeoutMs, { taking, marking, breaking });
   try {
     const state = readState(file);
     const result = change(state);
