@@ -312,6 +312,19 @@ fn repair_folder<'a>(peer: &'a PeerInfo, repo: &Repo) -> Option<&'a ShareInfo> {
     })
 }
 
+/// Whether `peer`, one of its owner's own, may repair `repo`'s pull requests now: it says its
+/// release, which knows the repair, isn't paused, has models to run its rounds, and shares a
+/// folder for it (see [`repair_folder`]).
+fn may_repair(peer: &PeerInfo, repo: &Repo) -> bool {
+    // A peer that doesn't say its release may not know the repair: it gets none.
+    peer.version.is_some()
+        && !peer.older_than(crate::pulls::LESSONS_REPAIR_SINCE)
+        && peer.pause().is_none()
+        // A peer without a model can't run its rounds, while another may.
+        && !peer.capabilities.is_empty()
+        && repair_folder(peer, repo).is_some()
+}
+
 impl repo_lessons::Workers for AgentWorkers {
     fn eligible(&self, repo: &Repo) -> Vec<Worker> {
         let trust = &self.recipients.trust;
@@ -319,12 +332,7 @@ impl repo_lessons::Workers for AgentWorkers {
             .peers()
             .into_iter()
             .filter(|peer| trust.owns(&self.recipients.own, &peer.id))
-            // A peer that doesn't say its release may not know the repair: it gets none.
-            .filter(|peer| {
-                peer.version.is_some() && !peer.older_than(crate::pulls::LESSONS_REPAIR_SINCE)
-            })
-            .filter(|peer| peer.pause().is_none())
-            .filter(|peer| repair_folder(peer, repo).is_some())
+            .filter(|peer| may_repair(peer, repo))
             .map(|peer| Worker {
                 name: peer.name,
                 id: peer.id.to_string(),
@@ -336,6 +344,10 @@ impl repo_lessons::Workers for AgentWorkers {
         REPAIRING.lock().unwrap().contains(&task)
     }
 
+    fn reserve(&self) -> u64 {
+        self.agent.new_task_id()
+    }
+
     fn assign(
         &self,
         profile: &Profile,
@@ -344,8 +356,9 @@ impl repo_lessons::Workers for AgentWorkers {
         worker: &Worker,
         head: &str,
         round: u32,
-        task: Option<u64>,
-    ) -> anyhow::Result<u64> {
+        task: u64,
+        rejoin: bool,
+    ) -> anyhow::Result<()> {
         use anyhow::Context;
         let peer = self
             .agent
@@ -405,9 +418,10 @@ impl repo_lessons::Workers for AgentWorkers {
         let mut llm = LlmTask::new(Provider::Copilot, prompt).in_share(folder);
         llm.title = Some(title);
         llm.pull_request = Some(Box::new(ask));
-        let delegation = match task {
-            Some(task) => self.agent.rejoin_task(peer.id, task, llm, None),
-            None => self.agent.send_task(peer.id, llm, None)?,
+        let delegation = if rejoin {
+            self.agent.rejoin_task(peer.id, task, llm, None)
+        } else {
+            self.agent.send_task_as(peer.id, task, llm, None)?
         };
         let id = delegation.task_id();
         // A restart rejoins it rather than cancelling it.
@@ -458,6 +472,56 @@ impl repo_lessons::Workers for AgentWorkers {
             }
             tell();
         });
-        Ok(id)
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::Access;
+
+    fn peer(capabilities: Vec<Provider>) -> PeerInfo {
+        PeerInfo {
+            name: "laptop".into(),
+            version: Some(crate::pulls::LESSONS_REPAIR_SINCE.into()),
+            id: iroh::SecretKey::generate().public(),
+            capabilities,
+            shares: vec![ShareInfo {
+                name: "app".into(),
+                access: Access::WorkspaceWrite,
+                repo: Some("acme/app".into()),
+                worktrees: true,
+                pull_requests: true,
+                ..Default::default()
+            }],
+            owner: None,
+            role: None,
+            agent: None,
+            load: None,
+            paused: false,
+            can_control: false,
+            control_scope: Default::default(),
+            availability: Default::default(),
+            machine: None,
+            models: Default::default(),
+            offers: Default::default(),
+            refusals: Vec::new(),
+        }
+    }
+
+    /// A peer that shares a folder for the repair but has no model to run its rounds gets
+    /// none, so another that has one does.
+    #[test]
+    fn a_peer_without_a_model_may_not_repair_a_lessons_pull_request() {
+        let repo = Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: std::path::PathBuf::from("app"),
+            branch: "main".into(),
+        };
+        assert!(may_repair(&peer(vec![Provider::Copilot]), &repo));
+        assert!(!may_repair(&peer(Vec::new()), &repo));
     }
 }

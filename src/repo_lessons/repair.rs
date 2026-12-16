@@ -74,7 +74,8 @@ pub struct Repair {
     pub worker: String,
     /// Its worker's endpoint id.
     pub worker_id: String,
-    /// The task its worker runs (0 until it is sent).
+    /// The task its worker runs, saved before it is sent (0 in an assignment saved before
+    /// then).
     #[serde(default)]
     pub task: u64,
     /// The head the boss verified when it assigned its round, or the head its round ended
@@ -117,9 +118,13 @@ pub trait Workers: Send + Sync {
     fn eligible(&self, repo: &Repo) -> Vec<Worker>;
     /// Whether repair task `task` runs, as this process sent or rejoined it.
     fn live(&self, task: u64) -> bool;
-    /// Sends `worker` round `round` of lessons pull request `pull` of `repo` from `head`: with
-    /// `task`, the task it sent before this process restarted, which it waits for again. Its
-    /// progress goes to [`progress`], and its end to [`ended`]: its task id.
+    /// A new task id, kept across restarts as task ids are, for a round it sends next: the
+    /// boss saves it with the round before it sends it, so a restart rejoins that task.
+    fn reserve(&self) -> u64;
+    /// Sends `worker` round `round` of lessons pull request `pull` of `repo` from `head` as
+    /// task `task`; with `rejoin`, the task it sent before this process restarted, which it
+    /// waits for again with the same request. Its progress goes to [`progress`], and its end
+    /// to [`ended`].
     #[allow(clippy::too_many_arguments)]
     fn assign(
         &self,
@@ -129,8 +134,9 @@ pub trait Workers: Send + Sync {
         worker: &Worker,
         head: &str,
         round: u32,
-        task: Option<u64>,
-    ) -> Result<u64>;
+        task: u64,
+        rejoin: bool,
+    ) -> Result<()>;
 }
 
 /// What following a pull request that needs repairs does next.
@@ -138,10 +144,11 @@ pub trait Workers: Send + Sync {
 enum Next {
     /// Waits, because of the words; and says the other once, if any.
     Wait(String, Option<String>),
-    /// Sends `worker` round `round`, or rejoins `task`.
+    /// Sends `worker` round `round` from `head`, or rejoins `task`, sent from `head`.
     Send {
         worker: Worker,
         round: u32,
+        head: String,
         task: Option<u64>,
     },
 }
@@ -189,9 +196,12 @@ fn decide(
                 if r.task != 0 {
                     if let Some(worker) = eligible.iter().find(|w| w.id == r.worker_id) {
                         r.away_unix = 0;
+                        // The same request as it was sent, from the head it was sent from:
+                        // its worker answers a different one as a new task.
                         return Next::Send {
                             worker: worker.clone(),
                             round: r.round,
+                            head: r.head.clone(),
                             task: Some(r.task),
                         };
                     }
@@ -213,6 +223,12 @@ fn decide(
                 r.progress = Some(format!("{} isn't connected to go on with it", r.worker));
                 r.away_unix = 0;
                 r.at_unix = now;
+            }
+            RepairState::Waiting if r.head != needs.head => {
+                // Someone else pushed while it waited: its tries start over, not its rounds.
+                r.head = needs.head.clone();
+                r.tries = 0;
+                r.retry_unix = 0;
             }
             RepairState::Ended | RepairState::Waiting => {}
         }
@@ -292,6 +308,7 @@ fn decide(
     Next::Send {
         worker: worker.clone(),
         round: round + 1,
+        head: needs.head.clone(),
         task: None,
     }
 }
@@ -348,16 +365,20 @@ pub(super) fn needed(
     let eligible = workers.eligible(repo);
     let next = edit(profile, repo, pull.number, |open| {
         let next = decide(&mut open.repair, needs, &eligible, |t| workers.live(t), now);
-        let told = match &next {
+        let (send, told) = match next {
             Next::Wait(why, say) => {
-                wait(open, why.clone());
-                say.as_ref()
+                wait(open, why);
+                let told = say
                     .filter(|say| open.following.tell(format!("repair: {say}")))
-                    .map(|say| format!("Lessons pull request {} of {}: {say}", open.url, repo.slug))
+                    .map(|say| {
+                        format!("Lessons pull request {} of {}: {say}", open.url, repo.slug)
+                    });
+                (None, told)
             }
             Next::Send {
                 worker,
                 round,
+                head,
                 task,
             } => {
                 wait(
@@ -367,35 +388,39 @@ pub(super) fn needed(
                         needs.why, worker.name
                     ),
                 );
-                task.is_none().then(|| {
+                let told = task.is_none().then(|| {
                     format!(
                         "Lessons pull request {} of {}: {}: the boss asked {} to repair it \
                          (round {round} of {MAX_ROUNDS})",
                         open.url, repo.slug, needs.why, worker.name
                     )
-                })
+                });
+                // A new round's task is saved with it before it is sent: a restart, even one
+                // before it was sent, rejoins that task rather than sending another.
+                let rejoin = task.is_some();
+                let task = task.unwrap_or_else(|| {
+                    let id = workers.reserve();
+                    if let Some(r) = open.repair.as_mut() {
+                        r.task = id;
+                    }
+                    id
+                });
+                (Some((worker, round, head, task, rejoin)), told)
             }
         };
-        (next, told, open.clone())
+        (send, told, open.clone())
     })?;
-    let Some((next, told, open)) = next else {
+    let Some((send, told, open)) = next else {
         return Ok(Followed::default());
     };
     let mut followed = Followed::default();
     followed.said.extend(told);
-    if let Next::Send {
-        worker,
-        round,
-        task,
-    } = next
+    if let Some((worker, round, head, task, rejoin)) = send
+        && let Err(error) =
+            workers.assign(profile, repo, &open, &worker, &head, round, task, rejoin)
     {
-        match workers.assign(profile, repo, &open, &worker, &needs.head, round, task) {
-            Ok(sent) => on_round(profile, repo, pull.number, round, |r| r.task = sent)?,
-            Err(error) => {
-                let why = super::line(&format!("{error:#}"));
-                ended(profile, repo, pull.number, round, Err(why), now)?;
-            }
-        }
+        let why = super::line(&format!("{error:#}"));
+        ended(profile, repo, pull.number, round, Err(why), now)?;
     }
     Ok(followed)
 }
@@ -541,13 +566,15 @@ mod tests {
     /// An assignment a test's workers were sent: worker, round, task rejoined, head.
     type Sent = (String, u32, Option<u64>, String);
 
-    /// The boss's peers, as a test sets them: who may repair, which tasks run, and each
-    /// assignment sent.
+    /// The boss's peers, as a test sets them: who may repair, which tasks run, each assignment
+    /// sent, and the task its round saved when each was sent.
     #[derive(Default)]
     struct FakeWorkers {
         eligible: Mutex<Vec<Worker>>,
         live: Mutex<HashSet<u64>>,
         sent: Mutex<Vec<Sent>>,
+        saved: Mutex<Vec<Option<u64>>>,
+        reserved: std::sync::atomic::AtomicU64,
     }
 
     impl FakeWorkers {
@@ -571,21 +598,37 @@ mod tests {
             self.live.lock().unwrap().contains(&task)
         }
 
+        fn reserve(&self) -> u64 {
+            100 + self
+                .reserved
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        }
+
         fn assign(
             &self,
-            _profile: &Profile,
-            _repo: &Repo,
+            profile: &Profile,
+            repo: &Repo,
             _pull: &LessonsPull,
             worker: &Worker,
             head: &str,
             round: u32,
-            task: Option<u64>,
-        ) -> Result<u64> {
+            task: u64,
+            rejoin: bool,
+        ) -> Result<()> {
+            let saved = Store::read(&profile.dir, repo)?
+                .pull
+                .and_then(|pull| pull.repair)
+                .map(|r| r.task);
+            self.saved.lock().unwrap().push(saved);
             let mut sent = self.sent.lock().unwrap();
-            let id = task.unwrap_or(100 + sent.len() as u64);
-            sent.push((worker.name.clone(), round, task, head.to_owned()));
-            self.live.lock().unwrap().insert(id);
-            Ok(id)
+            sent.push((
+                worker.name.clone(),
+                round,
+                rejoin.then_some(task),
+                head.to_owned(),
+            ));
+            self.live.lock().unwrap().insert(task);
+            Ok(())
         }
     }
 
@@ -1533,5 +1576,76 @@ mod tests {
         }
         assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
         assert_eq!(workers.sent().len(), 1);
+    }
+
+    /// A round's task is saved before it is sent, so a restart that came before its id was
+    /// known still rejoins it. Its worker pushed and finished while the boss was away: the
+    /// boss rejoins it with the same request, from the head it was sent from, and then
+    /// assesses the newer head in its next round.
+    #[tokio::test]
+    async fn a_rounds_task_is_saved_before_it_is_sent_and_rejoined_from_the_head_it_was_sent_from()
+    {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let head = github.branch(&branch).unwrap();
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert_eq!(*workers.saved.lock().unwrap(), [Some(100)]);
+
+        let pushed = push_empty(&g, &github, &branch).await;
+        let restarted = FakeWorkers::with(&["laptop"]);
+        restarted
+            .reserved
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            tend(&g, &github, &restarted, MergeMode::Ask, now + 60)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            restarted.sent(),
+            [("laptop".into(), 1, Some(100), head.clone())]
+        );
+        assert_eq!(repair(&g).head, head);
+
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 120).unwrap();
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 180).await;
+        assert_eq!(restarted.sent()[1], ("laptop".into(), 2, None, pushed));
+        let next = repair(&g);
+        assert_eq!((next.task, next.tries), (101, 0));
+    }
+
+    /// Someone pushes while the boss waits to try again after a round that changed nothing:
+    /// its tries start over, not its rounds, so the next round goes at once, and one more that
+    /// changes nothing doesn't stop it.
+    #[tokio::test]
+    async fn a_push_while_the_boss_waits_to_try_again_starts_its_tries_over() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now).unwrap();
+        tend(&g, &github, &workers, MergeMode::Ask, now + 60).await;
+        let waiting = repair(&g);
+        assert_eq!((waiting.tries, waiting.state), (1, RepairState::Waiting));
+
+        let pushed = push_empty(&g, &github, &branch).await;
+        tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(workers.sent()[1], ("laptop".into(), 2, None, pushed));
+        assert_eq!(repair(&g).tries, 0);
+
+        ended(&g.profile, &g.repo, 31, 2, Ok(String::new()), now + 180).unwrap();
+        tend(&g, &github, &workers, MergeMode::Ask, now + 240).await;
+        let again = repair(&g);
+        assert_eq!(
+            (again.state, again.round, again.tries),
+            (RepairState::Waiting, 2, 1)
+        );
     }
 }

@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-REJOIN-2816",
+      "area": "repo-lessons",
+      "claim": "A lessons repair round's task id is saved with its round before the task is sent, so a restart, even one before it was sent, rejoins that task rather than sending another. A rejoined round is sent the same request as before, from the head the boss verified when it assigned it, even when its worker pushed a newer head meanwhile; the boss assesses that newer head in its next round.",
+      "tests": [
+        "lib::repo_lessons::repair::a_rounds_task_is_saved_before_it_is_sent_and_rejoined_from_the_head_it_was_sent_from"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-TRIES-RESET-2816",
+      "area": "repo-lessons",
+      "claim": "Someone pushing to a lessons pull request while the boss waits to try its repair again starts its tries over, not its rounds: the next round goes at once from the new head, and one more round that leaves it as it was doesn't stop the boss.",
+      "tests": [
+        "lib::repo_lessons::repair::a_push_while_the_boss_waits_to_try_again_starts_its_tries_over"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-WORKER-MODELS-2816",
+      "area": "repo-lessons",
+      "claim": "A peer with no model to run a lessons repair's rounds is not eligible to repair it, even when it shares a folder for it, so another peer that has one gets the repair.",
+      "tests": [
+        "lib::ui::repo_lessons::a_peer_without_a_model_may_not_repair_a_lessons_pull_request"
+      ]
+    }
+  ]
+}
