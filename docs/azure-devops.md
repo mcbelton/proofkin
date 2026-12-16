@@ -491,7 +491,8 @@ None of this counts as a CI failure: no CI-fix round runs and no attempt is spen
 ### The builds in a merged pull request's evidence
 
 When a pull request step sees its pull request merged and the plan relies on its CI (a plan
-without claims, or checks the boss left to it), its signed evidence records the merged head's
+without claims, checks the boss left to it, or checks that fail on the worker without the
+change too, #2853), its signed evidence records the merged head's
 Azure Pipelines builds, as a merged GitHub pull request's records its checks (issue #1894):
 
 - Azure DevOps must confirm that the pull request completed from the step's branch, at a full

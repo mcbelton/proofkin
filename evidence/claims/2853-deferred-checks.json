@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "DEFERRED-CHECKS-2853",
+      "area": "evidence",
+      "claim": "A check that failed on its worker without the change too counts, for a done step's verdict, as left to the pull request's CI (issue #2853): once the step's other checks pass, its claims are proven once its folder's pull request step signed (`pull_request` in its evidence, not its output text) that the merged head's CI passed, pending while that step runs, and unverified otherwise. A check that failed only with the change leaves the step unverified whatever CI says. A run whose claims are all proven that way passes, and the run report says on the step which check failed without the change and what the merged head's CI decided, for example \"`test` failed on belton-devbox without the change too; the merged head's CI passed (PR #2836)\".",
+      "tests": [
+        "lib::runs::a_check_that_fails_without_the_change_is_proven_by_the_merged_heads_passing_ci",
+        "lib::runs::a_check_that_fails_without_the_change_is_pending_or_unverified_without_passing_ci",
+        "lib::runs::a_check_that_fails_only_with_the_change_stays_unverified_whatever_ci_says"
+      ]
+    }
+  ]
+}

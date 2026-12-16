@@ -6202,6 +6202,29 @@ ship after ok pr @alice:shop
   checks, with how long each job took, in its evidence. A claim of a step that left checks
   to CI is pending while that pull request step runs, and proven only once the step
   records that CI passed. Older workers run every check, and older bosses never leave one.
+- **A check that fails on its worker without the change too** (#2853) is decided by the pull
+  request's CI, like a check left to it. When a step's check fails on its worker and also
+  fails without the step's change (the signed check says `fails_without_change`), the check
+  isn't the step's fault and the worker can't tell more. Once the step's other checks pass,
+  its verdict is the CI gate's, as for a check left to CI:
+  - **proven** once the folder's pull request step signed that the merged head's CI passed;
+  - **pending** while that pull request step runs;
+  - **unverified** otherwise, for example when CI failed on the merged head or the pull
+    request wasn't merged.
+
+  A pull request step that follows such a step signs the merged head's checks in its
+  evidence (`pull_request`) whenever a check of the work was deferred this way, as it does
+  for checks left to CI. The boss asks for that record when any of the work the pull request
+  ships deferred a check or left checks to CI, not only the step whose branch it opens, such
+  as a review step that committed nothing. The gate reads that signed evidence, not the
+  step's output text, and `proofkin runs verify` accepts it. The run report says it on the
+  step, for example: "`test` failed on belton-devbox without the change too; the merged
+  head's CI passed (PR #2836)". That is CI's overall verdict, not that it ran a check of that
+  name. Only the pull request step that ships the step's work decides: in a folder's
+  `work1 -> ship1 -> work2 -> ship2`, `ship1`'s CI doesn't count for `work2`. A run whose
+  claims are all proven that way passes, and its tracking issue closes like that of any
+  passing run. A check that fails only with the change
+  (not without it) still leaves its step unverified, whatever CI says.
 - **CI fixes in such a folder** run the work's quick checks, not the ones the folder's CI
   also runs: CI runs those again on the fix. When CI's log names failing tests, the round
   also runs just those on the worker, as a check named `failing tests`: Rust tests (cargo's
@@ -6917,6 +6940,13 @@ without the change too, so the pull request's CI decides" (without "so the pull 
 decides" when it blocked its step). A check that passed keeps ✅, and a failure the change
 caused keeps ❌. When the pull request step sees the pull request merged, its result (kept in
 the run's record) says which of the merged head's CI checks decided and whether they passed.
+For the step's claims such a check counts as left to the pull request's CI (#2853): once the
+step's other checks pass, they are proven when its folder's pull request step signed that the
+merged head's CI passed, pending while that step runs, and unverified otherwise; a failure the
+change caused leaves them unverified whatever CI says. The run report says it on the step:
+"`test` failed on belton-devbox without the change too; the merged head's CI passed (PR
+#2836)". Its signed evidence then also records the merged head's checks, when they passed, as it
+does for checks the boss left to CI (issue #2853).
 
 <a id="the-changed-check"></a>
 
@@ -7252,7 +7282,7 @@ review @alice:app verify=test Check the change:
 
 | Verdict | When |
 | --- | --- |
-| ✅ proven | Every step that claims it finished, each with verified evidence: all its checks passed, or the approver approved |
+| ✅ proven | Every step that claims it finished, each with verified evidence: all its checks passed, or the approver approved. A check left to the pull request's CI, or one that fails on its worker without the change too, counts once the pull request step signed that the merged head's CI passed (see **Checks left to the pull request's CI**) |
 | ❌ failed | A step that claims it failed or was skipped (failed checks, rejected, unreachable) |
 | ⚠️ unverified | It rests on a model's word: a step that claims it has neither checks nor a sign-off (even if another step proves it), or no step claims it. The plan check warns about both before the run, and the web UI offers the fix (e.g. **Let review prove C-1**) |
 | ⏳ pending | The run was cancelled before its steps finished |

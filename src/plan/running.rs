@@ -35,7 +35,7 @@ use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
     PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask, pr_branch,
-    pr_branch_sources, pr_sources, reviewers_for, signoff_steps,
+    pr_branch_sources, pr_sources, reviewers_for, signoff_steps, sources_rely_on_ci,
 };
 use super::remakes;
 use super::restarts::Restarts;
@@ -1619,7 +1619,8 @@ pub(crate) async fn run_plan_reporting(
                     let step = step.clone();
                     let pull = pull.clone();
                     let approved = approved.clone();
-                    let record_checks = record_pull_request_checks && plan.claims.is_empty();
+                    let record_checks = (record_pull_request_checks && plan.claims.is_empty())
+                        || sources_rely_on_ci(plan, original, &states);
                     merges::send_approved(&approvals, plan, &states);
                     let plan = plan.clone();
                     clocks.insert(id.clone(), clock.clone());
@@ -2850,8 +2851,10 @@ pub(crate) async fn run_plan_reporting(
                                     .collect();
                                 ask.people = peer_approvals::people_ask(step.approvers, &modes);
                                 task.pull_request = Some(Box::new(ask));
+                                // Signed CI evidence also proves work that relied on CI (#2853).
+                                let relied = sources_rely_on_ci(plan, original, &states);
                                 task.record_pull_request_checks =
-                                    record_pull_request_checks && plan.claims.is_empty();
+                                    record_pull_request_checks && plan.claims.is_empty() || relied;
                                 // How long its CI took, for `checks: auto` to compare.
                                 task.record_ci_times = ctx.chain.is_empty();
                             }

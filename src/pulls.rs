@@ -759,6 +759,25 @@ fn own_status(name: &str) -> bool {
     name.eq_ignore_ascii_case(STATUS_CONTEXT)
 }
 
+/// The checks of work `signed` that failed on its worker without the change too, which
+/// leave the decision to the pull request's CI (see [`ci_decided`]).
+pub(crate) fn deferred_checks(signed: &Evidence) -> Vec<String> {
+    signed
+        .checks
+        .iter()
+        .filter(|check| check.fails_anyway())
+        .map(|check| check.name.clone())
+        .collect()
+}
+
+/// Whether the pull request step that ships work `signed` signs its merged head's checks
+/// into its evidence ([`Evidence::pull_request`]): when its requester asked (`asked`), or
+/// when the work left checks to that CI or deferred checks that fail without the change too
+/// to it (#2853). That CI is then their gate (see [`crate::runs`]).
+pub(crate) fn signs_merged_checks(signed: &Evidence, asked: bool) -> bool {
+    asked || !signed.left_to_ci.is_empty() || !deferred_checks(signed).is_empty()
+}
+
 /// What a pull request step says once its pull request merged, when its work's checks
 /// `deferred` failed on the worker without the change too: which of the merged head's CI
 /// checks decided instead (the required ones, or all when none are), and their verdict.

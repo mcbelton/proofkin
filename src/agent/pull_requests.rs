@@ -91,6 +91,39 @@ fn paused_note(dropped: Option<&str>) -> String {
     }
 }
 
+/// What the pull request step that ships work `signed` for `task` adds once its pull request
+/// merged, from its merged head's checks `pull`: what that CI decided for the work's checks
+/// that fail without the change too, and for those it left to that CI (appended to
+/// `output`); and the checks it signs, when they passed and it signs them (see
+/// [`crate::pulls::signs_merged_checks`]).
+fn merged_head_checks(
+    signed: &Evidence,
+    task: &LlmTask,
+    pull: Option<crate::pulls::MergedPullRequest>,
+    output: &mut String,
+) -> Option<crate::pulls::MergedPullRequest> {
+    let deferred = crate::pulls::deferred_checks(signed);
+    if let Some(pull) = pull.as_ref().filter(|_| !deferred.is_empty()) {
+        let decided = crate::pulls::ci_decided(&deferred, pull);
+        *output += &format!("\n\n{decided}");
+    }
+    let left = &signed.left_to_ci;
+    if let Some(pull) = pull.as_ref().filter(|_| !left.is_empty()) {
+        *output += &format!("\n\n{}", crate::pulls::ci_left(left, pull));
+    }
+    let record = crate::pulls::signs_merged_checks(signed, task.record_pull_request_checks);
+    pull.filter(|pull| record && pull.has_passing_checks())
+        .map(|mut pull| {
+            // Older requesters can't verify a job's time they don't know.
+            if !task.record_ci_times {
+                for check in &mut pull.checks {
+                    check.millis = None;
+                }
+            }
+            pull
+        })
+}
+
 /// A review round's try that ended (see [`Inner::address_pull_reviews`]): the head its work was
 /// made on, the commit it pushed, its report, whether a person is needed, and the development
 /// fact of the fix it pushed, for the boss (#1550).
@@ -698,40 +731,15 @@ impl Inner {
             );
             evidence.share = Some(share.name.clone());
             evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
-            // The work's checks that fail without the change too left the decision to CI.
-            let deferred: Vec<String> = signed
-                .checks
-                .iter()
-                .filter(|check| check.fails_anyway())
-                .map(|check| check.name.clone())
-                .collect();
-            // The work's checks the boss left to the pull request's CI: that CI is their gate.
-            let left = &signed.left_to_ci;
-            let record = task.record_pull_request_checks || !left.is_empty();
-            if merged && (record || !deferred.is_empty()) {
+            if merged && crate::pulls::signs_merged_checks(&signed, task.record_pull_request_checks)
+            {
                 match pulls
                     .merged_evidence(&share.name, opened.number, &ask.branch)
                     .await
                 {
                     Ok(pull) => {
-                        if let Some(pull) = pull.as_ref().filter(|_| !deferred.is_empty()) {
-                            let decided = crate::pulls::ci_decided(&deferred, pull);
-                            output += &format!("\n\n{decided}");
-                        }
-                        if let Some(pull) = pull.as_ref().filter(|_| !left.is_empty()) {
-                            output += &format!("\n\n{}", crate::pulls::ci_left(left, pull));
-                        }
-                        evidence.pull_request = pull
-                            .filter(|pull| record && pull.has_passing_checks())
-                            .map(|mut pull| {
-                                // Older requesters can't verify a job's time they don't know.
-                                if !task.record_ci_times {
-                                    for check in &mut pull.checks {
-                                        check.millis = None;
-                                    }
-                                }
-                                pull
-                            });
+                        evidence.pull_request =
+                            merged_head_checks(&signed, task, pull, &mut output);
                     }
                     Err(error) => {
                         let detail = crate::redact::redact(&format!("{error:#}")).0;
@@ -2875,5 +2883,92 @@ impl Inner {
             head, commit, fact, ..
         } = retry.kept.take().expect("the round's checked work is kept");
         Ok((head, commit, summary, !problems.is_empty(), fact))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::evidence::CheckResult;
+    use crate::llm::Provider;
+    use crate::plan::{Plan, StepState};
+    use crate::pulls::{MergedPullRequest, PullRequestCheck};
+    use crate::runs::RunRecord;
+
+    /// Issue #2853: the work a pull request step ships only deferred its `test` check, which
+    /// fails on its worker without the change too, and its requester asked for no CI
+    /// evidence. The step still signs the merged head's passing checks (`pull_request`), its
+    /// output says what that CI decided as before, and `proofkin runs verify` accepts the
+    /// saved record. A check that fails only with the change signs nothing, and neither does
+    /// a failing CI.
+    #[test]
+    fn a_pull_request_step_signs_the_merged_heads_checks_for_work_that_only_deferred_checks() {
+        let text = "claim: C-1 it works\n\
+                    work @w:app verify=test claims=C-1 Do it\n\
+                    ship after work pr @w:app";
+        let (worker, boss) = (iroh::SecretKey::generate(), iroh::SecretKey::generate());
+        let mut signed = Evidence::new(EvidenceKind::Task, "w", worker.public(), boss.public(), 1);
+        signed.checks.push(CheckResult {
+            name: "test".into(),
+            command: "cargo test".into(),
+            exit_code: Some(101),
+            passed: false,
+            fails_without_change: true,
+            millis: 1000,
+            output: "boom".into(),
+            cost: None,
+        });
+        let task = LlmTask::new(Provider::Copilot, "Open a pull request");
+        assert!(!task.record_pull_request_checks && signed.left_to_ci.is_empty());
+        assert!(crate::pulls::signs_merged_checks(&signed, false));
+        let merged = |result: &str| MergedPullRequest {
+            number: 7,
+            head: "e8bf51e8".into(),
+            checks: vec![PullRequestCheck {
+                name: "CI / test".into(),
+                required: true,
+                result: result.into(),
+                millis: Some(60_000),
+            }],
+        };
+        let mut output = "Pull request #7 was merged".to_owned();
+        let pull = merged_head_checks(&signed, &task, Some(merged("SUCCESS")), &mut output);
+        let decided = crate::pulls::ci_decided(&["test".into()], &merged("SUCCESS"));
+        assert_eq!(output, format!("Pull request #7 was merged\n\n{decided}"));
+        let mut without_times = merged("SUCCESS");
+        without_times.checks[0].millis = None;
+        assert_eq!(pull, Some(without_times));
+
+        let mut evidence =
+            Evidence::new(EvidenceKind::Task, "w", worker.public(), boss.public(), 2);
+        evidence.pull_request = pull;
+        let ship = StepState::Done {
+            peer: "w".into(),
+            output: output.clone(),
+            evidence: Some(evidence.sign(&output, &worker)),
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let plan = Plan::parse(text).unwrap();
+        let states = BTreeMap::from([("ship".to_owned(), ship)]);
+        let run = RunRecord::new("boss", &boss.public().to_string(), text, &plan, &states, 0);
+        let saved: RunRecord = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        let checks = saved.verify(None);
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].1.is_ok(), "{:?}", checks[0]);
+
+        let mut failed = String::new();
+        assert_eq!(
+            merged_head_checks(&signed, &task, Some(merged("FAILURE")), &mut failed),
+            None
+        );
+        signed.checks[0].fails_without_change = false;
+        assert!(!crate::pulls::signs_merged_checks(&signed, false));
     }
 }
