@@ -1447,6 +1447,9 @@ jobs:
         let folder = repo(&[("README.md", "shop\n")]);
         let dir = folder.path();
         git(dir, &["init", "-q", "-b", "main"]);
+        // Whatever line endings the machine's own Git config asks for (core.safecrlf refuses
+        // this LF file where core.autocrlf is set).
+        git(dir, &["config", "core.autocrlf", "false"]);
         git(dir, &["add", "."]);
         git(
             dir,
