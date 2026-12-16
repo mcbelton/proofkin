@@ -120,8 +120,8 @@ use documents::{
 use github::{
     GithubLoginBody, add_to_board, cancel_github_flow, github_copilot_review, github_flow,
     github_grant, github_sign_in_new, github_state, link_tracker, settle_tracked_runs,
-    sync_tracker, tracker_issue, tracker_item_tree, tracker_items, tracker_repo, tracker_state,
-    unlink_tracker,
+    sync_tracker, tracker_close, tracker_issue, tracker_item_tree, tracker_items, tracker_repo,
+    tracker_state, tracker_suggest, unlink_tracker,
 };
 use kept_tasks::{first_task_id, keep_tasks, load_tasks};
 use live::{events_stream, live_stream, page_keep_alive, page_stream, state};
@@ -2551,6 +2551,8 @@ async fn start_inner(
         .route("/api/tracker/issues/{number}", get(tracker_issue))
         .route("/api/tracker/add", post(add_to_board))
         .route("/api/tracker/sync", post(sync_tracker))
+        .route("/api/tracker/suggest", post(tracker_suggest))
+        .route("/api/tracker/close", post(tracker_close))
         .route("/api/skills", get(list_skills).post(tools::add_skill))
         .route(
             "/api/skills/{name}",

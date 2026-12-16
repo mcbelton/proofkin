@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "TRK-BOARD-SUGGEST-NEXT-2812",
+      "area": "tracking",
+      "claim": "Board items' Suggest next (issue #2812) asks the profile's model which Ready items to plan next, and where, through POST /api/tracker/suggest with {}. While it waits the button is aria-disabled and says \"Suggesting…\", a second press asks nothing, and an aria-live status says it is asking, then how many items the model suggests; an empty answer says the model suggested nothing, and an error shows in the agent's words in an alert. The suggestions show ranked in an ordered list, each marked \"Model's suggestion N\" in its own element, with its item's number and title, then bullets: why now, and its target (where, effort, the items to plan together). Everything the model wrote is text: markup, links and images make no element, hidden characters show as markers, and Proofkin's Draft with a model… is the only control. That button opens Describe with the item named (its tree and needs too when the board lists it) and what the plan should do built only from the target's known shapes (a #squad, #any:folder or @peer, low, medium or high effort, and the other items as the agent answers them, {item, repo}), and sends nothing: Draft plan stays the owner's click. A suggestion of an issue in another repository (its repo) is named and drafted as owner/name#N, never as the tracker's issue of the same number.",
+      "tests": [
+        "ui::board_items_suggest_next_shows_ranked_suggestions_with_reasons_and_targets",
+        "ui::board_items_suggest_next_keeps_the_models_markup_inert",
+        "ui::board_items_suggestions_draft_with_a_model_opens_filled_in_and_submits_nothing"
+      ]
+    }
+  ]
+}

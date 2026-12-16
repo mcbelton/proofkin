@@ -56,11 +56,13 @@ const sandbox = {
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
   fetch: async (p, options = {}) => {
     asked.push(p);
-    const { status = 200, body } = await answer({ method: options.method ?? "GET", path: p });
+    const { status = 200, body } = await answer({ method: options.method ?? "GET", path: p, body: options.body });
     return { ok: status < 400, status, statusText: "", json: async () => body };
   },
   state: { peers: [{ capabilities: ["copilot"], shares: [{ name: "data" }, { name: "app" }] }], playbook: "x", tasks: [] },
   planText: { KINDS: [{ label: "bug", value: "bug" }] },
+  // Close… is a button that waits on its request (busyButton, limitedFetch).
+  crypto: globalThis.crypto, AbortController,
   console,
 };
 loadApp(sandbox, ...["let draftTree", "const trackerKept", "let trackerBoard", "const trackerTreeOpen",
@@ -358,7 +360,7 @@ async function filterCases() {
   assert.equal($('label[for="tracker-items-filter"]').textContent, "Filter");
   assert.equal(filter.getAttribute("type"), "search");
   assert.equal($(`#${filter.getAttribute("aria-describedby")}`).textContent,
-    "Keeps the items and open sub-issues whose number or title has what you type.");
+    "Keeps the items and open sub-issues whose number, title or label has what you type.");
 
   // By title: the items that match, with their whole tree, and those with a sub-issue that
   // matches, with only it and what is above it; the counts follow.
@@ -1073,6 +1075,134 @@ async function flowCases() {
   sandbox.state.tasks = [];
 }
 
+// ---------- labels, their order, Close… (#2812) ----------
+const labelled = (closed = []) => ({
+  board: { title: "Roadmap" },
+  repo: "acme/app",
+  notes: [],
+  items: [
+    item(2760, "No labels", { status: "Ready" }),
+    item(2770, "Old docs", { status: "Ready", labels: ["documentation"] }),
+    item(2780, "Fix the login crash", { status: "Ready", labels: ["dogfood", "bug", "Sev2", "P1"] }),
+    item(2785, "Crash on save", { status: "Ready", labels: ["Sev1", "P1"] }),
+    item(2790, "Speed up builds", { status: "Ready", labels: ["enhancement", "P0"] }),
+    item(2800, "Epic", { status: "Ready", sub_issues: [0, 3],
+      children: [sub(2801, "Later"), sub(2802, "Urgent"), sub(2803, "Some day")] }),
+    item(2801, "Later", { parent: 2800, labels: ["P2"] }),
+    item(2802, "Urgent", { parent: 2800, labels: ["P0", "flaky"] }),
+    item(2810, "Finished", { status: "Ready", sub_issues: [2, 2], children: [done(2811, "X"), done(2812, "Y")] }),
+    item(2820, "Covered", { status: "Ready", sub_issues: [0, 2], children: [sub(2821, "P"), sub(2822, "Q")] }),
+  ].map((i) => (closed.includes(i.number) ? { ...i, open: false, status: "Done" } : i)),
+});
+const covering = () => [
+  { id: "c1", plan: 77, step: "p", status: "running", issue: issueUrl(2821), shape: { named_issue: true } },
+  { id: "c2", plan: 77, step: "q", status: "running", issue: issueUrl(2822), shape: { named_issue: true } },
+];
+const chipsOf = (n) => row(n).querySelector(".tracker-item-main .tracker-labels");
+
+async function labelCases() {
+  await open(labelled, covering());
+  // Each item's labels, after its facts: priority, then severity, then kind, then the rest as
+  // GitHub lists them; each shows its name and says what it is in words, not by color alone.
+  const chips = chipsOf("#2780");
+  assert.equal(row("#2780").querySelector(".tracker-item-main").children.at(-1), chips);
+  assert.deepEqual(chips.children.map((c) => c.textContent),
+    ["priority P1", "severity Sev2", "kind bug", "label dogfood"]);
+  assert.deepEqual(chips.children.map((c) => [c.className, c.querySelector(".visually-hidden").textContent]), [
+    ["tracker-label priority", "priority "], ["tracker-label severity", "severity "],
+    ["tracker-label kind", "kind "], ["tracker-label label", "label "],
+  ]);
+  assert.deepEqual(chips.children.map((c) => c.lastChild.textContent), ["P1", "Sev2", "bug", "dogfood"]);
+  assert.equal(chipsOf("#2760"), null, "no labels, no chips");
+
+  // Ready: by priority (P0 first, none last), then severity, then kind, then the oldest.
+  assert.deepEqual(groups(), ["Ready (7)", "All sub-issues done (1)"]);
+  const ready = list.querySelector(".tracker-group ul");
+  assert.deepEqual(ready.children.map((r) => r.querySelector(".tracker-item-title").textContent.split(" ")[0]),
+    ["#2790", "#2785", "#2780", "#2770", "#2760", "#2800", "#2820"]);
+  // Sub-issues alike, each with its own labels from its item on the board.
+  await fire(toggleOf("#2800"), "click");
+  assert.deepEqual(outline(treeOf("#2800")), ["#2802 Urgent | open", "#2801 Later | open", "#2803 Some day | open"]);
+  const subChips = ownLine(nodeOf(treeOf("#2800"), "#2802")).querySelector(".tracker-labels");
+  assert.deepEqual(subChips.children.map((c) => c.textContent), ["priority P0", "label flaky"]);
+  assert.equal(ownLine(nodeOf(treeOf("#2800"), "#2803")).querySelector(".tracker-labels"), null);
+
+  // The filter matches labels too: an item's, and a sub-issue's, which keeps only it under its
+  // parent.
+  await setFilter("p1");
+  assert.deepEqual(list.querySelectorAll(".tracker-item-title").map((t) => t.textContent.split(" ")[0]), ["#2785", "#2780"]);
+  await setFilter("flaky");
+  assert.deepEqual(list.querySelectorAll(".tracker-item-title").map((t) => t.textContent.split(" ")[0]), ["#2800"]);
+  assert.deepEqual(outline(treeOf("#2800")), ["#2802 Urgent | open"]);
+  await setFilter("");
+
+  // An item whose sub-issues plans cover says which plan.
+  assert.equal(row("#2820").querySelector("p.tracker-plan-note").textContent,
+    "Plan 77 covers all its open sub-issues: nothing is left to plan.");
+
+  // Every sub-issue done: Close…, not Plan it, named for its item.
+  const finished = row("#2810");
+  const actions = () => finished.querySelectorAll(".tracker-item-actions button");
+  assert.deepEqual(actions().map((b) => b.textContent), ["Close…"]);
+  const close = actions()[0];
+  assert.equal(close.getAttribute("aria-label"), "Close: #2810");
+  assert.equal(row("#2800").querySelectorAll(".tracker-item-actions button").find((b) => b.textContent === "Close…"), undefined);
+
+  // It asks first; Cancel sends nothing.
+  const asks = [];
+  let agree = false;
+  const realConfirm = sandbox.confirmDialog;
+  sandbox.confirmDialog = async (o) => {
+    asks.push(o);
+    return agree;
+  };
+  await fire(close, "click");
+  assert.deepEqual(asks.map((o) => [o.title, o.confirm]), [["Close #2810?", "Close the issue"]]);
+  await settle();
+  assert.equal(finished.querySelector(".form-error"), null);
+
+  // A refusal, such as a sub-issue still open, shows in the row in the agent's words; the
+  // button says so while it asks, and the list stays.
+  agree = true;
+  const sent = [];
+  let waiting = held();
+  answer = async (r) => {
+    sent.push(r);
+    await waiting.promise;
+    return { status: 409, body: { error: "#2811 is still open: close it first." } };
+  };
+  const clicked = fire(close, "click");
+  await settle();
+  assert.equal(close.textContent, "Closing…");
+  assert.equal(close.getAttribute("aria-disabled"), "true");
+  waiting.release();
+  await clicked;
+  await settle();
+  assert.deepEqual(sent.map((r) => [r.method, r.path, r.body]), [["POST", "/api/tracker/close", '{"number":2810}']]);
+  const refused = finished.querySelector("p.form-error");
+  assert.equal(refused.getAttribute("role"), "alert");
+  assert.equal(refused.textContent, "#2811 is still open: close it first.");
+  assert.equal(close.textContent, "Close…");
+  assert.ok(list.contains(finished));
+
+  // Closed: it says so, and the list is read again, without it.
+  sent.length = 0;
+  answer = (r) => {
+    sent.push(r);
+    if (r.method === "POST") return { body: { closed: true, repo: "acme/app", number: 2810, url: issueUrl(2810) } };
+    return { body: labelled([2810]) };
+  };
+  await fire(close, "click");
+  await settle();
+  await settle();
+  assert.equal(sent[0].path, "/api/tracker/close");
+  assert.ok(sent.slice(1).some((r) => r.path.startsWith("/api/tracker/items?")), "the list is read again");
+  assert.equal(toasts.at(-1), "Closed #2810");
+  assert.equal(row("#2810"), undefined);
+  sandbox.confirmDialog = realConfirm;
+  sandbox.state.tasks = [];
+}
+
 const sections = {
   shown: async () => {
     await treeCases();
@@ -1090,6 +1220,7 @@ const sections = {
   filter: shownFilterCases,
   trees: treeReadCases,
   closed: closedAskCases,
+  labels: labelCases,
 };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 (async () => {

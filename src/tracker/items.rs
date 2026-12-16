@@ -774,12 +774,13 @@ impl Tracker {
             more_children: 0,
             more_closed: 0,
             needs: Vec::new(),
+            created: text_of(v, "createdAt"),
             updated: text_of(v, "updatedAt"),
         }
     }
 }
 
-const ITEM_ISSUE: &str = "id number title url state updatedAt body repository { nameWithOwner } assignees(first: 5) { nodes { login } } parent { number } subIssuesSummary { total completed } closedByPullRequestsReferences(first: 5) { nodes { number } } labels(first: 20) { nodes { name } }";
+const ITEM_ISSUE: &str = "id number title url state createdAt updatedAt body repository { nameWithOwner } assignees(first: 5) { nodes { login } } parent { number } subIssuesSummary { total completed } closedByPullRequestsReferences(first: 5) { nodes { number } } labels(first: 20) { nodes { name } }";
 
 /// The fields [`Tracker::items`] reads of an issue: with GitHub's blocked-by relationship
 /// (`blocked_by`), or without it where GitHub has none.
@@ -1217,6 +1218,8 @@ pub struct Item {
     pub more_closed: u64,
     /// The issues an issue needs done first.
     pub needs: Vec<Need>,
+    /// When an issue was opened (RFC 3339), when GitHub said: how long it has waited.
+    pub created: Option<String>,
     /// When it last changed, on GitHub or on the board (RFC 3339), when GitHub said.
     pub updated: Option<String>,
 }

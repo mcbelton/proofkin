@@ -373,7 +373,9 @@ const planTree = (() => {
     if (!open.length) return { can: true, why: null, units: [] };
     const found = unitsIn(tree);
     if (!found.length) {
-      return { can: false, why: "Plans have all its open sub-issues: nothing is left to plan.", units: [] };
+      const plans = [...new Set(open.map((c) => c.claim?.plan).filter((p) => p != null))];
+      const who = plans.length === 1 ? `Plan ${plans[0]} covers` : plans.length ? `Plans ${and(plans)} cover` : "Plans cover";
+      return { can: false, why: `${who} all its open sub-issues: nothing is left to plan.`, units: [] };
     }
     if (found.length === 1) return { can: true, why: null, units: found };
     const count = found.flat().length;
@@ -389,7 +391,8 @@ const planTree = (() => {
 
   /** `item`'s tree as Board items reads it: the item and its sub-issues (to MAX_LEVELS
    * levels, each once), each with its reference and number, title, URL, whether it is open, its status
-   * on the board and what it needs (with each need's state), how many of its sub-issues
+   * on the board, its labels (a sub-issue's from its own item on the board) and what it
+   * needs (with each need's state), how many of its sub-issues
    * aren't shown (`below`: because they are under the third level) and how many of those
    * are closed. Each says what plan has it (`claim`, from `claimed` as claims gives it, with
    * its words), and, for an open issue of the tracker's repository that no plan has (nor one
@@ -408,6 +411,7 @@ const planTree = (() => {
       }
       return {
         key: n.key, ref: ref(n), number: n.number, title: n.title, url: n.url, open: n.open, status: n.status,
+        labels: n.raw.labels ?? tree.board.get(n.key)?.labels ?? [],
         needs: n.needs.map((need) => ({
           ref: ref({ repo: tree.own(need.repo), number: need.number }), state: needState(tree, need),
         })),
@@ -426,10 +430,17 @@ const planTree = (() => {
     return !q || text.toLowerCase().includes(q);
   }
 
+  /** Whether the filter `query` keeps issue `n` (shown's, or a board item): its reference and
+   * title (`name`), or one of its labels, has what it says. */
+  function keeps(n, name, query) {
+    return matches(name, query) || (n.labels ?? []).some((l) => matches(l, query));
+  }
+
   /** What Board items shows of `view` (shown): its sub-issues, with `closed` the closed ones
    * too, else only the open ones and a closed one with an open one under it (to keep the
    * tree's shape); with a filter `query` the item doesn't match, only the sub-issues whose
-   * reference or title match and those above them. { tree, hidden, open, rows, matches }:
+   * reference, title or a label match and those above them. { tree, hidden, open, rows,
+   * matches }:
    * the tree, each node with `unread` (how many of its sub-issues aren't shown, closed ones
    * left out unless `closed`; none while filtering); how many closed sub-issues it hides
    * (none said while the filter cuts the tree); how many open ones and issues it shows; and
@@ -445,11 +456,11 @@ const planTree = (() => {
       return null;
     };
     let tree = keep(view);
-    const own = matches(`${view.ref} ${view.title}`, query);
+    const own = keeps(view, `${view.ref} ${view.title}`, query);
     if (!own) {
       const filter = (n) => {
         const children = n.children.map(filter).filter(Boolean);
-        return children.length || matches(`${n.ref} ${n.title}`, query) ? { ...n, children, unread: 0 } : null;
+        return children.length || keeps(n, `${n.ref} ${n.title}`, query) ? { ...n, children, unread: 0 } : null;
       };
       tree = { ...tree, children: tree.children.map(filter).filter(Boolean), unread: 0 };
     }
@@ -496,5 +507,5 @@ const planTree = (() => {
     return lines.join("\n");
   }
 
-  return { MAX_LEVELS, MAX_STEPS, plan, outline, shown, visible, matches, needsWords, claims, units };
+  return { MAX_LEVELS, MAX_STEPS, plan, outline, shown, visible, matches, keeps, needsWords, claims, units };
 })();

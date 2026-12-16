@@ -737,6 +737,187 @@ fn report_repository_runs(shared: &AppState, repo: &tracker::RepositoryRuns) {
     }
 }
 
+/// What POST /api/tracker/suggest reads.
+#[derive(Deserialize)]
+pub(super) struct SuggestBody {
+    /// The tracker repository (`owner/name`) whose board to read; the linked tracker's when
+    /// left out.
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+/// Suggest next (#2812): which of the board's Ready items to plan next and where, as the
+/// profile's model ranks them from the plans running here and the files they change, the runs
+/// that failed lately and the linked repositories' plan conventions (see
+/// [`tracker::suggest_next`]). Its progress goes out as `plan-draft` events. It drafts, starts
+/// and changes nothing, and what it answers is the model's, marked `untrusted`.
+pub(super) async fn tracker_suggest(
+    State(s): State<AppState>,
+    Json(body): Json<SuggestBody>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let provider = crate::plan_draft::provider_for(&profile, None).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })?;
+    let model = crate::factory::draft::DraftModel::pick(&profile.models(), provider, None, None)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    // As the board reads them, so a board shown already is read from what is kept.
+    let read = tracker::ItemsRead {
+        state: Some(tracker::ItemState::Open),
+        closed: false,
+        depth: 1,
+        ..Default::default()
+    };
+    let mut notes = Vec::new();
+    let (items, board, repo) = match body.repo.as_deref().map(str::trim) {
+        Some(repo) if !repo.is_empty() => {
+            let tracker = tracker::open_repo(&profile, repo, Slot::Main)
+                .await
+                .map_err(|e| bad_request(format!("{e:#}")))?;
+            let found = tracker
+                .read_items(&read)
+                .await
+                .map_err(|e| bad_request(format!("{e:#}")))?;
+            notes.extend(found.notes);
+            (found.items, tracker.board.is_some(), tracker.config.repo)
+        }
+        _ => {
+            let config = tracker::TrackerConfig::load(&Slot::Main.path(&profile))
+                .map_err(|e| bad_request(format!("{e:#}")))?
+                .ok_or_else(|| bad_request("this agent has no tracker"))?;
+            let key = tracker::CacheKey::new(&profile.name, &config, &read);
+            let reading = profile.clone();
+            let connect: tracker::Connect = Arc::new(move || {
+                let profile = reading.clone();
+                Box::pin(async move { tracker::open(&profile, Slot::Main).await })
+            });
+            let kept = tracker::item_cache()
+                .items(key, connect, false)
+                .await
+                .map_err(|e| bad_request(format!("{e:#}")))?;
+            if kept.more {
+                notes.push("The board's items are still being read: some are left out".into());
+            }
+            notes.extend(kept.notes);
+            (kept.items, kept.board.is_some(), config.repo)
+        }
+    };
+    let running = running_plans(&s);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let ready = tracker::ready_items(&items, board, &repo, &running, now);
+    if ready.is_empty() {
+        return Ok(Json(json!({
+            "repo": repo,
+            "suggestions": [],
+            "ready": 0,
+            "notes": notes,
+            "untrusted": true,
+        })));
+    }
+    let _work = super::new_work(&s.agent, crate::agent::WorkKind::PlanDraft)?;
+    let runs_dir = profile.runs_dir();
+    let failed = tokio::task::spawn_blocking(move || tracker::failed_runs(&runs_dir, now))
+        .await
+        .map_err(internal)?;
+    let squads = s.squads.lock().unwrap().clone();
+    let conventions = match crate::github::RepoStore::load(&profile.repos_path()) {
+        Ok(store) => crate::plan::conventions::Linked::load_fetched(&store)
+            .await
+            .prompt_text(&squads),
+        Err(_) => String::new(),
+    };
+    let ctx = tracker::SuggestContext {
+        ready,
+        running,
+        failed,
+        squads,
+        conventions,
+    };
+    let (executor, own) = factory::executor_for(&s, provider).await?;
+    let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
+    let suggested = tracker::suggest_next(executor.as_ref(), model, &ctx, &progress).await;
+    if let Some(own) = own {
+        own.stop().await;
+    }
+    let suggested = suggested.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })?;
+    Ok(Json(json!({
+        "repo": repo,
+        "suggestions": suggested.suggestions,
+        "ready": ctx.ready.len(),
+        "notes": notes,
+        "provider": provider,
+        "model": suggested.model,
+        "effort": suggested.effort,
+        "tries": suggested.tries,
+        "untrusted": true,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct CloseBody {
+    number: u64,
+    /// The issue's repository (`owner/name`); the linked tracker's when left out.
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+/// Closes a board item whose sub-issues are all closed (#2812), as completed with its board
+/// item Done; 409 while one of them is open, or when it is closed already.
+pub(super) async fn tracker_close(
+    State(s): State<AppState>,
+    Json(body): Json<CloseBody>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let tracker = match body.repo.as_deref().map(str::trim) {
+        Some(repo) if !repo.is_empty() => tracker::open_repo(&profile, repo, Slot::Main).await,
+        _ => tracker::open(&profile, Slot::Main)
+            .await
+            .and_then(|linked| linked.context("this agent has no tracker")),
+    }
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    let (repo, number) = (tracker.config.repo.clone(), body.number);
+    let conflict = |message: String| (StatusCode::CONFLICT, Json(json!({ "error": message })));
+    let closing = tracker
+        .close_done(
+            number,
+            "Closed from the board in Proofkin: all of its sub-issues are closed.",
+        )
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    match closing {
+        tracker::Closing::Closed { url } => {
+            s.system(
+                "info",
+                format!("Issue {repo}#{number} is closed from the board: all its sub-issues are"),
+            );
+            develop::follow::issues_closed(&s, &repo, &[number], ": all its sub-issues are");
+            Ok(Json(json!({
+                "closed": true,
+                "repo": repo,
+                "number": number,
+                "url": url,
+            })))
+        }
+        tracker::Closing::SubIssuesOpen { open, total } => Err(conflict(format!(
+            "issue {repo}#{number} still has {open} of its {total} sub-issues open: close them \
+             first"
+        ))),
+        tracker::Closing::ClosedAlready => {
+            Err(conflict(format!("issue {repo}#{number} is closed already")))
+        }
+    }
+}
+
 /// Every 10 minutes (`PROOFKIN_TRACKER_SETTLE_SECS`; 0: never), closes the tracked run
 /// issues whose pull requests have all merged (see [`crate::tracker::settle`]).
 pub(super) fn settle_tracked_runs(shared: &AppState) {
