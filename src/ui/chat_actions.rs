@@ -649,10 +649,11 @@ const NO_FETCH: &str = "Work IQ doesn't offer fetch to this account";
 /// [`chat_actions::asked`]), as the owner chose in `choices` by action id (the default for the
 /// others): its Teams chat or channel thread, or its mail's conversation, each in one Work IQ
 /// call (purpose `chat-action`). This agent's model redrafts, in one call, the replies that
-/// read anything, from `turn` (the owner's question and its answer); a mail reply then answers
-/// its conversation's latest mail from someone else than the owner, once its words fit it (see
-/// [`chat_actions::settle_reply`]). Each reply keeps what it used; one that read nothing keeps
-/// its words and says why.
+/// read anything, from `turn` (the owner's question and its answer); a mail reply's draft gets
+/// only the mails each of its recipients was on (see [`chat_actions::reply_recipients`]), and
+/// it then answers the newest of those from someone else than the owner, once its words fit it
+/// (see [`chat_actions::settle_reply`]). Each reply keeps what it used; one that read nothing
+/// keeps its words and says why.
 async fn read_around(
     s: &AppState,
     around: &Around<'_>,
@@ -669,12 +670,14 @@ async fn read_around(
             continue;
         };
         let choice = choices.get(&action.id).cloned().unwrap_or_default();
+        let recipients = chat_actions::reply_recipients(action);
         let request = draft_context::Request {
             asked: &asked,
             topic: None,
             allowed_mcp: &no_mcp,
             choice: &choice,
             call: &call,
+            recipients: &recipients,
         };
         let through: Result<&dyn WorkContext, &str> = if around.fetches {
             Ok(&work)
@@ -688,8 +691,8 @@ async fn read_around(
                     draft_context::gather(Err("Work IQ took too long to answer"), &request).await
                 }
             };
-        let latest = context.reply_to(Some(around.own)).cloned();
-        action.context = Some(context.record(&choice, Some(around.own)));
+        let latest = context.reply_to(Some(around.own), &recipients).cloned();
+        action.context = Some(context.record(&choice, Some(around.own), &recipients));
         let prompt = context.prompt();
         if !prompt.trim().is_empty() {
             read.push((at, prompt, latest));

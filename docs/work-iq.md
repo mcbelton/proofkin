@@ -717,8 +717,11 @@ change, once.
   `chat-action`): a Teams reply its chat, or its channel thread with the thread's first
   message, before and after the message; a mail reply its mail's conversation
   (`conversationId`, read with the mail above), each mail's own new part, oldest first. A
-  mail reply then answers the conversation's latest mail from someone else than the owner:
-  its path names that mail, and its card shows that mail's subject, sender and recipients.
+  mail reply's draft gets only the mails each of its recipients was on (as their sender, or on
+  their To or Cc line), and its line says how many it left out. It then answers the newest of
+  those from someone else than the owner, when that keeps who gets it: its path names that
+  mail, and its card shows that mail's subject, sender and recipients. A reply never quotes a
+  mail one of its recipients wasn't on.
   This agent's model redrafts, in one more call, the replies that read anything, from the
   question, the answer and what was read, all as data in envelopes: the redraft changes only
   the words, is held to the kind's rules, isn't marked edited, keeps the words first proposed

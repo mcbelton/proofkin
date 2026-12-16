@@ -536,32 +536,60 @@ async fn replies_in_teams_and_to_mail_carry_the_ai_label_by_practice_ask_and_aut
     );
 }
 
-/// The conversation `conversation` of Ben's mail m1 to Alice, asked at `at`, as Microsoft
-/// Graph lists its mails: m1, Dana's answer ten minutes later, and Ben's new question twenty
-/// minutes later, the latest.
-fn three_mails(alice: &Alice, conversation: &str, at: u64) {
-    let sent = |minutes: u64| {
-        let secs = i64::try_from(at + minutes * 60).unwrap();
-        DateTime::from_timestamp(secs, 0).unwrap().to_rfc3339()
+/// A mail of a conversation, as Microsoft Graph lists it: `id`, from `by` (at contoso.com) to
+/// `to` and copying `cc` (addresses), sent `minutes` after `at`, saying `html`.
+fn conversation_mail(
+    at: u64,
+    (id, by, minutes): (&str, &str, u64),
+    (to, cc): (&[&str], &[&str]),
+    html: &str,
+) -> Value {
+    let secs = i64::try_from(at + minutes * 60).unwrap();
+    let people = |list: &[&str]| -> Vec<Value> {
+        list.iter()
+            .map(|address| json!({ "emailAddress": { "address": address } }))
+            .collect()
     };
-    let one = |id: &str, by: &str, minutes: u64, html: &str| {
-        json!({
-            "id": id,
-            "from": { "emailAddress": { "name": by, "address": format!("{by}@contoso.com") } },
-            "sentDateTime": sent(minutes),
-            "subject": "Re: the release",
-            "uniqueBody": { "contentType": "html", "content": html },
-        })
+    json!({
+        "id": id,
+        "from": { "emailAddress": { "name": by, "address": format!("{by}@contoso.com") } },
+        "toRecipients": people(to),
+        "ccRecipients": people(cc),
+        "sentDateTime": DateTime::from_timestamp(secs, 0).unwrap().to_rfc3339(),
+        "subject": "Re: the release",
+        "uniqueBody": { "contentType": "html", "content": html },
+    })
+}
+
+/// The conversation `conversation` of Ben's mail m1 to Alice, asked at `at`, as Microsoft
+/// Graph lists its mails: m1, Dana's answer to them both ten minutes later, and Ben's new
+/// question twenty minutes later, the latest.
+fn three_mails(alice: &Alice, conversation: &str, at: u64) {
+    let one = |id: &str, by: &str, minutes: u64, to: &[&str], html: &str| {
+        conversation_mail(at, (id, by, minutes), (to, &[]), html)
     };
     let mails = vec![
         one(
             "m3",
             "ben",
             20,
+            &["alice@contoso.com"],
             "<p>Thanks. Who approves the hotfix, then?</p>",
         ),
-        one("m1", "ben", 0, "<p>Who approves the release?</p>"),
-        one("m2", "dana", 10, "<p>I do.</p>"),
+        one(
+            "m1",
+            "ben",
+            0,
+            &["alice@contoso.com"],
+            "<p>Who approves the release?</p>",
+        ),
+        one(
+            "m2",
+            "dana",
+            10,
+            &["alice@contoso.com", "ben@contoso.com"],
+            "<p>I do.</p>",
+        ),
     ];
     let url = crate::draft_context::conversation_url(conversation);
     alice.work_iq.serve(&url, list(mails, None));
@@ -622,6 +650,102 @@ async fn a_mail_reply_drafted_from_a_three_mail_conversation_answers_the_latest_
     );
     assert_eq!(used.reply_to.as_deref(), Some("m3"));
     assert!(acts.posts().is_empty());
+}
+
+/// A colleague's reply to Alice alone, the conversation's newest mail, is one Ben wasn't on:
+/// by auto, the reply to Ben answers his own mail, so the mail it quotes is his, and the model
+/// never read the colleague's words; the line says what was left out.
+#[tokio::test]
+async fn a_mail_reply_by_auto_never_quotes_a_mail_its_recipient_was_not_on() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let question = handler("question", &[ActionKind::ReplyMail], Policy::Auto);
+    handlers::add(&alice.profile, question, &[]).unwrap();
+    let answer = propose("reply-mail", "T1", None, "Dana approves it.");
+    let model = Model::new(vec![proposing(json!([answer]))]);
+    let conversation = "AAQk-release=2";
+    let at = alice.now();
+    let mails = vec![
+        conversation_mail(
+            at,
+            ("m1", "ben", 0),
+            (&["alice@contoso.com"], &[]),
+            "<p>Who approves the release?</p>",
+        ),
+        conversation_mail(
+            at,
+            ("m2", "dana", 10),
+            (&["alice@contoso.com"], &[]),
+            "<p>Between us: the release slips to March.</p>",
+        ),
+    ];
+    let url = crate::draft_context::conversation_url(conversation);
+    alice.work_iq.serve(&url, list(mails, None));
+
+    let run = acts
+        .ask(&model, in_conversation(conversation, at), "question", None)
+        .await;
+
+    let prompt = &model.prompts()[0];
+    assert!(!prompt.contains("slips to March"), "{prompt}");
+    assert!(!prompt.contains("From dana"), "{prompt}");
+    let used = run.proposals[0].context.clone().unwrap();
+    assert_eq!(used.reply_to.as_deref(), Some("m1"));
+    assert!(
+        used.line
+            .contains("Left out 1 mail the recipient wasn't on"),
+        "{}",
+        used.line
+    );
+    let made = did(&run, 1);
+    assert_eq!((made.status, made.policy), (Status::Done, Policy::Auto));
+    let posts = acts.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0].1, "/me/messages/m1/reply");
+    let to_ben = json!([{ "emailAddress": { "address": "ben@contoso.com" } }]);
+    assert_eq!(posts[0].2["message"]["toRecipients"], to_ben);
+}
+
+/// A colleague's newer mail that copied Ben is one he was on: the reply to Ben answers it.
+#[tokio::test]
+async fn a_mail_reply_answers_a_newer_mail_that_copied_its_sender() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let question = handler("question", &[ActionKind::ReplyMail], Policy::Practice);
+    handlers::add(&alice.profile, question, &[]).unwrap();
+    let answer = propose("reply-mail", "T1", None, "Thanks, Dana.");
+    let model = Model::new(vec![proposing(json!([answer]))]);
+    let conversation = "AAQk-release=3";
+    let at = alice.now();
+    let mails = vec![
+        conversation_mail(
+            at,
+            ("m1", "ben", 0),
+            (&["alice@contoso.com"], &[]),
+            "<p>Who approves the release?</p>",
+        ),
+        conversation_mail(
+            at,
+            ("m2", "dana", 10),
+            (&["alice@contoso.com"], &["Ben@contoso.com"]),
+            "<p>I do.</p>",
+        ),
+    ];
+    let url = crate::draft_context::conversation_url(conversation);
+    alice.work_iq.serve(&url, list(mails, None));
+
+    let run = acts
+        .ask(&model, in_conversation(conversation, at), "question", None)
+        .await;
+
+    let prompt = &model.prompts()[0];
+    assert!(prompt.contains("[latest] From dana"), "{prompt}");
+    let drafted = did(&run, 1).change.unwrap();
+    let to_ben = json!({ "mail": "m2", "to": "ben@contoso.com", "label": LABEL });
+    assert_eq!(drafted.at, to_ben);
+    let used = run.proposals[0].context.clone().unwrap();
+    assert_eq!(used.reply_to.as_deref(), Some("m2"));
+    assert!(!used.line.contains("Left out"), "{}", used.line);
 }
 
 /// #2826: with the mail's conversation turned off in the request's Context choice, the reply

@@ -213,6 +213,22 @@ pub struct Mail {
     pub asked: bool,
 }
 
+impl Mail {
+    /// Whether each of `recipients` (addresses) was on it: its sender, or on its To or Cc
+    /// line. Never without any.
+    pub fn had_all(&self, recipients: &[String]) -> bool {
+        !recipients.is_empty()
+            && recipients.iter().all(|recipient| {
+                let recipient = recipient.trim();
+                !recipient.is_empty()
+                    && std::iter::once(&self.address)
+                        .chain(&self.to)
+                        .chain(&self.cc)
+                        .any(|on| on.eq_ignore_ascii_case(recipient))
+            })
+    }
+}
+
 /// The messages of a thread, or the mails of a conversation, keeping their sender's name and
 /// their text within a draft's limits (see [`newest`]).
 pub(crate) trait Line {
@@ -700,7 +716,7 @@ pub struct Used {
     #[serde(skip_serializing_if = "Choice::is_default")]
     pub choice: Choice,
     /// The ID of the mail it replies to: the conversation's newest from someone else than the
-    /// owner (see [`Context::reply_to`]).
+    /// owner that each of the reply's recipients was on (see [`Context::reply_to`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
 }
@@ -744,7 +760,14 @@ pub struct Request<'a> {
     pub choice: &'a Choice,
     /// Whom the reads are for, and whose Work IQ budget they count on.
     pub call: &'a CallContext,
+    /// The addresses a mail's reply goes to: the draft gets only the conversation's mails
+    /// each of them was on (see [`Mail::had_all`]), and without any, none.
+    pub recipients: &'a [String],
 }
+
+/// Why a mail's draft goes without its conversation when Proofkin doesn't know whom the
+/// reply goes to.
+const NO_RECIPIENTS: &str = "Proofkin doesn't know whom the reply goes to";
 
 /// How much the conversation changed since the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -789,6 +812,12 @@ pub struct Context {
     pub chosen_out: usize,
     /// How many older ones the limits left out.
     pub over_limits: usize,
+    /// How many of the conversation's mails were left out because one of the reply's
+    /// recipients wasn't on them.
+    pub not_on: usize,
+    /// How many recipients the reply has, for saying why mails were left out.
+    #[serde(skip)]
+    recipients: usize,
     /// How much the conversation changed since the message, when it was read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<Since>,
@@ -813,11 +842,12 @@ pub async fn gather(work: Result<&dyn WorkContext, &str>, request: &Request<'_>)
         Asked::Mail(asked) => {
             let read = match (choice.is_on(CONVERSATION, true), work) {
                 (false, _) => None,
+                (true, _) if request.recipients.is_empty() => Some(Err(NO_RECIPIENTS.to_owned())),
                 (true, Ok(work)) => Some(read_conversation(work, request.call, asked).await),
                 (true, Err(why)) => Some(Err(why.to_owned())),
             };
             let mut context = Context::default();
-            context.add_conversation(read, choice);
+            context.add_conversation(read, choice, request.recipients);
             context.with_topic(request.topic, request.allowed_mcp, choice)
         }
     }
@@ -880,28 +910,31 @@ impl Context {
             .any(|source| source.key == key && source.on && source.why.is_none())
     }
 
-    /// The mail of the conversation a reply answers: the newest mail the draft gets that
-    /// someone else than `owner` (an address) sent, the latest if it is. None without the
-    /// conversation, or when only the owner wrote after the asked mail.
-    pub fn reply_to(&self, owner: Option<&str>) -> Option<&Mail> {
+    /// The mail of the conversation a reply to `recipients` answers: the newest mail the draft
+    /// gets that someone else than `owner` (an address) sent and each of `recipients` was on
+    /// (see [`Mail::had_all`]), the latest if it is. A reply quotes the mail it answers, so
+    /// none of them gets a mail they weren't on. None without the conversation, without
+    /// recipients, or when no such mail came after the asked one: the reply answers its own.
+    pub fn reply_to(&self, owner: Option<&str>, recipients: &[String]) -> Option<&Mail> {
         let owner = owner.map(|owner| owner.trim().to_ascii_lowercase());
         self.mails.iter().rev().find(|mail| {
-            if mail.address.is_empty() {
+            let other = if mail.address.is_empty() {
                 mail.asked
             } else {
                 owner.as_deref() != Some(mail.address.as_str())
-            }
+            };
+            other && mail.had_all(recipients)
         })
     }
 
     /// What it used, to keep with the draft: drafted with `choice`, replying to the mail
-    /// [`Context::reply_to`] finds for `owner` (a mail's draft only).
-    pub fn record(&self, choice: &Choice, owner: Option<&str>) -> Used {
+    /// [`Context::reply_to`] finds for `owner` and `recipients` (a mail's draft only).
+    pub fn record(&self, choice: &Choice, owner: Option<&str>, recipients: &[String]) -> Used {
         Used {
             line: self.used(),
             sources: self.sources.clone(),
             choice: choice.clone(),
-            reply_to: self.reply_to(owner).map(|mail| mail.id.clone()),
+            reply_to: self.reply_to(owner, recipients).map(|mail| mail.id.clone()),
         }
     }
 
@@ -966,10 +999,13 @@ impl Context {
         });
     }
 
+    /// Adds the mail's conversation `read`, keeping only the mails each of `recipients` was on
+    /// (see [`Mail::had_all`]), then as `choice` and the limits keep them.
     fn add_conversation(
         &mut self,
         read: Option<Result<ConversationRead, String>>,
         choice: &Choice,
+        recipients: &[String],
     ) {
         let (label, on, why) = match read {
             None => {
@@ -996,7 +1032,15 @@ impl Context {
                     plural(read.mails.len(), "mail", "mails")
                 );
                 self.since = Some(Since::Mails(read.since));
-                let (chosen, out) = chosen(read.mails, choice, |m| Some(m.id.as_str()));
+                let count = read.mails.len();
+                let on: Vec<Mail> = read
+                    .mails
+                    .into_iter()
+                    .filter(|mail| mail.had_all(recipients))
+                    .collect();
+                self.not_on += count - on.len();
+                self.recipients = recipients.len();
+                let (chosen, out) = chosen(on, choice, |m| Some(m.id.as_str()));
                 self.chosen_out += out;
                 let count = chosen.len();
                 self.mails = newest(chosen, MAX_MESSAGES, MAX_CHARS);
@@ -1093,6 +1137,17 @@ impl Context {
         } else {
             ("mail", "mails")
         };
+        if self.not_on > 0 {
+            let who = if self.recipients == 1 {
+                "the recipient wasn't on"
+            } else {
+                "not all the recipients were on"
+            };
+            parts.push(format!(
+                "Left out {} {who}",
+                plural(self.not_on, "mail", "mails")
+            ));
+        }
         if self.chosen_out > 0 {
             parts.push(format!(
                 "Left out {} you chose",
@@ -1312,12 +1367,17 @@ mod tests {
         }
     }
 
-    /// A mail `id` from `by`, sent `minutes` after the first one, saying `html`.
+    /// A mail `id` from `by`, sent `minutes` after the first one, saying `html`: to Megan and
+    /// Alice.
     fn mail(id: &str, by: &str, minutes: i64, html: &str) -> Value {
         let at = chrono::DateTime::from_timestamp_millis(ASKED + minutes * MINUTE).unwrap();
         json!({
             "id": id,
             "from": { "emailAddress": { "name": by, "address": format!("{by}@contoso.com") } },
+            "toRecipients": [
+                { "emailAddress": { "address": "Megan@contoso.com" } },
+                { "emailAddress": { "address": "alice@contoso.com" } },
+            ],
             "sentDateTime": at.to_rfc3339(),
             "subject": "Re: payments release",
             "uniqueBody": { "contentType": "html", "content": html },
@@ -1338,7 +1398,7 @@ mod tests {
     }
 
     /// The context of `asked`, read through `work`, with `topic`, the MCP servers `allowed`
-    /// and `choice`.
+    /// and `choice`: a mail's reply going to Megan.
     async fn gathered(
         work: &FakeWork,
         asked: &Asked,
@@ -1353,9 +1413,75 @@ mod tests {
             allowed_mcp: allowed,
             choice,
             call: &call,
+            recipients: &[MEGAN.to_owned()],
         };
         let work: &dyn WorkContext = work;
         gather(Ok(work), &request).await
+    }
+
+    const MEGAN: &str = "megan@contoso.com";
+
+    #[tokio::test]
+    async fn a_reply_reads_only_the_mails_each_of_its_recipients_was_on_and_none_without_any() {
+        let mails = vec![
+            mail("m1", "Megan", 0, "<p>Who approves it?</p>"),
+            json!({
+                "id": "m2",
+                "from": { "emailAddress": { "name": "Dana", "address": "dana@contoso.com" } },
+                "toRecipients": [{ "emailAddress": { "address": "megan@contoso.com" } }],
+                "sentDateTime": "2026-12-15T10:10:00Z",
+                "subject": "Re: payments release",
+                "uniqueBody": { "contentType": "text", "content": "Only for Megan." },
+            }),
+        ];
+        let work = FakeWork::answering(answer(vec![(200, json!({ "value": mails }))]));
+        let asked = Asked::Mail(MailMessage {
+            id: "m1".to_owned(),
+            conversation: Some("conv-1".to_owned()),
+            at: ASKED,
+        });
+        let call = CallContext::local(Purpose::ChatAction);
+        let both = [MEGAN.to_owned(), "Alice@contoso.com".to_owned()];
+        let request = Request {
+            asked: &asked,
+            topic: None,
+            allowed_mcp: &BTreeMap::new(),
+            choice: &Choice::default(),
+            call: &call,
+            recipients: &both,
+        };
+        let context = gather(Ok(&work as &dyn WorkContext), &request).await;
+        let ids: Vec<&str> = context.mails.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m1"]);
+        assert!(!context.prompt().contains("Only for Megan"));
+        assert!(
+            context
+                .used()
+                .contains("Left out 1 mail not all the recipients were on"),
+            "{}",
+            context.used()
+        );
+        let owner = Some("alice@contoso.com");
+        assert_eq!(
+            context.reply_to(owner, &both).map(|m| m.id.as_str()),
+            Some("m1")
+        );
+        assert_eq!(context.reply_to(owner, &[]), None);
+
+        let nobody = Request {
+            recipients: &[],
+            ..request
+        };
+        let context = gather(Ok(&work as &dyn WorkContext), &nobody).await;
+        assert!(context.mails.is_empty());
+        assert_eq!(
+            context.without,
+            [
+                "the mail's conversation couldn't be read: Proofkin doesn't know whom the reply \
+              goes to"
+            ]
+        );
+        assert_eq!(work.calls().len(), 1, "nothing is read without recipients");
     }
 
     #[tokio::test]
@@ -1635,6 +1761,7 @@ mod tests {
             allowed_mcp: &BTreeMap::new(),
             choice: &Choice::default(),
             call: &call,
+            recipients: &[MEGAN.to_owned()],
         };
         let unknown = gather(Ok(&work as &dyn WorkContext), &request).await;
         assert_eq!(

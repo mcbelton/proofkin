@@ -189,8 +189,8 @@ impl Action for ReplyMail {
 
     /// `{"mail", "to"}`: the mail it answers, and its sender, whom alone it goes to; with the
     /// label. Drafted from the mail's conversation, it answers the conversation's latest mail
-    /// from someone else than the owner (see [`crate::draft_context::Context::reply_to`]),
-    /// still to the item's sender alone.
+    /// from someone else than the owner that its sender was on (see
+    /// [`crate::draft_context::Context::reply_to`]), still to the item's sender alone.
     async fn draft(&self, acting: &Acting<'_>, proposal: &Proposal) -> Result<Draft, String> {
         let item = item_of(acting, proposal, Source::Mail)?;
         let to = item.sender.id.trim();

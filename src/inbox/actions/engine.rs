@@ -739,6 +739,11 @@ impl Look<'_> {
             let Some(asked) = asked_of(item, rules) else {
                 continue;
             };
+            // A mail's reply goes to its sender alone (see [`act::ReplyMail`]).
+            let recipients: Vec<String> = match item.source {
+                Source::Mail => vec![item.sender.id.trim().to_owned()],
+                _ => Vec::new(),
+            };
             let refused = if asked.reads(choice) {
                 let audit = self.client.and_then(Client::audit);
                 let mut meter = Meter::new(&mut *calls, per_day, today, audit);
@@ -759,12 +764,14 @@ impl Look<'_> {
                 allowed_mcp: &none,
                 choice,
                 call: &call,
+                recipients: &recipients,
             };
             let context = draft_context::gather(work, &asking).await;
             around.push(Around {
                 number: n + 1,
                 on,
                 context,
+                recipients,
             });
         }
         around
@@ -975,6 +982,8 @@ struct Around {
     /// The item, as the reply's target names it.
     on: On,
     context: draft_context::Context,
+    /// Whom a mail's reply goes to: the mails it read are those they were on.
+    recipients: Vec<String>,
 }
 
 /// Whether `action` replies where an item was asked.
@@ -1025,7 +1034,7 @@ fn asked_of(item: &Item, rules: &Rules<'_>) -> Option<draft_context::Asked> {
 
 /// What a reply `proposal` used of what Proofkin read `around` the item it answers, kept with
 /// it: none for another proposal. A mail's reply answers the conversation's latest mail from
-/// someone else than the owner, at `owner`.
+/// someone else than the owner, at `owner`, that its sender was on.
 fn used_around(
     around: &[Around],
     proposal: &Proposal,
@@ -1037,7 +1046,7 @@ fn used_around(
     }
     let on = proposal.on.as_ref()?;
     let read = around.iter().find(|read| read.on == *on)?;
-    Some(read.context.record(choice, owner))
+    Some(read.context.record(choice, owner, &read.recipients))
 }
 
 /// `run`, refused by its handler's built-in as `declined` says (see [`Declined`]), saying why:

@@ -1316,12 +1316,47 @@ pub fn asked(action: &Action) -> Option<Asked> {
     }
 }
 
+/// Whom a mail reply goes to, in lower case, each once: the recipients it names, else those of
+/// the mail it answers as its card's [`Item`] has them (its sender, or for a reply all, its
+/// sender and everyone else on it, the owner left out). Empty for another kind, or when
+/// Proofkin doesn't know.
+pub fn reply_recipients(action: &Action) -> Vec<String> {
+    if !matches!(action.kind, Kind::MailReply | Kind::MailReplyAll) {
+        return Vec::new();
+    }
+    let mut all = action.recipients();
+    if all.is_empty()
+        && let Some(item) = &action.item
+    {
+        all.extend(item.from.iter().cloned());
+        if action.kind == Kind::MailReplyAll {
+            all.extend(item.to.iter().chain(&item.cc).cloned());
+        }
+    }
+    let mut seen = Vec::new();
+    for address in all {
+        let address = address.trim().to_lowercase();
+        if !address.is_empty() && !seen.contains(&address) {
+            seen.push(address);
+        }
+    }
+    seen
+}
+
 /// Has a mail reply answer `mail` of its conversation, the newest someone else than the owner
-/// sent (see [`crate::draft_context::Context::reply_to`]), when it answers another: its path
-/// names that mail, and its card shows that mail's subject, sender and recipients, `own` (the
-/// account's address) left out. Whether it changed.
+/// sent that each of its recipients was on (see [`crate::draft_context::Context::reply_to`]),
+/// when it answers another: its path names that mail, and its card shows that mail's subject,
+/// sender and recipients, `own` (the account's address) left out. It doesn't when one of its
+/// recipients wasn't on `mail`, which the reply would quote to them, or when answering it would
+/// change whom the reply goes to (a reply without recipients of its own goes to the answered
+/// mail's sender, or everyone on it), since its words were drafted from what they were on.
+/// Whether it changed.
 pub fn answer_latest(action: &mut Action, mail: &Mail, own: &str) -> bool {
     if !matches!(action.kind, Kind::MailReply | Kind::MailReplyAll) {
+        return false;
+    }
+    let recipients = reply_recipients(action);
+    if !mail.had_all(&recipients) {
         return false;
     }
     let Some(mut parts) = segments(&action.change.path).map(|parts| {
@@ -1343,13 +1378,6 @@ pub fn answer_latest(action: &mut Action, mail: &Mail, own: &str) -> bool {
     if segments(&change.path).is_none() || action.kind.check(&change).is_err() {
         return false;
     }
-    if action.first_target.is_none() {
-        action.first_target = Some(FirstTarget {
-            path: action.change.path.clone(),
-            item: action.item.clone(),
-        });
-    }
-    action.change = change;
     let others = |list: &[String]| -> Vec<String> {
         list.iter()
             .filter(|address| is_address(address) && !address.eq_ignore_ascii_case(own))
@@ -1357,8 +1385,9 @@ pub fn answer_latest(action: &mut Action, mail: &Mail, own: &str) -> bool {
             .cloned()
             .collect()
     };
-    let conversation = action.item.take().and_then(|item| item.conversation);
-    action.item = Some(Item {
+    let mut answering = action.clone();
+    let conversation = answering.item.take().and_then(|item| item.conversation);
+    answering.item = Some(Item {
         subject: Some(clean_to(&mail.subject, MAX_SUBJECT_CHARS)).filter(|s| !s.is_empty()),
         from: Some(mail.address.clone()).filter(|address| is_address(address)),
         to: others(&mail.to),
@@ -1366,13 +1395,29 @@ pub fn answer_latest(action: &mut Action, mail: &Mail, own: &str) -> bool {
         conversation,
         ..Item::default()
     });
+    answering.change = change;
+    let mut after = reply_recipients(&answering);
+    let mut before = recipients;
+    after.sort();
+    before.sort();
+    if after != before {
+        return false;
+    }
+    if answering.first_target.is_none() {
+        answering.first_target = Some(FirstTarget {
+            path: action.change.path.clone(),
+            item: action.item.clone(),
+        });
+    }
+    *action = answering;
     true
 }
 
 /// Settles a mail reply's target once its context was read and its words redrafted: it
-/// answers `latest` (see [`answer_latest`]) only when its words `fit` it (the model redrafted
-/// them from what was read, or left them as right). Otherwise it keeps the mail it answers,
-/// and what it used names no other mail as the one it replies to.
+/// answers `latest` (see [`answer_latest`], which keeps it from a mail one of its recipients
+/// wasn't on) only when its words `fit` it (the model redrafted them from what was read, or
+/// left them as right). Otherwise it keeps the mail it answers, and what it used names no
+/// other mail as the one it replies to.
 pub fn settle_reply(action: &mut Action, latest: Option<&Mail>, fit: bool, own: &str) {
     let answered = match latest {
         Some(mail) if fit => answer_latest(action, mail, own),
@@ -2814,7 +2859,8 @@ mod tests {
     /// A reply's draft reads around it (#2826): a Teams reply its chat, or its channel thread
     /// by its team and first message, and a mail reply its mail's conversation, as its card's
     /// item has it. A mail reply then answers the conversation's latest mail from someone
-    /// else: its path names that mail and its card shows that mail's sender and recipients,
+    /// else that its recipient was on, when that keeps whom it goes to: its path names that
+    /// mail and its card shows that mail's sender and recipients,
     /// the owner left out. The model's redraft replaces the words without marking them
     /// edited, keeps the words it was proposed with, and needs a new sign-off.
     #[test]
@@ -2887,14 +2933,37 @@ mod tests {
             latest: true,
             asked: false,
         };
+        // Ben, whom the reply goes to, wasn't on Dana's mail: the reply would quote it to him.
         let mut reply = actions[2].clone();
+        assert_eq!(reply_recipients(&reply), ["ben@contoso.example"]);
+        assert!(!answer_latest(&mut reply, &latest, "ADA@contoso.example"));
+        assert_eq!(reply, actions[2]);
+        // Copied, he was; but a reply without recipients of its own would go to Dana instead.
+        let copied = Mail {
+            cc: vec!["Ben@contoso.example".into()],
+            ..latest.clone()
+        };
+        assert!(!answer_latest(&mut reply, &copied, "ada@contoso.example"));
+        assert_eq!(reply, actions[2]);
+        let mut to_ben = actions[2].clone();
+        to_ben.change.body = Some(json!({ "comment": "Thanks.", "message": {
+            "toRecipients": [{ "emailAddress": { "address": "ben@contoso.example" } }] } }));
+        assert!(answer_latest(&mut to_ben, &copied, "ada@contoso.example"));
+        assert_eq!(to_ben.change.path, "/me/messages/m3/reply");
+        assert_eq!(reply_recipients(&to_ben), ["ben@contoso.example"]);
+
+        let latest = Mail {
+            by: "Ben".into(),
+            address: "ben@contoso.example".into(),
+            ..latest
+        };
         assert!(answer_latest(&mut reply, &latest, "ADA@contoso.example"));
         assert_eq!(reply.change.path, "/me/messages/m3/reply");
         assert_eq!(
             reply.item,
             Some(Item {
                 subject: Some("RE: the release".into()),
-                from: Some("dana@contoso.example".into()),
+                from: Some("ben@contoso.example".into()),
                 to: vec!["sam@contoso.example".into()],
                 cc: vec!["legal@contoso.example".into()],
                 conversation: Some("conv-1".into()),
@@ -2953,8 +3022,8 @@ mod tests {
         let latest = Mail {
             id: "m3".into(),
             at: 3,
-            by: "Dana".into(),
-            address: "dana@contoso.example".into(),
+            by: "Ben".into(),
+            address: "ben@contoso.example".into(),
             to: Vec::new(),
             cc: Vec::new(),
             subject: "RE: the release".into(),
@@ -2962,6 +3031,19 @@ mod tests {
             latest: true,
             asked: false,
         };
+
+        // Fitting words don't move it to a mail Ben, whom it goes to, wasn't on.
+        let not_on = Mail {
+            by: "Dana".into(),
+            address: "dana@contoso.example".into(),
+            ..latest.clone()
+        };
+        let mut quoting = actions[0].clone();
+        quoting.redraft("Dana, Sam approves the hotfix.").unwrap();
+        settle_reply(&mut quoting, Some(&not_on), true, "ada@contoso.example");
+        assert_eq!(quoting.change.path, "/me/messages/m1/reply");
+        assert_eq!(quoting.item, Some(first.clone()));
+        assert_eq!(quoting.context.unwrap().reply_to, None);
 
         let mut failed = actions[0].clone();
         settle_reply(&mut failed, Some(&latest), false, "ada@contoso.example");

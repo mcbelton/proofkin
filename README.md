@@ -12560,7 +12560,8 @@ digital worker's task or an MCP tool
 - **A reply reads the conversation first** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).
   The draft of a Teams or mail reply card reads the conversation as it stands when it is
   drafted: the chat or thread before and after the message, each marked, or the mail's
-  conversation, newest last, and answers the latest mail. **Context…** on the card lists each
+  conversation, newest last, keeping only the mails each of the reply's recipients was on, and
+  answers the latest of those. **Context…** on the card lists each
   source with a checkbox and a count ("This thread: 14 messages (3 after the question)", "The
   mail's conversation: 5 mails"); untick one and **Redraft** reads again without it. A line
   under the

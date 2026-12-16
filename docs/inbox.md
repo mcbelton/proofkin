@@ -854,9 +854,12 @@ item it answers, through Work IQ's `fetch`, right then
   message, each marked as before or after the question; the newest 20 messages within 8,000
   characters.
 - **Mail:** the mail's conversation (`conversationId`, which the mail listing now reads), each
-  mail's own new part (`uniqueBody`) as text, oldest first, with the latest marked. The reply
-  answers the conversation's latest mail from someone else than you, still to the item's
-  sender alone.
+  mail's own new part (`uniqueBody`) as text, oldest first, with the latest marked. The draft
+  gets only the mails the item's sender was on (as their sender, or on their To or Cc line),
+  and the line says how many it left out (*Left out 2 mails the recipient wasn't on*). The
+  reply answers the newest of those from someone else than you, still to the item's sender
+  alone, so the mail it quotes is one they were on; without such a mail it answers the item's
+  own.
 
 Each read is one Work IQ call on the handler's daily budget, taken before it is made; a read
 the budget refuses, or one that fails, leaves the draft with the message alone. What was read
