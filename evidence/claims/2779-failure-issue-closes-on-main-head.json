@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "FAILURE-ISSUE-MAIN-HEAD-2779",
+      "area": "evidence",
+      "claim": "The close-failure-issue jobs of ci.yml, windows.yml and ux.yml close their open \"… is failing on main\" issue only when the passing run's commit is main's current head, which they read from the repository's refs/heads/main with contents: read. A pass on an older commit of main, whose run started earlier and finished after a newer commit's run failed, only comments on the issue, linking that run, its commit and main's head, and leaves it open; if main's head can't be read, the job warns and leaves the issue open. The jobs keep their main-only conditions and report-failure's concurrency groups (issue #2779).",
+      "tests": [
+        "build_profiles::a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do",
+        "build_profiles::a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it",
+        "build_profiles::a_ci_failure_on_main_opens_the_p0_issue_with_its_failing_tests_and_a_pass_closes_it"
+      ]
+    }
+  ]
+}

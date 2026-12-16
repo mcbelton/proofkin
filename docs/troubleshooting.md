@@ -729,7 +729,9 @@ lists their failing tests when `test-windows` left its evidence report
 (`evidence-report-windows`). Its `close-failure-issue` job, which follows `test-windows` too,
 comments on the issue with links to the next run that passes on `main` (a push, the nightly
 run or one by hand) and its commit, and closes it; runs for pull requests and on other
-branches leave it open. The
+branches leave it open. A pass on a commit that is no longer `main`'s head, as when runs on
+consecutive commits finish out of order, only comments, naming main's head, and leaves it open.
+The
 `ci` workflow does the same for its Linux tests and image with **CI is failing on main**.
 Both issues, and the UX check's, open labeled `P0`.
 
@@ -803,7 +805,7 @@ each job does to stay short (issue #1120):
   results or a job it needs failed. `report-failure` and `close-failure-issue` follow it, and
   the boss waits for both halves and then for `test-windows` before it merges a pull request
   its step labeled `windows` ([the checks a label starts](../README.md#labeled-checks)). On a
-  pull request, `wait-for-test-windows` keeps a check of the run in progress until
+  pull request and on a merge-queue batch branch, `wait-for-test-windows` keeps a check of the run in progress until
   `test-windows` starts, as GitHub adds that check run only once both halves finished: a boss
   on an earlier release, or a merge that reads only the head's checks, never finds them all
   passed in between. In a trial (run 48718290308), each half's tests took 345 to 395 s

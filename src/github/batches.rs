@@ -486,4 +486,466 @@ mod tests {
             Some("the repository has no GitHub Actions workflows to run CI on batch branches")
         );
     }
+
+    /// The workflows in this repository's `.github/workflows`, each path with its YAML.
+    fn own_workflows() -> Vec<(String, String)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(WORKFLOWS_DIR);
+        let mut workflows: Vec<(String, String)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".yml") || name.ends_with(".yaml"))
+            .map(|name| {
+                let text = std::fs::read_to_string(dir.join(&name)).unwrap();
+                (format!("{WORKFLOWS_DIR}/{name}"), text)
+            })
+            .collect();
+        workflows.sort();
+        workflows
+    }
+
+    /// The YAML of this repository's workflow `name`.
+    fn own_workflow(name: &str) -> String {
+        let path = format!("{WORKFLOWS_DIR}/{name}");
+        let found = own_workflows().into_iter().find(|(p, _)| *p == path);
+        found.unwrap_or_else(|| panic!("no {path}")).1
+    }
+
+    /// Where key `name` is among a mapping's `lines`, at the level of the first.
+    fn key_at(lines: &[(usize, &str)], name: &str) -> Option<usize> {
+        lines.iter().position(|(indent, line)| {
+            *indent == lines[0].0 && yaml_key(line).is_some_and(|(key, _)| key == name)
+        })
+    }
+
+    /// The value of key `name` among a mapping's `lines`, inline or folded as GitHub reads it.
+    fn key_value(lines: &[(usize, &str)], name: &str) -> Option<String> {
+        let at = key_at(lines, name)?;
+        let (_, value) = yaml_key(lines[at].1)?;
+        Some(if value.starts_with('>') || value.starts_with('|') {
+            let folded: Vec<&str> = yaml_children(lines, at).iter().map(|(_, l)| *l).collect();
+            folded.join(" ")
+        } else {
+            value.to_owned()
+        })
+    }
+
+    /// The lines of job `job` among a workflow's `lines`.
+    fn job_body<'a, 'b>(lines: &'b [(usize, &'a str)], job: &str) -> &'b [(usize, &'a str)] {
+        let jobs = lines
+            .iter()
+            .position(|(indent, line)| *indent == 0 && *line == "jobs:")
+            .expect("a jobs section");
+        let jobs = yaml_children(lines, jobs);
+        let at = key_at(jobs, job).unwrap_or_else(|| panic!("no job {job}"));
+        yaml_children(jobs, at)
+    }
+
+    /// The expression of job `job`'s `if:` in workflow `text`, inline or folded.
+    fn job_if(text: &str, job: &str) -> String {
+        let lines = yaml_lines(text);
+        let expression =
+            key_value(job_body(&lines, job), "if").unwrap_or_else(|| panic!("no if: in job {job}"));
+        unwrap_expression(&expression).to_owned()
+    }
+
+    /// The `concurrency` group (a template) and `cancel-in-progress` expression of workflow
+    /// `text`, or of its job `job`.
+    fn concurrency(text: &str, job: Option<&str>) -> (String, String) {
+        let lines = yaml_lines(text);
+        let scope = match job {
+            Some(job) => job_body(&lines, job),
+            None => &lines,
+        };
+        let at = key_at(scope, "concurrency").unwrap_or_else(|| panic!("no concurrency"));
+        let block = yaml_children(scope, at);
+        let group = key_value(block, "group").expect("a concurrency group");
+        let cancel = key_value(block, "cancel-in-progress").expect("cancel-in-progress");
+        (group, unwrap_expression(&cancel).to_owned())
+    }
+
+    fn unwrap_expression(text: &str) -> &str {
+        text.trim()
+            .strip_prefix("${{")
+            .and_then(|t| t.strip_suffix("}}"))
+            .map_or(text.trim(), str::trim)
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Value {
+        Null,
+        Bool(bool),
+        Text(String),
+    }
+
+    impl Value {
+        fn truthy(&self) -> bool {
+            match self {
+                Value::Null => false,
+                Value::Bool(b) => *b,
+                Value::Text(t) => !t.is_empty(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for Value {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Value::Null => Ok(()),
+                Value::Bool(b) => write!(f, "{b}"),
+                Value::Text(t) => f.write_str(t),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Token {
+        Open,
+        Close,
+        Comma,
+        Not,
+        And,
+        Or,
+        Eq,
+        Ne,
+        Text(String),
+        Name(String),
+        Call(String),
+    }
+
+    /// Evaluates a GitHub Actions expression of `!`, `&&`, `||`, `==`, `!=`, parentheses,
+    /// quoted strings, context names, calls without arguments (`failure()`) and
+    /// `startsWith(a, b)`, as GitHub would with `values`: `&&` and `||` give one of their
+    /// operands. A name or call not in `values` fails the test.
+    fn value_of(expression: &str, values: &std::collections::HashMap<String, Value>) -> Value {
+        let mut tokens = Vec::new();
+        let mut chars = expression.chars().peekable();
+        while let Some(c) = chars.next() {
+            tokens.push(match c {
+                c if c.is_whitespace() => continue,
+                '(' => Token::Open,
+                ')' => Token::Close,
+                ',' => Token::Comma,
+                '!' if chars.next_if_eq(&'=').is_some() => Token::Ne,
+                '!' => Token::Not,
+                '=' if chars.next_if_eq(&'=').is_some() => Token::Eq,
+                '&' if chars.next_if_eq(&'&').is_some() => Token::And,
+                '|' if chars.next_if_eq(&'|').is_some() => Token::Or,
+                '\'' => Token::Text(chars.by_ref().take_while(|&c| c != '\'').collect()),
+                c if c.is_ascii_alphanumeric() || c == '_' => {
+                    let mut name = c.to_string();
+                    while let Some(c) =
+                        chars.next_if(|c| c.is_ascii_alphanumeric() || "_-.".contains(*c))
+                    {
+                        name.push(c);
+                    }
+                    if chars.next_if_eq(&'(').is_none() {
+                        Token::Name(name)
+                    } else if chars.next_if_eq(&')').is_some() {
+                        name.push_str("()");
+                        Token::Name(name)
+                    } else {
+                        Token::Call(name)
+                    }
+                }
+                c => panic!("unexpected {c:?} in {expression}"),
+            });
+        }
+        struct Parser<'a> {
+            tokens: Vec<Token>,
+            at: usize,
+            values: &'a std::collections::HashMap<String, Value>,
+        }
+        impl Parser<'_> {
+            fn eat(&mut self, token: &Token) -> bool {
+                let found = self.tokens.get(self.at) == Some(token);
+                self.at += usize::from(found);
+                found
+            }
+            fn or(&mut self) -> Value {
+                let mut value = self.and();
+                while self.eat(&Token::Or) {
+                    let right = self.and();
+                    if !value.truthy() {
+                        value = right;
+                    }
+                }
+                value
+            }
+            fn and(&mut self) -> Value {
+                let mut value = self.not();
+                while self.eat(&Token::And) {
+                    let right = self.not();
+                    if value.truthy() {
+                        value = right;
+                    }
+                }
+                value
+            }
+            fn not(&mut self) -> Value {
+                if self.eat(&Token::Not) {
+                    return Value::Bool(!self.not().truthy());
+                }
+                let left = self.primary();
+                if self.eat(&Token::Eq) {
+                    return Value::Bool(left == self.primary());
+                }
+                if self.eat(&Token::Ne) {
+                    return Value::Bool(left != self.primary());
+                }
+                left
+            }
+            fn primary(&mut self) -> Value {
+                let token = self.tokens.get(self.at).expect("an operand");
+                self.at += 1;
+                match token {
+                    Token::Open => {
+                        let value = self.or();
+                        assert!(self.eat(&Token::Close), "a closing parenthesis");
+                        value
+                    }
+                    Token::Text(text) => Value::Text(text.clone()),
+                    Token::Call(name) => {
+                        let name = name.clone();
+                        let mut args = vec![self.or()];
+                        while self.eat(&Token::Comma) {
+                            args.push(self.or());
+                        }
+                        assert!(self.eat(&Token::Close), "the end of {name}(...)");
+                        match (name.as_str(), args.as_slice()) {
+                            ("startsWith", [text, start]) => Value::Bool(
+                                text.to_string()
+                                    .to_lowercase()
+                                    .starts_with(&start.to_string().to_lowercase()),
+                            ),
+                            _ => panic!("unexpected call {name}{args:?}"),
+                        }
+                    }
+                    Token::Name(name) => self
+                        .values
+                        .get(name.as_str())
+                        .unwrap_or_else(|| panic!("no value for {name}"))
+                        .clone(),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        let mut parser = Parser {
+            tokens,
+            at: 0,
+            values,
+        };
+        let value = parser.or();
+        assert_eq!(parser.at, parser.tokens.len(), "all of {expression}");
+        value
+    }
+
+    /// Whether `expression` (see [`value_of`]) is true with `values`.
+    fn evaluate(expression: &str, values: &std::collections::HashMap<String, Value>) -> bool {
+        value_of(expression, values).truthy()
+    }
+
+    /// `template` with each `${{ expression }}` in it replaced by its value with `values`.
+    fn render(template: &str, values: &std::collections::HashMap<String, Value>) -> String {
+        let mut rendered = String::new();
+        let mut rest = template;
+        while let Some(start) = rest.find("${{") {
+            rendered.push_str(&rest[..start]);
+            let end = start + rest[start..].find("}}").expect("the end of an expression");
+            rendered.push_str(&value_of(&rest[start + 3..end], values).to_string());
+            rest = &rest[end + 2..];
+        }
+        rendered.push_str(rest);
+        rendered
+    }
+
+    /// What a run's expressions see: an `event` on `git_ref`, after its jobs ended with
+    /// `outcome` (`success` or `failure`), and `changes` (which runs only on pull requests)
+    /// ended with `changes` and said `image`.
+    fn run_values(
+        event: &str,
+        git_ref: &str,
+        outcome: &str,
+        changes: &str,
+        image: &str,
+    ) -> std::collections::HashMap<String, Value> {
+        let text = |t: &str| Value::Text(t.to_owned());
+        let mut values: std::collections::HashMap<String, Value> = [
+            ("github.event_name", text(event)),
+            ("github.ref", text(git_ref)),
+            ("success()", Value::Bool(outcome == "success")),
+            ("failure()", Value::Bool(outcome == "failure")),
+            ("cancelled()", Value::Bool(false)),
+            ("always()", Value::Bool(true)),
+            ("needs.changes.result", text(changes)),
+            ("needs.changes.outputs.image", text(image)),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+        for job in ["test", "image", "ux", "test-windows"] {
+            values.insert(format!("needs.{job}.result"), text(outcome));
+        }
+        values
+    }
+
+    #[test]
+    fn this_repositorys_ci_runs_on_batch_branches_and_acts_for_main_only_on_main() {
+        let workflows = own_workflows();
+        assert_eq!(batch_trigger_missing(&workflows), None);
+        let text = |name: &str| {
+            let path = format!("{WORKFLOWS_DIR}/{name}");
+            let found = workflows.iter().find(|(p, _)| *p == path);
+            found.unwrap_or_else(|| panic!("no {path}")).1.clone()
+        };
+        let batch = "refs/heads/proofkin/queue/1";
+        let main = "refs/heads/main";
+        for name in ["ci.yml", "windows.yml", "ux.yml"] {
+            let workflow = text(name);
+            for branch in ["main", "proofkin/queue/1", "proofkin/queue/12"] {
+                assert_eq!(
+                    push_runs_on(&workflow, branch),
+                    Some(true),
+                    "{name} {branch}"
+                );
+            }
+            // The failure issue's jobs act only for main, whatever the batch's jobs did.
+            let mut jobs = vec!["report-failure", "close-failure-issue"];
+            if name == "ci.yml" {
+                jobs.push("image");
+            }
+            for job in jobs {
+                let condition = job_if(&workflow, job);
+                for outcome in ["success", "failure"] {
+                    let on_batch = run_values("push", batch, outcome, "skipped", "");
+                    assert!(
+                        !evaluate(&condition, &on_batch),
+                        "{name} {job} runs on a batch push ({outcome}): {condition}"
+                    );
+                    let on_main = run_values("push", main, outcome, "skipped", "");
+                    let expected = match job {
+                        "report-failure" => outcome == "failure",
+                        "close-failure-issue" => outcome == "success",
+                        _ => true,
+                    };
+                    assert_eq!(
+                        evaluate(&condition, &on_main),
+                        expected,
+                        "{name} {job} on main ({outcome}): {condition}"
+                    );
+                }
+            }
+            // The build caches are saved from main only.
+            let saves: Vec<&str> = yaml_lines(&workflow)
+                .into_iter()
+                .filter_map(|(_, line)| yaml_key(line).filter(|(key, _)| *key == "save-if"))
+                .map(|(_, value)| unwrap_expression(value))
+                .collect();
+            assert!(!saves.is_empty(), "{name} saves a cache");
+            for save in saves {
+                let on = |git_ref| run_values("push", git_ref, "success", "skipped", "");
+                assert!(
+                    !evaluate(save, &on(batch)),
+                    "{name} saves on a batch: {save}"
+                );
+                assert!(evaluate(save, &on(main)), "{name} saves on main: {save}");
+            }
+        }
+        // Pull requests still build the image when they change what it's built from.
+        let image = job_if(&text("ci.yml"), "image");
+        let pull = |result, changed| {
+            let values = run_values(
+                "pull_request",
+                "refs/pull/7/merge",
+                "success",
+                result,
+                changed,
+            );
+            evaluate(&image, &values)
+        };
+        assert!(pull("success", "true"));
+        assert!(!pull("success", "false"));
+        assert!(pull("failure", ""));
+    }
+
+    /// What a run's concurrency group and cancel-in-progress see: an `event` on `git_ref` at
+    /// commit `sha`, for pull request `pull` if any.
+    fn concurrency_values(
+        event: &str,
+        git_ref: &str,
+        sha: &str,
+        pull: Option<&str>,
+    ) -> std::collections::HashMap<String, Value> {
+        let text = |t: &str| Value::Text(t.to_owned());
+        let mut values = run_values(event, git_ref, "success", "skipped", "");
+        let name = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        for (key, value) in [
+            ("github.sha", text(sha)),
+            ("github.ref_name", text(name)),
+            ("github.run_id", text(&format!("run-{sha}"))),
+            ("github.event.label.name", Value::Null),
+            (
+                "github.event.action",
+                pull.map_or(Value::Null, |_| text("synchronize")),
+            ),
+            (
+                "github.event.pull_request.number",
+                pull.map_or(Value::Null, text),
+            ),
+            ("matrix.half", text("1")),
+        ] {
+            values.insert(key.to_owned(), value);
+        }
+        values
+    }
+
+    /// Issue #2780: the boss builds a batch branch with a push for its start and one for each
+    /// pull request it merges in, so each push to it cancels the run for the one before, and
+    /// CI, Windows and UX finish once, on the batch's head. Main's runs share no group with a
+    /// batch's, though a batch starts at main's head, and each commit on main finishes; a
+    /// pull request's push still cancels only its own run on the commit before.
+    #[test]
+    fn a_push_to_a_batch_branch_cancels_the_run_for_the_one_before_and_main_keeps_every_run() {
+        let batch = "refs/heads/proofkin/queue/1";
+        let main = "refs/heads/main";
+        let windows_jobs = [
+            "fmt-clippy",
+            "test-windows-half",
+            "wait-for-test-windows",
+            "test-windows",
+        ];
+        let mut scopes: Vec<(&str, Option<&str>)> = vec![("ci.yml", None), ("ux.yml", None)];
+        scopes.extend(windows_jobs.map(|job| ("windows.yml", Some(job))));
+        for (name, job) in scopes {
+            let (group, cancel) = concurrency(&own_workflow(name), job);
+            let what = format!("{name} {job:?}: {group} / {cancel}");
+            let run = |event, git_ref, sha, pull| {
+                let values = concurrency_values(event, git_ref, sha, pull);
+                (render(&group, &values), evaluate(&cancel, &values))
+            };
+            let push = |git_ref, sha| run("push", git_ref, sha, None);
+
+            let start = push(batch, "a1");
+            let merged = push(batch, "b2");
+            assert_eq!(start.0, merged.0, "{what}");
+            assert!(merged.1, "{what}");
+            assert_ne!(
+                push("refs/heads/proofkin/queue/2", "b2").0,
+                merged.0,
+                "{what}"
+            );
+
+            let on_main = push(main, "a1");
+            let next_on_main = push(main, "b2");
+            assert_ne!(on_main.0, start.0, "{what}");
+            assert_ne!(on_main.0, next_on_main.0, "{what}");
+            assert!(!next_on_main.1, "{what}");
+
+            let pull = |number, sha| run("pull_request", "refs/pull/7/merge", sha, Some(number));
+            let (first, next) = (pull("7", "c3"), pull("7", "d4"));
+            assert_eq!(first.0, next.0, "{what}");
+            assert!(next.1, "{what}");
+            assert_ne!(pull("8", "d4").0, next.0, "{what}");
+            assert_ne!(next.0, merged.0, "{what}");
+        }
+    }
 }

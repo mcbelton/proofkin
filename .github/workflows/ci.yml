@@ -2,12 +2,23 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    # Main, and the merge queue's batch branches (#2780): the boss tests ready pull requests
+    # together there with one run.
+    branches: [main, 'proofkin/queue/**']
   pull_request:
 
+# A run per pull request, per batch branch and per commit on main. A push to a pull request
+# cancels its run in progress, and so does a push to a batch branch: the boss builds one with
+# a push per pull request it merges in, so only its head's run finishes (#2780). Every commit
+# on main finishes.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ci-${{ github.event.pull_request.number
+    || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+    || github.sha }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request'
+    || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
 
 jobs:
   test:
@@ -196,12 +207,13 @@ jobs:
               - .github/workflows/ci.yml
 
   # The container image (Dockerfile, docs/vps.md): built, smoke-tested, never pushed here. On
-  # main, and on pull requests that change what it's built from; its layers are cached.
+  # main, and on pull requests that change what it's built from; its layers are cached. Not on
+  # the merge queue's batch branches.
   image:
     needs: changes
     if: >-
       !cancelled()
-      && (github.event_name == 'push'
+      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
       || needs.changes.outputs.image == 'true'
       || needs.changes.result == 'failure')
     runs-on: ubuntu-latest
@@ -292,7 +304,9 @@ jobs:
   # Closes report-failure's issue once the tests and the image pass on main again. Never for a
   # pull request or another branch. Not success(): image needs changes, which runs only for
   # pull requests, and success() counts every job before this one, so it would be false on
-  # every push to main (#1896). It checks its needs' results instead.
+  # every push to main (#1896). It checks its needs' results instead. Only a pass on main's
+  # current head closes it: runs on consecutive commits finish out of order, and a pass on an
+  # older commit says nothing about the newer one that failed (#2779).
   close-failure-issue:
     needs: [test, image]
     if: >-
@@ -302,6 +316,7 @@ jobs:
       || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       issues: write
     # report-failure's group: the two never change the issue at once.
     concurrency: ci-failure-issue
@@ -319,8 +334,21 @@ jobs:
             echo "No open issue titled '$title': nothing to close."
             exit 0
           fi
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) || head=''
+          if [[ -z "$head" ]]; then
+            echo "::warning::Could not read main's head commit: issue #$issue stays open."
+            exit 0
+          fi
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            head_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$head"
+            body="CI passed on an older commit of main: [ci run]($run_url)"
+            body+=" on commit [${GITHUB_SHA:0:7}]($commit_url). Main is now at"
+            body+=" [${head:0:7}]($head_url), so this issue stays open until a run on it passes."
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+            exit 0
+          fi
           body="CI passes on main again: [ci run]($run_url)"
           body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
           gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"

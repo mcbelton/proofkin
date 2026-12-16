@@ -258,7 +258,7 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     // for a push to a pull request; its runs are named apart from ci's.
     let header = workflow_header(&windows);
     for trigger in [
-        "\n  push:\n    branches: [main]\n",
+        "\n  push:\n    branches: [main, 'proofkin/queue/**']\n",
         "\n  schedule:\n    - cron: ",
         "\n  workflow_dispatch:\n",
         "\n  pull_request:\n    types: [labeled]\n",
@@ -286,7 +286,8 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
             assert!(starts.contains(condition), "{condition:?} in {starts}");
         }
     }
-    // A run for another label gets groups of its own (its run id), so it cancels nothing.
+    // A run for another label gets groups of its own (its run id), so it cancels nothing. A
+    // push to a pull request or to a batch branch cancels its run in progress (#2780).
     for name in windows_jobs {
         let each = job(&windows, name);
         assert!(
@@ -294,7 +295,10 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
             "{each}"
         );
         assert!(
-            each.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
+            each.contains(
+                "cancel-in-progress: >-\n        ${{ github.event_name == 'pull_request'\n        \
+                 || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}\n"
+            ),
             "{each}"
         );
     }
@@ -314,7 +318,8 @@ fn issue_lookup(job: &str) -> &str {
 /// A workflow's close-failure-issue job: once the job `needs` passes on main (a push, the
 /// nightly run or one by hand), as its condition's start `passed` says, it comments on the
 /// issue `title` that report-failure opened, linking the passing run and its commit, and
-/// closes it as completed. Runs for a pull request and runs on other branches never close it.
+/// closes it as completed. Runs for a pull request and runs on other branches never close it,
+/// nor does a pass on a commit that is no longer main's head, which only comments (#2779).
 fn assert_a_pass_on_main_closes_the_failure_issue(
     workflow: &str,
     needs: &str,
@@ -339,11 +344,11 @@ fn assert_a_pass_on_main_closes_the_failure_issue(
         ),
     );
 
-    // Only issues: write and no checkout. report-failure's concurrency group: the two jobs
-    // never change the issue at once.
+    // Only contents: read, to read main's head, and issues: write, and no checkout.
+    // report-failure's concurrency group: the two jobs never change the issue at once.
     assert_eq!(
         job_block(close, "permissions"),
-        ["issues: write"],
+        ["contents: read", "issues: write"],
         "{close}"
     );
     assert!(!close.contains("actions/checkout"), "{close}");
@@ -382,23 +387,74 @@ fn assert_a_pass_on_main_closes_the_failure_issue(
         "{said:?}"
     );
 
-    // Otherwise it makes two changes: a comment linking this run and its commit, then closing
-    // the issue as completed.
+    // Issue #2779: runs on consecutive commits of main finish out of order, so it reads main's
+    // head next. If it can't, it warns and stops: the issue stays open.
     let rest: Vec<&str> = rest.lines().map(str::trim).collect();
+    let (read, rest) = rest
+        .split_first()
+        .unwrap_or_else(|| panic!("a read of main's head in {close}"));
+    assert_eq!(
+        *read,
+        "head=$(gh api \"repos/$GITHUB_REPOSITORY/git/ref/heads/main\" --jq .object.sha) \
+         || head=''",
+        "{close}"
+    );
+    let unread = block_after(rest, "if [[ -z \"$head\" ]]; then", close);
+    assert_eq!(unread.len(), 2, "{unread:?}");
+    assert!(unread[0].starts_with("echo \"::warning::"), "{unread:?}");
+    assert_eq!(unread[1], "exit 0", "{unread:?}");
+
     for url in [
         "run_url=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID\"",
         "commit_url=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA\"",
     ] {
         assert!(rest.contains(&url), "{url:?} in {close}");
     }
-    let body: String = rest
+
+    // A pass on an older commit than main's head only comments, linking this run, its commit
+    // and main's head, and stops: the issue stays open.
+    let older_if = "if [[ \"$head\" != \"$GITHUB_SHA\" ]]; then";
+    let older = block_after(rest, older_if, close);
+    let older_body: String = older
+        .iter()
+        .filter_map(|line| line.strip_prefix("body"))
+        .collect();
+    for link in ["]($run_url)", "]($commit_url)", "]($head_url)"] {
+        assert!(
+            older_body.contains(link),
+            "the comment links {link:?}: {older_body}"
+        );
+    }
+    assert!(
+        older.contains(&"head_url=\"$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$head\""),
+        "{older:?}"
+    );
+    assert_eq!(
+        older.iter().filter(|line| line.starts_with("gh ")).count(),
+        1,
+        "{older:?}"
+    );
+    assert_eq!(
+        &older[older.len() - 2..],
+        [
+            "gh issue comment \"$issue\" --repo \"$GITHUB_REPOSITORY\" --body \"$body\"",
+            "exit 0",
+        ],
+        "{older:?}"
+    );
+
+    // A pass on main's head makes two changes: a comment linking this run and its commit,
+    // then closing the issue as completed.
+    let start = rest.iter().position(|line| *line == older_if).unwrap();
+    let head_pass = &rest[start + older.len() + 2..];
+    let body: String = head_pass
         .iter()
         .filter_map(|line| line.strip_prefix("body"))
         .collect();
     for link in ["]($run_url)", "]($commit_url)"] {
         assert!(body.contains(link), "the comment links {link:?}: {body}");
     }
-    let changes: Vec<&str> = rest
+    let changes: Vec<&str> = head_pass
         .iter()
         .copied()
         .filter(|line| line.starts_with("gh "))
@@ -413,13 +469,26 @@ fn assert_a_pass_on_main_closes_the_failure_issue(
     );
 }
 
+/// The trimmed lines of a script between the line `opening` and the next `fi`.
+fn block_after<'a>(lines: &[&'a str], opening: &str, job: &str) -> Vec<&'a str> {
+    let start = lines
+        .iter()
+        .position(|line| *line == opening)
+        .unwrap_or_else(|| panic!("{opening:?} in {job}"));
+    lines[start + 1..]
+        .iter()
+        .take_while(|line| **line != "fi")
+        .copied()
+        .collect()
+}
+
 /// Issue #1696: once the Windows tests pass on main again, close-failure-issue closes the
 /// issue report-failure opened. Runs for a pull request, which ci.yml calls or the `windows`
 /// label starts, and runs on other branches never close it.
 #[test]
 fn a_windows_pass_on_main_closes_the_failure_issue_and_other_runs_never_do() {
-    // Its only permission, issues: write, is one ci.yml's windows job grants (the test above
-    // checks it grants what each job asks for).
+    // Its permissions, contents: read and issues: write, are ones ci.yml's windows job grants
+    // (the test above checks it grants what each job asks for).
     assert_a_pass_on_main_closes_the_failure_issue(
         &workflow("windows.yml"),
         "test-windows",
@@ -521,10 +590,12 @@ fn the_windows_tests_run_in_two_halves_each_uploading_its_junit_and_fmt_and_clip
         "{gate_runs:?}"
     );
 
-    // Only to read the repository, and a group of its own, by the pull request (or the commit,
-    // or for another label the run).
+    // Only to read the repository, and a group of its own, by the pull request (or the batch
+    // branch, or the commit, or for another label the run).
     let run = "windows-${{ github.event.action == 'labeled' && github.event.label.name != \
-               'windows' && github.run_id || github.event.pull_request.number || github.sha }}";
+               'windows' && github.run_id || github.event.pull_request.number || \
+               (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name) || \
+               github.sha }}";
     for (job, end) in [
         (lint, "-fmt-clippy"),
         (halves, "-half-${{ matrix.half }}"),
@@ -640,8 +711,8 @@ fn test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran() {
 
 /// Issue #2059: GitHub adds the check run of a job that needs others only once they finished,
 /// as test-windows needs both halves, so between the halves' end and test-windows's start every
-/// check on a pull request's head would have finished. On a pull request labeled `windows`,
-/// wait-for-test-windows keeps a check of the run in progress from the run's start until GitHub
+/// check on a pull request's head would have finished. On a pull request labeled `windows`, and
+/// on a push to a merge-queue batch branch (#2780), wait-for-test-windows keeps a check of the run in progress from the run's start until GitHub
 /// lists test-windows on it, by the name its check run has (test-windows, or `<calling job> /
 /// test-windows` in ci.yml's call), queued, running or finished: so neither a boss on a release
 /// before this one nor a merge that reads only the head's checks finds them all passed in
@@ -652,12 +723,14 @@ fn a_pull_requests_windows_checks_keep_running_until_test_windows_is_on_the_run(
     let windows = workflow("windows.yml");
     let wait = job(&windows, "wait-for-test-windows");
 
-    // For a pull request labeled `windows` only, from the run's start.
+    // For a pull request labeled `windows` and a push to a batch branch only, from the run's
+    // start.
     assert_eq!(
         job_block(wait, "if").join(" "),
-        "github.event_name == 'pull_request' && ((github.event.action == 'labeled' \
+        "(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/')) \
+         || (github.event_name == 'pull_request' && ((github.event.action == 'labeled' \
          && github.event.label.name == 'windows') || (github.event.action != 'labeled' \
-         && contains(github.event.pull_request.labels.*.name, 'windows')))"
+         && contains(github.event.pull_request.labels.*.name, 'windows'))))"
     );
     assert!(!wait.contains("\n    needs:"), "{wait}");
     // Nothing waits for it: on main, where it doesn't run, the failure issue's jobs still run.
@@ -686,7 +759,9 @@ fn a_pull_requests_windows_checks_keep_running_until_test_windows_is_on_the_run(
     assert!(wait.contains("\n    runs-on: ubuntu-latest\n"), "{wait}");
     assert!(!wait.contains("actions/checkout"), "{wait}");
     let run = "windows-${{ github.event.action == 'labeled' && github.event.label.name != \
-               'windows' && github.run_id || github.event.pull_request.number || github.sha }}";
+               'windows' && github.run_id || github.event.pull_request.number || \
+               (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name) || \
+               github.sha }}";
     assert_eq!(concurrency_group(wait), format!("{run}-wait"), "{wait}");
 
     // It lists the run's jobs until test-windows, by its check run's name, is queued, running
@@ -740,7 +815,7 @@ fn the_ux_check_runs_on_every_push_to_main_nightly_by_hand_and_for_ui_pull_reque
         .lines()
         .take_while(|line| line.starts_with("    "))
         .collect();
-    assert_eq!(push, ["    branches: [main]"], "{on}");
+    assert_eq!(push, ["    branches: [main, 'proofkin/queue/**']"], "{on}");
     assert!(
         on.contains("\n  schedule:\n    - cron: '0 4 * * *'\n"),
         "{on}"
@@ -768,9 +843,13 @@ fn the_ux_check_runs_on_every_push_to_main_nightly_by_hand_and_for_ui_pull_reque
         "{on}"
     );
 
-    // Only a pull request's push cancels its run in progress: every commit on main finishes.
+    // A pull request's push cancels its run in progress, and so does a batch branch's, so a
+    // batch is checked once, on its head (#2780): every commit on main finishes.
     assert!(
-        header.contains("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"),
+        header.contains(
+            "  cancel-in-progress: >-\n    ${{ github.event_name == 'pull_request'\n    \
+             || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}\n"
+        ),
         "{header}"
     );
 }

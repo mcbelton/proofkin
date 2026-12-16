@@ -1,13 +1,15 @@
 name: windows
 # Not ci's runs: pull requests run these tests inside ci's run (its `windows` job, which calls
-# this workflow), so a push makes one run. This workflow runs on its own on main, nightly, by
-# hand and when a pull request gets the `windows` label.
+# this workflow), so a push makes one run. This workflow runs on its own on main, on the merge
+# queue's batch branches (proofkin/queue/**), nightly, by hand and when a pull request gets the
+# `windows` label.
 #
 # The tests run in two halves at once, each in a job of its own, and fmt and clippy once, in
 # another; then test-windows checks the claims on both halves' results (#2059). It has the name
 # of the one job that ran them all before, so a check named test-windows still stands for all
-# of the Windows tests. On a pull request, wait-for-test-windows keeps a check running until
-# test-windows starts, so the head's checks never all look finished before it.
+# of the Windows tests. On a pull request and a batch branch, wait-for-test-windows keeps a
+# check running until test-windows starts, so the head's checks never all look finished before
+# it.
 run-name: >-
   Windows tests: ${{ github.event_name == 'pull_request'
   && format('{0} (#{1})', github.event.pull_request.title, github.event.pull_request.number)
@@ -17,7 +19,7 @@ run-name: >-
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'proofkin/queue/**']
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
@@ -36,14 +38,21 @@ jobs:
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
       && contains(github.event.pull_request.labels.*.name, 'windows'))
-    # One Windows run per pull request: a push cancels the run for the commit before it. A
-    # run for another label has a group of its own, so it cancels nothing. Each job has a group
-    # of its own (the end of its name), so the jobs of one run never cancel each other.
+    # One Windows run per pull request: a push cancels the run for the commit before it. So
+    # does a push to a merge-queue batch branch, which the boss builds with a push per pull
+    # request it merges in, so only the batch's head is tested (#2780); every commit on main
+    # finishes. A run for another label has a group of its own, so it cancels nothing. Each
+    # job has a group of its own (the end of its name), so the jobs of one run never cancel
+    # each other.
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
-        && github.run_id || github.event.pull_request.number || github.sha }}-fmt-clippy
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+        && github.run_id || github.event.pull_request.number
+        || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+        || github.sha }}-fmt-clippy
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request'
+        || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
     permissions:
       contents: read
     runs-on: windows-latest
@@ -92,8 +101,12 @@ jobs:
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
-        && github.run_id || github.event.pull_request.number || github.sha }}-half-${{ matrix.half }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+        && github.run_id || github.event.pull_request.number
+        || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+        || github.sha }}-half-${{ matrix.half }}
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request'
+        || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
     permissions:
       contents: read
     runs-on: windows-latest
@@ -141,25 +154,30 @@ jobs:
             target/nextest/evidence/junit.xml
             target/evidence/logs/test.log
 
-  # On a pull request, a check of the run that runs until test-windows's is on it. GitHub adds
-  # the check run of a job that needs others only once they finished, so between the halves'
-  # end and test-windows's start every check on the head has finished: a boss on a release
-  # before #2059, which doesn't wait for a job yet to start, or a merge that reads only the
-  # head's checks (a merge-queue batch, or one without the step's peer) could merge then,
-  # without the claims. It ends once GitHub lists test-windows on the run (queued, running,
+  # On a pull request or a push to a merge-queue batch branch, a check of the run that runs
+  # until test-windows's is on it. GitHub adds the check run of a job that needs others only
+  # once they finished, so between the halves' end and test-windows's start every check on the
+  # head has finished: a boss on a release before #2059, which doesn't wait for a job yet to
+  # start, or a merge that reads only the head's checks (a merge-queue batch, or one without
+  # the step's peer) could merge then, without the claims. It ends once GitHub lists test-windows on the run (queued, running,
   # finished or skipped). It never fails: after 110 minutes, or when GitHub doesn't list the
   # run's jobs within 60 s 10 times in a row, it ends with a warning.
   wait-for-test-windows:
     if: >-
-      github.event_name == 'pull_request'
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/'))
+      || (github.event_name == 'pull_request'
       && ((github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
-      && contains(github.event.pull_request.labels.*.name, 'windows')))
+      && contains(github.event.pull_request.labels.*.name, 'windows'))))
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
-        && github.run_id || github.event.pull_request.number || github.sha }}-wait
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+        && github.run_id || github.event.pull_request.number
+        || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+        || github.sha }}-wait
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request'
+        || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
     # Only to list the run's jobs.
     permissions:
       actions: read
@@ -209,8 +227,12 @@ jobs:
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
-        && github.run_id || github.event.pull_request.number || github.sha }}-claims
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+        && github.run_id || github.event.pull_request.number
+        || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+        || github.sha }}-claims
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request'
+        || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
     permissions:
       contents: read
     # On Windows, as the halves: the claims' evidence for one OS counts where it runs.
@@ -339,7 +361,9 @@ jobs:
 
   # Closes report-failure's issue once the Windows tests pass on main again: a push, the
   # nightly run or a run by hand on main. Never for a pull request (ci.yml's call of this
-  # workflow or the `windows` label, both on refs/pull/<n>/merge) or another branch.
+  # workflow or the `windows` label, both on refs/pull/<n>/merge) or another branch. Only a
+  # pass on main's current head closes it: runs on consecutive commits finish out of order,
+  # and a pass on an older commit says nothing about the newer one that failed (#2779).
   close-failure-issue:
     needs: test-windows
     if: >-
@@ -348,6 +372,7 @@ jobs:
       || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       issues: write
     # report-failure's group: the two never change the issue at once.
     concurrency: windows-failure-issue
@@ -365,8 +390,21 @@ jobs:
             echo "No open issue titled '$title': nothing to close."
             exit 0
           fi
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) || head=''
+          if [[ -z "$head" ]]; then
+            echo "::warning::Could not read main's head commit: issue #$issue stays open."
+            exit 0
+          fi
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            head_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$head"
+            body="Windows CI passed on an older commit of main: [Windows CI run]($run_url)"
+            body+=" on commit [${GITHUB_SHA:0:7}]($commit_url). Main is now at"
+            body+=" [${head:0:7}]($head_url), so this issue stays open until a run on it passes."
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+            exit 0
+          fi
           body="Windows CI passes on main again: [Windows CI run]($run_url)"
           body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
           gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
