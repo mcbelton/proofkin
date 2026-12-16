@@ -380,9 +380,7 @@ fn step_verdict(record: &StepRecord, ci_gate: impl Fn(&StepRecord) -> Verdict) -
             Some(e)
                 if *verified
                     && (!e.left_to_ci.is_empty()
-                        || e.checks
-                            .iter()
-                            .any(crate::evidence::CheckResult::fails_anyway))
+                        || e.checks.iter().any(crate::evidence::CheckResult::deferred))
                     && e.checks.iter().all(|c| !c.blocks(true)) =>
             {
                 ci_gate(record)
@@ -593,8 +591,8 @@ impl RunRecord {
 
     /// What the run report says on a done step for each check that failed on its worker
     /// without the change too: "`test` failed on belton-devbox without the change too; the
-    /// merged head's CI passed (PR #2836)". That CI passed as a whole: it may not run a check
-    /// of that name.
+    /// merged head's CI passed (PR #2836)", or timed out there and was left to that CI
+    /// (#2790). That CI passed as a whole: it may not run a check of that name.
     fn deferred_lines(&self, record: &StepRecord) -> Vec<String> {
         let StepState::Done {
             evidence: Some(e),
@@ -605,7 +603,7 @@ impl RunRecord {
             return Vec::new();
         };
         let deferred: Vec<&crate::evidence::CheckResult> =
-            e.checks.iter().filter(|c| c.fails_anyway()).collect();
+            e.checks.iter().filter(|c| c.deferred()).collect();
         if deferred.is_empty() {
             return Vec::new();
         }
@@ -627,11 +625,13 @@ impl RunRecord {
         deferred
             .iter()
             .map(|c| {
-                format!(
-                    "`{}` failed on {} without the change too; {decided}",
-                    one_line(&c.name).replace('`', "'"),
-                    one_line(peer)
-                )
+                let peer = one_line(peer);
+                let how = if c.timed_out_for_ci() {
+                    format!("timed out on {peer} after the model finished")
+                } else {
+                    format!("failed on {peer} without the change too")
+                };
+                format!("`{}` {how}; {decided}", one_line(&c.name).replace('`', "'"))
             })
             .collect()
     }
@@ -1729,6 +1729,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 101 }),
             passed,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1500,
             output: if passed { "ok" } else { "boom" }.into(),
             cost: None,
@@ -1886,6 +1887,7 @@ mod tests {
                 exit_code: Some(if passed { 0 } else { 101 }),
                 passed,
                 fails_without_change: !passed && anyway,
+                timed_out_to_ci: false,
                 millis: 1000,
                 output: "boom".into(),
                 cost: None,
@@ -2134,6 +2136,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 1 }),
             passed,
             fails_without_change,
+            timed_out_to_ci: false,
             millis: 1_230_300,
             output: "boom".into(),
             cost: None,

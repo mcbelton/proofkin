@@ -8,7 +8,7 @@ use iroh::EndpointId;
 use tokio::sync::oneshot;
 
 use super::approvals::{ApprovalAsk, CHANGES_ASKED};
-use super::pull_rounds::{CheckBaseline, checks_to_run};
+use super::pull_rounds::{CheckBaseline, checks_to_run, ci_runs_tests, suite_millis};
 use super::quota::{QuotaReached, StepKey};
 use super::slots::WaitKind;
 use super::{Agent, Event, HOUR, Inner, Served, TaskRun, TaskStop, lead, workspace};
@@ -1355,7 +1355,19 @@ impl Inner {
                                 root,
                             },
                         );
-                    crate::changed_tests::run(workspace, start, timeout, &[], report).await
+                    // Where the pull request's CI runs the tests, too many are left to it.
+                    let ci = baseline.as_ref().filter(|b| b.pull_request_ci).map(|b| {
+                        crate::changed_tests::PullRequestCi {
+                            suite_millis: suite_millis(b.share),
+                        }
+                    });
+                    let mut result =
+                        crate::changed_tests::run(workspace, start, ci, timeout, &[], report).await;
+                    // There, one that times out doesn't fail the step either: that CI decides.
+                    if let Some(b) = baseline.as_ref() {
+                        changed_timeout(&mut result, b.pull_request_ci, b.timeouts_to_ci);
+                    }
+                    result
                 }
                 // The base branch's hooks, on a copy of the change since the commit it started
                 // from.
@@ -1556,6 +1568,9 @@ impl Inner {
             })
             .collect();
         let defer_to_ci = task.for_pull_request && use_worktree && share.pull_requests;
+        // Its check changed leaves a selection too large for this worker to the pull request's
+        // CI, where that CI runs the folder's tests (#2790).
+        let pull_request_ci = defer_to_ci && ci_runs_tests(share, &ctx.workspace, &task.left_to_ci);
         // With full access, the model's checks tool also runs check changed (below), from the
         // commit the task started from.
         let full = ctx.access >= Access::Full;
@@ -1586,12 +1601,17 @@ impl Inner {
                         .as_ref()
                         .map(|(head, prefix)| (head.as_str(), prefix.as_path()))
                 });
-            crate::checks_mcp::Offers::full_access(
+            let mut offers = crate::checks_mcp::Offers::full_access(
                 start,
                 &share.path,
                 &self.worktrees_dir.join(&share.name),
                 &share.checks,
-            )
+            );
+            // Its check changed leaves to CI what the runtime's does (#2790).
+            if pull_request_ci {
+                offers.leave_to_ci(&share.checks);
+            }
+            offers
         } else {
             crate::checks_mcp::Offers::default()
         };
@@ -2280,6 +2300,8 @@ Your task:
                 share,
                 start,
                 defer_to_ci,
+                pull_request_ci,
+                timeouts_to_ci: task.timeouts_to_ci,
                 comparisons: &mut check_comparisons,
                 caused: None,
                 limit_from_history: false,
@@ -2338,20 +2360,15 @@ Your task:
                     crate::checks_mcp::deps_passed(server, &ctx.workspace).await;
                 }
             }
-            let passed = results.iter().all(|r| !r.blocks(defer_to_ci));
-            failed_before = results
-                .iter()
-                .filter(|r| r.blocks(defer_to_ci) && r.stop_reason().is_none())
-                .map(|r| r.name.clone())
-                .collect();
+            let end = checks_end(&results, defer_to_ci);
+            let passed = end == ChecksEnd::Passed;
+            failed_before = match &end {
+                ChecksEnd::Failed(names) => names.clone(),
+                _ => Vec::new(),
+            };
             // Only a check that found a problem in the work costs a retry. If the machine
             // stopped the checks, send the work back so a squad can finish it elsewhere.
-            if failed_before.is_empty()
-                && let Some(why) = results
-                    .iter()
-                    .filter(|r| r.blocks(defer_to_ci))
-                    .find_map(CheckResult::stop_reason)
-            {
+            if let ChecksEnd::Stopped(why) = end {
                 report(
                     used,
                     Observation::AttemptEnded {
@@ -2436,6 +2453,15 @@ Your task:
         }
         if let Some(note) = &kept {
             output = format!("{}\n\n{note}", output.trim_end());
+        }
+        // A check changed that left its tests to the pull request's CI ran none of them: that
+        // CI is the step's gate, as for the checks its plan left to it (#2790). Only for
+        // requesters that know it, which verify such a record.
+        let mut left_to_ci = left_to_ci;
+        if task.timeouts_to_ci
+            && let Some(why) = changed_left_to_ci(&mut results, &mut left_to_ci)
+        {
+            updates.push(why);
         }
         output = with_task_notes(output, &updates);
         for r in &mut results {
@@ -2660,6 +2686,68 @@ pub(super) fn with_task_notes(mut output: String, notes: &[String]) -> String {
     output
 }
 
+/// Leaves check changed's `result` to the pull request's CI when it timed out after the model
+/// finished (#2790), where that CI runs the folder's tests (`pull_request_ci`) and the step's
+/// requester leaves such timeouts to it (`timeouts_to_ci`, see
+/// [`crate::llm::LlmTask::timeouts_to_ci`]). Elsewhere a timeout stops the step as before.
+fn changed_timeout(result: &mut CheckResult, pull_request_ci: bool, timeouts_to_ci: bool) {
+    if pull_request_ci && timeouts_to_ci {
+        result.leave_timeout_to_ci();
+    }
+}
+
+/// Moves the check changed of `results` that left its selection to the pull request's CI
+/// ([`crate::changed_tests::choose`], #2790) to the checks left to that CI, `left`: it ran no
+/// test, so it is no pass, and that CI is the step's gate. Returns why it left them, for the
+/// step's result; none if no such check is there.
+fn changed_left_to_ci(results: &mut Vec<CheckResult>, left: &mut Vec<String>) -> Option<String> {
+    let why = |r: &CheckResult| {
+        r.output
+            .lines()
+            .find(|line| line.starts_with(crate::changed_tests::LEFT_TO_CI))
+            .map(str::to_owned)
+    };
+    let at = results
+        .iter()
+        .position(|r| r.name == crate::spec::CHANGED && r.passed && why(r).is_some())?;
+    let result = results.remove(at);
+    let why = why(&result)?;
+    if !left.contains(&result.name) {
+        left.push(result.name);
+    }
+    Some(format!("Check changed: {why}"))
+}
+
+/// How an attempt's checks end it.
+#[derive(Debug, PartialEq, Eq)]
+enum ChecksEnd {
+    /// No check blocks the step: it is done, with a warning for each check left to the pull
+    /// request's CI.
+    Passed,
+    /// Checks that found a problem in the work, by name: another attempt may fix them.
+    Failed(Vec<String>),
+    /// The machine couldn't finish a check that blocks the step, and none found a problem:
+    /// why. The work goes back so a squad can finish it elsewhere.
+    Stopped(String),
+}
+
+/// How checks `results` end their attempt, on a step whose checks that don't block it are left
+/// to the pull request's CI (`defer_to_ci`, see [`CheckResult::blocks`]).
+fn checks_end(results: &[CheckResult], defer_to_ci: bool) -> ChecksEnd {
+    let blocking = || results.iter().filter(|r| r.blocks(defer_to_ci));
+    let failed: Vec<String> = blocking()
+        .filter(|r| r.stop_reason().is_none())
+        .map(|r| r.name.clone())
+        .collect();
+    if !failed.is_empty() {
+        return ChecksEnd::Failed(failed);
+    }
+    match blocking().find_map(CheckResult::stop_reason) {
+        Some(why) => ChecksEnd::Stopped(why),
+        None => ChecksEnd::Passed,
+    }
+}
+
 /// The section a task's result ends with for the Microsoft 365 changes its Work IQ sessions
 /// made (see [`crate::workiq::changes::made_section`]); empty when they made none.
 fn changes_made(sessions: &[crate::workiq::gateway::SessionGuard]) -> String {
@@ -2766,5 +2854,126 @@ fn commit_subject(task: &LlmTask) -> (String, Option<String>) {
     {
         Some(subject) => (subject, Some(own).filter(|o| !o.is_empty())),
         None => (own, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(name: &str, exit_code: Option<i32>, output: &str) -> CheckResult {
+        CheckResult {
+            name: name.into(),
+            command: format!("run {name}"),
+            exit_code,
+            passed: exit_code == Some(0),
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            millis: 1_800_000,
+            output: output.into(),
+            cost: None,
+        }
+    }
+
+    /// Issue #2790: a `changed` check that times out after the model finished, on a step whose
+    /// pull request's CI runs the folder's tests, ends the step done with a signed warning that
+    /// leaves the tests to that CI, which the pull request step then signs.
+    #[test]
+    fn a_changed_check_that_times_out_where_the_pull_requests_ci_runs_the_tests_is_a_warning() {
+        let mut changed = check(crate::spec::CHANGED, None, "timed out after 1800s");
+        changed_timeout(&mut changed, true, true);
+        let results = vec![check("fmt", Some(0), ""), changed];
+        assert_eq!(checks_end(&results, true), ChecksEnd::Passed);
+
+        let key = iroh::SecretKey::generate();
+        let mut e = Evidence::new(EvidenceKind::Task, "w1", key.public(), key.public(), 1);
+        e.attempts = 1;
+        e.checks = results;
+        let summary = e.summary_deferring(true);
+        assert!(
+            summary.contains(
+                "- ⚠️ `changed`: timed out (no exit code, 1800.0s); it timed out on this worker \
+                 after the model finished, and the pull request's CI runs the folder's tests, so \
+                 that CI decides\n"
+            ),
+            "{summary}"
+        );
+        assert!(crate::pulls::signs_merged_checks(&e, false));
+        let signed = e.sign("done", &key);
+        signed.verify(&key.public(), "done").unwrap();
+        let mut forged = signed.clone();
+        forged.checks[1].timed_out_to_ci = false;
+        assert!(
+            forged.verify(&key.public(), "done").is_err(),
+            "it is signed"
+        );
+    }
+
+    /// Issue #2790: a `changed` that left its selection to the pull request's CI ran no test,
+    /// so the step's record lists it as left to that CI, not as a pass, and the pull request
+    /// step signs its merged head's CI, which is then the step's gate. A `changed` that ran its
+    /// tests stays a pass.
+    #[test]
+    fn a_changed_check_left_to_ci_is_recorded_as_left_to_the_pull_requests_ci() {
+        let why = "left to CI: changed selects 4 of 6 tests (more than 1 in 3 of the suite, with \
+                   no recorded time for it on this worker); the pull request's CI runs the \
+                   tests, so none ran on this worker.";
+        let mut results = vec![
+            check("fmt", Some(0), ""),
+            check(crate::spec::CHANGED, Some(0), why),
+        ];
+        let mut left = Vec::new();
+        assert_eq!(
+            changed_left_to_ci(&mut results, &mut left).as_deref(),
+            Some(format!("Check changed: {why}").as_str())
+        );
+        assert_eq!(left, ["changed"]);
+        assert_eq!(results.len(), 1);
+
+        let key = iroh::SecretKey::generate();
+        let mut e = Evidence::new(EvidenceKind::Task, "w1", key.public(), key.public(), 1);
+        e.checks = results;
+        e.left_to_ci = left;
+        let summary = e.summary_deferring(true);
+        assert!(
+            summary.contains("- ⏭️ `changed`: left to the pull request's CI\n"),
+            "{summary}"
+        );
+        assert!(!summary.contains("✅ `changed`"), "{summary}");
+        assert!(crate::pulls::signs_merged_checks(&e, false));
+
+        let ran = "Ran 3 tests: `a::t0`, `a::t1`, `a::t2`.";
+        let mut results = vec![check(crate::spec::CHANGED, Some(0), ran)];
+        let mut left = Vec::new();
+        assert_eq!(changed_left_to_ci(&mut results, &mut left), None);
+        assert_eq!((results.len(), left.len()), (1, 0));
+    }
+
+    /// Issue #2790: the same timeout still fails the step where the pull request's CI doesn't
+    /// run the folder's tests, or its requester doesn't leave timeouts to it; and so do other
+    /// checks' timeouts, and a `changed` that found a problem.
+    #[test]
+    fn a_changed_check_that_times_out_without_ci_tests_still_fails_its_step() {
+        let stopped = ChecksEnd::Stopped("check changed timed out after 1800s".into());
+        for (pull_request_ci, timeouts_to_ci) in [(false, true), (true, false), (false, false)] {
+            let mut changed = check(crate::spec::CHANGED, None, "timed out after 1800s");
+            changed_timeout(&mut changed, pull_request_ci, timeouts_to_ci);
+            assert!(!changed.timed_out_to_ci);
+            let results = vec![check("fmt", Some(0), ""), changed];
+            assert_eq!(checks_end(&results, true), stopped);
+        }
+
+        let mut test = check("test", None, "timed out after 1800s");
+        changed_timeout(&mut test, true, true);
+        assert_eq!(
+            checks_end(&[test], true),
+            ChecksEnd::Stopped("check test timed out after 1800s".into())
+        );
+        let mut failed = check(crate::spec::CHANGED, Some(1), "Failed: a::b.");
+        changed_timeout(&mut failed, true, true);
+        assert_eq!(
+            checks_end(&[failed], true),
+            ChecksEnd::Failed(vec!["changed".into()])
+        );
     }
 }

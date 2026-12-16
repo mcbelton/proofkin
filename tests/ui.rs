@@ -22071,6 +22071,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         exit_code: Some(0),
         passed: true,
         fails_without_change: false,
+        timed_out_to_ci: false,
         millis: 12_000,
         output: String::new(),
         cost: None,

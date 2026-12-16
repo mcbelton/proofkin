@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "CHANGED-CHECK-TIMEOUT-WARNS-AND-LEAVES-TESTS-TO-CI-2790",
+      "area": "checks",
+      "claim": "Where a step's work goes to a pull request whose CI runs the folder's tests, and its requester leaves such timeouts to that CI, a built-in changed check that times out after the model finished doesn't fail the step: the step ends done, the check shows as a signed warning saying the pull request's CI decides, in the step's result and in the pull request description's Proof, and the pull request step signs its merged head's CI. The same timeout on a folder whose pull request CI doesn't run the tests, other checks' timeouts, and a changed check that found a failing test still fail the step (issue #2790).",
+      "tests": [
+        "lib::agent::tasks::a_changed_check_that_times_out_where_the_pull_requests_ci_runs_the_tests_is_a_warning",
+        "lib::agent::tasks::a_changed_check_that_times_out_without_ci_tests_still_fails_its_step",
+        "lib::github::proof::the_proof_warns_about_a_changed_check_that_timed_out_and_was_left_to_ci"
+      ]
+    }
+  ]
+}

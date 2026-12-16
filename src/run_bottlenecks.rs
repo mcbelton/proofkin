@@ -110,7 +110,7 @@ pub const RATE_LIMIT_AT_LEAST_MS: u64 = 5 * MINUTE_MS;
 const CHEAPER_MODEL: &str = "claude-sonnet-5.5";
 /// The folder's checks that run its whole test suite, by name: its `test` check, and the
 /// claims gate's, which runs every test to match the claims (#2246).
-const WHOLE_SUITE: [&str; 2] = ["test", crate::pulls::CLAIMS_CHECK];
+pub(crate) const WHOLE_SUITE: [&str; 2] = ["test", crate::pulls::CLAIMS_CHECK];
 
 const fn millis(duration: Duration) -> u64 {
     duration.as_secs() * 1000
