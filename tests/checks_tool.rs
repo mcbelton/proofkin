@@ -213,6 +213,53 @@ fn assert_has(text: &str, parts: &[&str]) {
     }
 }
 
+/// Issue #2781: a shared install's binary newer than the agent that starts it for a task's
+/// checks, as an upgrade by another agent of the install leaves it, refuses that agent: it
+/// exits nonzero before it answers anything, saying on stderr which versions differ and what
+/// to do, so the agent's round can say why it has no checks tool.
+#[tokio::test]
+async fn a_shared_binary_newer_than_its_agent_refuses_to_serve_its_checks() {
+    let fixture = Fixture::new();
+    let dir = fixture.path();
+    let program = Path::new(env!("CARGO_BIN_EXE_proofkin"));
+    let checks = [("test".to_owned(), "cargo test".to_owned())];
+    let mut server = checks_mcp::server(program, dir, &checks, None, &Offers::default()).unwrap();
+    // The agent runs the release before the binary's.
+    let at = server.args.iter().position(|arg| arg == "--agent-version");
+    let version = &mut server.args[at.expect("the agent says its version") + 1];
+    assert_eq!(version.as_str(), env!("CARGO_PKG_VERSION"));
+    "0.0.1".clone_into(version);
+    let mut child = Command::new(program)
+        .args(&server.args)
+        .envs(&server.env)
+        .env("PROOFKIN_HOME", fixture.home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let initialize = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+    let mut stdin = child.stdin.take().unwrap();
+    // It may have exited already, closing its input.
+    let _ = stdin.write_all(format!("{initialize}\n").as_bytes()).await;
+    drop(stdin);
+    let out = timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("it exits in time")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "it answered the agent");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        said.trim(),
+        format!(
+            "task-checks v{} refuses agent v0.0.1: restart the agent after the upgrade",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}
+
 /// Issue #1940: a step whose model's shell runs in the sandbox (full access) is told, and its
 /// tool says, that it runs tests named as TARGET::NAME, the ones that need what the sandbox
 /// blocks (Git's sh.exe on Windows) among them. Named pull_reviews:: and azure_repos:: tests,

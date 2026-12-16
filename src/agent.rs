@@ -1049,6 +1049,9 @@ struct ServedTask {
     branch: Option<String>,
     /// The model sessions its runs start (see [`crate::housekeeping`]).
     sessions: crate::housekeeping::SessionIds,
+    /// The work it holds this agent busy with; a pull request step sets it aside between
+    /// its looks at its pull request, so an upgrade can install meanwhile (#2782).
+    work: peer_upgrade::WorkSlot,
 }
 
 impl ServedTask {
@@ -1095,6 +1098,9 @@ struct PullAsks {
     /// A round merges the base branch in, resolving its conflicts: each progress it reports
     /// says so, as its requester's timeout leaves that time out (#1943).
     merging: AtomicBool,
+    /// Why the model of its latest round works, or worked, without the checks tool (#2781):
+    /// each progress it reports says so, until a round with the tool.
+    checks_tool: Mutex<Option<String>>,
     /// The boss's lessons pull request it repairs (#2816): each round's change is checked
     /// against its lessons before it is pushed.
     lessons: Mutex<Option<crate::pulls::LessonsRepair>>,

@@ -1850,6 +1850,13 @@ pub struct Progress {
     /// Older agents don't say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merging: bool,
+    /// Why the model works without the checks tool (#2781), in a step or a pull request step's
+    /// latest round: "checks tool not offered: the provider is Codex", or "checks tool
+    /// unavailable: task-checks exited 2 at start: …". Tests that need loopback can't run in
+    /// its sandboxed shell then. Older agents don't say. Boxed, as `merge_method`, to keep
+    /// [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_tool: Option<Box<str>>,
     /// For a pull request step: the report of the maintenance round that just ended, as
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -7324,6 +7324,15 @@ async fn run_empty_attempts(
     text: &str,
     fix_on_retry: bool,
 ) -> (std::collections::BTreeMap<String, StepState>, Vec<String>) {
+    run_empty_attempts_with(text, fix_on_retry, |_| {}).await
+}
+
+/// [`run_empty_attempts`], whose worker's config `configure` changes.
+async fn run_empty_attempts_with(
+    text: &str,
+    fix_on_retry: bool,
+    configure: impl FnOnce(&mut AgentConfig),
+) -> (std::collections::BTreeMap<String, StepState>, Vec<String>) {
     let repo = git_repo();
     let mut boss = Node::new("boss");
     let mut worker = Node::new("worker");
@@ -7345,7 +7354,7 @@ async fn run_empty_attempts(
     worker.shares.set_pull_requests("app", true, false).unwrap();
     worker.grant("boss", Access::Full, &["app"]);
     worker.pulls = Some(Arc::new(FakePulls::default()));
-    let (worker, _we) = worker.start().await;
+    let (worker, _we) = worker.start_with(configure).await;
     let (boss, _be) = boss.start().await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
@@ -7358,6 +7367,50 @@ async fn run_empty_attempts(
     .unwrap();
     let asked = std::mem::take(&mut *model.asked.lock().unwrap());
     (states, asked)
+}
+
+/// Issue #2781: a step whose worker's `task-checks` program fails as it starts, as one of
+/// another release that doesn't take an argument it is given does, runs its model without
+/// the checks tool: its instructions don't mention `run_check`, and its output says why, with
+/// the program's exit code and first line on stderr.
+#[tokio::test]
+async fn a_step_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_run_check() {
+    const SAID: &str = "error: unexpected argument '--named-tests' found";
+    let bin = tempfile::tempdir().unwrap();
+    let program = if cfg!(windows) {
+        let path = bin.path().join("task-checks.cmd");
+        let script = format!("@echo off\r\n>&2 echo {SAID}\r\nexit /b 2\r\n");
+        std::fs::write(&path, script).unwrap();
+        path
+    } else {
+        let path = bin.path().join("task-checks");
+        std::fs::write(&path, format!("#!/bin/sh\necho \"{SAID}\" >&2\nexit 2\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&path, executable).unwrap();
+        }
+        path
+    };
+    let text = "impl @worker:app verify=stamp make feature";
+    let (states, asked) = run_empty_attempts_with(text, true, |config| {
+        config.task_checks = Some(program);
+    })
+    .await;
+    for prompt in &asked {
+        assert!(!prompt.contains(proofkin::checks_mcp::TOOL), "{prompt}");
+    }
+    let StepState::Done { output, .. } = &states["impl"] else {
+        panic!("{:?}", states["impl"]);
+    };
+    let why = format!("checks tool unavailable: task-checks exited 2 at start: {SAID}");
+    assert!(
+        output.contains(&format!(
+            "Its model worked without the checks tool ({why})."
+        )),
+        "{output}"
+    );
 }
 
 /// Issue #1768: a step whose model's shell runs in the sandbox (full access in its folder) is

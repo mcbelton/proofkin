@@ -12,6 +12,7 @@ folder the worker shares. Use your own names.
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
 - [A test the sandbox blocked](#a-test-the-sandbox-blocked)
+- [A step or round without the checks tool](#a-step-or-round-without-the-checks-tool)
 - [A test that fails at its git clone in the sandbox](#a-test-that-fails-at-its-git-clone-in-the-sandbox)
 - [A worker short of disk space](#a-worker-short-of-disk-space)
 - [A worker whose builds run slow](#a-worker-whose-builds-run-slow)
@@ -485,11 +486,72 @@ such tests in its shell can be told in the step's text to run them with `run_che
 tool isn't offered (Codex), or where it runs no Rust tests by name (the folder has no
 `cargo test` or `cargo nextest run` check with options only), the checks after the model
 still run those tests. Names by `TARGET::NAME` need a `cargo test` check: with
-`cargo nextest run`, name tests as nextest prints them.
+`cargo nextest run`, name tests as nextest prints them. A round or step that should have the
+tool and doesn't says so ([a step or round without the checks
+tool](#a-step-or-round-without-the-checks-tool)).
 
 **Verify.** The tool's answer says how each named test went, or how a loop went. What the
 model learns from it is never evidence: the step passes or fails on the checks the runtime
 runs after the model, and only those are in its evidence.
+
+## A step or round without the checks tool
+
+**Symptoms.** A plan step's or pull request round's card warns `Checks tool unavailable: …`
+or `Checks tool not offered: …`, and that tests that need loopback, or Git's `sh.exe` on
+Windows, can't (or couldn't) run in the model's shell, only in the checks after it. Its model
+ran those tests in its shell and they failed
+([a test the sandbox blocked](#a-test-the-sandbox-blocked)), or it didn't run them at all
+(issue #2781).
+
+**When a step or round offers the tool.** All of these must hold:
+
+- the worker has its `task-checks` program: the one `proofkin task-checks` starts, from the
+  worker's own install;
+- the step or round has `full` access, and, for a step, a check the tool runs (a check with
+  a command of its own, or a `cargo test` check for tests named by `TARGET::NAME`);
+- the provider isn't Codex.
+
+If one doesn't, the model works without the tool, and its card says why while it works:
+`checks tool not offered:` no task-checks program, the task (or round) lacks full access,
+the task has no check the tool runs, or the provider is Codex.
+
+The tool must also start. Before the model runs, the agent starts the tool's server once
+itself, with the MCP handshake and its tool list. If it exits at start, doesn't answer
+within 30 s, refuses the handshake or serves no `run_check`, the model works without it:
+
+- the card says why, for example `checks tool unavailable: task-checks exited 2 at start:
+  error: unexpected argument '--named-tests' found` (its exit code and first line on stderr,
+  with secrets hidden);
+- the step's output or the round's result ends `Its model worked without the checks tool
+  (…).`, so the card's warning stays after the step or round ends;
+- its prompt doesn't mention `run_check`: the model isn't told to run tests through a tool
+  it doesn't have.
+
+Only the checks the runtime runs after the model count either way, and they run outside the
+sandbox, so the step or round still passes or fails on them.
+
+**A mismatch of versions.** The checks tool runs only at the agent's own version. On
+[agents that share one install](../README.md#shared-install-upgrades), another agent of the
+install may have upgraded the binary under a running agent that hasn't restarted onto it.
+The running agent then starts the tool from the binary it runs from, while that can still be
+started (on Linux through `/proc`, on Windows under the `.old-` name the upgrade moved it
+to). Otherwise it starts the install's binary, which refuses to serve it with a message
+naming both versions, such as `task-checks v0.56.18 refuses agent v0.56.17: restart the
+agent after the upgrade`, and the card shows that as above. An install's binary from before
+this check exits with `unexpected argument '--agent-version' found` instead. Either way it
+never serves another release's agent silently.
+
+**Fix.** Read the reason on the card. For a version mismatch, restart the older agent onto
+the install's version, or upgrade it (`proofkin peers upgrade <name> --profile boss`). A
+peer that holds pull request branches [upgrades between
+rounds](pull-request-branch-holder.md#a-peer-that-holds-branches-upgrades-between-rounds).
+For another failure at start, compare the install binary's `proofkin --version` with the
+agent's version on its card. For `not offered`, give the step `full` access, a check with a
+command, or a Copilot or Claude model. Tests that need loopback in the meantime wait for CI,
+or for a round on a member that has the tool.
+
+**Verify.** The next step's or round's card has no checks tool warning while its model
+works.
 
 ## A test that fails at its git clone in the sandbox
 
@@ -1377,6 +1439,13 @@ The plan check runs as you type in the web UI and before a plan starts.
   the branch it holds from step review**, and the boss asks once the step has taken it. A
   request the member already had isn't taken back, and **Upgrade now** isn't held back: the
   step then waits for the member as above ([more](pull-request-branch-holder.md)).
+- **A peer that holds pull request branches upgrades between rounds.** Its pull request steps
+  don't hold it busy between their looks, so once no other task, round or check runs on it,
+  it upgrades, keeps its branches and resumes their rounds on the new version
+  ([more](pull-request-branch-holder.md#a-peer-that-holds-branches-upgrades-between-rounds)).
+  Until then a round on a peer older than its install's binary starts its checks tool from
+  the binary it runs from; where it can't, the round runs without the tool and says why
+  ([more](#a-step-or-round-without-the-checks-tool)).
 - **When a check fails, rule out the check itself first.** Run the same command by hand in
   the worker's clone. Look at its toolchain ([above](#a-worker-that-cant-build)), its time
   limit (`timed out after 1800s`) and whether the same commit passes CI, before you change

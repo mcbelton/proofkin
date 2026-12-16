@@ -157,7 +157,8 @@ for what:
 The member's card says **Upgrading when idle** meanwhile (its `upgrade_status` is
 `waiting`), and asking again answers that it already has a request. Once the step has taken
 the branch, the boss asks the member: the step's task is with it first, so it upgrades once
-that is done. It asks it too once the step is no longer about to take it (it was paused, say,
+that task is between its looks at the pull request (see [below](#the-member-upgrades-while-it-follows-the-pull-request)).
+It asks it too once the step is no longer about to take it (it was paused, say,
 or its run ended). **Upgrade now** isn't held back: the member stops its tasks and restarts
 at once, and the step waits for it as above.
 
@@ -166,6 +167,45 @@ already has, such as one asked while the work before the step still ran, isn't t
 the member upgrades once it is idle, which may be as soon as that work ends, and the step
 waits for it as above.
 
+## The member upgrades while it follows the pull request
+
+Until #2782, a member following an open pull request for its step was busy until the pull
+request was merged or closed, which can take days, so it never upgraded meanwhile: after six
+hours it refused the upgrade (**this agent did not become idle within 6 hours**). Now the
+step holds the member busy only while it looks at its pull request and runs its rounds and
+checks. Between its looks, the member is idle as far as an upgrade goes: it installs one it
+was asked for, or found itself, and restarts. Its branches stay: the branch is on GitHub and
+in its clone, and housekeeping keeps a branch with an open pull request.
+
+As the member restarts, the step answers the boss as a member installing an upgrade does
+(**This agent is installing a Proofkin upgrade; try again shortly**), not as a member its
+owner stopped. The boss's step waits for the member to come back, its card saying so, and
+sends the step to it again on its new release. There the step finds the pull request it
+opened and follows it on, its review and CI-fix rounds where they were: what each round did
+is kept on the pull request itself.
+
+## A peer that holds branches upgrades between rounds
+
+A draining peer (the boss gives it no new squad, `#any` or fallback steps once its request
+has waited an hour: `proofkin plans upgrade-drain`) still takes the work only it can do: the
+pull request step and the rounds (CI fix, conflict, review) of a branch it holds.
+
+Its pull request steps don't hold off its upgrade between their looks ([above](#the-member-upgrades-while-it-follows-the-pull-request)),
+so such a peer upgrades once nothing else runs on it: no other task, and no look, round or
+check of a pull request step. It then:
+
+- **keeps its branches**: the branches stay on GitHub and in its clone through the restart;
+- **resumes their rounds on the new version**: each step it held answers that it is
+  installing an upgrade, the boss waits for it to come back, as for a member that restarts
+  (above), and sends the step to it again, which follows the same pull request on.
+
+Until then the peer may run an older version than its install's binary, as when agents
+share one install and another upgraded it. A round's checks tool still runs at the agent's
+own version: the agent starts it from the binary it runs from while that can still be
+started (on Linux and Windows). Otherwise the install's binary refuses to serve it, and the
+round runs without the checks tool and says why ([a step or round without the checks
+tool](troubleshooting.md#a-step-or-round-without-the-checks-tool)).
+
 ## Tests
 
 - `upgrade::a_pull_request_step_waits_for_the_member_holding_its_branch_and_opens_it_there_once_back`
@@ -173,6 +213,8 @@ waits for it as above.
 - `upgrade::a_pull_request_step_waits_for_the_member_holding_its_branch_to_restart_onto_its_upgrade`
 - `upgrade::a_pull_request_step_waits_for_the_member_that_restarts_onto_its_upgrade_as_its_review_ends`
 - `upgrade::the_boss_asks_the_member_holding_a_branch_to_upgrade_once_its_step_has_taken_it`
+- `pull_reviews::an_agent_following_a_pull_request_upgrades_between_its_looks_and_hands_the_step_back`
+- `lib::agent::peer_upgrade::a_task_that_sets_its_work_aside_lets_an_upgrade_install_and_waits_for_it`
 - `lib::plan::holder_waits` and `lib::agent::upgrade_holds` unit tests (claims in
   `evidence/claims/2111-pull-request-branch-holder.json`).
 

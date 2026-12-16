@@ -976,11 +976,22 @@ impl Inner {
         let mut dropped: Option<String> = None;
         // The heads a lessons repair had (#2816): the boss's, and those it pushed since.
         let mut lessons_heads: HashSet<String> = HashSet::new();
+        // Between its looks it doesn't hold this agent busy: an upgrade installs, and this
+        // agent restarts, meanwhile, and its requester sends it to the new release (#2782).
+        let work = self
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .get(&(*id, task_id))
+            .map(|task| task.work.clone())
+            .unwrap_or_default();
         loop {
             // A lessons repair's round that was refused stops the step (#2816).
             if let Some(why) = asks.lessons_stopped.lock().unwrap().clone() {
                 bail!("{}{why}", crate::pulls::LESSONS_BLOCKED);
             }
+            work.set_aside();
             retry_requested |= tokio::select! {
                 () = tokio::time::sleep(poll_after) => false,
                 () = retry_signal.notified() => true,
@@ -992,6 +1003,7 @@ impl Inner {
                 }
                 Ok(()) = paused.changed() => false,
             };
+            self.upgrades.take_up(&work).await;
             address_requested |= asks.address_reviews.swap(false, Ordering::SeqCst);
             poll_after = look_after(pulls, events.as_ref(), opened);
             if let Some(text) = pulls.rate_notice() {

@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "CHECKS-TOOL-MISSING-SAYS-WHY",
+      "area": "agents",
+      "claim": "Before a pull request round's model runs, the agent starts its checks tool's server (task-checks) once itself, with the MCP handshake and its tool list. A server that exits as it starts, as one of another release that doesn't take an argument does, gives the model no tool: no prompt of the round mentions run_check, and the round's progress and result say why, with the program's exit code and first line on stderr (\"checks tool unavailable: task-checks exited 2 at start: ...\"). A round its worker can't offer the tool, as it has no task-checks program, says so in its progress (\"checks tool not offered: no task-checks program\"), and its result doesn't. The step's card shows a warning with the reason while the step runs, from its progress, and after its round or the step ends, from its last round's result or the step's result (\"Its model worked without the checks tool (...).\", the reason ending at its own closing parenthesis), but not for an earlier result a redo replaces. The warning says, in words and not only by a tooltip, that tests needing loopback, or Git's sh.exe on Windows, can't (or couldn't) run in the model's shell, only in the checks after it. A plan step whose task-checks program fails as it starts runs the same way: none of its model's prompts mentions run_check, and its output says why with the exit code and first stderr line (#2781).",
+      "tests": [
+        "lib::agent::pull_rounds::a_round_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_run_check",
+        "lib::agent::pull_rounds::a_round_not_offered_the_checks_tool_says_why_in_its_progress",
+        "agents::a_step_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_run_check",
+        "ui::pull_request_step_cards_say_whether_they_run_or_wait_and_since_when"
+      ]
+    }
+  ]
+}

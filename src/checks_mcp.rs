@@ -75,6 +75,8 @@ pub fn server(
 ) -> Result<McpServer> {
     let mut args = vec![
         "task-checks".to_owned(),
+        AGENT_VERSION_ARG.to_owned(),
+        VERSION.to_owned(),
         "--dir".to_owned(),
         dir.display().to_string(),
     ];
@@ -126,8 +128,301 @@ pub fn server(
     })
 }
 
+/// Why a task's model gets no checks tool though it has work the tool would run (#2781), as
+/// its progress says it: `why` is "no task-checks program", "the round lacks full access",
+/// "the task has no check the tool runs" or "the provider is Codex".
+pub fn not_offered(why: &str) -> String {
+    format!("checks tool not offered: {why}")
+}
+
+/// How long [`probe`] waits for the server to answer as it starts.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most characters of the server's first line on stderr that [`probe`] keeps.
+const STDERR_KEPT: usize = 200;
+
+/// Starts `server` ([`server`]) as the model's provider will, and asks it for its tools
+/// (#2781): why the model can't have the checks tool when it fails, as "checks tool
+/// unavailable: task-checks exited 2 at start: error: …", with its first line on stderr,
+/// for the task's progress and result. A server of another Proofkin version that refuses an
+/// argument this one gives it fails so. None when it serves [`TOOL`]; the server it started
+/// stops either way.
+pub async fn probe(server: &McpServer) -> Option<String> {
+    probe_within(server, START_TIMEOUT)
+        .await
+        .err()
+        .map(|why| format!("checks tool unavailable: {why}"))
+}
+
+async fn probe_within(server: &McpServer, limit: Duration) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+
+    let program = server
+        .command
+        .as_deref()
+        .ok_or_else(|| "task-checks has no command".to_owned())?;
+    let mut child = tokio::process::Command::new(program)
+        .args(&server.args)
+        .envs(&server.env)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("task-checks couldn't start: {error}"))?;
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        return Err("task-checks couldn't start: no pipes to it".to_owned());
+    };
+    // Read as it comes, so a server that writes much to stderr doesn't block on it.
+    let said = tokio::spawn(async move {
+        let mut text = Vec::new();
+        let _ = stderr.take(16 * 1024).read_to_end(&mut text).await;
+        text
+    });
+    let answered = tokio::time::timeout(limit, ask_tools(stdin, stdout)).await;
+    let first_line = |text: Vec<u8>| {
+        let text = String::from_utf8_lossy(&text);
+        let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+        let line: String = crate::redact::redact(line)
+            .0
+            .chars()
+            .take(STDERR_KEPT)
+            .collect();
+        Some(line)
+    };
+    match answered {
+        Ok(Ok(Ok(tools))) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            said.abort();
+            let served = tools["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == TOOL));
+            if served {
+                Ok(())
+            } else {
+                Err(format!("task-checks serves no `{TOOL}` tool"))
+            }
+        }
+        Ok(Ok(Err(refused))) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            said.abort();
+            Err(format!("task-checks refused to start: {refused}"))
+        }
+        // It closed its input or output: it exited, or is exiting.
+        Ok(Err(_)) => {
+            let exited = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(status)) => match status.code() {
+                    Some(code) => format!("exited {code}"),
+                    None => "was stopped".to_owned(),
+                },
+                _ => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    "closed its output".to_owned()
+                }
+            };
+            let line = tokio::time::timeout(Duration::from_secs(5), said)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(first_line);
+            Err(match line {
+                Some(line) => format!("task-checks {exited} at start: {line}"),
+                None => format!("task-checks {exited} at start"),
+            })
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            said.abort();
+            Err(format!(
+                "task-checks didn't answer within {} s of starting",
+                limit.as_secs()
+            ))
+        }
+    }
+}
+
+/// Initializes the server over `stdin` and `stdout` and lists its tools: the list's result,
+/// or the error message it answered with. An I/O error when it closes either.
+async fn ask_tools(
+    mut stdin: impl AsyncWrite + Unpin,
+    stdout: impl AsyncRead + Unpin,
+) -> std::io::Result<std::result::Result<Value, String>> {
+    let mut lines = BufReader::new(stdout).lines();
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": VERSIONS[0], "capabilities": {},
+            "clientInfo": { "name": "proofkin", "version": env!("CARGO_PKG_VERSION") },
+        } }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    ];
+    let mut reply = Value::Null;
+    for message in messages {
+        if message["id"] == 2 {
+            let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            stdin.write_all(format!("{note}\n").as_bytes()).await?;
+        }
+        stdin.write_all(format!("{message}\n").as_bytes()).await?;
+        stdin.flush().await?;
+        reply = loop {
+            let Some(line) = lines.next_line().await? else {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            };
+            if let Ok(reply) = serde_json::from_str::<Value>(&line)
+                && reply["id"] == message["id"]
+            {
+                break reply;
+            }
+        };
+        if let Some(error) = reply.get("error") {
+            let said = error["message"].as_str().unwrap_or("an error");
+            return Ok(Err(crate::redact::redact(said).0));
+        }
+    }
+    Ok(Ok(reply["result"].clone()))
+}
+
 /// The argument of [`server`] that says what the manifests were when `deps` last ran.
 const DEPS_ARG: &str = "--deps";
+
+/// This program's version, which [`server`] passes as [`AGENT_VERSION_ARG`].
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The argument of [`server`] that names the version of the agent starting the server: one of
+/// another version refuses to serve it ([`version_refusal`], #2781).
+const AGENT_VERSION_ARG: &str = "--agent-version";
+
+/// The longest [`own_program`] waits for a binary to say its version.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why `proofkin task-checks` of this version doesn't serve an agent that says it runs
+/// `agent` (`--agent-version`), or none when they are the same release (#2781). A shared
+/// install's binary can be newer than an agent still running the release before it, and that
+/// agent's prompt and arguments are its own release's.
+pub fn version_refusal(agent: Option<&str>) -> Option<String> {
+    refusal(VERSION, agent)
+}
+
+/// [`version_refusal`] of a `proofkin task-checks` of version `ours`.
+fn refusal(ours: &str, agent: Option<&str>) -> Option<String> {
+    let Some(agent) = agent else {
+        return Some(format!(
+            "task-checks v{ours} refuses an agent that doesn't say its version: restart the \
+             agent after the upgrade"
+        ));
+    };
+    let agent = agent.strip_prefix('v').unwrap_or(agent);
+    if agent == ours {
+        return None;
+    }
+    let older = matches!(
+        (
+            ours.parse::<crate::upgrade::Version>(),
+            agent.parse::<crate::upgrade::Version>(),
+        ),
+        (Ok(ours), Ok(agent)) if ours < agent
+    );
+    let advice = if older {
+        "its install holds an older release; restart the agent or install its release again"
+    } else {
+        "restart the agent after the upgrade"
+    };
+    Some(format!(
+        "task-checks v{ours} refuses agent v{agent}: {advice}"
+    ))
+}
+
+/// The program an agent starts `proofkin task-checks` from, for one `configured` to (#2781):
+/// a binary of this agent's own version. Where an upgrade by another agent of the same install
+/// has replaced `configured` with another release, that is the binary this agent runs from
+/// when it can still be started: on Linux through `/proc`, on Windows under the name the
+/// upgrade moved it to. Otherwise `configured`, which [`server`] tells this agent's version,
+/// so it refuses with [`version_refusal`] rather than serving this agent silently.
+pub async fn own_program(configured: &Path) -> PathBuf {
+    own_of(&candidates(configured), runs_this_version)
+        .await
+        .unwrap_or_else(|| configured.to_path_buf())
+}
+
+/// The first of `candidates` that `ours` says runs this program's version.
+async fn own_of(candidates: &[PathBuf], ours: impl AsyncFn(&Path) -> bool) -> Option<PathBuf> {
+    for candidate in candidates {
+        if ours(candidate).await {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
+
+/// Where a binary of this agent's version may be, for [`own_program`]: `configured` first.
+fn candidates(configured: &Path) -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut found = vec![configured.to_path_buf()];
+    // A binary replaced while it runs stays reachable through its process, as long as it runs;
+    // Linux shows its old path with " (deleted)" after it.
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = std::env::current_exe()
+        && exe
+            .to_str()
+            .map(|path| path.strip_suffix(" (deleted)").unwrap_or(path))
+            .is_some_and(|path| Path::new(path) == configured)
+    {
+        found.push(PathBuf::from(format!("/proc/{}/exe", std::process::id())));
+    }
+    // An upgrade on Windows moves the binary it replaces aside (`proofkin.exe.old-SECONDS`),
+    // which stays while a process runs from it: newest first.
+    #[cfg(windows)]
+    if let (Some(dir), Some(name)) = (configured.parent(), configured.file_name()) {
+        let mut prefix = name.to_os_string();
+        prefix.push(".old-");
+        let mut old: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let seconds = name
+                    .to_str()?
+                    .strip_prefix(prefix.to_str()?)?
+                    .parse()
+                    .ok()?;
+                Some((seconds, entry.path()))
+            })
+            .collect();
+        old.sort_by(|a, b| b.cmp(a));
+        found.extend(old.into_iter().map(|(_, path)| path));
+    }
+    found
+}
+
+/// Whether the binary at `path` says it is this program's version (`--version`). What it said
+/// is kept until the file changes, so a round doesn't start it each time.
+async fn runs_this_version(path: &Path) -> bool {
+    type Seen = std::sync::Mutex<BTreeMap<PathBuf, ((u64, Option<std::time::SystemTime>), bool)>>;
+    static SEEN: std::sync::OnceLock<Seen> = std::sync::OnceLock::new();
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    let stamp = (meta.len(), meta.modified().ok());
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some((at, ours)) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(path)
+        && *at == stamp
+    {
+        return *ours;
+    }
+    let ours = tokio::time::timeout(PROBE_TIMEOUT, crate::upgrade::try_binary(path))
+        .await
+        .is_ok_and(|shown| shown.is_ok_and(|shown| shown == format!("proofkin {VERSION}")));
+    seen.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (stamp, ours));
+    ours
+}
 
 /// What the Cargo manifests in `dir` are, for [`server`] and [`deps_passed`]: a digest of
 /// them, or a value no digest is if it can't be made, so the model's next check runs `deps`
@@ -2558,6 +2853,8 @@ mod tests {
             server.args,
             [
                 "task-checks",
+                "--agent-version",
+                VERSION,
                 "--dir",
                 "/work/tree",
                 "--check",
@@ -2572,6 +2869,52 @@ mod tests {
         assert_eq!(Path::new(home), slots.home.as_path());
         assert_eq!(config["env"][SLOTS_ENV], slots.limit.to_string());
         assert_eq!(config["env"][QUICK_SECS_ENV], slots.quick_secs.to_string());
+    }
+
+    /// Issue #2781: on a shared install whose binary an upgrade by another agent replaced with
+    /// a newer release, an agent starts task-checks from the binary of its own release where it
+    /// still has one, and otherwise from the shared one, telling it the agent's version, which
+    /// it refuses, naming both versions. It never serves the agent silently.
+    #[tokio::test]
+    async fn an_agent_never_starts_a_newer_shared_binary_for_its_checks_silently() {
+        let shared = PathBuf::from("/opt/proofkin/proofkin");
+        let own = PathBuf::from("/opt/proofkin/proofkin.old-1765700000");
+        let ours = async |path: &Path| path == own.as_path();
+        assert_eq!(
+            own_of(&[shared.clone(), own.clone()], &ours).await,
+            Some(own.clone())
+        );
+        assert_eq!(own_of(std::slice::from_ref(&shared), &ours).await, None);
+        // A binary that doesn't say it is this release isn't used in its place.
+        let missing = std::env::temp_dir().join(format!("{}-proofkin", uuid::Uuid::new_v4()));
+        assert_eq!(own_program(&missing).await, missing);
+        let started = server(&shared, Path::new("/work"), &[], None, &Offers::default()).unwrap();
+        let at = started.args.iter().position(|arg| arg == AGENT_VERSION_ARG);
+        assert_eq!(
+            started.args.get(at.unwrap() + 1).map(String::as_str),
+            Some(VERSION)
+        );
+
+        assert_eq!(
+            refusal("0.56.18", Some("0.56.17")).as_deref(),
+            Some(
+                "task-checks v0.56.18 refuses agent v0.56.17: restart the agent after the upgrade"
+            )
+        );
+        assert_eq!(
+            refusal("0.56.17", Some("v0.56.18")).as_deref(),
+            Some(
+                "task-checks v0.56.17 refuses agent v0.56.18: its install holds an older \
+                 release; restart the agent or install its release again"
+            )
+        );
+        assert!(
+            refusal("0.56.18", None)
+                .unwrap()
+                .contains("doesn't say its version")
+        );
+        assert_eq!(refusal("0.56.18", Some("0.56.18")), None);
+        assert_eq!(version_refusal(Some(VERSION)), None);
     }
 
     const CRATE_MANIFEST: &str = concat!(
@@ -2818,6 +3161,8 @@ mod tests {
         #[derive(clap::Parser)]
         struct TaskChecks {
             #[arg(long)]
+            agent_version: Option<String>,
+            #[arg(long)]
             dir: PathBuf,
             #[arg(long = "check")]
             checks: Vec<String>,
@@ -2828,6 +3173,7 @@ mod tests {
         }
         let read = |server: &McpServer| {
             let parsed = <TaskChecks as clap::Parser>::try_parse_from(&server.args).unwrap();
+            assert_eq!(parsed.agent_version.as_deref(), Some(VERSION));
             assert_eq!(parsed.dir, Path::new("/work/tree"));
             assert!(parsed.deps.is_none());
             (parsed.checks, parsed.offers)

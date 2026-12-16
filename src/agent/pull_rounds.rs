@@ -2837,9 +2837,21 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let mut round_runs = None;
         // What its claims gate is judged against, for the tool: kept until the round ends too.
         let mut claims_tests = None;
+        // Why its model works without the tool, for the round's progress and result (#2781).
+        let mut checks_tool = match &self.task_checks {
+            None => Some(crate::checks_mcp::not_offered("no task-checks program")),
+            Some(_) if access < Access::Full => Some(crate::checks_mcp::not_offered(
+                "the round lacks full access",
+            )),
+            Some(_) if provider == Provider::Codex => {
+                Some(crate::checks_mcp::not_offered("the provider is Codex"))
+            }
+            Some(_) => None,
+        };
+        // Why its server failed to start, which its result says too.
+        let mut failed_start = None;
         if let Some(program) = &self.task_checks
-            && access >= Access::Full
-            && provider != Provider::Codex
+            && checks_tool.is_none()
         {
             // A fix of the claims's tool runs check changed from where the round started, and
             // the claims gate.
@@ -2856,12 +2868,27 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 .iter()
                 .filter_map(|(name, command)| command.map(|c| ((*name).clone(), c.clone())))
                 .collect();
+            let program = crate::checks_mcp::own_program(program).await;
             let mut server =
-                crate::checks_mcp::server(program, &wt.path, &commands, None, &offers)?;
+                crate::checks_mcp::server(&program, &wt.path, &commands, None, &offers)?;
             round_runs
                 .insert(crate::checks_mcp::TaskRuns::new()?)
                 .count_in(&mut server)?;
-            ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
+            // A server that fails to start gives the model no tool: its prompt doesn't promise
+            // one, and the round says why.
+            if let Some(why) = crate::checks_mcp::probe(&server).await {
+                eprintln!("{}: pull request round {task_id}: {why}", self.name);
+                offers = crate::checks_mcp::Offers::default();
+                claims_tests = None;
+                drop(round_runs.take());
+                failed_start = Some(why.clone());
+                checks_tool = Some(why);
+            } else {
+                ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
+            }
+        }
+        if let Some(asks) = self.pull_asks(id, task_id) {
+            asks.checks_tool.lock().unwrap().clone_from(&checks_tool);
         }
         // Tests added late must be named in a claim too, or the pull request's claims gate fails.
         let claims_offered = ctx.mcp.contains_key(crate::checks_mcp::SERVER)
@@ -3415,6 +3442,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 let mut details = format!("Model: {model}{why}.");
                 if let Some(note) = &handed_note {
                     details += note;
+                }
+                if let Some(why) = &failed_start {
+                    details += &format!(" Its model worked without the checks tool ({why}).");
                 }
                 let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
                 let passed: Vec<_> = results
@@ -5347,6 +5377,11 @@ mod tests {
 
     impl TimingOut {
         async fn new(model: Staller) -> Self {
+            Self::with_task_checks(model, None).await
+        }
+
+        /// The same, whose worker starts the checks tool's server with `task_checks`.
+        async fn with_task_checks(model: Staller, task_checks: Option<PathBuf>) -> Self {
             let repo = crate::worktree::tests::repo().await;
             let worktrees = tempfile::tempdir().unwrap();
             let root = worktrees.path().join("app");
@@ -5360,6 +5395,7 @@ mod tests {
             let model = Arc::new(model);
             let mut config = crate::agent::tests::local_peer("w1");
             config.executor = Some(model.clone());
+            config.task_checks = task_checks;
             let (agent, events) = crate::agent::Agent::bind(config).await.unwrap();
             let requester = SecretKey::generate().public();
             let asks = Arc::new(PullAsks::default());
@@ -5474,6 +5510,14 @@ mod tests {
                 .get(&(self.requester, 7))
                 .map(|progress| progress.text.clone())
                 .unwrap_or_default()
+        }
+
+        /// What the step's card says of the round's model's checks tool now (#2781).
+        fn checks_tool(&self) -> Option<String> {
+            let progress = self.agent.inner.last_progress.lock().unwrap();
+            progress
+                .get(&(self.requester, 7))
+                .and_then(|progress| progress.checks_tool.as_deref().map(str::to_owned))
         }
 
         /// What the step's card says while the round waits for its next try, once the machine
@@ -5658,6 +5702,79 @@ mod tests {
         assert_eq!(took_words(Duration::from_millis(3_600_400)), "60 minutes");
         assert_eq!(took_words(Duration::from_secs(3_659)), "60 minutes");
         assert_eq!(took_words(Duration::from_millis(59_900)), "59 seconds");
+    }
+
+    /// A `task-checks` program in `dir` that fails as it starts, as one of another release
+    /// that doesn't know an argument it is given does: it says so on stderr and exits 2.
+    fn failing_task_checks(dir: &Path) -> PathBuf {
+        const SAID: &str = "error: unexpected argument '--named-tests' found";
+        if cfg!(windows) {
+            let path = dir.join("task-checks.cmd");
+            let script = format!("@echo off\r\n>&2 echo {SAID}\r\nexit /b 2\r\n");
+            std::fs::write(&path, script).unwrap();
+            path
+        } else {
+            let path = dir.join("task-checks");
+            std::fs::write(&path, format!("#!/bin/sh\necho \"{SAID}\" >&2\nexit 2\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let executable = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&path, executable).unwrap();
+            }
+            path
+        }
+    }
+
+    /// Issue #2781: a round whose `task-checks` program fails as it starts runs its model
+    /// without the checks tool, and its prompt doesn't promise it. The round's progress and
+    /// its result say why: the program's exit code and its first line on stderr.
+    #[tokio::test]
+    async fn a_round_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_run_check() {
+        let bin = tempfile::tempdir().unwrap();
+        let program = failing_task_checks(bin.path());
+        let fx = TimingOut::with_task_checks(Staller::new(0, false, None), Some(program)).await;
+        let (wt, carried) = fx.worktree().await;
+        let fixed = fx
+            .run(&wt, &mut RetryRound::default(), carried)
+            .await
+            .unwrap();
+        let why = "checks tool unavailable: task-checks exited 2 at start: error: unexpected \
+                   argument '--named-tests' found";
+        assert_eq!(fx.checks_tool().as_deref(), Some(why));
+        assert!(
+            fixed.details.contains(&format!(
+                "Its model worked without the checks tool ({why})."
+            )),
+            "{}",
+            fixed.details
+        );
+        let seen = fx.model.seen.lock().unwrap().clone();
+        let [(prompt, _)] = seen.as_slice() else {
+            panic!("one model run: {seen:?}");
+        };
+        assert!(!prompt.contains(crate::checks_mcp::TOOL), "{prompt}");
+        drop(wt);
+        fx.agent.shutdown().await;
+    }
+
+    /// Issue #2781: a round its worker can't offer the checks tool, as it has no `task-checks`
+    /// program, says so in its progress, and why; its result doesn't count it as a failure.
+    #[tokio::test]
+    async fn a_round_not_offered_the_checks_tool_says_why_in_its_progress() {
+        let fx = TimingOut::new(Staller::new(0, false, None)).await;
+        let (wt, carried) = fx.worktree().await;
+        let fixed = fx
+            .run(&wt, &mut RetryRound::default(), carried)
+            .await
+            .unwrap();
+        assert_eq!(
+            fx.checks_tool().as_deref(),
+            Some("checks tool not offered: no task-checks program")
+        );
+        assert!(!fixed.details.contains("checks tool"), "{}", fixed.details);
+        drop(wt);
+        fx.agent.shutdown().await;
     }
 
     /// Issue #1943: while a pull request step's round merges its base branch in, each progress

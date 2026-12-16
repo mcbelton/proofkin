@@ -668,6 +668,53 @@ function stepRestartWords(t) {
   return { lead: null, text: `${r.text.charAt(0).toUpperCase()}${r.text.slice(1)}`, warn: !r.sent_again };
 }
 
+/** Why step task `t`'s model works, or worked, without the checks tool (#2781), and whether it
+ * still does (`now`): its progress says so while it runs; else a pull request step's last
+ * round, or a finished step's result, says "Its model worked without the checks tool (…)."
+ * Null when its model had the tool, or its peer doesn't say. */
+function checksToolGap(t) {
+  const live = t.status === "running" || (t.status === "waiting" && t.progress?.phase === "peer_paused");
+  if (live && t.progress?.checks_tool) return { why: String(t.progress.checks_tool), now: true };
+  const said = live ? t.last_round
+    : t.redo || ["cancelled", "skipped"].includes(t.status) ? null : t.output;
+  const why = checksToolReason(said);
+  return why ? { why, now: false } : null;
+}
+
+/** The reason in "Its model worked without the checks tool (reason)." in `text`, as a round's
+ * result or a step's output ends. The reason may hold parentheses of its own, such as a
+ * program's line on stderr: it ends at the first ")." outside them, or else at the first ").". */
+function checksToolReason(text) {
+  const said = "Its model worked without the checks tool (";
+  const s = String(text ?? "");
+  const at = s.indexOf(said);
+  if (at < 0) return null;
+  const start = at + said.length;
+  const line = s.indexOf("\n", start) < 0 ? s.length : s.indexOf("\n", start);
+  let end = -1;
+  for (let i = start, depth = 0; i < line && end < 0; i++) {
+    if (s[i] === "(") depth++;
+    else if (s[i] === ")" && depth > 0) depth--;
+    else if (s[i] === ")" && s[i + 1] === "." && (i + 2 >= line || /\s/.test(s[i + 2]))) end = i;
+  }
+  if (end < 0) {
+    const first = s.indexOf(").", start);
+    end = first >= 0 && first < line ? first : -1;
+  }
+  const why = end < 0 ? "" : s.slice(start, end).trim();
+  return why || null;
+}
+
+/** The card's warning that its model works, or worked, without the checks tool, with why, and
+ * what that means: its shell's sandbox blocks loopback, and on Windows Git's sh.exe, so the
+ * tests that need them run only in the checks after the model. */
+function checksToolGapNode({ why, now }) {
+  const reason = why.replace(/[.\s]+$/, "");
+  return el("p", { class: "task-meta warn-text step-checks-tool" },
+    el("strong", { text: "Warning:" }),
+    ` ${reason.charAt(0).toUpperCase()}${reason.slice(1)}. Tests that need loopback, or Git's sh.exe on Windows, ${now ? "can't" : "couldn't"} run in the model's shell, only in the checks after it.`);
+}
+
 function taskNode(t, planGoing = false) {
   const retry = stepRetryChoice({ ...t, planGoing }, t.progress, state.runs);
   const elapsed = (t.finished_ms || Date.now()) - t.started_ms;
@@ -793,6 +840,10 @@ function taskNode(t, planGoing = false) {
   if (modelSkips.length) {
     node.append(el("p", { class: "task-meta warn-text step-model-skips", text: modelSkips.join("; ") }));
   }
+  // Its model works, or worked, without the checks tool, so tests that need loopback can't run
+  // in its shell (#2781).
+  const noChecksTool = checksToolGap(t);
+  if (noChecksTool) node.append(checksToolGapNode(noChecksTool));
   if (t.status === "running" && t.last_round) node.append(lastRoundNode(t));
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {

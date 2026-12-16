@@ -147,6 +147,44 @@ pub struct Work {
     _held: Option<Held>,
 }
 
+/// The work a peer's task holds this agent busy with, which a pull request step sets aside
+/// while it waits between its looks at its pull request (#2782): an upgrade installs, and the
+/// agent restarts, between its rounds, not only once its pull request is merged days later.
+#[derive(Clone, Default)]
+pub(super) struct WorkSlot(Arc<Mutex<Slot>>);
+
+#[derive(Default)]
+enum Slot {
+    /// It holds no work: a task served without one, as in tests.
+    #[default]
+    Empty,
+    Held {
+        _work: Work,
+    },
+    /// Set aside: taken up again before its next look.
+    Aside,
+}
+
+impl WorkSlot {
+    pub(super) fn new(work: Work) -> Self {
+        Self(Arc::new(Mutex::new(Slot::Held { _work: work })))
+    }
+
+    /// Stops holding this agent busy until [`Upgrades::take_up`].
+    pub(super) fn set_aside(&self) {
+        let mut slot = self.0.lock().unwrap();
+        if matches!(*slot, Slot::Held { _work: _ }) {
+            *slot = Slot::Aside;
+        }
+    }
+
+    /// It holds this agent busy.
+    #[cfg(test)]
+    pub(super) fn holds(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), Slot::Held { _work: _ })
+    }
+}
+
 /// A restart its owner asked for (`proofkin --upgrade`, through the sign-in service) that
 /// waits for this agent to be idle: the release it restarts to, and what it waits for, by
 /// kind (#1800).
@@ -433,6 +471,23 @@ impl Upgrades {
     pub(super) fn try_work(&self, kind: Option<WorkKind>) -> Option<Work> {
         let work = self.work.clone().try_read_owned().ok()?;
         Some(self.hold(kind, work))
+    }
+
+    /// Holds this agent busy again with the peer's task whose work `slot` set aside, once no
+    /// upgrade or restart holds it idle. Once this agent restarts it never returns: the task
+    /// stops with the agent, and its requester sends it again to the new release (#2782).
+    pub(super) async fn take_up(&self, slot: &WorkSlot) {
+        if !matches!(*slot.0.lock().unwrap(), Slot::Aside) {
+            return;
+        }
+        let work = self.work.clone().read_owned().await;
+        if *self.restarting.borrow() {
+            drop(work);
+            return std::future::pending().await;
+        }
+        *slot.0.lock().unwrap() = Slot::Held {
+            _work: self.hold(Some(WorkKind::PeerTask), work),
+        };
     }
 
     /// A restart its owner asked for waits for this agent to be idle.
@@ -2203,6 +2258,53 @@ mod tests {
         );
         drop(busy);
         tokio::time::resume();
+        worker.shutdown().await;
+    }
+
+    /// Issue #2782: a peer's task that sets its work aside, as a pull request step does between
+    /// its looks at its pull request, no longer holds an upgrade off. Taking it up again waits
+    /// while the upgrade holds the agent idle, and goes on if the upgrade doesn't restart it;
+    /// once the agent restarts, it never goes on, and the agent stays idle.
+    #[tokio::test]
+    async fn a_task_that_sets_its_work_aside_lets_an_upgrade_install_and_waits_for_it() {
+        let (worker, _events) = Agent::bind(crate::agent::tests::local_peer("worker"))
+            .await
+            .unwrap();
+        let upgrades = &worker.inner.upgrades;
+        let work = upgrades.try_work(Some(WorkKind::PeerTask)).unwrap();
+        let slot = WorkSlot::new(work);
+        assert!(upgrades.try_idle().is_none(), "the task holds it busy");
+        slot.set_aside();
+        assert!(!slot.holds());
+        let exclusive = upgrades.try_idle().expect("idle between its looks");
+        let take_up = |slot: WorkSlot| {
+            let inner = worker.inner.clone();
+            tokio::spawn(async move { inner.upgrades.take_up(&slot).await })
+        };
+        let taken = take_up(slot.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!taken.is_finished(), "it waits while the upgrade installs");
+        drop(exclusive);
+        tokio::time::timeout(Duration::from_secs(5), taken)
+            .await
+            .expect("it goes on once the upgrade fails")
+            .unwrap();
+        assert!(slot.holds());
+        assert!(upgrades.try_idle().is_none(), "its look holds it busy");
+
+        slot.set_aside();
+        let exclusive = upgrades.try_idle().unwrap();
+        let taken = take_up(slot.clone());
+        upgrades.restarting.send_replace(true);
+        drop(exclusive);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !taken.is_finished(),
+            "it never goes on once the agent restarts"
+        );
+        assert!(!slot.holds());
+        assert!(upgrades.try_idle().is_some(), "the restart finds it idle");
+        taken.abort();
         worker.shutdown().await;
     }
 }

@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PEER-UPGRADE-FOLLOWING-PR-2782",
+      "area": "peer upgrades",
+      "claim": "A peer following an open pull request for a pull request step holds itself busy only while the step looks at its pull request and runs its rounds and checks, not between its looks: an upgrade it was asked for or found itself installs then and the peer restarts, rather than wait for the pull request to be merged and refuse after six hours. Taking the work up again waits while the upgrade holds the peer idle, goes on if the upgrade doesn't restart it, and never goes on once the peer restarts. As the peer restarts, the step answers, refused, that the peer is installing a Proofkin upgrade, as a task it refuses for one does, so its requester waits for it and sends the step again to the new release; the pull request stays open and its branch as it was (issue #2782).",
+      "tests": [
+        "pull_reviews::an_agent_following_a_pull_request_upgrades_between_its_looks_and_hands_the_step_back",
+        "lib::agent::peer_upgrade::a_task_that_sets_its_work_aside_lets_an_upgrade_install_and_waits_for_it"
+      ]
+    }
+  ]
+}
