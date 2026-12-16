@@ -511,20 +511,21 @@ impl RunRecord {
     }
 
     /// What the pull request CI that `record`'s step left checks to, or deferred a check that
-    /// fails without the change to, says: proven once a pull request step of its folder signed
-    /// (`pull_request` in its evidence, never its output text) that its merged head's CI
-    /// passed, pending while one hasn't finished, else unverified.
+    /// fails without the change to, says: proven once a pull request step that ships its work
+    /// (see [`RunRecord::ships`]) signed (`pull_request` in its evidence, never its output
+    /// text) that its merged head's CI passed, pending while one hasn't finished, else
+    /// unverified.
     fn ci_gate(&self, record: &StepRecord) -> Verdict {
         self.ci_decision(record).0
     }
 
     /// [`RunRecord::ci_gate`]'s verdict, with the merged pull request that decided it: the one
-    /// whose CI passed, else the first a pull request step of the folder signed.
+    /// whose CI passed, else the first a pull request step that ships the work signed.
     fn ci_decision(&self, record: &StepRecord) -> (Verdict, Option<&MergedPullRequest>) {
         let mut pending = false;
         let mut signed = None;
         for s in &self.steps {
-            if !s.step.pr || s.step.share != record.step.share {
+            if !self.ships(s, record) {
                 continue;
             }
             match &s.state {
@@ -556,9 +557,44 @@ impl RunRecord {
         (verdict, signed)
     }
 
+    /// The steps `id` waits for in this run, directly or through others.
+    fn waits_for(&self, id: &str) -> std::collections::BTreeSet<String> {
+        let mut found = std::collections::BTreeSet::new();
+        let mut todo = vec![id.to_owned()];
+        while let Some(current) = todo.pop() {
+            if let Some(s) = self.steps.iter().find(|s| s.step.id == current) {
+                for dep in &s.step.after {
+                    if found.insert(dep.clone()) {
+                        todo.push(dep.clone());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether pull request step `pr` ships `record`'s work, as the plan maps a pull request
+    /// to its work (see [`crate::plan::pr_sources`]): it is of the same folder and waits for
+    /// it, and no earlier pull request step of that folder it waits for already ships it. So
+    /// in `work1 -> ship1 -> work2 -> ship2` only `ship2`'s CI decides for `work2`.
+    fn ships(&self, pr: &StepRecord, record: &StepRecord) -> bool {
+        if !pr.step.pr || pr.step.share != record.step.share {
+            return false;
+        }
+        let before = self.waits_for(&pr.step.id);
+        before.contains(&record.step.id)
+            && !self.steps.iter().any(|earlier| {
+                earlier.step.pr
+                    && earlier.step.share == pr.step.share
+                    && before.contains(&earlier.step.id)
+                    && self.waits_for(&earlier.step.id).contains(&record.step.id)
+            })
+    }
+
     /// What the run report says on a done step for each check that failed on its worker
     /// without the change too: "`test` failed on belton-devbox without the change too; the
-    /// merged head's CI passed it (PR #2836)".
+    /// merged head's CI passed (PR #2836)". That CI passed as a whole: it may not run a check
+    /// of that name.
     fn deferred_lines(&self, record: &StepRecord) -> Vec<String> {
         let StepState::Done {
             evidence: Some(e),
@@ -575,7 +611,7 @@ impl RunRecord {
         }
         let decided = match self.ci_decision(record) {
             (Verdict::Proven, Some(pull)) => {
-                format!("the merged head's CI passed it (PR #{})", pull.number)
+                format!("the merged head's CI passed (PR #{})", pull.number)
             }
             (Verdict::Pending, _) => {
                 "the pull request's CI decides once its pull request step ends".to_owned()
@@ -1930,7 +1966,7 @@ mod tests {
         assert!(
             report.contains(
                 "- `test` failed on belton-devbox without the change too; the merged head's CI \
-                 passed it (PR #2836)\n"
+                 passed (PR #2836)\n"
             ),
             "{report}"
         );
@@ -1989,6 +2025,52 @@ mod tests {
             assert!(!run.passed());
             assert!(!run.render_markdown().contains("without the change too"));
         }
+    }
+
+    /// #2853: in a folder's `work1 -> ship1 -> work2 -> ship2`, only `ship2`'s CI decides for
+    /// `work2`'s deferred check: `ship1`'s passing CI never tested that work.
+    #[test]
+    fn a_deferred_check_is_decided_only_by_the_pull_request_that_ships_its_work() {
+        let text = "claim: C-1 the first part works\n\
+                    claim: C-2 the second part works\n\
+                    work1 @belton-devbox:repo verify=fmt,test claims=C-1 Do one\n\
+                    ship1 after work1 pr @belton-devbox:repo Ship one\n\
+                    work2 after ship1 @belton-devbox:repo verify=fmt,test claims=C-2 Do two\n\
+                    ship2 after work2 pr @belton-devbox:repo Ship two";
+        let d = Deferred {
+            key: SecretKey::generate(),
+            text,
+            plan: Plan::parse(text).unwrap(),
+        };
+        let run = |ship2: StepState| {
+            let states = BTreeMap::from([
+                ("work1".to_owned(), d.review(true)),
+                ("ship1".to_owned(), d.shipped("SUCCESS")),
+                ("work2".to_owned(), d.review(true)),
+                ("ship2".to_owned(), ship2),
+            ]);
+            let mut run = RunRecord::new("boss", "x", text, &d.plan, &states, 0);
+            run.peer_ids
+                .insert("belton-devbox".into(), d.key.public().to_string());
+            run
+        };
+        let running = run(StepState::Running {
+            peer: "belton-devbox".into(),
+            progress: None,
+        });
+        assert_eq!(verdicts(&running), vec![Verdict::Proven, Verdict::Pending]);
+        assert!(!running.passed());
+        let failed = run(d.shipped("FAILURE"));
+        assert_eq!(
+            verdicts(&failed),
+            vec![Verdict::Proven, Verdict::Unverified]
+        );
+        assert!(!failed.passed());
+        assert!(failed.render_markdown().contains(
+            "- `test` failed on belton-devbox without the change too; the merged head's CI \
+                 didn't pass (PR #2836), so it stays unverified\n"
+        ));
+        assert!(run(d.shipped("SUCCESS")).passed());
     }
 
     /// #1894: on Azure Repos a merged pull request's checks are its Azure Pipelines builds, so

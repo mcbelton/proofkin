@@ -6219,8 +6219,11 @@ ship after ok pr @alice:shop
   as a review step that committed nothing. The gate reads that signed evidence, not the
   step's output text, and `proofkin runs verify` accepts it. The run report says it on the
   step, for example: "`test` failed on belton-devbox without the change too; the merged
-  head's CI passed it (PR #2836)". A run whose claims are all proven that way passes, and its
-  tracking issue closes like that of any passing run. A check that fails only with the change
+  head's CI passed (PR #2836)". That is CI's overall verdict, not that it ran a check of that
+  name. Only the pull request step that ships the step's work decides: in a folder's
+  `work1 -> ship1 -> work2 -> ship2`, `ship1`'s CI doesn't count for `work2`. A run whose
+  claims are all proven that way passes, and its tracking issue closes like that of any
+  passing run. A check that fails only with the change
   (not without it) still leaves its step unverified, whatever CI says.
 - **CI fixes in such a folder** run the work's quick checks, not the ones the folder's CI
   also runs: CI runs those again on the fix. When CI's log names failing tests, the round
@@ -6941,7 +6944,7 @@ For the step's claims such a check counts as left to the pull request's CI (#285
 step's other checks pass, they are proven when its folder's pull request step signed that the
 merged head's CI passed, pending while that step runs, and unverified otherwise; a failure the
 change caused leaves them unverified whatever CI says. The run report says it on the step:
-"`test` failed on belton-devbox without the change too; the merged head's CI passed it (PR
+"`test` failed on belton-devbox without the change too; the merged head's CI passed (PR
 #2836)". Its signed evidence then also records the merged head's checks, when they passed, as it
 does for checks the boss left to CI (issue #2853).
 
