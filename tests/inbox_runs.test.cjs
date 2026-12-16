@@ -4,7 +4,8 @@
 // and an API that records each request and answers as the agent's GET /api/inbox, GET
 // /api/inbox/runs and GET /api/inbox/follows would, and as its answers to a proposal (POST
 // /api/inbox/runs/{run}/proposals/{n}/{grade,edit,sign-off,decline,undo}) and to a follow (POST
-// /api/inbox/follows/{id}/{extend,stop}) would.
+// /api/inbox/follows/{id}/{extend,stop}) would, and as its answer to a request's Context choice
+// (POST /api/inbox/requests/{id}/context, #2826) would.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -598,6 +599,66 @@ const kept = (changed, n) => {
   answer = listing;
   await S.loadInbox();
   requests.length = 0;
+  // ---------- what a reply's draft reads (#2826) ----------
+  // A reply's draft says what it used, and Context… lists what its request's drafts can read,
+  // each source a box, a source it couldn't read saying why under them.
+  const sources = [
+    { key: "thread", kind: "thread", label: "This thread: 3 messages (none after the question)", on: true, default_on: true },
+    { key: "topic:release", kind: "topic", label: "The topic release: 2 entries", on: true, default_on: true, why: "it couldn't be read: the topic's file is missing" },
+  ];
+  const used = "Used: This thread: 3 messages (none after the question). No new messages since the question.";
+  const reading = { ...run, id: "2f3a4b5c", at: 18, at_ms: 18000, dropped: [], proposals: [{ ...reply, context: { line: used, sources } }] };
+  agent.runs = [agent.runs[0], reading];
+  await S.loadInbox();
+  requests.length = 0;
+  assert.equal(words(card("2f3a4b5c-1").querySelector(".inbox-proposal-used")), used);
+  assert.deepEqual(buttons(card("2f3a4b5c-1")), ["Edit…", "Decline", "Post the reply", "Context…"]);
+  assert.ok(!buttons(card("0c1d2e3f-2")).includes("Context…"), "a draft that read nothing around it offers none");
+  assert.ok(!buttons(card("0c1d2e3f-4")).includes("Context…"), "nor one made");
+  await fire(control("2f3a4b5c-1-context"), "click");
+  const contextForm = () => $("#inbox-p-2f3a4b5c-1-context");
+  const boxes = () => contextForm().querySelectorAll(".draft-context-list input");
+  assert.deepEqual(contextForm().querySelectorAll(".draft-context-list label").map(words), sources.map((s) => s.label));
+  assert.deepEqual(boxes().map((b) => b.checked), [true, true]);
+  assert.equal(words($("#inbox-p-2f3a4b5c-1-context-hint")), "The topic release: 2 entries: it couldn't be read: the topic's file is missing.");
+  assert.equal(document.activeElement, boxes()[0]);
+  assert.equal(control("2f3a4b5c-1-context").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(contextForm().querySelector(".form-actions").children.map(words), ["Cancel", "Draft again"]);
+  // A refusal shows in the form in the agent's words, keeping what was ticked.
+  boxes()[0].checked = false;
+  await fire(boxes()[0], "change");
+  const refusal = "each of off is a key or an ID of 1 to 300 characters";
+  answer = (call) => (call.startsWith("POST") ? { status: 400, body: { error: refusal, field: "context" } } : listing(call));
+  await fire(contextForm(), "submit");
+  assert.equal(words($("#inbox-p-2f3a4b5c-1-context-error")), refusal);
+  assert.deepEqual(boxes().map((b) => b.checked), [false, true]);
+  assert.equal(document.activeElement, boxes()[0]);
+  // Saved with the request, which its handlers draft again with; Draft again says "Saving…".
+  const choice = { off: ["thread"], left_out: [], added: [] };
+  release = deferred();
+  const choosing = fire(contextForm(), "submit");
+  await tick();
+  assert.equal(words(control("2f3a4b5c-1-context-save")), "Saving…");
+  release({ body: { request: { ...asked, context: { off: ["thread"] } }, tallies: {} } });
+  await choosing;
+  assert.deepEqual(requests.splice(0), [
+    `POST /api/inbox/requests/a1b2c3d4/context ${JSON.stringify(choice)}`, `POST /api/inbox/requests/a1b2c3d4/context ${JSON.stringify(choice)}`,
+  ]);
+  assert.equal(contextForm(), null);
+  assert.deepEqual(toasts.splice(0), [{ text: "Saved what its replies read: its handlers draft them again", kind: undefined }]);
+  assert.equal(document.activeElement, control("2f3a4b5c-1-context"));
+  // Opened again, it is ticked as the request chose; Escape closes it, sending nothing.
+  answer = listing;
+  await fire(control("2f3a4b5c-1-context"), "click");
+  assert.deepEqual(boxes().map((b) => b.checked), [false, true]);
+  await fire(boxes()[1], "keydown", { key: "Escape" });
+  assert.equal(contextForm(), null);
+  assert.equal(document.activeElement, control("2f3a4b5c-1-context"));
+  assert.deepEqual(requests, []);
+  inbox.requests = [asked, other];
+  agent.runs = [agent.runs[0]];
+  await S.loadInbox();
+  requests.length = 0;
   // ---------- what can't be read ----------
   answer = (call) => (call === "GET /api/inbox/runs" ? { status: 500, body: { error: "parsing inbox/runs.json: expected value" } } : listing(call));
   await S.loadInbox();
@@ -606,7 +667,7 @@ const kept = (changed, n) => {
   assert.ok(card("0c1d2e3f-1"), "the runs last read stay");
   assert.deepEqual(toasts, []);
 
-  console.log("ok: under each request, the Inbox panel shows its handlers' follows with Extend… and Stop, and their runs, each proposal with what became of it: a practice draft to grade, a change to edit, sign off by its SHA-256 or decline, and Undo where its host allows");
+  console.log("ok: under each request, the Inbox panel shows its handlers' follows with Extend… and Stop, and their runs, each proposal with what became of it: a practice draft to grade, a change to edit, sign off by its SHA-256 or decline, and Undo where its host allows; a reply's draft says what it used, and Context… saves what its request's drafts read");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "STAND-TEAMS-HTML-TEMPLATE",
+      "area": "stand-in",
+      "claim": "Teams HTML, the template reply (#2825): the stand-in posts its template reply as Teams HTML (contentType html), simple HTML of its text: a paragraph for each part, its lines kept as <br>, its text escaped again, so HTML in the model's output stays text.",
+      "tests": [
+        "lib::standin::teams_html::a_template_reply_is_simple_html",
+        "lib::standin::chats::deciding::replies_are_posted_quoting_the_question_with_the_label_once_within_the_limits"
+      ]
+    },
+    {
+      "id": "STAND-TEAMS-HTML-OWNER",
+      "area": "stand-in",
+      "claim": "Teams HTML, the owner's answers and held drafts (#2825): the owner's answer from the queue is read as Markdown and posted as sanitized Teams HTML, its paragraphs, line breaks, lists, bold, italics, code and links kept, and scripts, event handlers, styles and images, remote ones included, taken out. A held draft keeps its sanitized HTML, and Send posts that HTML, sanitized again, between the reply's label and its other lines.",
+      "tests": [
+        "lib::standin::teams_html::markdown_becomes_sanitized_teams_html",
+        "lib::standin::answers::an_owner_answer_in_markdown_is_sent_as_sanitized_teams_html",
+        "lib::standin::drafts::send_posts_the_held_drafts_sanitized_html"
+      ]
+    },
+    {
+      "id": "STAND-TEAMS-HTML-QUESTION",
+      "area": "stand-in",
+      "claim": "Teams HTML, the reading pane (#2825): the queue's and the log's entries give a Teams question's formatting as question_html, and a held draft's as held_draft.html, sanitized again as they are served: formatting and web links kept, a table as one paragraph of rows, and scripts, event handlers, styles, images and mention tags taken out; null for a question in plain text.",
+      "tests": [
+        "lib::standin::teams_html::a_questions_html_keeps_its_formatting_inert",
+        "lib::ui::standin::an_entry_gives_its_questions_and_its_drafts_html_sanitized_again"
+      ]
+    },
+    {
+      "id": "STAND-TEAMS-HTML-READING",
+      "area": "stand-in",
+      "claim": "Teams HTML, shown inert in the reading pane (#2825): the web UI draws a question's question_html and a held draft's html with the page's own elements, never the browser's HTML parser: bold, italics, lists, code and paragraphs kept; each link only to a web address, its destination host shown after its text, opening in a new tab with no referrer; hidden characters shown as markers with their count. Images, scripts, event handlers, styles and other links never show, nothing is loaded, and a question or a draft without HTML stays plain text.",
+      "tests": [
+        "ui::the_standin_reading_pane_shows_a_questions_and_a_held_drafts_formatting_inert"
+      ]
+    }
+  ]
+}

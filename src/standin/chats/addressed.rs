@@ -415,9 +415,9 @@ mod tests {
         assert_eq!(posts[0]["jsonBody"]["messageIds"], json!(["group-1"]));
         let text = posts[0]["jsonBody"]["replyMessage"]["body"]["content"].as_str();
         let text = text.unwrap();
-        assert!(text.starts_with("Alice Smith's stand-in (AI)"), "{text}");
+        assert!(text.starts_with("<p>Alice Smith's stand-in (AI)"), "{text}");
         assert!(text.contains("4 June"), "{text}");
-        assert!(text.ends_with("Alice Smith can confirm."), "{text}");
+        assert!(text.ends_with("Alice Smith can confirm.</p>"), "{text}");
         let decided = decided(&alice);
         assert_eq!(decided[1].1, Decision::Skip, "the chat's cooldown holds");
 
@@ -591,8 +591,10 @@ mod tests {
             at: 0,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         }
     }
 }

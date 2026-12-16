@@ -216,16 +216,22 @@ function mdTable(rows, refs = {}) {
     mdEl("tbody", {}, ...body.map((r) => mdEl("tr", {}, ...cells(r).map((c) => mdEl("td", {}, inlineMd(c, refs))))))));
 }
 
+/// The note that text from outside starts with when it holds hidden characters: how many
+/// `text` holds, all of it counted; null when it holds none.
+function mdHiddenNote(text) {
+  const hidden = mdHiddenCount(text);
+  if (!hidden) return null;
+  return mdEl("p", {
+    class: "md-hidden-count", role: "note",
+    text: `${hidden} hidden character${hidden === 1 ? "" : "s"} (invisible or text direction controls) in this text, shown as ⟨U+…⟩ markers.`,
+  });
+}
+
 function renderMarkdown(text, refs = {}) {
   const root = mdEl("div", { class: "md" });
-  // Text from outside says first how many hidden characters it holds, all of it counted.
-  const hidden = refs.untrusted ? mdHiddenCount(text) : 0;
-  if (hidden) {
-    root.append(mdEl("p", {
-      class: "md-hidden-count", role: "note",
-      text: `${hidden} hidden character${hidden === 1 ? "" : "s"} (invisible or text direction controls) in this text, shown as ⟨U+…⟩ markers.`,
-    }));
-  }
+  // Text from outside says first how many hidden characters it holds.
+  const note = refs.untrusted ? mdHiddenNote(text) : null;
+  if (note) root.append(note);
   return mdBlocks(text, refs, root);
 }
 

@@ -3335,15 +3335,102 @@ function standinQuestionNodes(blocks) {
   });
 }
 
+// ---------- a question's and a draft's Teams formatting, drawn inert (#2825) ----------
+
+// The tags of the sanitized Teams HTML the API gives (src/standin/teams_html.rs TAGS) but
+// links, and the element the page draws each as.
+const STANDIN_HTML_TAGS = { p: "p", br: "br", ul: "ul", ol: "ol", li: "li", b: "strong", i: "em", code: "code" };
+// The entities such HTML is written with, and those a browser reads as often.
+const STANDIN_HTML_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: "\u00a0" };
+
+/// `text`, HTML text or an attribute's value, with its entities read; one it doesn't know stays
+/// as written.
+function standinHtmlEntities(text) {
+  return text.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (whole, name) => {
+    if (name[0] !== "#") return STANDIN_HTML_ENTITIES[name.toLowerCase()] ?? whole;
+    const code = /^#x/i.test(name) ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+  });
+}
+
+/// `html`, a question's `question_html` or a draft's `html` as the API gives them, as a tree of
+/// `{ text }` and `{ tag, href, children }`. It is read here, never by the browser's HTML
+/// parser, so nothing in it becomes an element of the page by itself: a tag of
+/// STANDIN_HTML_TAGS or a link becomes a node, any other tag and a comment go (the text inside
+/// stays text), an end tag closes the nearest open one of its name, and entities are read.
+function standinHtmlTree(html) {
+  const source = String(html ?? "");
+  const root = { tag: "", children: [] };
+  const open = [root];
+  const text = (part) => {
+    if (part) open.at(-1).children.push({ text: standinHtmlEntities(part) });
+  };
+  let last = 0;
+  for (const m of source.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][\w-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)) {
+    text(source.slice(last, m.index));
+    last = m.index + m[0].length;
+    const tag = m[2]?.toLowerCase();
+    if (!tag || (tag !== "a" && !Object.hasOwn(STANDIN_HTML_TAGS, tag))) continue;
+    if (m[1]) {
+      const at = open.findLastIndex((node) => node.tag === tag);
+      if (at > 0) open.length = at;
+      continue;
+    }
+    const href = tag === "a" ? /(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(m[3]) : null;
+    const node = { tag, href: href ? standinHtmlEntities(href[1] ?? href[2]).trim() : "", children: [] };
+    open.at(-1).children.push(node);
+    if (tag !== "br") open.push(node);
+  }
+  text(source.slice(last));
+  return root.children;
+}
+
+/// The text a tree's `nodes` read (standinHtmlTree).
+function standinHtmlText(nodes) {
+  return nodes.map((node) => (node.text !== undefined ? node.text : standinHtmlText(node.children))).join("");
+}
+
+/// A tree's `nodes` (standinHtmlTree) as the page's own elements, drawn inert as text from
+/// outside is (ui/markdown.js, #2624): text only in text nodes, each hidden character shown as a
+/// marker; the formatting the tags keep; and a link only to a web address whose host shows, that
+/// host after its text, opening in a new tab with no referrer. Any other link shows its text
+/// only. Nothing it draws loads anything.
+function standinHtmlNodes(nodes) {
+  const refs = { untrusted: true };
+  return nodes.flatMap((node) => {
+    if (node.text !== undefined) return mdShow(node.text, refs);
+    if (node.tag === "a") {
+      const label = standinHtmlText(node.children).trim() || node.href;
+      const linkable = /^https?:[/][/]./i.test(node.href) && !mdHiddenCount(node.href) && mdHost(node.href) !== "";
+      return linkable ? [mdLink(label, node.href, refs)] : standinHtmlNodes(node.children);
+    }
+    const tag = STANDIN_HTML_TAGS[node.tag];
+    return [tag === "br" ? el("br") : el(tag, {}, ...standinHtmlNodes(node.children))];
+  });
+}
+
+/// `html`, sanitized Teams HTML from the API, drawn inert (standinHtmlNodes) in a `tag` element
+/// with `attrs`: first a note of how many hidden characters it holds, if any.
+function standinFormatted(tag, attrs, html) {
+  const tree = standinHtmlTree(html);
+  return el(tag, { ...attrs, class: `${attrs.class ?? ""} standin-formatted md`.trim() },
+    mdHiddenNote(standinHtmlText(tree)), ...standinHtmlNodes(tree));
+}
+
 /// The question of `entry` as the queue, the log and the reactions show it (`where`): under
 /// "Question:", in a block of its own apart from what was asked when and the reply, laid out as
-/// it was asked (see [`standinQuestionBlocks`]). A long one shows clamped, with a button that
-/// shows it whole and folds it again, which a redraw keeps; where it fits, the button goes.
+/// it was asked (see [`standinQuestionBlocks`]), or, for a Teams question with its formatting
+/// (`question_html`, #2825), with that formatting, drawn inert (see [`standinFormatted`]). A
+/// long one shows clamped, with a button that shows it whole and folds it again, which a redraw
+/// keeps; where it fits, the button goes.
 function standinQuestionShown(entry, where) {
   const text = standinQuestion(entry) ?? "";
   const blocks = standinQuestionBlocks(text);
   const id = `standin-question-${where}-${String(entry.id).replace(/[^\w-]/g, "_")}`;
-  const body = el("blockquote", { class: "standin-quote standin-question-text", id }, ...standinQuestionNodes(blocks));
+  const quote = { class: "standin-quote standin-question-text", id };
+  const body = entry.question_html
+    ? standinFormatted("blockquote", quote, entry.question_html)
+    : el("blockquote", quote, ...standinQuestionNodes(blocks));
   const box = el("div", { class: "standin-question" }, el("p", { class: "muted small", id: `${id}-label`, text: "Question:" }), body);
   if (standinQuestionLines(blocks) <= STANDIN_QUESTION_LINES && text.length <= STANDIN_QUESTION_CHARS) return box;
   const key = `${where} ${entry.id}`;
@@ -4232,7 +4319,8 @@ function standinHeldWhy(draft) {
 }
 
 /// The stand-in's draft answer to `entry`, as the stand-in wrote it or the owner edited it,
-/// with its topic and sources, and whether it was edited, sent or discarded.
+/// with its formatting where the draft keeps it as Teams HTML (`html`, #2825), drawn inert as a
+/// question is; with its topic and sources, and whether it was edited, sent or discarded.
 function standinDraft(entry) {
   const draft = entry.draft;
   if (!draft) return null;
@@ -4245,7 +4333,9 @@ function standinDraft(entry) {
   return el("div", { class: "standin-draft small" },
     standinHeldWhy(draft),
     el("p", { class: "muted", text: `The stand-in's draft answer, from the topic ${draft.topic}:` }),
-    el("p", { class: "standin-reply", text: draft.answer }),
+    draft.html
+      ? standinFormatted("div", { class: "standin-reply standin-written" }, draft.html)
+      : el("p", { class: "standin-reply", text: draft.answer }),
     sources.length ? el("ul", { class: "plain-list" }, ...sources.map(standinSource)) : null,
     notes.length ? el("p", { class: "muted", text: `${notes.join(". ")}.` }) : null);
 }
@@ -4642,7 +4732,9 @@ const STANDIN_COMPOSE_PREVIEW = 120;
 // typed, a draft the model is working on and a send's idempotency key outlive the pane's
 // redraws and the owner reading other messages; whether it is hidden; whether Your answer is
 // the model's draft (`drafted`, sent with its AI label), the draft's sources, what it was
-// drafted without and the Microsoft 365 search it ran; what Undo brings back (`before`); the
+// drafted without, the Microsoft 365 search it ran and the line of what it used (`used`); what
+// the owner chose it reads (`context`: what the agent said it would read, and what is ticked,
+// #2826); what Undo brings back (`before`); the
 // draft the model is working on (`busy`: its button, the button's label and what it holds);
 // whether the message no longer takes it (`gone`); where it went when the reply started
 // (`shownTo`); and what the form held then (`initial`). In memory only: nothing of a reply is
@@ -4703,7 +4795,8 @@ function standinComposeNew(entry, mode) {
   const error = (name) => part(`${name}-error`, "p", { class: "form-error field-error", role: "alert" });
   const state = {
     id: entry.id, entry, mode, who, prefix: p, parts, form: null, hidden: false, gone: false, busy: null,
-    drafted: false, sources: [], leftOut: [], searched: null, before: null,
+    drafted: false, sources: [], leftOut: [], searched: null, used: null, before: null,
+    context: { read: null, loading: false, pick: draftContextPick(null) },
     shownTo: standinSendable(entry) ? entry.send_to.shown : null, initial: null,
   };
   const held = edit ? null : entry.held_draft ?? null;
@@ -4748,11 +4841,17 @@ function standinComposeNew(entry, mode) {
       part("drafting", "div", { class: "standin-compose-drafting", hidden: Boolean(never) },
         el("div", { class: "standin-compose-row" },
           part("draft", "button", { type: "button", class: "btn", "data-icon": "sparkle", "aria-describedby": ids("draft-hint"), text: "Draft" }),
-          part("undo", "button", { type: "button", class: "btn", "data-icon": "reset", hidden: true, text: "Undo" })),
+          part("undo", "button", { type: "button", class: "btn", "data-icon": "reset", hidden: true, text: "Undo" }),
+          part("context-toggle", "button", {
+            type: "button", class: "btn", "aria-expanded": "false", "aria-controls": `${p}-context`, text: "Context…",
+          })),
         part("draft-hint", "span", {
           class: "muted small",
-          text: "Asks the stand-in's model for an answer in your voice, from the question, the messages before it, the topic's knowledge, your earlier answers and, where the topic has a Microsoft 365 search, what that search finds in your Microsoft 365 now. It replaces Your answer; Undo brings back what was there. Nothing is sent.",
+          text: "Asks the stand-in's model for an answer in your voice, from the question, the messages of its thread or the mails of its conversation, the topic's knowledge, your earlier answers and, where the topic has a Microsoft 365 search, what that search finds in your Microsoft 365 now. Context… shows what it reads, to leave some out or add an MCP source. It replaces Your answer; Undo brings back what was there. Nothing is sent.",
         }),
+        part("context", "div", { class: "standin-compose-context", hidden: true },
+          part("context-body", "div", { class: "standin-compose-context-body" }),
+          error("context")),
         part("sources", "div", { class: "standin-compose-sources small", hidden: true }),
         el("div", { class: "field" },
           el("label", { for: note.id, text: "How should it change?" }),
@@ -4822,6 +4921,7 @@ function standinComposeNew(entry, mode) {
     parts.draft.addEventListener("click", () => standinComposeDraft(state, false));
     parts.redraft.addEventListener("click", () => standinComposeDraft(state, true));
     parts.undo.addEventListener("click", () => standinComposeUndo(state));
+    parts["context-toggle"].addEventListener("click", () => standinComposeContextToggle(state));
     // Your answer emptied is no longer the model's draft: what is typed next is the owner's own.
     text.addEventListener("input", () => {
       if (text.value.trim() || !state.drafted) return;
@@ -4829,6 +4929,7 @@ function standinComposeNew(entry, mode) {
       state.sources = [];
       state.leftOut = [];
       state.searched = null;
+      state.used = null;
       standinComposeDrafted(state);
     });
     // Enter in How should it change? redrafts, rather than sending the answer.
@@ -5028,14 +5129,16 @@ function standinComposeShow(state) {
           : "Goes nowhere yet: tick Send to asker, Save to topic, or both.";
 }
 
-/// Shows what the reply `state` knows of the draft in Your answer: its sources, the Microsoft
-/// 365 search it ran and what it was drafted without, Undo when there is something to bring
-/// back, and hints that say whether sending or saving it adds the stand-in's AI label.
+/// Shows what the reply `state` knows of the draft in Your answer: what it used (#2826), its
+/// sources, the Microsoft 365 search it ran and what it was drafted without, Undo when there is
+/// something to bring back, and hints that say whether sending or saving it adds the stand-in's
+/// AI label.
 function standinComposeDrafted(state) {
-  const { parts, entry, drafted, sources, leftOut, searched, before } = state;
+  const { parts, entry, drafted, sources, leftOut, searched, used, before } = state;
   const shown = sources.map((s) => (s.shown ? el("li", { text: s.shown }) : standinSource(s)));
-  parts.sources.hidden = !drafted || (!shown.length && !leftOut.length && !searched);
+  parts.sources.hidden = !drafted || (!shown.length && !leftOut.length && !searched && !used);
   parts.sources.replaceChildren(...[
+    used ? el("p", { class: "muted standin-compose-used", text: used }) : null,
     shown.length ? el("p", { class: "muted", text: "The draft's sources:" }) : null,
     shown.length ? el("ul", { class: "plain-list" }, ...shown) : null,
     searched ? el("p", { class: "muted", text: `Searched Microsoft 365: ${searched}.` }) : null,
@@ -5053,6 +5156,81 @@ function standinComposeDrafted(state) {
     : drafted
       ? "Adds the question and your answer to the topic's knowledge as an FAQ entry, with the AI label and a line saying you reviewed it, so the stand-in answers from it next time."
       : "Adds the question and your answer to the topic's knowledge as an FAQ entry, so the stand-in answers from it next time.";
+}
+
+/// Context… on the reply `state` (#2826): shows what its draft reads, read from the agent the
+/// first time it shows, or hides it again, keeping what was ticked.
+function standinComposeContextToggle(state) {
+  const { parts } = state;
+  const open = parts.context.hidden;
+  parts.context.hidden = !open;
+  parts["context-toggle"].setAttribute("aria-expanded", String(open));
+  if (open && !state.context.read && !state.context.loading) return standinComposeContextLoad(state);
+  return null;
+}
+
+/// Reads what a draft of the reply `state` would read (its thread or conversation, and the
+/// sources it could read), asking no model; it lands in this reply unless it was discarded.
+async function standinComposeContextLoad(state) {
+  const { context, parts } = state;
+  context.loading = true;
+  parts["context-error"].textContent = "";
+  standinComposeContextShow(state);
+  let read = null;
+  let failed = null;
+  try {
+    read = await api(`/api/standin/queue/${encodeURIComponent(state.id)}/context`);
+  } catch (err) {
+    failed = err;
+  }
+  if (standinComposers.get(state.id) !== state) return;
+  context.loading = false;
+  context.read = read;
+  if (failed) parts["context-error"].textContent = failed.message;
+  standinComposeContextShow(state);
+}
+
+/// Draws what a draft of the reply `state` reads: how much changed since the question, each
+/// source with a box, and each message of its thread (or mail of its conversation) with one,
+/// the messages held while the thread is unticked. Unread yet, it says so; unreadable, it offers
+/// to read again.
+function standinComposeContextShow(state) {
+  const { parts, prefix, context } = state;
+  const body = parts["context-body"];
+  if (context.loading) {
+    body.replaceChildren(el("p", { class: "muted small", role: "status", text: "Reading what the draft would read…" }));
+    return;
+  }
+  const read = context.read;
+  if (!read) {
+    body.replaceChildren(
+      el("p", { class: "muted small", text: "Proofkin couldn't read what the draft would read." }),
+      el("button", {
+        type: "button", class: "btn small", id: `${prefix}-context-again`, onclick: () => standinComposeContextLoad(state),
+      }, "Read again"));
+    return;
+  }
+  const sources = read.sources ?? [];
+  const mails = Boolean(read.mails?.length);
+  const messages = mails ? read.mails : read.thread ?? [];
+  const around = sources.find((source) => source.key === "thread" || source.key === "conversation");
+  const held = Boolean(around) && !draftContextTicked(context.pick, around);
+  const redraw = () => standinComposeContextShow(state);
+  const focused = document.activeElement && body.contains(document.activeElement) ? document.activeElement.id : null;
+  const since = draftContextSince(read.since);
+  const limits = read.over_limits
+    ? `${draftContextCount(read.over_limits, mails ? "older mail" : "older message")} past the draft's limits ${read.over_limits === 1 ? "isn't" : "aren't"} listed.`
+    : "";
+  body.replaceChildren(...[
+    since ? el("p", { class: "muted small", text: since }) : null,
+    draftContextSources(`${prefix}-context`, sources, context.pick, { changed: redraw, described: `${prefix}-context-error` }),
+    messages.some((message) => message.id && !message.asked)
+      ? draftContextMessages(`${prefix}-context`, messages, context.pick, {
+        mails, disabled: held, note: [held ? `Tick ${mails ? "the mail's conversation" : "the thread"} to choose among them.` : "", limits].filter(Boolean).join(" "),
+      })
+      : null,
+  ].filter(Boolean));
+  if (focused) document.getElementById(focused)?.focus();
 }
 
 /// Shows `err` in the reply `state` next to the field it names, in the server's words, and
@@ -5084,6 +5262,8 @@ async function standinComposeDraft(state, redraft) {
   parts.error.textContent = "";
   const note = parts.note.value.trim();
   const body = redraft ? { note, text: parts.text.value } : note ? { note } : {};
+  const choice = draftContextChoice(state.context.pick);
+  if (choice) body.context = choice;
   const button = redraft ? parts.redraft : parts.draft;
   const others = [parts.draft, parts.redraft, parts.undo, parts.submit].filter((b) => b !== button && !b.disabled);
   // Busy as busyButton makes a button (#2670), with the others held, but given back at once
@@ -5110,14 +5290,19 @@ async function standinComposeDraft(state, redraft) {
       parts.never.hidden = false;
       parts.never.textContent = `No draft: ${standinSentence(failed.message)}`;
       if (standinComposeShown(state)) parts.text.focus();
+    } else if (failed.body?.field === "context") {
+      // What it reads was refused: said under the choice, shown, the focus on Context….
+      parts["context-error"].textContent = failed.message;
+      if (parts.context.hidden) standinComposeContextToggle(state);
+      if (standinComposeShown(state)) parts["context-toggle"].focus();
     } else {
       standinComposeError(state, failed, "draft-error");
     }
     if (state.hidden) renderStandinReader();
     return;
   }
-  const { drafted: was, sources, leftOut, searched } = state;
-  state.before = { text: parts.text.value, drafted: was, sources, leftOut, searched };
+  const { drafted: was, sources, leftOut, searched, used } = state;
+  state.before = { text: parts.text.value, drafted: was, sources, leftOut, searched, used };
   parts.text.value = drafted.text;
   state.drafted = true;
   // A redraft names no sources of its own: the text it rewrote keeps its draft's.
@@ -5126,6 +5311,7 @@ async function standinComposeDraft(state, redraft) {
     state.leftOut = drafted.left_out ?? [];
     state.searched = drafted.searched ?? null;
   }
+  state.used = drafted.used || state.used;
   standinComposeDrafted(state);
   if (standinComposeShown(state)) parts.text.focus();
   // Hidden, its start shows the draft.
@@ -5154,6 +5340,7 @@ function standinComposeUndo(state) {
   state.sources = before.sources;
   state.leftOut = before.leftOut;
   state.searched = before.searched;
+  state.used = before.used;
   state.before = null;
   standinComposeDrafted(state);
   state.parts.text.focus();

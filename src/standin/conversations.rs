@@ -537,8 +537,10 @@ mod tests {
             at: now - 1200,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         };
         let judged = standin.judge(&Owner::of(&profile), &earlier, &[], &profile.knowledge());
         log::record(&profile, &earlier, None, &judged).unwrap();

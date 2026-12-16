@@ -424,6 +424,7 @@ fn notification(thread: &Value, login: &Login<'_>, updated: u64) -> Option<Arriv
         cc_only: false,
         answered: false,
         ask,
+        conversation: None,
     })
 }
 

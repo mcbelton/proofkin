@@ -6,7 +6,7 @@
 // compared with what the endpoint answers for the same request, so the card shows it in the
 // server's words.
 //
-//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop|a-topic-is-added-with-no-knowledge-then-given-sources|the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits|a-knowledge-refusal-shows-the-web-apis-words|a-topic-with-knowledge-keeps-its-card-and-change|questions|messages|reading|compose> BASE_URL TOKEN
+//   node tests/standin.test.cjs <card|general|general-kept|general-name|skills|try|try-missing|try-place|log|digest|answer|listening|accessibility|confidence|thresholds|label|drafts|marks|sources|writing|practice|going-live|evals|learning|learning-stop|a-topic-is-added-with-no-knowledge-then-given-sources|the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits|a-knowledge-refusal-shows-the-web-apis-words|a-topic-with-knowledge-keeps-its-card-and-change|questions|formatted|messages|reading|compose> BASE_URL TOKEN
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -19,7 +19,7 @@ const SECTIONS = ["card", "general", "general-kept", "general-name", "skills", "
   "digest", "answer", "listening", "accessibility", "confidence", "thresholds", "label", "drafts", "marks", "sources", "writing",
   "practice", "going-live", "evals", "learning", "learning-stop", "a-topic-is-added-with-no-knowledge-then-given-sources",
   "the-knowledge-field-offers-an-import-named-for-the-topic-when-none-fits", "a-knowledge-refusal-shows-the-web-apis-words",
-  "a-topic-with-knowledge-keeps-its-card-and-change", "questions", "messages", "reading", "compose"];
+  "a-topic-with-knowledge-keeps-its-card-and-change", "questions", "formatted", "messages", "reading", "compose"];
 const [section, base, token] = process.argv.slice(2);
 assert.ok(SECTIONS.includes(section) && base && token, `usage: standin.test.cjs <${SECTIONS.join("|")}> BASE_URL TOKEN`);
 
@@ -77,6 +77,8 @@ assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
 vm.runInContext(confirmCancel, sandbox, { filename: "app.js" });
 // Knowledge › Import from Microsoft 365, which Try it's Why opens: its state.
 vm.runInContext(`${statement("let kbImported")}\n${statement("const KB_IMPORT_FIELDS")}`, sandbox, { filename: "app.js" });
+// The page loads ui/markdown.js before ui/standin.js, which draws text from outside with it.
+vm.runInContext(fs.readFileSync(path.join(ui, "markdown.js"), "utf8"), sandbox, { filename: "markdown.js" });
 vm.runInContext(fs.readFileSync(path.join(ui, "standin.js"), "utf8"), sandbox, { filename: "standin.js" });
 // Set up answering here, which each place's row in Where it listens opens.
 vm.runInContext(fs.readFileSync(path.join(ui, "standin-setup.js"), "utf8"), sandbox, { filename: "standin-setup.js" });
@@ -1315,6 +1317,49 @@ async function answerCases() {
   assert.equal(part(B2, "text").value, edited);
   assert.ok(part(B2, "undo").hidden, "one step back");
   assert.equal(document.activeElement, part(B2, "text"));
+
+  // Context… shows what a draft reads (#2826), read from the agent once it is opened, not
+  // before: each source a box, ticked as a draft reads it unless told otherwise. Unticked, the
+  // draft goes without it, and the reply says what the draft used.
+  const contextPath = `/api/standin/queue/${B2}/context`;
+  const reads = (await raw("GET", contextPath)).body;
+  assert.ok(reads.sources.some((s) => s.key === "thread"), JSON.stringify(reads));
+  assert.ok(part(B2, "context").hidden);
+  assert.equal(part(B2, "context-toggle").getAttribute("aria-expanded"), "false");
+  assert.equal(part(B2, "context-toggle").getAttribute("aria-controls"), part(B2, "context").id);
+  sent = requests.length;
+  await fire(part(B2, "context-toggle"), "click");
+  assert.deepEqual(requests.slice(sent), [{ method: "GET", path: contextPath }]);
+  assert.ok(!part(B2, "context").hidden);
+  assert.equal(part(B2, "context-toggle").getAttribute("aria-expanded"), "true");
+  const sourceBoxes = () => part(B2, "context-body").querySelectorAll(".draft-context-sources input");
+  assert.deepEqual(part(B2, "context-body").querySelectorAll(".draft-context-sources label").map(words),
+    reads.sources.map((s) => clean(s.default_on ? s.label : `${s.label} (you may add)`)));
+  assert.deepEqual(sourceBoxes().map((b) => b.checked), reads.sources.map((s) => s.default_on));
+  const threadBox = sourceBoxes().find((b) => b.getAttribute("data-source") === "thread");
+  threadBox.checked = false;
+  await fire(threadBox, "change");
+  const without = (await raw("POST", draftPath, { context: { off: ["thread"] } })).body;
+  assert.ok(without.used, JSON.stringify(without));
+  sent = requests.length;
+  await type(at(B2, "note"), "");
+  await fire(part(B2, "draft"), "click");
+  assert.deepEqual(requests.slice(sent), [{ method: "POST", path: draftPath }]);
+  assert.deepEqual(bodies.at(-1), { context: { off: ["thread"] } });
+  assert.equal(words(part(B2, "sources").querySelector(".standin-compose-used")), clean(without.used));
+  // Hidden and shown again, it keeps what was ticked, read once; Undo brings back the text.
+  await fire(part(B2, "context-toggle"), "click");
+  assert.ok(part(B2, "context").hidden);
+  sent = requests.length;
+  await fire(part(B2, "context-toggle"), "click");
+  assert.equal(requests.length, sent, "read once");
+  assert.equal(sourceBoxes().find((b) => b.getAttribute("data-source") === "thread").checked, false);
+  await fire(part(B2, "undo"), "click");
+  assert.equal(part(B2, "text").value, edited);
+  const again = sourceBoxes().find((b) => b.getAttribute("data-source") === "thread");
+  again.checked = true;
+  await fire(again, "change");
+  await fire(part(B2, "context-toggle"), "click");
 
   // A draft that fails keeps what was typed and says why, in the server's words.
   const broke = await raw("POST", draftPath, { note: "break the draft" });
@@ -3337,6 +3382,12 @@ async function accessibilityCases() {
   inOrder(answering, at("b2b2b2b2", "text"), at("b2b2b2b2", "draft"), at("b2b2b2b2", "note"), at("b2b2b2b2", "redraft"),
     at("b2b2b2b2", "send"), at("b2b2b2b2", "save"), at("b2b2b2b2", "topic"), at("b2b2b2b2", "hide"), at("b2b2b2b2", "cancel"),
     at("b2b2b2b2", "submit"));
+  // Context… (#2826) opens what a draft reads in the reply, labelled and listed like the rest.
+  await fire($(at("b2b2b2b2", "context-toggle")), "click");
+  assert.ok(!$(at("b2b2b2b2", "context")).hidden);
+  audit(answering);
+  await fire($(at("b2b2b2b2", "context-toggle")), "click");
+  $(at("b2b2b2b2", "text")).focus();
   await key("Escape");
   const kept = $("#standin-compose-b2b2b2b2-held");
   assert.equal(document.activeElement, kept.querySelector(".standin-compose-resume"));
@@ -4256,6 +4307,94 @@ async function questionsCases() {
   for (const sel of ["#standin-messages", "#standin-reader", "#standin-reactions"]) audit($(sel));
 }
 
+// ---------- a question's and a held draft's Teams formatting, drawn inert (#2825) ----------
+// On the page's own scripts with the entries given, so no agent is needed. The HTML holds what
+// the server's sanitizer takes out too, so the page is shown to draw it inert by itself.
+async function formattedCases() {
+  const { audit } = auditing();
+  const shape = (n) => (n.childNodes
+    ? [n.localName, n.getAttribute("class") ?? "", ...n.childNodes.map(shape)]
+    : n.textContent);
+  const question = "Hi Alice, can you check these: the release.yml run, the https://good.example/plan";
+  const questionHtml = "<p>Hi <b>Alice</b>, can you check <i>these</i>\u200b:</p>"
+    + "<ul><li>the <code>release.yml</code> run</li>"
+    + "<li>the <a href=\"https://wiki.contoso.com/plan\" onclick=\"steal()\">https://good.example/plan</a></li></ul>"
+    + "<p>&lt;img src=x onerror=&quot;alert(1)&quot;&gt; stays text</p>"
+    + "<img src=\"https://tracker.example/t.png\" onerror=\"alert(2)\"><a href=\"javascript:alert(3)\">click</a>"
+    + "<p style=\"color: red\" onclick=\"x()\">styled</p><!-- <b>a comment</b> -->";
+  const draftHtml = "<p>It ships <b>Friday</b>:</p>"
+    + "<ol><li>after <a href=\"https://wiki.contoso.com/review\">the review</a></li></ol>";
+  const entry = (id, extra = {}) => ({
+    id, at_ms: 1_700_000_000_000, asker: { id: "megan@contoso.com", name: "Megan Bowen" }, chat_name: "Release chat",
+    where: "19:release@thread.v2", decision: "take-message", rule: "no-topic", reason: "No topic covers it", waits: true,
+    question, question_html: null, ...extra,
+  });
+  const draft = (extra = {}) => ({ topic: "payments-release", answer: "It ships Friday: after the review.", sources: [], ...extra });
+  const formatted = entry("h1h1h1h1", { question_html: questionHtml, draft: draft({ html: draftHtml }) });
+  const plain = entry("h2h2h2h2", { question: "Is it <b>ready</b>? [link](https://evil.example)", draft: draft() });
+  S.standinState.queue = [formatted, plain];
+  S.standinState.reactions = [];
+  S.standinState.log = { log: [formatted, plain], queue_days: 7 };
+  S.standinState.logShown = 20;
+  const sent = requests.length;
+  S.renderStandinQueue();
+  S.renderStandinLog();
+
+  // The question shows its formatting: bold, italics, a list, code and a link that shows the
+  // host it goes to after its text, opening in a new tab with no referrer; a hidden character
+  // shows as a marker, with the count of them first.
+  await openMessage("h1h1h1h1");
+  const card = waitingIn("h1h1h1h1");
+  const quote = card.querySelector(".standin-question-text");
+  assert.ok(quote.matches("blockquote.standin-quote.standin-formatted.md"), quote.getAttribute("class"));
+  const note = "1 hidden character (invisible or text direction controls) in this text, shown as ⟨U+…⟩ markers.";
+  assert.deepEqual(quote.childNodes.map(shape), [
+    ["p", "md-hidden-count", note],
+    ["p", "", "Hi ", ["strong", "", "Alice"], ", can you check ", ["em", "", "these"], ["span", "md-hidden", "⟨U+200B⟩"], ":"],
+    ["ul", "", ["li", "", "the ", ["code", "", "release.yml"], " run"],
+      ["li", "", "the ", ["a", "md-link", "https://good.example/plan", ["span", "md-host", " (wiki.contoso.com)"]]]],
+    ["p", "", "<img src=x onerror=\"alert(1)\"> stays text"],
+    "click",
+    ["p", "", "styled"],
+  ]);
+  const link = quote.querySelector("a");
+  assert.deepEqual(["href", "target", "rel", "aria-label"].map((a) => link.getAttribute(a)),
+    ["https://wiki.contoso.com/plan", "_blank", "noopener noreferrer", "https://good.example/plan (wiki.contoso.com) (opens a new tab)"]);
+  assert.equal(quote.querySelector(".md-hidden-count").getAttribute("role"), "note");
+
+  // Nothing in it runs, loads or styles: no image, script or other element than the formatting,
+  // no attribute but a link's own, and a link to anything but a web address is its text only.
+  const allowed = ["p", "strong", "em", "ul", "li", "code", "a", "span"];
+  assert.deepEqual(quote.querySelectorAll("*").map((n) => n.localName).filter((t) => !allowed.includes(t)), []);
+  for (const n of quote.querySelectorAll("*")) {
+    const attrs = n.getAttributeNames().filter((a) => !["class", "role", "title", "href", "target", "rel", "aria-label"].includes(a));
+    assert.deepEqual(attrs, [], `${n.localName} keeps only its own attributes`);
+  }
+  assert.deepEqual(quote.querySelectorAll("a").map((a) => a.getAttribute("href")), ["https://wiki.contoso.com/plan"]);
+
+  // The held draft shows its formatting the same way, under the stand-in's response.
+  const held = card.querySelector(".standin-draft .standin-reply");
+  assert.ok(held.matches("div.standin-reply.standin-written.standin-formatted.md"), held.getAttribute("class"));
+  assert.deepEqual(held.childNodes.map(shape), [
+    ["p", "", "It ships ", ["strong", "", "Friday"], ":"],
+    ["ol", "", ["li", "", "after ", ["a", "md-link", "the review", ["span", "md-host", " (wiki.contoso.com)"]]]],
+  ]);
+  assert.equal(held.querySelector("a").getAttribute("aria-label"), "the review (wiki.contoso.com) (opens a new tab)");
+
+  // A question in plain text and a draft without HTML stay text, as before.
+  await openMessage("h2h2h2h2");
+  const plainCard = waitingIn("h2h2h2h2");
+  const plainQuote = plainCard.querySelector(".standin-question-text");
+  assert.ok(!plainQuote.matches(".standin-formatted"));
+  assert.deepEqual(plainQuote.childNodes.map(shape), [["p", "", plain.question]]);
+  assert.deepEqual(shape(plainCard.querySelector(".standin-draft .standin-reply")), ["p", "standin-reply", plain.draft.answer]);
+  assert.equal(plainCard.querySelectorAll("a, b, strong").length, 0);
+
+  assert.equal(requests.length, sent, "showing them sends and loads nothing");
+  await openMessage("h1h1h1h1");
+  audit($("#standin-reader"));
+}
+
 // ---------- Messages: the queue and the log in one workspace (#2749) ----------
 // On the page's own scripts with the entries given, so no agent is needed: m2 waits for you and
 // the log has it; m4 waits and the log no longer keeps it; m1 and m3 are only in the log.
@@ -4933,6 +5072,7 @@ const cases = {
   "a-knowledge-refusal-shows-the-web-apis-words": aKnowledgeRefusalShowsTheWebApisWords,
   "a-topic-with-knowledge-keeps-its-card-and-change": aTopicWithKnowledgeKeepsItsCardAndChange,
   questions: questionsCases,
+  formatted: formattedCases,
   messages: messagesCases,
   reading: readingCases,
   compose: composeCases,

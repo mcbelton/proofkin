@@ -218,6 +218,23 @@ pub(super) async fn retriage(
     change_request(&s, &id, |requests| requests.retriage(&id))
 }
 
+/// The owner's Context choice for the request's reply drafts, `{"off": [keys], "left_out":
+/// [IDs], "added": [keys]}` (see [`crate::draft_context::Choice`]): kept with the request,
+/// which is triaged again so its handlers draft again with it. Refuses another body, naming
+/// the field.
+pub(super) async fn choose_context(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let fields = object("context", &body)?;
+    only("context", fields, &["off", "left_out", "added"])?;
+    let choice: crate::draft_context::Choice = serde_json::from_value(body.clone())
+        .map_err(|_| refused("context", "off, left_out and added are lists of text"))?;
+    choice.check().map_err(|why| refused("context", why))?;
+    change_request(&s, &id, |requests| requests.choose_context(&id, choice))
+}
+
 /// The owner's grade of the request's triage, `{"kind_right": bool, "repo_right": bool}`, and,
 /// with a wrong kind, the kind that was right, `"right_kind"`: a kind of the actions catalog,
 /// or `act`, `fyi` or `none` for a request no kind fits (#2564). A later grade of the same

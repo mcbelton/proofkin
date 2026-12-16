@@ -219,7 +219,8 @@ async fn chats_people_outside_the_organization_can_read_get_only_take_a_message_
         assert_eq!(post["actionUrl"], json!(url));
         assert_eq!(post["jsonBody"]["messageIds"], json!([id]));
         let text = &post["jsonBody"]["replyMessage"]["body"]["content"];
-        assert_eq!(text.as_str(), Some(TAKEN));
+        let html = crate::standin::teams_html::template_html(TAKEN);
+        assert_eq!(text.as_str(), Some(html.as_str()));
     }
     let decisions = decided(&alice);
     assert_eq!(decisions[2..], [taken("group-2"), taken("meeting-2")]);

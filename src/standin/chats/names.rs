@@ -172,8 +172,10 @@ mod tests {
             mentioned: true,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             awaited: false,
             chat_name: None,
+            html: None,
         }
     }
 

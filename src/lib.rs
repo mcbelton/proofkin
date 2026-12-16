@@ -36,6 +36,7 @@ pub mod device;
 pub mod docs;
 pub mod docs_review;
 pub mod docx;
+pub mod draft_context;
 pub mod e2e;
 pub mod evidence;
 pub mod factory;

@@ -48,7 +48,8 @@ pub fn arrived_after(since: i64) -> String {
     let since = since.format("%Y-%m-%dT%H:%M:%S%.3fZ");
     format!(
         "{INBOX}?$filter=receivedDateTime%20gt%20{since}&$orderby=receivedDateTime%20asc&$top=\
-         {PAGE}&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,webLink,body"
+         {PAGE}&$select=id,subject,from,toRecipients,ccRecipients,receivedDateTime,webLink,body,\
+         conversationId"
     )
 }
 
@@ -194,6 +195,9 @@ fn mail(message: &Value, domain: Option<&str>, owner: Option<&str>, at: i64) -> 
         }),
         answered: false,
         ask,
+        conversation: Some(text_of(message, "conversationId"))
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
     })
 }
 

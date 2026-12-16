@@ -497,8 +497,8 @@ impl<Tz: TimeZone> Watcher<Tz> {
     /// who can read a reply where each question was asked (see [`Watcher::check_readers`]).
     /// Besides the questions it hears, it hears the answer each clarifying question of the
     /// stand-in awaits (see [`log::awaiting`]): its asker's first message there. Each question
-    /// comes with the messages before it in its chat or thread that it read, for the model
-    /// (see [`thread_before`]), which nothing keeps.
+    /// comes with the messages before and after it in its chat or thread that it read, for the
+    /// model (see [`thread_around`]), which nothing keeps.
     async fn read(
         &mut self,
         client: &Client,
@@ -728,10 +728,11 @@ impl<Tz: TimeZone> Watcher<Tz> {
         }
         polled.waiting = waiting.len();
         for asked in &mut polled.questions {
-            let before = threads
+            let (before, after) = threads
                 .get(&asked.chat)
-                .map_or_else(Vec::new, |messages| thread_before(asked, messages));
+                .map_or_else(Default::default, |messages| thread_around(asked, messages));
             asked.before = before;
+            asked.after = after;
         }
         for (id, candidate) in candidates {
             if candidate.given {
@@ -1107,8 +1108,16 @@ mod tests {
                     by: "Megan Bowen".to_owned(),
                     text: PRIVATE.to_owned(),
                 }],
+                after: vec![
+                    Said {
+                        by: "Megan Bowen".to_owned(),
+                        text: PRIVATE.to_owned(),
+                    };
+                    2
+                ],
                 awaited: false,
                 chat_name: Some("your group chat with Megan Bowen and 1 other".to_owned()),
+                html: Some("<p>Hi Alice Smith, QUESTION-TEXT is the build green?</p>".to_owned()),
             }
         );
         let one = &found[0][1];

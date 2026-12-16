@@ -68,7 +68,8 @@ use super::policies::{self, Tally};
 use super::rules::{Allowed, Rules};
 use super::runs::{MAX_PROPOSALS, On, Outcome, Proposal, Run, Runs, Used};
 use crate::audit::{AuditLog, InboxRunRecord};
-use crate::inbox::sources::{Meter, Stop};
+use crate::draft_context;
+use crate::inbox::sources::{Calls, Meter, Stop, mail};
 use crate::inbox::triage::{MAX_ITEMS_ASKED, Owner, described, one_line};
 use crate::inbox::{Item, Ref, Request, Requests, Source, State, Verdict, cut};
 use crate::llm::{Executor, ExecutorConfig, SdkExecutor};
@@ -76,9 +77,11 @@ use crate::mcp::McpServer;
 use crate::profile::{Env, Profile};
 use crate::repo_account::{Cli, CredentialStore, OsCredentialStore};
 use crate::standin::away::{Connect, Log};
+use crate::standin::channels::Thread;
 use crate::standin::{Asking, ModelUse, StandIn};
-use crate::workiq::audit::{Clock, SystemClock};
+use crate::workiq::audit::{CallContext, Clock, Purpose, SystemClock};
 use crate::workiq::client::Client;
+use crate::workiq::context::WorkContext;
 
 /// The step the model is asked for, as its model use names it.
 pub const STEP: &str = "inbox handler";
@@ -596,6 +599,19 @@ impl Look<'_> {
                 );
                 return Ok(Ran::Stopped { why, workiq: false });
             }
+            let around = match follow {
+                Some(_) => Vec::new(),
+                None => {
+                    let calls = (
+                        &mut used.workiq,
+                        budget.workiq_calls_per_day,
+                        today.as_str(),
+                    );
+                    self.read_around(rules, request, &items, &offered, calls)
+                        .await
+                }
+            };
+            run.workiq_calls = used.workiq_on(&today).saturating_sub(before);
             let asked = Asked {
                 owner: rules.owner(),
                 handler,
@@ -606,6 +622,7 @@ impl Look<'_> {
                 items,
                 material: &material,
                 follow: follow.map(|follow| follow.about.as_str()),
+                around: &around,
             };
             used.model_call(&today);
             let mut model_use = ModelUse::default();
@@ -634,7 +651,10 @@ impl Look<'_> {
                     run.why = String::new();
                 }
                 _ => {
-                    for proposal in decided.proposals {
+                    let owner = mail::owner(self.profile);
+                    for mut proposal in decided.proposals {
+                        proposal.context =
+                            used_around(&around, &proposal, &request.context, owner.as_deref());
                         if proposals.len() >= MAX_PROPOSALS {
                             dropped.push(format!(
                                 "{} on {}: a run keeps at most {MAX_PROPOSALS} proposals",
@@ -683,6 +703,71 @@ impl Look<'_> {
             acted,
             followed,
         })
+    }
+
+    /// What Proofkin reads around each item of `items` (of `request`) that a reply of
+    /// `offered` answers, before the model drafts it (see [`crate::draft_context`]): its Teams
+    /// chat or thread, or its mail's conversation, as the owner's Context choice for the request
+    /// says. Each read is one Work IQ call, taken from the handler's `calls` (its calls, its
+    /// share a day, and today) first; one the budget refuses, or without Work IQ, leaves the
+    /// draft with the message alone, saying why. Each with its item's number in the prompt and
+    /// what it answers.
+    async fn read_around(
+        &self,
+        rules: &Rules<'_>,
+        request: &Request,
+        items: &[&Item],
+        offered: &[Target],
+        (calls, per_day, today): (&mut Calls, u32, &str),
+    ) -> Vec<Around> {
+        let through = self.client.map(draft_context::Through);
+        let call = CallContext::local(Purpose::Inbox);
+        let choice = &request.context;
+        let none = BTreeMap::new();
+        let mut around = Vec::new();
+        for (n, item) in items.iter().enumerate() {
+            let on = On::Item {
+                source: item.source,
+                id: item.id.clone(),
+            };
+            let replies = offered.iter().any(|target| {
+                target.on == on && target.actions.iter().any(|(action, _)| replying(*action))
+            });
+            if !replies {
+                continue;
+            }
+            let Some(asked) = asked_of(item, rules) else {
+                continue;
+            };
+            let refused = if asked.reads(choice) {
+                let audit = self.client.and_then(Client::audit);
+                let mut meter = Meter::new(&mut *calls, per_day, today, audit);
+                meter.take().err().map(|stop| match stop {
+                    Stop::Budget(why) | Stop::Failed { why, .. } => why,
+                })
+            } else {
+                None
+            };
+            let work: std::result::Result<&dyn WorkContext, &str> = match (&refused, &through) {
+                (Some(why), _) => Err(why.as_str()),
+                (None, Some(through)) => Ok(through),
+                (None, None) => Err(NO_WORKIQ),
+            };
+            let asking = draft_context::Request {
+                asked: &asked,
+                topic: None,
+                allowed_mcp: &none,
+                choice,
+                call: &call,
+            };
+            let context = draft_context::gather(work, &asking).await;
+            around.push(Around {
+                number: n + 1,
+                on,
+                context,
+            });
+        }
+        around
     }
 
     /// Keeps `run` of `handler` in the Inbox, with the calls `used` it `counted` today, and in
@@ -880,6 +965,81 @@ pub(super) fn work_item_repo(request: &Request, named: &Ref) -> Option<String> {
         .map(|connected| connected.repo.to_string())
 }
 
+/// Why a reply's draft reads nothing around its message without Work IQ.
+const NO_WORKIQ: &str = "Proofkin couldn't connect to Work IQ";
+
+/// What Proofkin read around an item a reply answers (see [`Look::read_around`]).
+struct Around {
+    /// The item's number in the prompt, from 1.
+    number: usize,
+    /// The item, as the reply's target names it.
+    on: On,
+    context: draft_context::Context,
+}
+
+/// Whether `action` replies where an item was asked.
+fn replying(action: ActionKind) -> bool {
+    matches!(action, ActionKind::Reply | ActionKind::ReplyMail)
+}
+
+/// The message `item` is, as the context of a reply to it is read: a Teams message in its
+/// chat, or in its channel's thread, whose team `rules` know; or a mail, with its
+/// conversation. None for another item, or for a channel whose team Proofkin doesn't know.
+fn asked_of(item: &Item, rules: &Rules<'_>) -> Option<draft_context::Asked> {
+    let at = i64::try_from(item.at.saturating_mul(1000)).unwrap_or(i64::MAX);
+    match item.source {
+        Source::Teams => {
+            let place = item.place.trim();
+            // Its chat's or channel's ID, its message's, and in a channel's thread, its own
+            // after the thread's first message (see [`act::Reply`]).
+            let mut parts = item.id.split('/');
+            let (first, message) = (parts.next()?, parts.next()?);
+            if !first.eq_ignore_ascii_case(place) || message.is_empty() {
+                return None;
+            }
+            let own = parts.next().filter(|id| !id.is_empty()).unwrap_or(message);
+            let thread = if act::is_channel(place) {
+                Some(Thread {
+                    team: rules.team_of(place)?.to_owned(),
+                    root: message.to_owned(),
+                })
+            } else {
+                None
+            };
+            Some(draft_context::Asked::Teams(draft_context::TeamsMessage {
+                chat: place.to_owned(),
+                thread,
+                id: Some(own.to_owned()),
+                at,
+                text: item.text.clone(),
+            }))
+        }
+        Source::Mail => Some(draft_context::Asked::Mail(draft_context::MailMessage {
+            id: item.id.clone(),
+            conversation: item.conversation.clone(),
+            at,
+        })),
+        Source::Github | Source::AzureBoards => None,
+    }
+}
+
+/// What a reply `proposal` used of what Proofkin read `around` the item it answers, kept with
+/// it: none for another proposal. A mail's reply answers the conversation's latest mail from
+/// someone else than the owner, at `owner`.
+fn used_around(
+    around: &[Around],
+    proposal: &Proposal,
+    choice: &draft_context::Choice,
+    owner: Option<&str>,
+) -> Option<draft_context::Used> {
+    if !replying(proposal.action) {
+        return None;
+    }
+    let on = proposal.on.as_ref()?;
+    let read = around.iter().find(|read| read.on == *on)?;
+    Some(read.context.record(choice, owner))
+}
+
 /// `run`, refused by its handler's built-in as `declined` says (see [`Declined`]), saying why:
 /// with its polite reply, if it says one, in the Teams thread or the mail of the item of
 /// `items` it answers, by the policy of replying there in `targets`; none where replying there
@@ -918,6 +1078,7 @@ fn declined_run(mut run: Run, declined: &Declined, items: &[&Item], targets: &[T
             text: text.to_owned(),
             at: Value::Null,
             acted: None,
+            context: None,
         });
     }
     run
@@ -986,6 +1147,7 @@ fn rulings(ruled: &Ruled, targets: &[Target]) -> (Vec<Proposal>, Vec<String>) {
             text: ruling.text.trim().to_owned(),
             at: ruling.at.clone(),
             acted: None,
+            context: None,
         });
     }
     (proposals, dropped)
@@ -1009,6 +1171,8 @@ pub struct Asked<'a> {
     /// For a run of a follow (see [`super::follows`]): what it follows, until when, and that it
     /// changed, in words.
     pub follow: Option<&'a str>,
+    /// What Proofkin read around the items its replies answer (see [`Look::read_around`]).
+    around: &'a [Around],
 }
 
 impl Asked<'_> {
@@ -1088,6 +1252,20 @@ impl Asked<'_> {
                 read.join("\n\n")
             )
         };
+        let around: String = self
+            .around
+            .iter()
+            .filter_map(|read| {
+                let sections = read.context.prompt();
+                (!sections.trim().is_empty()).then(|| {
+                    format!(
+                        "## What Proofkin read around inbox item {}\n\n\
+                         Read for a reply to it, right before this draft.\n\n{sections}",
+                        read.number
+                    )
+                })
+            })
+            .collect();
         let follow_up = match self.follow {
             Some(follow) => format!(
                 "## This run follows up\n\n\
@@ -1121,6 +1299,7 @@ impl Asked<'_> {
              ## The request\n\n\
              Its items, oldest first, each in an envelope of its own.\n\n{items}\n\n\
              {material}\
+             {around}\
              ## Your answer\n\n\
              Answer with one fenced block (```json) holding {{\"proposals\": [{{\"action\": \
              \"<an action above>\", \"target\": \"<T1, T2…>\", \"title\": \"<a title, for a \
@@ -1256,6 +1435,7 @@ pub fn answer_with(output: &str, targets: &[Target], own: &[ActionKind]) -> Deci
             text: text.to_owned(),
             at: Value::Null,
             acted: None,
+            context: None,
         });
     }
     Decided {

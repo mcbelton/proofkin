@@ -502,6 +502,7 @@ async fn off_does_nothing_and_a_change_the_agent_stopped_making_is_never_made_ag
         text: "Proposed".into(),
         at: Value::Null,
         acted: None,
+        context: None,
     };
     let record = |proposals: Vec<Proposal>| -> String {
         let run = Run {
@@ -1011,6 +1012,7 @@ async fn a_reply_after_a_built_ins_proposal_that_wasnt_made_isnt_sent() {
         text: "Proposed".into(),
         at,
         acted: None,
+        context: None,
     };
     let run = Run {
         id: String::new(),

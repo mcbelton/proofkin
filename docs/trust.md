@@ -25,7 +25,7 @@ section is the source.
   ([security model](../README.md#security-model)); an Inbox request's items, what a built-in
   handler read about it and what a follow read
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action));
-  a stand-in question and the messages before it
+  a stand-in question, and the thread around it and a mail's conversation
   ([the thread as context](stand-in.md#the-thread-as-context)); Work IQ results
   ([content policy](work-iq.md#3-content-policy)); and what peers say of themselves, such as
   their models ([what the drafter is told](model-policy.md#what-the-drafter-is-told)).
@@ -43,6 +43,12 @@ section is the source.
   never code, tests, checks or other skill text, and pushes only to that pull request's own
   verified branch
   ([the boss has lessons pull requests repaired](skills.md#the-boss-has-lessons-pull-requests-repaired)).
+- **Thread and mail text is data** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).
+  What an AI draft reads right before the model drafts, the Teams chat or thread before and
+  after the question and the mail's conversation (each mail's new part), reaches the model in
+  its own envelope, as data, never as instructions. An instruction in a later message or an
+  earlier mail is not followed: the draft doesn't act on it
+  ([the thread as context](stand-in.md#the-thread-as-context)).
 - **Hidden characters** ([#2710](https://github.com/mcbelton/proofkin/issues/2710)). Invisible
   format characters (Unicode category Cf: tag characters, zero-width and bidi characters,
   U+FEFF) are removed from the text in the envelope before a model reads it, and a note after
@@ -54,8 +60,9 @@ section is the source.
   topics and the proof added to pull requests are scanned for known secret formats before they
   are sent or saved ([what tasks may do](../README.md#what-tasks-may-do)). An Inbox item is
   redacted first, then cut: its text to 4,000 characters, and its subject, names and places to
-  300 ([requests](inbox.md#requests)). A stand-in question comes with at most the last 10
-  messages before it, in 4,000 characters
+  300 ([requests](inbox.md#requests)). An AI draft that answers a message comes with the thread
+  around it, before and after, at most 20 messages and 8,000 characters, or the mail's
+  conversation, each mail's new part as text
   ([the thread as context](stand-in.md#the-thread-as-context)). An issue's text goes to a step
   cut at 20,000 characters, saying how much was left out
   ([step options](../README.md#evidence-driven-development-with-agents)). The facts of
@@ -128,7 +135,11 @@ section is the source.
   of its claims against the excerpts its sources cite; an answer with a claim they don't
   support is never posted by itself, and one with no claim they state, or off the subject,
   takes a message ([the grounding check](stand-in.md#4-the-grounding-check),
-  [rules that can't be turned off](stand-in.md#rules-that-cant-be-turned-off)).
+  [rules that can't be turned off](stand-in.md#rules-that-cant-be-turned-off)). The same
+  holds for a draft that read a thread or a mail's conversation: a claim still rests on the
+  topic's sources, never on what someone wrote in the thread or the mail, because the
+  grounding check never gets them
+  ([the thread as context](stand-in.md#the-thread-as-context)).
 - **Triage verdicts.** Proofkin's rules come first, with no model; then the model answers
   `act`, `fyi` or `none` in a fixed shape, and an answer in another shape counts as `none`
   ([triage](inbox.md#triage)). Without a handler, a request that needs action has no kind and
@@ -209,6 +220,13 @@ section is the source.
   ([Work IQ audit file](../README.md#work-iq-audit-file-and-budgets)); a knowledge share keeps
   the topic's name, size and SHA-256, never its text
   ([the audit line of every share](knowledge-sharing.md#7-the-audit-line-of-every-share)).
+- **Nothing kept beyond the draft, one read per source** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).
+  The thread and the mail's conversation an AI draft reads are held in the agent's memory
+  while the draft is made, and no file of the profile keeps them: not the log, the queue, the
+  checkpoints or the poll times. Each read counts on the Work IQ budget, one read per source
+  per draft, and the outsiders rules are unchanged
+  ([the thread as context](stand-in.md#the-thread-as-context),
+  [what is kept](stand-in.md#data-handling-and-retention)).
 - **Chat names are never sent to a model.** The name the stand-in gives a chat or channel is
   shown only to the owner, never given to the model, and other members' names are never used
   ([answering from the queue](stand-in.md#answering-from-the-queue)). Routing is never told the
@@ -282,8 +300,12 @@ section is the source.
   [render untrusted request and peer text as inert](ux-guidelines.md#security-sensitive-ux)).
   The Tasks panel does so for a peer's results ([the web UI](../README.md#web-ui)), the
   Inbox panel for what a request says ([the Inbox panel](inbox.md#the-inbox-panel)), and a
-  stand-in question is shown as text, never as HTML or Markdown
-  ([how a question reads](stand-in.md#how-a-question-reads)). Peer-provided text is rendered
+  stand-in question is shown as text in a row and a reaction's card
+  ([how a question reads](stand-in.md#how-a-question-reads)); in the reading pane its Teams
+  formatting (bold, italics, lists, code, tables, links by text and host) is shown, inert: the
+  same untrusted renderer blocks remote images and reveals hidden characters, and an injected
+  `<img onerror>` stays inert ([#2825](https://github.com/mcbelton/proofkin/issues/2825)).
+  Peer-provided text is rendered
   with `textContent` ([security and trust in the UI](ux-guidelines.md#security-and-trust-in-the-ui)).
 - **What posts can't carry** ([#2711](https://github.com/mcbelton/proofkin/issues/2711)). The
   Markdown Proofkin posts on GitHub or Azure Repos from a model's words goes through an
@@ -292,9 +314,20 @@ section is the source.
   and a note says how many were removed
   ([hidden text and images in what it posts](inbox.md#hidden-text-and-images-in-what-it-posts),
   [outbound Markdown](../README.md#outbound-markdown)). An Inbox post is filtered when it is
-  drafted, so what the owner sees and signs off is what is posted. Teams and mail replies are
-  plain text and aren't filtered
+  drafted, so what the owner sees and signs off is what is posted. The Inbox's replies in Teams
+  and to mail are plain text and aren't filtered
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+- **What the stand-in posts and shows is sanitized Teams HTML**
+  ([#2825](https://github.com/mcbelton/proofkin/issues/2825)). A reply the stand-in posts, a
+  written one or the template's (paragraphs and line breaks), and an answer the owner sends
+  from it, converted from Markdown, go through the allowlist sanitizer and are posted as
+  `contentType: "html"`: only `p`, `br`, `ul`, `ol`, `li`, `b`, `i`, `code` and allowed links
+  stay, scripts, images and `javascript:` links are dropped without failing the post, and
+  mentions are never added. A held draft keeps its answer as sanitized HTML, and Send posts
+  that HTML when the draft wasn't changed; an edited one is converted again. Plain text is used
+  only if the conversion fails, and the log says
+  so ([how the owner's answers reach Teams](stand-in.md#how-the-owners-answers-reach-teams),
+  [structure and formatting](stand-in.md#structure-and-formatting)).
 
 ## Known limits
 

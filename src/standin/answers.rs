@@ -3,7 +3,8 @@
 //!
 //! The owner writes an answer to a question in the queue, then sends it to the asker, saves
 //! it to one of the stand-in's topics, or both. Sending posts it as the owner where the
-//! question was asked (see [`send_to`] and [`chats::post_owner_answer`]): in a Teams chat,
+//! question was asked (see [`send_to`] and [`chats::post_owner_answer`]), its Markdown as
+//! sanitized Teams HTML, lists, bold and links included (#2825): in a Teams chat,
 //! quoting the question, with Work IQ's `replyWithQuote`; in a watched Teams channel, in the
 //! question's thread, with `create_entity` and the thread's `replies`. A channel's question
 //! logged before the log kept its thread can't be sent, only saved. An answer the owner wrote
@@ -150,7 +151,7 @@ pub async fn answer(
     let mut sent = None;
     if let Some(to) = to {
         let client = connect();
-        let posted = chats::post_owner_answer(client.as_ref().ok(), &to, &posted_text);
+        let posted = chats::post_owner_answer(client.as_ref().ok(), &to, &posted_text, None);
         match posted.await {
             Ok(id) => sent = Some(Posting::Posted { at: now, id }),
             Err(not_posted) => {
@@ -601,8 +602,10 @@ pub(super) mod tests {
             at: NOW - 3600,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         };
         let reason = "no topic answers it".to_owned();
         let judged = Judgment {
@@ -721,8 +724,8 @@ pub(super) mod tests {
     }
 
     /// Send to asker posts the owner's answer in the question's own Teams chat, quoting the
-    /// question's message, in plain text and without the stand-in's label: their own words.
-    /// The question leaves the queue, marked done, and the log keeps the answer and the
+    /// question's message, as Teams HTML (#2825) and without the stand-in's label: their own
+    /// words. The question leaves the queue, marked done, and the log keeps the answer and the
     /// posted message's ID; nothing goes to the knowledge base.
     #[tokio::test]
     async fn send_posts_the_answer_in_the_askers_chat_quoting_the_question_without_a_label() {
@@ -748,7 +751,9 @@ pub(super) mod tests {
                 "actionUrl": format!("/chats/{CHAT}/messages/replyWithQuote"),
                 "jsonBody": {
                     "messageIds": [MESSAGE],
-                    "replyMessage": { "body": { "contentType": "text", "content": ANSWER } },
+                    "replyMessage": {
+                        "body": { "contentType": "html", "content": format!("<p>{ANSWER}</p>") },
+                    },
                 },
             })]
         );
@@ -787,6 +792,42 @@ pub(super) mod tests {
             knowledge(&profile),
             "The payments release ships on Friday.\n"
         );
+    }
+
+    /// The owner's answer in Markdown reaches Teams as sanitized HTML (#2825): its list, bold
+    /// and link kept as Teams shows them, and a script, an event handler, a remote image and
+    /// a `javascript:` link gone. The log keeps the answer as the owner wrote it.
+    #[tokio::test]
+    async fn an_owner_answer_in_markdown_is_sent_as_sanitized_teams_html() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let entry = taken(&profile, CHAT, MESSAGE);
+        let work_iq = FakeWorkIq::posting();
+        let text = "Two steps:\n\n- **Dana** approves it\n- then see [the plan](https://wiki.\
+                    contoso.com/plan) or [this](javascript:alert(1))\n\n<script>alert(2)\
+                    </script><img src=\"https://tracker.example/t.png\" onerror=\"steal()\">";
+        let sending = Answer {
+            text: text.to_owned(),
+            send: true,
+            save_to: None,
+            drafted: false,
+        };
+
+        let answered = answer(&profile, &entry.id, &sending, work_iq.connect(), NOW)
+            .await
+            .unwrap();
+
+        let body = &work_iq.posts()[0]["jsonBody"]["replyMessage"]["body"];
+        assert_eq!(
+            body,
+            &json!({
+                "contentType": "html",
+                "content": "<p>Two steps:</p><ul><li><b>Dana</b> approves it</li><li>then see \
+                            <a href=\"https://wiki.contoso.com/plan\">the plan</a> or \
+                            this</li></ul>",
+            })
+        );
+        assert_eq!(answered.answers[0].text, text);
     }
 
     /// An answer that started from the stand-in model's draft is sent and saved with the
@@ -836,10 +877,10 @@ pub(super) mod tests {
             posted,
             [
                 json!(format!(
-                    "Alice Smith's stand-in (AI)\n\n{ANSWER}\n\nAlice Smith reviewed this \
-                     answer before it was sent."
+                    "<p>Alice Smith's stand-in (AI)</p><p>{ANSWER}</p><p>Alice Smith reviewed \
+                     this answer before it was sent.</p>"
                 )),
-                json!(ANSWER),
+                json!(format!("<p>{ANSWER}</p>")),
             ]
         );
         assert_eq!(answered.answers[0].text, ANSWER);
@@ -914,8 +955,10 @@ pub(super) mod tests {
             at: NOW + 60,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         };
         let judged = standin.judge(&owner, &question, &[], &profile.knowledge());
         let asking = Asking {

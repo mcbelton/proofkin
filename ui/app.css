@@ -3843,6 +3843,13 @@ details.form-section { display: block; }
 .standin-question-table th, .standin-question-table td {
   padding: 2px 8px; border: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: anywhere;
 }
+/* A question's or a draft's Teams formatting, drawn inert (#2825): in the card's own text size,
+   its whitespace read as HTML's, its lists with their markers and none of a list row's look. */
+.standin-formatted.md { font-size: inherit; white-space: normal; }
+.standin-question-text.standin-formatted p, .standin-question-text.standin-formatted ul,
+.standin-question-text.standin-formatted ol { margin: 0; }
+.list .standin-formatted li { display: list-item; padding: 0; border-radius: 0; }
+.list .standin-formatted li:hover { background: none; }
 /* Where it listens: each listed place a compact row, its name and what it is beside its mode,
    when it answers and Remove, then what it answers from there in the section's grid; a found
    team's channels under it, each with why questions there get only take-a-message replies on a
@@ -3940,6 +3947,16 @@ details.form-section { display: block; }
 .standin-compose-row .btn { flex: none; }
 .standin-compose-sources { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 .standin-compose-sources p, .standin-compose-sources ul { margin: 0; }
+/* What a draft reads (#2826), under Context…: how much changed since the question, the sources
+   with their boxes, then the messages of the thread (or mails of the conversation). */
+.standin-compose-context, .standin-compose-context-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.standin-compose-context { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.draft-context-sources { display: flex; flex-direction: column; gap: 4px; }
+.draft-context-list { list-style: none; padding-left: 0; gap: 6px; overflow-wrap: anywhere; }
+.draft-context-list .check { font-weight: 400; }
+.draft-context-list .check input { flex: none; width: 16px; height: 16px; }
+.draft-context-hint:empty { display: none; }
+.chat-action-used, .inbox-proposal-used { margin: 0; overflow-wrap: anywhere; }
 .standin-compose-notice {
   padding: 6px 8px; color: var(--text); background: var(--warn-soft); border-inline-start: 3px solid var(--warn);
   border-radius: var(--radius-sm); overflow-wrap: anywhere;

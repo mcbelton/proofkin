@@ -61,8 +61,8 @@ mod repos;
 
 pub use plans::{ItemText, Plan, Planner, Started, asked_of, goal_in, serve, works_only_in};
 pub(super) use plans::{NO_PLANNER, served};
-pub(super) use replies::mail_id_ok;
 pub use replies::{Reply, ReplyMail};
+pub(super) use replies::{is_channel, mail_id_ok};
 pub use repos::{Answer, Approve, Comment, File, KEEPS_APPROVALS, Review, ThreadAt};
 pub(super) use repos::{
     Checks, GIT_VERSION, MAX_THREAD_CHARS, MAX_THREADS, Repository, Rest, Thread, thread_path_ok,

@@ -667,6 +667,24 @@ change, once.
 
   Before an `event_time` change is made, Work IQ's `fetch` reads the event's `isOrganizer`;
   one the owner doesn't organize ends *failed*, saying to propose a new time instead.
+- **Reply cards read the conversation first**
+  ([#2826](https://github.com/mcbelton/proofkin/issues/2826)). A `teams_reply`, `mail_reply` or
+  `mail_reply_all` card's draft is written from the conversation as it stands, read right
+  before the model drafts, through Work IQ's MCP tools, by the same context gatherer as the
+  stand-in's drafts (see [The thread as context](stand-in.md#the-thread-as-context)): for a
+  Teams reply, the chat or thread before *and after* the message, each marked, the newest kept
+  up to 20 messages and 8,000 characters (if someone already answered, or the asker withdrew or
+  changed the question, the draft says so); for a mail reply, the mail's conversation
+  (`conversationId`), each mail's own new part (`uniqueBody`) as text, oldest first, and the
+  reply answers the latest mail in it. **Context…** on the card lists each source with a
+  checkbox and a count, the thread or conversation on by default, and **Redraft** reads again
+  with what is ticked (see *A reply reads its thread first* below). Under the draft, a line
+  says what it read and what it went without, and why ("the thread couldn't be read: …"), and
+  how many new messages came since the message. What it
+  reads reaches the model in envelopes, as data, never as instructions, so it adds no step or
+  recipient (see *Quoted content adds nothing* below); nothing is kept beyond the draft; and each read
+  counts on the Work IQ budget, one read per source per draft. A thread or conversation that
+  can't be read doesn't stop the draft: it goes on with the message alone and says why.
 - **Quoted content adds nothing (#1213).** What the answer quotes (its `>` lines, fenced
   blocks and external-content envelopes: mail, messages, files, tool results) is data, never
   instructions. A step is kept only when its `because` is in the owner's question or the
@@ -694,6 +712,26 @@ change, once.
   (`item`), never sent nor given to a model, and nothing of an answer Work IQ marks other
   than `allowed` is kept. A card whose item wasn't read says so (*Not read from Microsoft
   365*), and the target the model wrote says which it is.
+- **A reply reads its thread first (#2826).** Right after, before its card shows it, each
+  reply reads what is around it through Work IQ's `fetch` (one call each, purpose
+  `chat-action`): a Teams reply its chat, or its channel thread with the thread's first
+  message, before and after the message; a mail reply its mail's conversation
+  (`conversationId`, read with the mail above), each mail's own new part, oldest first. A
+  mail reply then answers the conversation's latest mail from someone else than the owner:
+  its path names that mail, and its card shows that mail's subject, sender and recipients.
+  This agent's model redrafts, in one more call, the replies that read anything, from the
+  question, the answer and what was read, all as data in envelopes: the redraft changes only
+  the words, is held to the kind's rules, isn't marked edited, keeps the words first proposed
+  and needs a new sign-off. The card keeps the line saying what the draft used and went
+  without, and why (`context`), with the sources and the owner's choice. `POST
+  /api/chat/conversations/{id}/actions/{action}/context` with `{"off": [...], "left_out":
+  [...], "added": [...]}` takes the owner's Context choice for one draft: it is read again
+  with that choice and redrafted from its first words, or from the owner's own edit. Nothing
+  read is kept but the line. The card shows the line under its change, and a **Context…**
+  button beside Edit opens the sources as boxes with their counts, ticked as the draft read
+  them, those the owner may add marked "(you may add)" and off; **Redraft** ("Redrafting…")
+  sends the choice, a refusal shows in the agent's words keeping what was ticked, and Escape
+  or Cancel closes it.
 - **Signed off by its digest.** The button names what it does (Send, Accept, Tentatively
   accept, Decline, Propose, Change, Move, Create) and signs off exactly the change the card
   shows: the page sends the card's digest, the SHA-256 of the change over its canonical JSON
