@@ -157,7 +157,7 @@ test.describe("Set up answering here", () => {
           await expect(dialog).toBeHidden();
           const row = page.getByRole("button", { name: `Set up answering here: ${place.name}`, exact: true });
           await expect(row).toBeFocused();
-          await expect(page.locator(`#${await row.getAttribute("aria-describedby")}`)).toContainText("Set-up finished");
+          await expect(row).toHaveAccessibleDescription(/Set-up finished/);
           const saved = await savedPlace(agent, place);
           expect(saved.setup).toMatchObject({ finished: true, topic: place.topic });
           // Try it's batch came from the check's route, so the agent counts the step as skipped
@@ -194,7 +194,7 @@ test.describe("Set up answering here", () => {
           await expect(page.locator("#standin-dialog")).toBeVisible();
           const row = page.getByRole("button", { name: `Continue set-up: ${place.name}`, exact: true });
           await expect(row).toBeFocused();
-          await expect(page.locator(`#${await row.getAttribute("aria-describedby")}`)).toHaveText("Set-up at Sources (Subject saved).");
+          await expect(row).toHaveAccessibleDescription("Set-up at Sources (Subject saved).");
           await expect(page.locator("#standin-model-hint")).not.toContainText("Listing", { timeout: 30000 });
           await holdToTheCheck(page, testInfo, found, "Stand-in dialog: Where it listens, a set-up left at Sources", {
             root: "#standin-dialog", measure: standinLayout,

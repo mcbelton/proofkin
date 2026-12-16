@@ -17,7 +17,7 @@ import { graphFit } from "./plan-graph.mjs";
 import { tableFit } from "./plan-table.mjs";
 import { NEXT_STEPS, openNextSteps } from "./chat-actions.mjs";
 import { MEMORY, memoryItem, openMemory } from "./chat-memory.mjs";
-import { STANDIN_TRIAL, standinLayout } from "./standin.mjs";
+import { STANDIN_TRIAL, longPollHistory, pollsFolded, standinLayout } from "./standin.mjs";
 import { boardItemsFlow } from "./board-items.mjs";
 import { NO_LEDGERS, openRunStats, runCard, runDay } from "./run-stats.mjs";
 import { PAGED, servePages } from "./pages.mjs";
@@ -897,6 +897,41 @@ export const SCREENS = [
       await expect(page.locator("#standin-find-form")).toBeVisible();
       // Measured whole, and shown from its top: the click scrolled the tab down to the section.
       await page.locator("#standin-panel-listening").evaluate((panel) => { panel.scrollTop = 0; });
+    },
+  },
+  {
+    name: "Stand-in dialog: Where it listens, a long poll history",
+    root: "#standin-dialog",
+    measure: standinLayout,
+    sizes: [{ width: 390, height: 844 }, { width: 1440, height: 900 }],
+    open: async (page) => {
+      // Polls with 28 unnamed chats and a listed one (#2784; e2e/ux/standin.mjs): a summary and
+      // four lines, the reads folded until Show reads… is pressed from the keyboard, then their
+      // table, a row per place, measured open.
+      await page.route((url) => url.pathname === "/api/standin", async (route) => {
+        if (route.request().method() !== "GET") return route.fallback();
+        const response = await route.fetch();
+        const info = await response.json();
+        await route.fulfill({ response, json: { ...info, polls: longPollHistory(info.polls) } });
+      });
+      await openStandin(page, "listening");
+      await expect(page.locator("#standin-read-h")).toHaveText("Polls");
+      await expect(page.locator("#standin-read-summary")).toContainText("Last 24 h: 29 chats (18 group, 8 meeting, 3 1:1) read");
+      await expect(page.locator("#standin-read-list > li")).toHaveText([
+        /^Design review/, /^17 group chats/, /^8 meeting chats/, /^3 1:1 chats/,
+      ]);
+      const toggle = page.getByRole("button", { name: "Show reads…", exact: true });
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await toggle.scrollIntoViewIfNeeded();
+      expect(await page.evaluate(pollsFolded)).toBeNull();
+      await toggle.focus();
+      await page.keyboard.press("Enter");
+      const hide = page.getByRole("button", { name: "Hide reads", exact: true });
+      await expect(hide).toBeFocused();
+      await expect(hide).toHaveAttribute("aria-expanded", "true");
+      const table = page.getByRole("region", { name: "Chats and channels read in the last 24 h", exact: true });
+      await expect(table.locator("tbody tr")).toHaveCount(29);
+      await table.scrollIntoViewIfNeeded();
     },
   },
   {

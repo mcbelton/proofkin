@@ -62,20 +62,29 @@ const STANDIN_SETUP_STATUS = [
   ["paused", "Paused", "It reads nothing here."],
 ];
 
-/// The listed place `place` of `kind` (the `index`th) as its row in Places offers to set up
-/// answering there: Set up answering here, or Continue set-up once its flow was left at a step
-/// (`control`), and under the row where its flow is (`note`). None for a channel not looked up
+/// The ID of the note under the row of the place `key` (standinPlaceKey) that says where its
+/// flow is: the place's own, so a row drawn again, with places added or taken out before it,
+/// keeps the ID its button's aria-describedby names (#2778). Each character an ID can't carry
+/// as it is becomes `_` and its code, so no two places share one.
+function standinSetupNoteId(key) {
+  return `standin-setup-note-${key.replace(/[^a-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16)}_`)}`;
+}
+
+/// The listed place `place` of `kind` as its row in Places offers to set up answering there:
+/// Set up answering here, or Continue set-up once its flow was left at a step (`control`), and
+/// under the row where its flow is (`note`), drawn with it. None for a channel not looked up
 /// yet, which the flow can't name.
-function standinSetupRow(kind, place, index, name) {
+function standinSetupRow(kind, place, name) {
   const asked = standinLearnPlace(kind, place);
   if (!asked) return null;
   const progress = standinSavedPlace(kind, place)?.setup ?? null;
   const going = Boolean(progress && !progress.finished);
-  const noteId = `${standinPlaceId(kind, index)}-setup`;
+  const key = standinPlaceKey(asked);
+  const noteId = standinSetupNoteId(key);
   const text = going ? "Continue set-up" : "Set up answering here";
   const control = el("button", {
     type: "button", class: "btn small standin-setup-open", "data-icon": going ? "run" : "start",
-    "data-place": standinPlaceKey(asked), "aria-label": `${text}: ${name}`,
+    "data-place": key, "aria-label": `${text}: ${name}`,
     "aria-describedby": progress ? noteId : null,
     onclick: (e) => standinSetupOpen(kind, place, e.currentTarget),
   }, text);
@@ -926,12 +935,33 @@ async function standinSetupSkip(button = $("#standin-setup-skip"), busy = "Skipp
   if (answer) await standinSetupShow(answer);
 }
 
-/// Once the flow closes: focus goes back to its place's row, and the Stand-in dialog reads the
-/// stand-in again, for what the flow saved (the place's brief, topics and progress, a topic it
-/// made, the escalation contact). Who and limits keeps what it had typed and not saved.
+/// Gives the saved place the flow is in where the flow last said it is, so its row is drawn
+/// with that note before the focus goes back to it, not only once the stand-in is read again
+/// (#2778). Whether it found the place.
+function standinSetupKeepProgress() {
+  const flow = standinSetup.flow;
+  if (!flow || typeof flow.shown !== "string" || !standinState.info) return false;
+  for (const kind of STANDIN_LISTED_KINDS) {
+    const saved = standinState.info.listening[kind].find((place) => {
+      const asked = standinLearnPlace(kind, place);
+      return asked && standinPlaceKey(asked) === standinSetup.key;
+    });
+    if (saved) {
+      saved.setup = { ...saved.setup, step: flow.step, finished: flow.finished, shown: flow.shown };
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Once the flow closes: its place's row is drawn again with where the flow is, focus goes back
+/// to it, and the Stand-in dialog reads the stand-in again, for what the flow saved (the place's
+/// brief, topics and progress, a topic it made, the escalation contact). Who and limits keeps
+/// what it had typed and not saved.
 async function standinSetupClosed() {
   standinSetup.opening += 1;
   const key = standinSetup.key;
+  if ($("#standin-dialog").open && standinSetupKeepProgress()) renderStandinListened();
   standinSetupButton(key)?.focus();
   if (!$("#standin-dialog").open || !standinState.info) return;
   const rulesKept = Object.keys(standinRulesChanges()).length > 0;

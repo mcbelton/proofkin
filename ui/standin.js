@@ -66,6 +66,8 @@ const standinState = {
   // and why questions get only take-a-message replies in each channel listed since the dialog
   // opened, by its team's and its own IDs (see standinReadersKey).
   listening: null, found: null, readers: {},
+  // Whether Polls' table of the chats and channels read (Show reads…) is open.
+  readsOpen: false,
   // Where it listens' mention names, as its chips show them until they are saved.
   mentions: [],
   // The topic form as it was filled (see standinTopicNow), to tell when it has changed.
@@ -369,6 +371,7 @@ async function openStandin(tab, opener) {
   $("#standin-find-status").textContent = "";
   standinState.found = null;
   standinState.readers = {};
+  standinState.readsOpen = false;
   renderStandinFound();
   renderStandinTopics();
   renderStandinNever();
@@ -2252,7 +2255,7 @@ function standinListenedEntry(kind, place, index) {
   const answers = standinPlaceAnswers(kind, place, index, name);
   const status = standinPlaceStatus(kind, place, index, name);
   // Set up answering here (ui/standin-setup.js), on a page that has it.
-  const setup = typeof standinSetupRow === "function" ? standinSetupRow(kind, place, index, name) : null;
+  const setup = typeof standinSetupRow === "function" ? standinSetupRow(kind, place, name) : null;
   mode.addEventListener("change", () => {
     place.mode = mode.value;
     when.disabled = place.mode === "off";
@@ -2329,7 +2332,7 @@ async function standinSaveListening() {
   standinShowUnsaved();
   renderStandinFound();
   toast("Where it listens saved");
-  // Last poll names the chats it read as the saved settings know them.
+  // Polls names the chats it read as the saved settings know them.
   await loadStandin();
 }
 
@@ -2451,17 +2454,152 @@ async function standinTeamChannels(team, button) {
   standinWords($("#standin-find-status"), `${team.name || team.id} has ${n} ${n === 1 ? "channel" : "channels"} you can see.`);
 }
 
-/// Last poll, in the tab: when the agent last polled, and the chats and channels the polls
-/// read, each with when, those read last first.
+// How far back Polls looks, in milliseconds, and the most rows Show reads lists.
+const STANDIN_READ_SPAN_MS = 24 * 60 * 60 * 1000;
+const STANDIN_READ_ROWS = 30;
+
+/// Each kind of chat or channel a poll reads (Place in src/standin/polls.rs): its name where
+/// the stand-in keeps none, as the server gives it, then in words, alone and counted.
+const STANDIN_READ_KINDS = {
+  group: { unnamed: "a group chat", label: "Group chat", one: "group chat", many: "group chats", short: "group" },
+  meeting: { unnamed: "a meeting chat", label: "Meeting chat", one: "meeting chat", many: "meeting chats", short: "meeting" },
+  "one-on-one": { unnamed: "a 1:1 chat", label: "1:1 chat", one: "1:1 chat", many: "1:1 chats", short: "1:1" },
+  channel: { unnamed: "a channel", label: "Channel", one: "channel", many: "channels", short: "channel" },
+};
+
+/// How many chats and channels `reads` holds, as "3 chats read", "1 chat and 2 channels read"
+/// or "nothing read"; with `kinds`, the chats by kind too: "28 chats (17 group, 8 meeting, 3
+/// 1:1) read".
+function standinReadTally(reads, kinds = false) {
+  const channels = reads.filter((place) => place.kind === "channel").length;
+  const chats = reads.length - channels;
+  const byKind = Object.entries(STANDIN_READ_KINDS).filter(([kind]) => kind !== "channel")
+    .map(([kind, words]) => [reads.filter((place) => place.kind === kind).length, words.short])
+    .filter(([n]) => n).map(([n, short]) => `${n} ${short}`);
+  const parts = [];
+  if (chats) parts.push(`${chats} ${chats === 1 ? "chat" : "chats"}${kinds && byKind.length ? ` (${byKind.join(", ")})` : ""}`);
+  if (channels) parts.push(`${channels} ${channels === 1 ? "channel" : "channels"}`);
+  return parts.length ? `${parts.join(" and ")} read` : "nothing read";
+}
+
+/// The lines of Polls for `reads` (those read last first): the chats and channels without a
+/// name of their own one line per kind, with how many and when one was last read; a named one
+/// (a listed chat, a watched channel) a line of its own. Lines read last first.
+function standinReadLines(reads) {
+  const lines = new Map();
+  for (const place of reads) {
+    const kind = STANDIN_READ_KINDS[place.kind];
+    const unnamed = Boolean(kind) && place.name === kind.unnamed;
+    const key = unnamed ? place.kind : `${place.kind}\n${place.team ?? ""}\n${place.id}`;
+    const line = lines.get(key);
+    if (line) line.count += 1;
+    else lines.set(key, { place, kind, unnamed, count: 1 });
+  }
+  return [...lines.values()].map(({ place, kind, unnamed, count }) => el("li", { class: "standin-read-line" },
+    el("span", { class: "standin-grow" }, ...wholeWords(unnamed ? `${count} ${count === 1 ? kind.one : kind.many}` : place.name)),
+    el("span", {
+      class: "muted small",
+      text: unnamed ? `last read ${stamp(place.at_ms)}` : `${kind ? `${kind.label}, ` : ""}read ${stamp(place.at_ms)}`,
+    })));
+}
+
+// What became of a question in the stand-in's log, as Show reads… counts it in a place.
+const STANDIN_READ_FOUND = [
+  ["answer", "answered"], ["practice", "would have answered"], ["clarify", "asked to clarify"],
+  ["take-message", "message taken"], ["answer-candidate", "left to the model"], ["skip", "skipped"],
+];
+
+/// What the polls found in the chat or channel `place` since `since`: the questions asked there
+/// that the stand-in's log holds, counted by what became of them, as "2 questions: 1 answered,
+/// 1 skipped", or "No question"; not known while the log isn't read. The polls keep no more
+/// than which places they read, so this comes from the log (#2784).
+function standinReadFound(place, since) {
+  const log = standinState.log?.log;
+  if (!Array.isArray(log)) return "Not known: the log isn't read";
+  const same = (a, b) => String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase();
+  const asked = log.filter((entry) => entry.at_ms >= since && same(entry.where, place.id)
+    && (place.kind !== "channel" || same(entry.team_id, place.team)));
+  if (!asked.length) return "No question";
+  const counts = new Map();
+  for (const entry of asked) {
+    const decision = entry.practice ? "practice" : entry.decision;
+    counts.set(decision, (counts.get(decision) ?? 0) + 1);
+  }
+  const parts = STANDIN_READ_FOUND.filter(([decision]) => counts.has(decision))
+    .map(([decision, words]) => `${counts.get(decision)} ${words}`);
+  return `${asked.length} ${asked.length === 1 ? "question" : "questions"}: ${parts.join(", ")}`;
+}
+
+/// Show reads…'s table: each chat and channel of `reads` a row, with its kind, when it was last
+/// read and what the polls found there since `since`, at most STANDIN_READ_ROWS of them.
+function standinReadTable(reads, since) {
+  const rows = reads.slice(0, STANDIN_READ_ROWS).map((place) => el("tr", {},
+    el("td", {}, ...wholeWords(place.name)),
+    el("td", { text: STANDIN_READ_KINDS[place.kind]?.label ?? place.kind }),
+    el("td", { text: stamp(place.at_ms) }),
+    el("td", { text: standinReadFound(place, since) })));
+  const more = reads.length - rows.length;
+  const table = el("div", { class: "standin-read-table", role: "region", "aria-label": "Chats and channels read in the last 24 h", tabindex: "0" },
+    el("table", {},
+      el("caption", { class: "muted small", text: "Read in the last 24 h, last first" }),
+      el("thead", {}, el("tr", {},
+        el("th", { scope: "col", text: "Place" }),
+        el("th", { scope: "col", text: "Kind" }),
+        el("th", { scope: "col", text: "Last read" }),
+        el("th", { scope: "col", text: "Found" }))),
+      el("tbody", {}, ...rows)));
+  return more > 0
+    ? [table, el("p", { class: "muted small", text: `And ${more} more read earlier in the last 24 h.` })]
+    : [table];
+}
+
+/// Polls, in the tab (#2784): when the agent last polled and what that poll read; what the polls
+/// read in the last 24 h, the chats by kind, and when the agent wasn't running when polls were
+/// due; a line per kind of unnamed chat and per named place read; and, folded under Show
+/// reads…, a table of them.
 function renderStandinRead() {
   const polls = standinState.info.polls;
-  standinWords($("#standin-read-when"), `${standinLastPoll(polls)}.`);
   const read = polls.read ?? [];
-  $("#standin-read-list").replaceChildren(...(read.length
-    ? read.map((place) => el("li", { class: "standin-entry" },
-      el("span", { class: "standin-grow" }, ...wholeWords(place.name)),
-      el("span", { class: "muted small", text: `read ${stamp(place.at_ms)}` })))
-    : [el("li", { class: "empty muted small", text: "No chat read yet: each chat and channel the polls read shows here, with when." })]));
+  const last = polls.last_ms
+    ? `Last poll ${stamp(polls.last_ms)}, ${polls.service ? "by the agent's sign-in service" : "by an agent you started yourself"}: ${standinReadTally(read.filter((place) => place.at_ms === polls.last_ms))}`
+    : "No poll yet: the agent polls your Teams chats only while it runs";
+  standinWords($("#standin-read-when"), `${last}.`);
+  const since = Date.now() - STANDIN_READ_SPAN_MS;
+  const recent = read.filter((place) => place.at_ms >= since);
+  const earlier = read.length - recent.length;
+  const summary = $("#standin-read-summary");
+  if (polls.last_ms || read.length) {
+    const gaps = (polls.gaps ?? []).filter((gap) => gap.to_ms >= since);
+    const shown = gaps.slice(0, 3).map((gap) => `${stamp(gap.from_ms)} to ${stamp(gap.to_ms)}`).join("; ");
+    const more = gaps.length > 3 ? ` and ${gaps.length - 3} earlier` : "";
+    const gapsText = gaps.length ? `not running when polls were due ${shown}${more}` : "no gaps";
+    const older = earlier ? ` ${earlier} more read before then.` : "";
+    standinWords(summary, `Last 24 h: ${standinReadTally(recent, true)}, ${gapsText}.${older}`);
+  } else {
+    summary.replaceChildren();
+  }
+  summary.hidden = !summary.textContent;
+  const empty = read.length ? "No chat read in the last 24 h." : "No chat read yet: each chat and channel the polls read shows here, with when.";
+  $("#standin-read-list").replaceChildren(...(recent.length
+    ? standinReadLines(recent)
+    : [el("li", { class: "empty muted small", text: empty })]));
+  const toggle = $("#standin-read-toggle");
+  const history = $("#standin-read-history");
+  const open = standinState.readsOpen && recent.length > 0;
+  toggle.hidden = !recent.length;
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.textContent = open ? "Hide reads" : "Show reads…";
+  // A redraw (a live update, the log read again) keeps the focus in the table it replaces.
+  const focused = history.contains(document.activeElement);
+  history.hidden = !open;
+  history.replaceChildren(...(open ? standinReadTable(recent, since) : []));
+  if (focused) (open ? history.querySelector(".standin-read-table") : toggle.hidden ? null : toggle)?.focus();
+}
+
+/// Opens or folds Polls' table of the chats and channels read.
+function standinToggleReads() {
+  standinState.readsOpen = !standinState.readsOpen;
+  renderStandinRead();
 }
 
 // ---------- Learn from this place (#1844) ----------
@@ -3213,6 +3351,8 @@ async function loadStandinLog() {
   if (logChanged) standinState.log = log;
   if (queueChanged) renderStandinQueue();
   else if (logChanged) renderStandinMessages();
+  // Show reads… counts what the log holds of each place read.
+  if (logChanged && standinState.info && $("#standin-dialog")?.open) renderStandinRead();
   if (queue && JSON.stringify(queue.reactions ?? []) !== JSON.stringify(standinState.reactions)) {
     const focused = document.activeElement?.closest?.("#standin-reactions li")?.dataset.id;
     standinState.reactions = queue.reactions ?? [];
@@ -5726,6 +5866,7 @@ async function standinToggle() {
   submit("#standin-find-form", standinFind);
   submit("#standin-learn-form", standinLearnStart);
   $("#standin-learn-stop").addEventListener("click", standinLearnStop);
+  $("#standin-read-toggle").addEventListener("click", standinToggleReads);
   $("#standin-learn-topic").addEventListener("change", (e) => {
     standinState.learnTopic = e.target.value;
   });
