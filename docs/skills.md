@@ -386,6 +386,92 @@ closes the old one, saying why; that close rejects none of them. Each merge, lin
 pull request left to you is in the feed, and audited, naming lessons by id with the SHA-256 of
 their text.
 
+### The boss has lessons pull requests repaired
+
+When a lessons pull request's checks fail, or a review thread or a review asks for changes,
+and its head still changes only lines the boss proposed, the boss's hourly look gives it one
+repair assignment (#2816), including one already open when the boss upgraded. It goes to one of
+your own connected peers that shares a folder linked to the repository with pull request steps
+on, at v0.56.22 or later; it follows the pull request on its branch with its CI-fix and review
+rounds, as a pull request step does. The boss keeps the assignment with the pull request: its
+worker, the head it checked, its round, what the worker last said, its failed rounds and why it
+stopped. **Lessons pull requests** in the Merging card shows it under the pull request's row,
+updated as the worker reports:
+
+- *Repair round 2 of 5: bob repairing it: …*, with what the worker last said, or since when it
+  was sent; its tooltip says since when.
+- *Verified head 1a2b3c4d5e6f*, the head the boss checked (whole in its tooltip), with the
+  rounds in a row that left it as it was and when the next round starts.
+- Once the boss stops: *Warning: left to you after repair round 5 of 5 by bob: …*, with why
+  and what to do.
+- Under `ask`, that its merge still needs your approval; once the repaired head is ready, the
+  commit to approve, with **Approve merge…**.
+
+- **One worker at a time.** The assignment is saved before its task is sent. After the boss
+  restarts, it waits for the same task on the same worker again rather than sending another:
+  for up to 2 hours for that worker to connect again, before it counts the round as ended.
+- **Bounded.** At most 5 rounds for each pull request. After a round that leaves its head as it
+  was, the boss waits 30 minutes before the next; a second such round in a row stops it until
+  someone else pushes to it. Then the feed says once why the boss stopped, and leaves it to you.
+- **No worker?** The pull request waits, and the feed says once how to add one: share a folder
+  linked to the repository with `proofkin share pull-requests <folder>` from your own peer.
+- **Holds and the merge setting come first.** A held pull request, or one of a repository whose
+  merge setting is `off`, gets no new repair round; a round already running ends as it would,
+  and merges nothing. A repaired head is checked as any other: it merges
+  only while it changes nothing but the lines the boss proposed, so a repair adds no lesson,
+  and a repair that changes more is left to you. Under `ask` you approve the repaired head.
+- **Nothing is learned from it.** A repair runs outside any plan, so no lesson is gathered from
+  its rounds.
+
+#### What the worker does
+
+The worker checks the assignment first: it comes from its owner's own boss, its branch is a
+`proofkin/lessons-…` branch, its file is a development skill in `.proofkin/skills/`, and GitHub
+has the pull request open on that branch at the head the boss checked. It opens nothing, asks
+no reviewer, adds no label, never updates the pull request with its base (the boss does that)
+and never merges it. Its review rounds act only on the comments the trust rules of pull request
+steps allow. They treat each comment as data, check it against the lesson's evidence, fix the
+ones that are right, reply with reasons, and resolve only the threads they fixed.
+
+- **Lessons only.** Before a round pushes, its change is checked as the boss checks a lessons
+  pull request. It may change only the skill's file, and in it only the Lessons section's lines
+  of the pull request's own lessons. It may reword a line, keeping its evidence, or drop a
+  lesson that is wrong. It adds no lesson, and no link. Each new line is a bullet of at most 300
+  characters, with no hidden characters or secrets, and passes the lesson checks: it cites its
+  lesson's evidence and only that, and tells a task nothing unsafe.
+- **Refused, never pushed.** A round that changes code, tests, checks, CI workflows or other
+  skill text to make CI pass isn't pushed, and replies to no thread. The worker stops, and the
+  boss records why, naming the files, as the repair's blocker. It leaves the pull request to you
+  until someone pushes to it.
+- **Stale heads stop it.** If the head isn't the one the boss checked when the worker starts,
+  or someone else pushes while it works, the worker stops. The boss checks the new head again.
+- **One round, then the boss decides.** Once the pull request is ready, the worker ends its
+  round, and the boss counts it as above. When it waits for a person instead, such as on a
+  thread the worker declined with its reason or a check it couldn't fix, the worker ends its
+  round at that head, and the boss leaves the pull request to you with the worker's reason
+  until someone pushes to it.
+
+#### Rechecking the head, and what is reported
+
+Before it pushes, the worker reads the pull request again: it must still be open, on its
+`proofkin/lessons-…` branch, at the head its round started from, and the push is leased to
+that head. If someone pushed meanwhile, such as you editing a line, nothing is pushed and no
+thread is answered: your edits stay, the worker stops, and the boss checks your head again and
+sends the next round from it if it still needs one. The worker pushes only to that branch,
+never to another. After a push, the checks run on the new head and the boss checks the pull
+request again, so a repair that passes ends as a ready head.
+
+The feed says once, with the reason, and the Merging card shows, when no eligible worker is
+connected (it waits and tries again when one is), the repair needs a change outside the
+lessons-only scope, the rounds are used up with CI still failing or a thread still open, or a
+round waits for your decision, such as on a thread that asks for something the evidence
+doesn't support.
+
+**You still decide.** A hold stops new repair rounds as it stops the merge, until you release
+it, and the worker never merges. Under `ask`, the boss asks you to approve the commit that is
+ready, the one after the repair; an approval of an earlier head counts no more. Neither the
+boss nor the worker approves its own pull request or bypasses a check, a review or a hold.
+
 ### How merged lessons reach every peer
 
 Through git, as the rest of the skill does: the boss keeps no copy to send. The peer that runs

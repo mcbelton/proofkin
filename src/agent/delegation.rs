@@ -362,7 +362,20 @@ impl Agent {
         task: LlmTask,
         origin: Option<Origin>,
     ) -> Result<Delegation> {
-        self.send_task_with(peer, task, origin, None, Rank::default())
+        self.send_task_with(peer, None, task, origin, None, Rank::default())
+    }
+
+    /// [`Agent::send_task`] as task `task_id`, from [`Agent::new_task_id`]: its requester may
+    /// save that id before it sends the task, to rejoin it with [`Agent::rejoin_task`] after a
+    /// restart, even one before it was sent.
+    pub fn send_task_as(
+        &self,
+        peer: EndpointId,
+        task_id: u64,
+        task: LlmTask,
+        origin: Option<Origin>,
+    ) -> Result<Delegation> {
+        self.send_task_with(peer, Some(task_id), task, origin, None, Rank::default())
     }
 
     /// [`Agent::send_task`] for a task that waits at `rank` in its peer's queue for a slot
@@ -375,7 +388,7 @@ impl Agent {
         origin: Option<Origin>,
         rank: Rank,
     ) -> Result<Delegation> {
-        self.send_task_with(peer, task, origin, None, rank)
+        self.send_task_with(peer, None, task, origin, None, rank)
     }
 
     /// Sends `peer` a turn of a lead session (`task.lead`), as [`Agent::send_task`] does, and
@@ -390,7 +403,8 @@ impl Agent {
     ) -> Result<(Delegation, mpsc::UnboundedReceiver<LeadCall>)> {
         ensure!(task.lead.is_some(), "a lead turn names its session");
         let (calls, received) = mpsc::unbounded_channel();
-        let delegation = self.send_task_with(peer, task, origin, Some(calls), Rank::default())?;
+        let delegation =
+            self.send_task_with(peer, None, task, origin, Some(calls), Rank::default())?;
         Ok((delegation, received))
     }
 
@@ -410,13 +424,15 @@ impl Agent {
             "only a chat question recalls its conversation's turns"
         );
         let (calls, received) = mpsc::unbounded_channel();
-        let delegation = self.send_task_with(peer, task, origin, Some(calls), Rank::default())?;
+        let delegation =
+            self.send_task_with(peer, None, task, origin, Some(calls), Rank::default())?;
         Ok((delegation, received))
     }
 
     fn send_task_with(
         &self,
         peer: EndpointId,
+        task_id: Option<u64>,
         mut task: LlmTask,
         origin: Option<Origin>,
         lead: Option<mpsc::UnboundedSender<LeadCall>>,
@@ -431,7 +447,7 @@ impl Agent {
         if !is_plan_step(origin.as_ref()) {
             self.inner.controls.admit_new_work()?;
         }
-        let task_id = self.inner.new_task_id();
+        let task_id = task_id.unwrap_or_else(|| self.inner.new_task_id());
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
         // A question follows the saved allowlist too, as chat does; the live one stays

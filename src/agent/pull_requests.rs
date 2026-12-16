@@ -32,6 +32,15 @@ use crate::pulls::{
 use crate::shares::Share;
 use crate::worktree::{Worktree, conflicts_named};
 
+/// How following a pull request ended.
+enum FollowEnd {
+    /// It merged or closed: its state then, and the signed record of the checks this agent
+    /// ran on its head merged with its base when its repository has no CI (#1153).
+    Closed(String, Option<Box<Evidence>>),
+    /// A lessons repair's round is over (#2816): where its pull request is.
+    Repaired(String),
+}
+
 /// A pull request step's round (`round`), unless its requester pauses the step first
 /// (#1309): then `Err(true)` once it began, and dropping `round` stops its model and checks
 /// and drops what it changed and hasn't committed, or `Err(false)` if the step was paused
@@ -316,7 +325,12 @@ impl Inner {
                 self.name
             );
         }
-        let CheckedWork { signed, resume } = if let Some(takeover) = &ask.takeover {
+        let CheckedWork { signed, resume } = if let Some(lessons) = &ask.lessons {
+            CheckedWork {
+                signed: self.check_lessons_ask(id, task_id, ask, lessons)?,
+                resume: None,
+            }
+        } else if let Some(takeover) = &ask.takeover {
             let signed = &takeover.signed;
             signed
                 .verify_record()
@@ -394,6 +408,7 @@ impl Inner {
             // Its owner approves each one first, unless an earlier try opened it already.
             if share.pull_request_approval
                 && ask.takeover.is_none()
+                && ask.lessons.is_none()
                 && resume.is_none()
                 && pulls.find(&share.name, &checked).await?.is_none()
             {
@@ -480,7 +495,7 @@ impl Inner {
                 });
                 waiting.set(WaitKind::Github);
             }
-            if ask.takeover.is_none() {
+            if ask.takeover.is_none() && ask.lessons.is_none() {
                 self.send_progress(
                     id,
                     task_id,
@@ -493,7 +508,13 @@ impl Inner {
             let mut head = resume
                 .as_ref()
                 .map_or_else(|| ask.commit.clone(), |(head, _)| head.clone());
-            let opened = if let Some(takeover) = &ask.takeover {
+            let opened = if let Some(lessons) = &ask.lessons {
+                let (opened, fetched) = self
+                    .adopt_lessons_pull(pulls.as_ref(), id, task_id, &share, ask, lessons)
+                    .await?;
+                head = fetched;
+                opened
+            } else if let Some(takeover) = &ask.takeover {
                 let (opened, fetched) = self
                     .adopt_pull_request(pulls.as_ref(), id, task_id, &share, ask, takeover)
                     .await?;
@@ -583,7 +604,7 @@ impl Inner {
                 .filter(|r| r.not_asked.is_none())
                 .map(|r| r.login.as_str())
                 .collect();
-            let (state, without_ci) = self
+            let followed = self
                 .follow_pull_request(
                     pulls.as_ref(),
                     id,
@@ -599,6 +620,12 @@ impl Inner {
                 )
                 .await;
             drop(waiting);
+            let (state, without_ci) = match followed? {
+                FollowEnd::Closed(state, without_ci) => (state, without_ci.map(|record| *record)),
+                FollowEnd::Repaired(note) => {
+                    return Ok(self.lessons_repaired(id, task_id, &share, task, &opened, &note));
+                }
+            };
             let merged = state == "MERGED";
             let plural =
                 |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
@@ -755,14 +782,16 @@ impl Inner {
         reviewing: &[&str],
         boss: &str,
         leftovers: &workspace::Leftovers,
-    ) -> (String, Option<Evidence>) {
+    ) -> Result<FollowEnd> {
         if matches!(opened.state.as_str(), "MERGED" | "CLOSED") {
-            return (opened.state.clone(), None);
+            return Ok(FollowEnd::Closed(opened.state.clone(), None));
         }
         let retry_signal = Arc::new(Notify::new());
         // Set by the boss's merge queue: merge the base in, though GitHub reports no conflict;
         // and by Run CI again (#1367).
         let asks = Arc::new(PullAsks::default());
+        // The boss's lessons pull request it repairs (#2816), whose rounds are checked first.
+        *asks.lessons.lock().unwrap() = ask.lessons.as_deref().cloned();
         // The round in progress where the step moved from, which goes on here (#1600).
         if let Some(takeover) = &ask.takeover
             && let Some(round) = &takeover.round
@@ -937,7 +966,13 @@ impl Inner {
             .or_insert_with(|| watch::Sender::new(false))
             .subscribe();
         let mut dropped: Option<String> = None;
+        // The heads a lessons repair had (#2816): the boss's, and those it pushed since.
+        let mut lessons_heads: HashSet<String> = HashSet::new();
         loop {
+            // A lessons repair's round that was refused stops the step (#2816).
+            if let Some(why) = asks.lessons_stopped.lock().unwrap().clone() {
+                bail!("{}{why}", crate::pulls::LESSONS_BLOCKED);
+            }
             retry_requested |= tokio::select! {
                 () = tokio::time::sleep(poll_after) => false,
                 () = retry_signal.notified() => true,
@@ -969,7 +1004,7 @@ impl Inner {
                 let checked = no_ci
                     .and_then(|(at, checked)| checked.ok().filter(|_| at == head))
                     .filter(|_| now.state == "MERGED");
-                return (now.state, checked);
+                return Ok(FollowEnd::Closed(now.state, checked.map(Box::new)));
             }
             // Its base branch's rules changed: the kept ones go stale now, and are read again
             // the next time it looks at them.
@@ -1014,6 +1049,9 @@ impl Inner {
                 );
                 continue;
             };
+            if ask.lessons.is_some() {
+                lessons_heads.insert(head.clone());
+            }
             if head_seen
                 .as_ref()
                 .is_none_or(|(seen, _)| *seen != tip.commit)
@@ -1036,6 +1074,22 @@ impl Inner {
                 head.clone_from(&tip.commit);
                 approvals_watch.pushed(&head);
                 pushed_round = Some((head.clone(), "Address review comments".into()));
+            } else if tip.commit != head && ask.lessons.is_some() {
+                // A lessons repair maintains only the head the boss verified and its own
+                // pushes (#2816): a person's edit goes back to the boss, which checks it again.
+                if lessons_heads.contains(&tip.commit) {
+                    report(
+                        &mut last_wait,
+                        "waiting for GitHub to report the head this step pushed",
+                        Waiting::Github,
+                    );
+                    continue;
+                }
+                bail!(
+                    "{}someone else pushed `{}` to it: the boss checks it again",
+                    crate::pulls::LESSONS_BLOCKED,
+                    tip.commit.chars().take(12).collect::<String>()
+                );
             } else if tip.commit != head {
                 match self
                     .inspect_pull_head(pulls, id, share, tip, &ask.commit)
@@ -2110,6 +2164,17 @@ impl Inner {
                     self.send_progress(id, task_id, progress);
                     last_wait = note;
                 }
+                // A lessons repair's round is over once it waits for a person (#2816): the boss
+                // decides what is next.
+                if ask.lessons.is_some() && kind == Waiting::Person {
+                    if let Some(why) = asks.lessons_stopped.lock().unwrap().clone() {
+                        bail!("{}{why}", crate::pulls::LESSONS_BLOCKED);
+                    }
+                    return Ok(FollowEnd::Repaired(crate::pulls::lessons_waits(
+                        &tip.commit,
+                        &last_wait,
+                    )));
+                }
                 continue;
             }
             if announce {
@@ -2174,6 +2239,17 @@ impl Inner {
                     },
                 );
                 last_wait = note;
+            }
+            // Repaired: the boss merges it as its repository's merge setting says (#2816).
+            if ask.lessons.is_some() {
+                if let Some(why) = asks.lessons_stopped.lock().unwrap().clone() {
+                    bail!("{}{why}", crate::pulls::LESSONS_BLOCKED);
+                }
+                let short: String = tip.commit.chars().take(12).collect();
+                return Ok(FollowEnd::Repaired(format!(
+                    "Its head `{short}` is ready to merge; the boss checks its lessons again \
+                     and merges it as the repository's merge setting says."
+                )));
             }
         }
     }
@@ -2283,7 +2359,10 @@ impl Inner {
             Progress {
                 last_round: Some(report.to_owned()),
                 pull_round: Some(round),
-                lesson_fact: fact.map(Box::new),
+                // A repair of the boss's lessons pull request teaches no lesson (#2816).
+                lesson_fact: fact
+                    .filter(|_| self.lessons_repair(id, task_id).is_none())
+                    .map(Box::new),
                 ..pull_request_wait(opened, note, waiting)
             },
         );
@@ -2715,6 +2794,11 @@ impl Inner {
         let mut problems = Vec::new();
         if let Some(commit) = kept.commit.clone() {
             if !kept.pushed {
+                // A lessons repair pushes only what its rules allow, and replies to nothing
+                // when it doesn't (#2816).
+                let from = kept.merged.as_deref().unwrap_or(&tip.commit);
+                self.check_lessons_round(id, task_id, &wt, from, &commit)
+                    .await?;
                 let merged = kept.merged.as_deref();
                 creds
                     .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, &commit)

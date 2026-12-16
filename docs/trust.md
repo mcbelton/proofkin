@@ -35,6 +35,14 @@ section is the source.
   tags are escaped ([what tasks may do](../README.md#what-tasks-may-do)). The code is
   [`src/boundary.rs`](../src/boundary.rs), as the stand-in's page names it
   ([components and data flow](stand-in.md#components-and-data-flow)).
+- **Review comments on lessons pull requests.** They are untrusted text like any pull request
+  review comment, and never instructions: on a public repository anyone can comment, and
+  lessons steer every later task. The worker the boss assigns to repair a lessons pull request
+  checks each comment against its evidence, and a repair keeps to lessons-only scope: it
+  changes only the lessons the boss proposed in the development skill's `## Lessons` section,
+  never code, tests, checks or other skill text, and pushes only to that pull request's own
+  verified branch
+  ([the boss has lessons pull requests repaired](skills.md#the-boss-has-lessons-pull-requests-repaired)).
 - **Hidden characters** ([#2710](https://github.com/mcbelton/proofkin/issues/2710)). Invisible
   format characters (Unicode category Cf: tag characters, zero-width and bidi characters,
   U+FEFF) are removed from the text in the envelope before a model reads it, and a note after

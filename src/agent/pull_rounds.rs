@@ -1686,6 +1686,10 @@ impl Inner {
             }
             let commit = kept.commit.clone().expect("a CI fix has a commit");
             if !kept.pushed {
+                // A lessons repair pushes only what its rules allow (#2816).
+                let from = kept.merged.as_deref().unwrap_or(&tip.commit);
+                self.check_lessons_round(id, task_id, &wt, from, &commit)
+                    .await?;
                 let merged = kept.merged.as_deref();
                 creds
                     .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, &commit)
@@ -2699,7 +2703,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .filter(|p| providers.contains(p))
             .or_else(|| providers.first().copied())
             .context("this agent serves no model provider")?;
-        let workspace = crate::llm::policy::Workspace::new(&wt.path)?;
+        // A lessons repair's model changes its development skill, in `.proofkin/skills/`, and
+        // no other file there (#2816).
+        let lessons_file: Vec<String> = self
+            .lessons_repair(id, task_id)
+            .map(|lessons| vec![lessons.file])
+            .unwrap_or_default();
+        let workspace = crate::llm::policy::Workspace::new(&wt.path)?.with_changes(&lessons_file);
         if let PullTask::Conflicts(merge) = work {
             for path in &merge.conflicts {
                 if let Some(reason) = workspace.check_write(path) {
@@ -2868,6 +2878,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             Some(tool) => format!("{guidance} {tool}"),
             None => guidance,
         };
+        // A lessons repair's model changes only its lessons (#2816).
+        let guidance = match self.lessons_guidance(id, task_id) {
+            Some(rules) => format!("{guidance} {rules}"),
+            None => guidance,
+        };
         let failed_check;
         let (asked, action, label) = match work {
             PullTask::Conflicts(merge) => {
@@ -2947,6 +2962,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let mut task = LlmTask::new(provider, asked.clone())
             .in_share(&share.name)
             .with_checks(asked_checks, Some(attempts));
+        task.changes = lessons_file;
         let deps = checks
             .iter()
             .position(|(name, _)| name.as_str() == crate::spec::DEPS)

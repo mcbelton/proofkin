@@ -44,7 +44,22 @@ struct TaskStart {
     // Order snapshots even when their process timestamps are in the same second.
     captured: Instant,
     seconds: u64,
-    running: HashSet<(Pid, u64)>,
+    running: HashSet<ProcessIdentity>,
+}
+
+type ProcessIdentity = (Pid, u64, Option<Pid>);
+
+/// Windows reuses a freed PID at once, so a process started in the same whole second can
+/// take a PID that was in the task's start snapshot. Its parent there is fixed at creation
+/// and tells them apart. Elsewhere a parent changes when it exits, and PIDs aren't reused
+/// that quickly.
+fn identity(process: &Process) -> ProcessIdentity {
+    let parent = if cfg!(windows) {
+        process.parent()
+    } else {
+        None
+    };
+    (process.pid(), process.start_time(), parent)
 }
 
 impl TaskStart {
@@ -57,7 +72,7 @@ impl TaskStart {
             .processes()
             .values()
             .filter(|process| process.start_time() >= seconds)
-            .map(|process| (process.pid(), process.start_time()))
+            .map(identity)
             .collect();
         Some(Self {
             captured,
@@ -346,7 +361,7 @@ fn stop_leftovers(
 
     let within_task = |process: &Process| {
         let time = process.start_time();
-        (start.seconds..=end).contains(&time) && !start.running.contains(&(process.pid(), time))
+        (start.seconds..=end).contains(&time) && !start.running.contains(&identity(process))
     };
     let locate = |cwd: &Path| {
         (

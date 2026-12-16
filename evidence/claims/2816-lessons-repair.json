@@ -1,0 +1,90 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-ASSIGN-2816",
+      "area": "repo-lessons",
+      "claim": "On its follow-up look, the boss gives an open lessons pull request whose checks fail or whose review threads or reviews ask for changes one repair assignment, including one already open before the upgrade: to an eligible worker, saved with its worker, the head it checked, its round, progress, retries and blocker before the task is sent. After a restart it rejoins the same task on the same worker rather than sending a second one or asking another worker, waiting up to 2 hours for that worker to connect again before it counts the round as ended. Without an eligible worker it waits, says once how to add one, and uses no round.",
+      "tests": [
+        "lib::repo_lessons::repair::a_failing_lessons_pull_request_is_assigned_once_and_a_restart_rejoins_its_worker",
+        "lib::repo_lessons::repair::without_an_eligible_worker_the_boss_says_how_to_add_one_once_and_uses_no_round"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-BOUNDS-2816",
+      "area": "repo-lessons",
+      "claim": "Repairs are bounded: a round that leaves the head as it was makes the next wait, and two such rounds in a row stop the boss with a blocker that says what to do, until someone else pushes to the branch; after 5 rounds the boss stops whatever is pushed. Each stop is said once.",
+      "tests": [
+        "lib::repo_lessons::repair::rounds_that_leave_the_head_as_it_was_stop_with_a_blocker_until_someone_pushes",
+        "lib::repo_lessons::repair::the_boss_stops_after_its_last_round_whatever_is_pushed"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-SAFETY-2816",
+      "area": "repo-lessons",
+      "claim": "A held lessons pull request, or one whose repository's merge setting is off, gets no repair. A repaired head is checked as any other: under ask the boss asks its owner to approve the new head and never approves it itself, the repair brings no lesson, and a repair that adds a line to the Lessons section the boss didn't propose is left to its owner and the repair stops with that reason.",
+      "tests": [
+        "lib::repo_lessons::repair::a_held_lessons_pull_request_or_one_whose_merge_is_off_gets_no_repair",
+        "lib::repo_lessons::repair::a_repaired_head_still_asks_its_owner_to_approve_and_brings_no_lesson",
+        "lib::repo_lessons::repair::a_repair_that_adds_a_lesson_is_left_to_its_owner_and_stops"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-UI-2816",
+      "area": "repo-lessons",
+      "claim": "The Merging card's Lessons pull requests list shows each lessons pull request's repair under its row: its worker, round of the most the boss gives, what the worker last said and since when; the head the boss verified, whole in its tooltip; the rounds in a row that left it as it was and when the next round starts; and, once the boss stops, a warning in words with why and what to do. Under ask, it says the repaired head still needs its owner's approval, and once the boss asks, the commit to approve, with Approve merge…. A pull request without a repair shows none. The list of lessons pull requests gives the page the most rounds and tries, and the page loads it again when a repair's progress or end is saved.",
+      "tests": [
+        "ui::the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for",
+        "ui::a_linked_repositorys_lessons_merge_setting_is_set_through_the_api_and_the_command_line"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-SCOPE-2816",
+      "area": "repo-lessons",
+      "claim": "Before a worker pushes a lessons repair round, its change is checked against the lessons rules. A change to any file but the development skill (code, tests, checks or CI) is refused, naming the files. So are a change to the skill outside its Lessons section, a removed or changed line that isn't one of the pull request's lessons, an added lesson, prose or link, and a reworded line that drops or widens its evidence, tells a task something unsafe, is over 300 characters or holds hidden characters. Rewording or dropping one of its own lessons is allowed. Only lessons branches and development skill files are repaired.",
+      "tests": [
+        "lib::repo_lessons::scope::a_repair_that_changes_code_tests_or_checks_is_refused_with_the_files",
+        "lib::repo_lessons::scope::a_repair_that_changes_the_skill_outside_its_lessons_is_refused",
+        "lib::repo_lessons::scope::a_repair_may_reword_or_drop_its_own_lessons",
+        "lib::repo_lessons::scope::a_repair_that_adds_a_lesson_or_touches_other_lines_is_refused",
+        "lib::repo_lessons::scope::a_reworded_line_must_keep_its_evidence_and_pass_the_lesson_checks",
+        "lib::repo_lessons::scope::only_the_boss_lessons_branches_and_skill_files_are_repaired"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-BLOCKER-2816",
+      "area": "repo-lessons",
+      "claim": "When a worker stops a lessons repair on a rule (a refused change, a stale head or someone else's push), the boss records the worker's reason as the repair's blocker at once, says it once, and sends no other round until someone pushes to the pull request; then it tries again from that head. So does a round that ends waiting for a person, such as on a review thread its worker declined with its reason, at the head the round ended at. A round that ends ready says so as the repair's progress.",
+      "tests": [
+        "lib::repo_lessons::repair::a_worker_that_stops_on_a_lessons_rule_blocks_the_repair_with_its_reason",
+        "lib::repo_lessons::repair::a_round_that_waits_for_a_person_leaves_the_repair_to_its_owner_at_once"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-SCENARIOS-2816",
+      "area": "repo-lessons",
+      "claim": "On synthetic lessons pull requests like #2806, with fakes only, the boss sees each repair through. A repair that rewords a lesson naming a missing skill is checked again and merges only once its owner approves the new head. A repair that drops an inaccurate lesson merges the others and rejects that one. Overlapping looks at several open threads send one round to one worker. A round sent for a stale head stops, and the next starts from the new head. A person's edit during a round is checked again and needs its owner's approval. After a restart without its worker, the next round waits and then goes to another worker. A repair that also changes code is left to its owner and stops.",
+      "tests": [
+        "lib::repo_lessons::repair::a_repair_that_rewords_a_broken_skill_link_is_rechecked_and_merges_only_once_approved",
+        "lib::repo_lessons::repair::a_repair_that_drops_an_inaccurate_lesson_merges_the_others_and_rejects_it",
+        "lib::repo_lessons::repair::overlapping_looks_at_several_open_threads_send_one_round_to_one_worker",
+        "lib::repo_lessons::repair::a_round_sent_for_a_stale_head_stops_and_the_next_starts_from_the_new_head",
+        "lib::repo_lessons::repair::a_persons_edit_during_a_round_is_rechecked_and_needs_its_owners_approval",
+        "lib::repo_lessons::repair::after_a_restart_without_its_worker_the_next_round_goes_to_another_after_a_wait",
+        "lib::repo_lessons::repair::a_repair_that_also_changes_code_is_left_to_its_owner_and_stops"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-WORKER-2816",
+      "area": "repo-lessons",
+      "claim": "A worker repairing a lessons pull request may change its development skill, in .proofkin/skills/, and push to its proofkin/lessons- branch. One round answers several review threads at once, rewording one lesson and dropping another, then pushes only the skill, answers and resolves each thread, and ends ready once CI passes. A failing skill-links check gets a CI fix that rewords only the line it names. A round that also changes a check is refused: nothing is pushed or answered. A head that moved since the boss verified it runs no round, and a person's push during the repair stops it for the boss to check. A thread the model declines with its reason is answered and left open, and the round ends waiting for a person at its head, pushing nothing.",
+      "tests": [
+        "pull_reviews::a_lessons_repair_answers_simultaneous_review_threads_in_one_round_and_ends_ready",
+        "pull_reviews::a_lessons_repair_rewords_the_line_a_failing_skill_links_check_names",
+        "pull_reviews::a_lessons_repair_round_that_changes_a_check_is_refused_unpushed_and_unanswered",
+        "pull_reviews::a_lessons_repair_whose_head_moved_since_the_boss_verified_it_runs_no_round",
+        "pull_reviews::a_persons_push_during_a_lessons_repair_stops_it_for_the_boss_to_check",
+        "pull_reviews::a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head"
+      ]
+    }
+  ]
+}

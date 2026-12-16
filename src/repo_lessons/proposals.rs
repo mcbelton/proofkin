@@ -28,6 +28,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::merge::{self, Following, MergeMode};
+use super::repair::{Repair, Workers};
 use super::{
     Account, Cited, Github, Lesson, Store, development_skill, ensure_commit, git, line, same, says,
     words,
@@ -86,6 +87,10 @@ pub struct LessonsPull {
     /// How the boss follows it to its merge (#2462).
     #[serde(default, skip_serializing_if = "Following::is_empty")]
     pub following: Following,
+    /// Its repair assignment (#2816): none until it first needs one, as for those opened
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<Repair>,
 }
 
 /// A lesson its owner rejected: it is never proposed again.
@@ -156,6 +161,9 @@ pub struct OpenPull {
     /// approval names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<String>,
+    /// Its repair assignment (#2816), if it has had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair: Option<Repair>,
 }
 
 /// What the boss keeps of a linked repository's development lessons, for its owner.
@@ -263,6 +271,7 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
                 held: following.held.clone(),
                 asking,
                 asked: following.asking.clone().filter(|_| asking),
+                repair: pull.repair.clone(),
             }
         }),
         lessons,
@@ -331,12 +340,14 @@ fn due(waiting: &[Lesson], now: u64) -> bool {
 }
 
 /// Tends the development lessons of each repository linked to `profile` (see [`tend`]) with
-/// its GitHub account, as `by`: the web UI does every hour. Nothing is asked of GitHub unless
-/// a repository with lessons on has a lessons pull request open or lessons due. What happened
-/// goes to `notice`, and what went wrong to `failed`.
+/// its GitHub account, as `by`: the web UI does every hour, with its agent's peers as the
+/// `workers` that repair lessons pull requests (see [`super::repair`]). Nothing is asked of
+/// GitHub unless a repository with lessons on has a lessons pull request open or lessons due.
+/// What happened goes to `notice`, and what went wrong to `failed`.
 pub async fn tend_all(
     profile: &Profile,
     by: &By,
+    workers: Option<&dyn Workers>,
     notice: impl Fn(String) + Sync,
     failed: impl Fn(String) + Sync,
 ) {
@@ -348,7 +359,10 @@ pub async fn tend_all(
         return;
     }
     match profile.github() {
-        Ok(creds) => tend_each(&Account::new(creds), profile, by, now, &notice, &failed).await,
+        Ok(creds) => {
+            let github = Account::new(creds);
+            tend_each(&github, workers, profile, by, now, &notice, &failed).await
+        }
         Err(error) => failed(format!(
             "Couldn't tend development lessons: {}",
             line(&format!("{error:#}"))
@@ -357,10 +371,11 @@ pub async fn tend_all(
 }
 
 /// Tends the development lessons of each repository linked to `profile` that is [`pending`]
-/// at `now` (see [`tend`]), asking GitHub with `github`, as `by`: what happened goes to
-/// `notice`, and what went wrong to `failed`.
+/// at `now` (see [`tend`]), asking GitHub with `github`, as `by`, with `workers` for repairs:
+/// what happened goes to `notice`, and what went wrong to `failed`.
 pub(super) async fn tend_each(
     github: &dyn Github,
+    workers: Option<&dyn Workers>,
     profile: &Profile,
     by: &By,
     now: u64,
@@ -382,7 +397,7 @@ pub(super) async fn tend_each(
         .iter()
         .filter(|repo| pending(profile, repo, now))
     {
-        match tend(github, profile, repo, by, now).await {
+        match tend(github, workers, profile, repo, by, now).await {
             Ok(said) => said.into_iter().for_each(notice),
             Err(error) => failed(format!(
                 "{}: couldn't tend its development lessons: {}",
@@ -398,28 +413,37 @@ pub(super) async fn tend_each(
 /// merge setting lets the boss (see [`merge::follow`]), until GitHub says it merged or closed
 /// (see [`followed`]); then opens one with the lessons waiting once they are due (see
 /// [`propose`]). One lessons pull request is open at a time, and nothing happens while lessons
-/// are off for the repository. What it did, in words.
+/// are off for the repository. `workers` repair it (see [`super::repair`]). What it did, in
+/// words.
 pub(crate) async fn tend(
     github: &dyn Github,
+    workers: Option<&dyn Workers>,
     profile: &Profile,
     repo: &Repo,
     by: &By,
     now: u64,
 ) -> Result<Vec<String>> {
-    tend_as(
-        github,
-        profile,
-        repo,
-        by,
-        merge::mode_of(profile, repo)?,
-        now,
-    )
-    .await
+    let mode = merge::mode_of(profile, repo)?;
+    tend_with(github, workers, profile, repo, by, mode, now).await
 }
 
-/// [`tend`], merging its lessons pull request as `mode` says.
+/// [`tend`], merging its lessons pull request as `mode` says, with no workers to repair it.
+#[cfg(test)]
 pub(super) async fn tend_as(
     github: &dyn Github,
+    profile: &Profile,
+    repo: &Repo,
+    by: &By,
+    mode: MergeMode,
+    now: u64,
+) -> Result<Vec<String>> {
+    tend_with(github, None, profile, repo, by, mode, now).await
+}
+
+/// [`tend`], merging its lessons pull request as `mode` says, with `workers` to repair it.
+pub(super) async fn tend_with(
+    github: &dyn Github,
+    workers: Option<&dyn Workers>,
     profile: &Profile,
     repo: &Repo,
     by: &By,
@@ -435,7 +459,7 @@ pub(super) async fn tend_as(
     if let Some(pull) = &store.pull {
         let mut outcome = crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?;
         if outcome == PullOutcome::Open {
-            let follows = merge::follow(github, profile, repo, by, mode, now).await?;
+            let follows = merge::follow(github, workers, profile, repo, by, mode, now).await?;
             said.extend(follows.said);
             if !follows.merged {
                 // Still open, or closed or reopened by the boss: the next tending goes on.
@@ -707,6 +731,7 @@ async fn propose(
         lessons: chosen,
         commit: commit.clone(),
         following: Following::default(),
+        repair: None,
     };
     let n = pull.lessons.len();
     Store::update(&profile.dir, repo, |store| {
@@ -1207,7 +1232,7 @@ mod tests {
 
         // While it is open, no other opens, even once a lesson has waited a week.
         learn(&g, &github, 14, &[TIMEOUT], now).await;
-        let said = tend(&github, &g.profile, &g.repo, &boss(), week_after(now))
+        let said = tend(&github, None, &g.profile, &g.repo, &boss(), week_after(now))
             .await
             .unwrap();
         assert!(said.is_empty(), "{said:?}");
@@ -1239,7 +1264,7 @@ mod tests {
         let merged = merge_skill(&g, &reviewed.join("\n")).await;
         github.set(31, "MERGED", &merged);
         github.moved(&merged);
-        let said = tend(&github, &g.profile, &g.repo, &boss(), now)
+        let said = tend(&github, None, &g.profile, &g.repo, &boss(), now)
             .await
             .unwrap();
         assert_eq!(
@@ -1293,7 +1318,7 @@ mod tests {
             store.lessons.insert(0, alike)
         })
         .unwrap();
-        tend(&github, &g.profile, &g.repo, &boss(), week_after(now))
+        tend(&github, None, &g.profile, &g.repo, &boss(), week_after(now))
             .await
             .unwrap();
         let opened = github.opened();
@@ -1313,7 +1338,7 @@ mod tests {
 
         // Closed without merging, its lessons are all rejected.
         github.set(32, "CLOSED", "");
-        let said = tend(&github, &g.profile, &g.repo, &boss(), week_after(now))
+        let said = tend(&github, None, &g.profile, &g.repo, &boss(), week_after(now))
             .await
             .unwrap();
         assert_eq!(
@@ -1383,7 +1408,7 @@ mod tests {
         // Lessons waiting aren't proposed either, however long they wait.
         let five: Vec<Lesson> = (0..5).map(|n| waiting(n, CLIPPY, now)).collect();
         Store::update(&g.profile.dir, &g.repo, |store| store.lessons = five).unwrap();
-        let said = tend(&github, &g.profile, &g.repo, &boss(), week_after(now))
+        let said = tend(&github, None, &g.profile, &g.repo, &boss(), week_after(now))
             .await
             .unwrap();
         assert!(said.is_empty(), "{said:?}");

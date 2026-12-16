@@ -3916,7 +3916,14 @@ do under them, and the pull requests held one by one.
   merges it (`auto`, `ask` or `off`) and why it waits. **Approve merge…** shows when the boss
   asks for your approval (the default); **Hold** stops the boss merging it until you
   **Release…** it. It is separate from the plan switches above: a lessons pull request needs
-  neither **Merge pull requests automatically** nor a plan.
+  neither **Merge pull requests automatically** nor a plan. When its checks fail or a review
+  thread asks for changes, the boss has one of your own peers
+  [repair it](docs/skills.md#the-boss-has-lessons-pull-requests-repaired) (#2816). Under its
+  row, the card shows the worker, the round, what the worker last said, the head the boss
+  verified, the rounds in a row that left it as it was and when the next starts, and a warning
+  with why the boss stopped. The worker changes only the pull request's lesson lines: a round
+  that would change code, tests or checks is never pushed, and stops the repair. Under `ask`,
+  it says the repaired head still waits for your approval.
 - **Dependabot and Renovate pull requests** (#2529): a switch for each linked GitHub
   repository that lets the boss [take over](#dependency-bots-pull-requests) its dependency
   bots' pull requests whose CI fails, and merge those whose CI passes once their diff passes

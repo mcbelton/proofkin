@@ -261,7 +261,60 @@ pub struct PullRequestAsk {
     /// open once it merges. Agents before [`SUPERSEDES_SINCE`] ignore it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supersedes: Vec<String>,
+    /// The boss's own lessons pull request (#2816), which the step repairs on its branch: its
+    /// failed CI and review threads, never its lessons. Bosses send it only to their owner's
+    /// own peers at [`LESSONS_REPAIR_SINCE`] or later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lessons: Option<Box<LessonsRepair>>,
 }
+
+/// A lessons pull request the boss asks its owner's own peer to repair (#2816): the step
+/// follows it on its branch, from the head the boss verified, as it follows a pull request it
+/// takes over, with its CI-fix and review rounds; it changes only `file`'s Lessons section, and
+/// adds no lesson there (the boss merges only the lines it proposed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonsRepair {
+    pub pull: retry::PullRef,
+    /// The development skill's file it changes, from the repository's top.
+    pub file: String,
+    /// The pull request's head the boss verified when it assigned the repair.
+    pub head: String,
+    /// Which of the boss's repair rounds of it this is, from 1.
+    pub round: u32,
+    /// Its lessons the boss still proposes in it (none it rejected): the worker pushes a
+    /// round only when each line the round removes or adds is one of theirs
+    /// ([`crate::repo_lessons::repair_refusal`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lessons: Vec<crate::repo_lessons::Lesson>,
+}
+
+/// How a worker's lessons repair that stopped on a rule starts its error (#2816): a round's
+/// change out of scope, a head that moved or a person's edit, or what needs a person. The boss
+/// records the rest of the error as the repair's blocker.
+pub const LESSONS_BLOCKED: &str = "lessons repair blocked: ";
+
+/// How a worker's lessons repair whose round ended waiting for a person says so (#2816), such
+/// as on a review thread it declined: then the head it waits at, and why. The boss leaves the
+/// pull request to its owner until someone pushes to it.
+const LESSONS_WAITS: &str = "lessons repair waits for a person at ";
+
+/// What a lessons repair's round that waits for a person at `head`, because of `why`, answers.
+pub fn lessons_waits(head: &str, why: &str) -> String {
+    format!("{LESSONS_WAITS}{head}: {why}")
+}
+
+/// The head and the reason of a lessons repair's round that waits for a person, as `said`
+/// says them ([`lessons_waits`]); None when it doesn't.
+pub fn lessons_waited(said: &str) -> Option<(&str, &str)> {
+    let at = said.find(LESSONS_WAITS)?;
+    let (head, why) = said[at + LESSONS_WAITS.len()..].split_once(": ")?;
+    let full = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+    full.then_some((head, why))
+}
+
+/// The first release whose pull request steps repair the boss's lessons pull requests
+/// ([`PullRequestAsk::lessons`], #2816).
+pub const LESSONS_REPAIR_SINCE: &str = "0.56.22";
 
 /// The first release whose pull request steps ask Copilot on their boss's switch
 /// ([`PullRequestAsk::copilot_review`]).
@@ -3254,6 +3307,7 @@ mod tests {
             copilot_review: false,
             work_item: None,
             supersedes: Vec::new(),
+            lessons: None,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())
