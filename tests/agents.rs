@@ -6163,6 +6163,7 @@ async fn a_peer_whose_github_account_can_only_read_works_read_only_without_pull_
         copilot_review: false,
         work_item: None,
         supersedes: Vec::new(),
+        lessons: None,
     }));
     let refused = bob.delegate(alice.id(), ship).await.unwrap_err();
     assert!(
@@ -8838,6 +8839,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         copilot_review: false,
         work_item: None,
         supersedes: Vec::new(),
+        lessons: None,
     }));
     let shipped = timeout(wait(), boss.delegate_verified(worker.id(), ship))
         .await

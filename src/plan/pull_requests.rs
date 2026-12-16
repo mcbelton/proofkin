@@ -503,6 +503,7 @@ pub(crate) fn pr_ask(
         work_item: None,
         // Named in its description; the boss closes those still open once it merges (#2529).
         supersedes: plan.supersedes.iter().map(ToString::to_string).collect(),
+        lessons: None,
     })
 }
 

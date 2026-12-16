@@ -68,6 +68,8 @@ use crate::{Access, Executor, ExecutorConfig, Profile, Provider, SdkExecutor, Ta
 
 mod merge;
 mod proposals;
+mod repair;
+mod scope;
 
 pub use merge::{Following, GRACE, MergeMode, approve, deps_on, hold, mode_of, set_deps, set_mode};
 pub(crate) use merge::{Readiness, merge_hold};
@@ -76,6 +78,11 @@ pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK, is_on,
     line_of, listing, set_on, tend_all,
 };
+pub use repair::{
+    BACKOFF, MAX_ROUNDS, MAX_TRIES, Repair, RepairState, Worker, Workers, ended as repair_ended,
+    progress as repair_progress,
+};
+pub use scope::{lessons_branch, refusal as repair_refusal, skill_file};
 
 /// The longest error line a fact keeps, in characters: redacted first, then cut.
 pub const MAX_LINE: usize = 300;
@@ -783,12 +790,26 @@ impl Github for Account {
         if let Some(readiness) = Readiness::before_reviews(pr, &repo.branch) {
             return Ok(readiness);
         }
+        let head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
+        let repair = |why: &str| {
+            Readiness::Repair(repair::Needs {
+                head: head.clone(),
+                why: why.to_owned(),
+            })
+        };
         if self
             .creds
             .changes_requested(&repo.slug, pull.number)
             .await?
         {
-            return Ok(Readiness::Waiting("a review asks for changes".into()));
+            return Ok(repair("a review asks for changes"));
+        }
+        let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        if matches!(
+            crate::pulls::rollup_state(rollup).as_deref(),
+            Some("FAILURE" | "ERROR")
+        ) {
+            return Ok(repair("failed GitHub checks need to be fixed"));
         }
         // Its head must hold the boss's last commit on it, as a plan's must hold the signed
         // work: one opened before the boss kept its commit holds its base.
@@ -797,6 +818,7 @@ impl Github for Account {
         } else {
             &pull.commit
         };
+        let id = pr["id"].as_str().unwrap_or_default().to_owned();
         let pr = PullRef {
             number: pull.number,
             url: pull.url.clone(),
@@ -821,8 +843,20 @@ impl Github for Account {
             Ok(UnattendedPull::Merged | UnattendedPull::Closed) => {
                 Readiness::Waiting("GitHub reports it merged or closed".into())
             }
-            // Failed checks, open threads, a head that isn't clean: not ready, in its words.
-            Err(error) => Readiness::Waiting(line(&format!("{error:#}"))),
+            // An open review thread a repair answers; failed checks, a head that isn't clean:
+            // not ready, in its words.
+            Err(error) => {
+                let threads = !head.is_empty()
+                    && !id.is_empty()
+                    && crate::pulls::reviews::has_open_thread(&self.creds, &repo.slug, &id, false)
+                        .await
+                        .unwrap_or(false);
+                if threads {
+                    repair("an open review thread needs to be resolved")
+                } else {
+                    Readiness::Waiting(line(&format!("{error:#}")))
+                }
+            }
         })
     }
 
@@ -932,7 +966,8 @@ async fn after_run(
         name: run.boss.clone(),
         id: run.boss_id.clone(),
     };
-    proposals::tend_each(github, profile, &boss, now, notice, notice).await;
+    // Repairs wait for the web UI's hourly look, which has the agent's peers (#2816).
+    proposals::tend_each(github, None, profile, &boss, now, notice, notice).await;
     Ok(())
 }
 
@@ -2019,6 +2054,14 @@ mod tests {
                     head: self.branch(&pull.branch).unwrap_or_default(),
                 },
                 Some("outdated") => Readiness::Outdated,
+                Some(why @ ("failing" | "threads")) => Readiness::Repair(super::repair::Needs {
+                    head: self.branch(&pull.branch).unwrap_or_default(),
+                    why: if why == "failing" {
+                        "failed GitHub checks need to be fixed".into()
+                    } else {
+                        "an open review thread needs to be resolved".into()
+                    },
+                }),
                 _ => Readiness::Waiting("waiting for GitHub checks to finish".into()),
             })
         }

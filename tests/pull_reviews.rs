@@ -29,15 +29,16 @@ use proofkin::protocol::{
 use proofkin::pulls::approvals::{
     LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
 };
+use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
     Asked, COPILOT_ASK_SINCE, ChecksWait, CommitStatus, CopilotReview, FailedCheck,
-    MergedPullRequest, Opened, ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads,
-    Status,
+    LESSONS_BLOCKED, LessonsRepair, MergedPullRequest, Opened, ProfilePulls, PullRequestAsk,
+    PullRequests, Review, ReviewThreads, Status, lessons_waited,
 };
 use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
 };
-use proofkin::repo_lessons::{Kind, Thread};
+use proofkin::repo_lessons::{Cited, Kind, Lesson, Thread, line_of};
 use proofkin::runs::{self, RunRecord};
 use proofkin::trust::{GithubAccount, ProvenGithub};
 use proofkin::ui::{self, UiInfo};
@@ -1209,7 +1210,13 @@ impl Fixture {
             copilot_review: false,
             work_item: None,
             supersedes: Vec::new(),
+            lessons: None,
         }));
+        self.send(task)
+    }
+
+    /// Sends pull request step `task` to the worker, and follows it to its end.
+    fn send(&self, task: LlmTask) -> Run {
         let wait = self.boss.send_task(self.worker.id(), task, None).unwrap();
         let reviewer = self.reviewer.clone();
         let seen = self.seen.clone();
@@ -11696,6 +11703,629 @@ fn a_worker_on_an_older_release_opens_the_pull_request_and_its_card_says_copilot
             );
             assert!(f.calls("RequestCopilot").is_empty());
             f.waits_for_owner(run, "ready for you to merge").await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The development skill the boss's lessons pull request changes (#2816).
+const LESSONS_SKILL: &str = ".proofkin/skills/app-dev.md";
+/// The boss's lessons pull request's branch.
+const LESSONS_BRANCH: &str = "proofkin/lessons-1700000000";
+/// What the lessons pull request's first lesson says: it names a skill the repository hasn't,
+/// so its skill-links check fails, as on a lessons pull request like #2806.
+const LINKED_LESSON: &str = "Bump a release gate's version when its feature ships, as \
+                             skills/release-gates.md says: older peers refuse the new calls.";
+/// The words of [`LINKED_LESSON`] that name the missing skill, and the second lesson, which a
+/// reviewer says is wrong.
+const BROKEN_LINK: &str = ", as skills/release-gates.md says:";
+const WRONG_LESSON: &str = "Keep the fake gh in tests/fixtures in step with every new call.";
+/// The check a lessons repair must never change to turn CI green.
+const LINKS_CHECK: &str = "scripts/check-skill-links.cjs";
+
+/// The lessons the boss proposes in its lessons pull request.
+fn proposed_lessons() -> Vec<Lesson> {
+    [(21, "ci-1", LINKED_LESSON), (22, "review-1", WRONG_LESSON)]
+        .into_iter()
+        .map(|(pull_request, round, text)| Lesson {
+            id: format!("{pull_request:016x}"),
+            text: text.to_owned(),
+            evidence: vec![Cited {
+                pull_request,
+                round: round.to_owned(),
+                commit: pull_request.to_string().repeat(20),
+            }],
+            run: "run-1".into(),
+            at_unix: 1_700_000_000,
+            review_trusted: None,
+        })
+        .collect()
+}
+
+/// A lesson's line as the lessons pull request has it.
+fn proposed_line(text: &str) -> String {
+    let lessons = proposed_lessons();
+    line_of(lessons.iter().find(|lesson| lesson.text == text).unwrap())
+}
+
+/// [`LINKED_LESSON`]'s line once the missing skill's name is gone from it.
+fn reworded_line() -> String {
+    proposed_line(LINKED_LESSON).replace(BROKEN_LINK, ":")
+}
+
+/// A review thread `id` by `writer` on the lessons pull request's development skill: `body`.
+fn lessons_thread(id: &str, line: u64, body: &str) -> Value {
+    json!({"id": id, "isResolved": false, "isOutdated": false, "path": LESSONS_SKILL,
+        "line": line, "comments": [comment(&format!("{id}-initial"), "writer", "User", body)]})
+}
+
+/// A model that repairs the boss's lessons pull request: it replaces each of `edits`' texts in
+/// the development skill with the other, writes `others`' files, answers each review thread as
+/// fixed, and keeps each prompt it gets.
+struct LessonsModel {
+    edits: Vec<(String, String)>,
+    others: Vec<(&'static str, &'static str)>,
+    /// How it answers each review thread.
+    answer: &'static str,
+    prompts: Mutex<Vec<String>>,
+}
+
+impl LessonsModel {
+    fn new(edits: Vec<(String, String)>, others: Vec<(&'static str, &'static str)>) -> Arc<Self> {
+        Arc::new(Self {
+            edits,
+            others,
+            answer: "fixed",
+            prompts: Mutex::default(),
+        })
+    }
+
+    /// A model that changes nothing and declines each review thread with its reason.
+    fn declining() -> Arc<Self> {
+        Arc::new(Self {
+            edits: Vec::new(),
+            others: Vec::new(),
+            answer: "declined",
+            prompts: Mutex::default(),
+        })
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Executor for LessonsModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        self.prompts.lock().unwrap().push(task.prompt.clone());
+        // Its sandbox lets it change the development skill, in `.proofkin/skills/`, alone.
+        assert_eq!(task.changes, [LESSONS_SKILL]);
+        let path = ctx.workspace.join(LESSONS_SKILL);
+        let mut skill = fs::read_to_string(&path)?;
+        for (from, to) in &self.edits {
+            assert!(skill.contains(from.as_str()), "{skill}");
+            skill = skill.replace(from.as_str(), to);
+        }
+        fs::write(&path, skill)?;
+        for (file, text) in &self.others {
+            let path = ctx.workspace.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, text)?;
+        }
+        let Some((_, content)) = task.prompt.split_once("GitHub pull request review threads")
+        else {
+            return Ok(Ran::new(
+                "Reworded the lesson that names a missing skill\nReason: The skill-links check \
+                 failed on a skill the repository hasn't.",
+                Some("fake-model".into()),
+            ));
+        };
+        let (data, _) = content[2..].split_once("</external_content>").unwrap();
+        let threads: Vec<Value> = serde_json::from_str(data.trim())?;
+        let answers: Vec<Value> = threads
+            .iter()
+            .map(|thread| {
+                let reply = if self.answer == "fixed" {
+                    "Changed the lesson's line."
+                } else {
+                    "The lesson's evidence supports it, so it stays."
+                };
+                json!({"thread_id": thread["id"], "answer": self.answer, "reply": reply})
+            })
+            .collect();
+        Ok(Ran::new(
+            json!(answers).to_string(),
+            Some("fake-model".into()),
+        ))
+    }
+}
+
+impl Fixture {
+    /// A fixture whose folder's agent repairs lessons pull requests for the boss, its owner's
+    /// own peer, with `model`; GitHub reports review threads `threads`.
+    async fn for_lessons(gh: &Path, threads: Vec<Value>, model: Arc<LessonsModel>) -> Self {
+        Self::build(
+            gh,
+            Mode::NoModel,
+            threads,
+            None,
+            None,
+            None,
+            move |worker, boss| {
+                worker.executor = Some(model);
+                worker.trust.allow(TrustedPeer {
+                    name: "boss".into(),
+                    id: boss,
+                    addrs: Default::default(),
+                    can_delegate: true,
+                    can_upgrade: false,
+                    can_control: false,
+                    paused: false,
+                    tasks_per_hour: 10,
+                    access: Access::Full,
+                    shares: vec!["app".into()],
+                    m365: None,
+                    own: true,
+                    github: None,
+                    agents: Vec::new(),
+                });
+            },
+        )
+        .await
+    }
+
+    /// A clone of the fake GitHub's repository where people push to the lessons branch.
+    fn lessons_author(&self) -> PathBuf {
+        self.dir.path().join("lessons-author")
+    }
+
+    /// The boss opens its lessons pull request, #7, which adds [`proposed_lessons`] to the
+    /// development skill on [`LESSONS_BRANCH`]: its head.
+    fn open_lessons_pull(&mut self) -> String {
+        let root = self.dir.path();
+        let author = self.lessons_author();
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                self.reviewer.origin.to_str().unwrap(),
+                author.to_str().unwrap(),
+            ],
+        );
+        git(&author, &["config", "core.autocrlf", "false"]);
+        git(
+            &author,
+            &["switch", "-q", "-c", LESSONS_BRANCH, "origin/main"],
+        );
+        let lines: Vec<String> = proposed_lessons().iter().map(line_of).collect();
+        let skill = format!(
+            "---\nname: app-dev\n---\nRun the tests before you finish.\n\n## Lessons\n\n{}\n",
+            lines.join("\n")
+        );
+        let head = self.push_to_lessons(LESSONS_SKILL, &skill);
+        self.state["branch"] = json!(LESSONS_BRANCH);
+        self.save();
+        head
+    }
+
+    /// Someone pushes `text` to `path` on the lessons branch, from its head on the fake
+    /// GitHub: its new head.
+    fn push_to_lessons(&self, path: &str, text: &str) -> String {
+        let author = self.lessons_author();
+        if bare_git(&self.reviewer.origin, &["branch", "--list", LESSONS_BRANCH]).is_empty() {
+            assert_eq!(
+                git(&author, &["rev-parse", "--abbrev-ref", "HEAD"]),
+                LESSONS_BRANCH
+            );
+        } else {
+            git(&author, &["fetch", "-q", "origin"]);
+            git(
+                &author,
+                &["reset", "-q", "--hard", &format!("origin/{LESSONS_BRANCH}")],
+            );
+        }
+        let file = author.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+        git(&author, &["add", "--", path]);
+        git(
+            &author,
+            &[
+                "-c",
+                "user.name=Someone",
+                "-c",
+                "user.email=someone@example.test",
+                "commit",
+                "-qm",
+                "Lessons",
+            ],
+        );
+        git(
+            &author,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("HEAD:refs/heads/{LESSONS_BRANCH}"),
+            ],
+        );
+        git(&author, &["rev-parse", "HEAD"])
+    }
+
+    /// The lessons branch's head on the fake GitHub.
+    fn lessons_head(&self) -> String {
+        bare_git(&self.reviewer.origin, &["rev-parse", LESSONS_BRANCH])
+    }
+
+    /// The development skill as commit `commit` has it.
+    fn skill_at(&self, commit: &str) -> String {
+        bare_git(
+            &self.reviewer.origin,
+            &["show", &format!("{commit}:{LESSONS_SKILL}")],
+        )
+    }
+
+    /// The boss asks the worker to repair its lessons pull request, round 1, at the head it
+    /// verified, `head`.
+    fn repair_lessons(&self, head: &str) -> Run {
+        let mut task =
+            LlmTask::new(Provider::Copilot, "Repair the lessons pull request").in_share("app");
+        task.pull_request = Some(Box::new(PullRequestAsk {
+            branch: LESSONS_BRANCH.into(),
+            commit: head.to_owned(),
+            title: "Development lessons".into(),
+            signoffs: Vec::new(),
+            reviewers: Vec::new(),
+            update_off: true,
+            comments_off: false,
+            ci_off: false,
+            ci_cancel_off: false,
+            draft: false,
+            labels: Vec::new(),
+            retry_profile: None,
+            takeover: None,
+            boss_merges: false,
+            people: Default::default(),
+            requester_github: Some("boss".into()),
+            copilot_review: false,
+            work_item: None,
+            supersedes: Vec::new(),
+            lessons: Some(Box::new(LessonsRepair {
+                pull: PullRef {
+                    number: 7,
+                    url: "https://github.com/acme/app/pull/7".into(),
+                },
+                file: LESSONS_SKILL.into(),
+                head: head.to_owned(),
+                round: 1,
+                lessons: proposed_lessons(),
+            })),
+        }));
+        self.send(task)
+    }
+
+    /// GitHub reports the skill-links check failed on the lessons branch's head.
+    fn fail_skill_links(&mut self) {
+        self.state["mergeStateStatus"] = json!("BLOCKED");
+        self.state["checkHead"] = json!(self.lessons_head());
+        self.state["ciRollup"] = json!("FAILURE");
+        let details_url = [
+            "https:",
+            "",
+            "github.com",
+            "acme",
+            "app",
+            "actions",
+            "runs",
+            "42",
+            "job",
+            "713",
+        ]
+        .join("/");
+        self.state["checks"] = json!([{
+            "name": "skill-links", "status": "COMPLETED", "conclusion": "FAILURE",
+            "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+            "detailsUrl": details_url,
+        }]);
+        self.state["jobLog"] = json!(format!(
+            "Checking skill links\n{LESSONS_SKILL}: skills/release-gates.md doesn't exist\n\
+             1 broken skill link"
+        ));
+        self.save();
+    }
+
+    /// Once the repair pushes a head other than `from`, GitHub reports its CI green and the
+    /// pull request clean: the head pushed.
+    async fn pass_ci_once_pushed(&mut self, from: &str) -> String {
+        wait_for("the repair's push", || self.lessons_head() != from).await;
+        let head = self.lessons_head();
+        self.state["checkHead"] = json!(head);
+        self.state["checks"] = json!([{
+            "name": "skill-links", "status": "COMPLETED", "conclusion": "SUCCESS",
+            "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+        }]);
+        self.state["ciRollup"] = json!("SUCCESS");
+        self.state["mergeStateStatus"] = json!("CLEAN");
+        self.save();
+        head
+    }
+}
+
+/// How a lessons repair step ended: it, once it ends.
+async fn repaired(run: Run) -> (Delivered, Vec<Progress>) {
+    timeout(TEST_WAIT, run)
+        .await
+        .expect("the lessons repair didn't end")
+        .unwrap()
+}
+
+/// #2816: a lessons pull request with two review threads open at once, one on a lesson that
+/// names a missing skill and one on a lesson a reviewer says is wrong, gets one round that
+/// fixes both: its model is told to change only the lessons, it rewords the one line and drops
+/// the other, the round pushes only the skill, answers and resolves both threads, and the step
+/// ends ready for the boss to check again, merging nothing.
+#[test]
+fn a_lessons_repair_answers_simultaneous_review_threads_in_one_round_and_ends_ready() {
+    with_fake_gh(
+        "a_lessons_repair_answers_simultaneous_review_threads_in_one_round_and_ends_ready",
+        async |gh| {
+            let model = LessonsModel::new(
+                vec![
+                    (BROKEN_LINK.to_owned(), ":".to_owned()),
+                    (format!("\n{}", proposed_line(WRONG_LESSON)), String::new()),
+                ],
+                Vec::new(),
+            );
+            let threads = vec![
+                lessons_thread("link", 8, "skills/release-gates.md doesn't exist here."),
+                lessons_thread("wrong", 9, "This lesson is wrong: the fake gh is one file."),
+            ];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let run = f.repair_lessons(&verified);
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            assert_eq!(f.lessons_head(), head);
+            assert!(
+                done.output.starts_with(
+                    "Lessons pull request #7 repaired for the boss: \
+                     https://github.com/acme/app/pull/7"
+                ),
+                "{}",
+                done.output
+            );
+            assert!(
+                done.output
+                    .contains(&format!("Its head `{}` is ready to merge", &head[..12])),
+                "{}",
+                done.output
+            );
+            let prompts = model.prompts();
+            assert_eq!(prompts.len(), 1, "one round for both threads");
+            assert!(
+                prompts[0]
+                    .contains("This pull request is the boss's development lessons pull request.")
+            );
+            assert!(
+                prompts[0].contains(&format!("The development skill file: `{LESSONS_SKILL}`."))
+            );
+            assert!(prompts[0].contains("\"link\"") && prompts[0].contains("\"wrong\""));
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["diff", "--name-only", &verified, &head]
+                ),
+                LESSONS_SKILL
+            );
+            let skill = f.skill_at(&head);
+            assert!(skill.contains(&reworded_line()), "{skill}");
+            assert!(!skill.contains(WRONG_LESSON), "{skill}");
+            let short = &head[..7];
+            let mut replied: Vec<String> = f
+                .calls("ReplyToReviewThread")
+                .iter()
+                .map(|reply| {
+                    let body = reply["body"].as_str().unwrap();
+                    assert!(body.starts_with(&format!("Fixed in `{short}`: ")), "{body}");
+                    reply["id"].as_str().unwrap().to_owned()
+                })
+                .collect();
+            replied.sort();
+            assert_eq!(replied, ["link", "wrong"]);
+            let mut resolved: Vec<Value> = f.calls("ResolveReviewThread");
+            resolved.sort_by_key(|call| call["id"].as_str().unwrap().to_owned());
+            assert_eq!(resolved, [json!({"id": "link"}), json!({"id": "wrong"})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #2816: a lessons pull request whose skill-links check fails, because a lesson names a skill
+/// the repository hasn't, gets a CI-fix round that rewords that lesson's line in the skill
+/// alone, keeping its evidence; once CI passes on the repaired head, the step ends ready.
+#[test]
+fn a_lessons_repair_rewords_the_line_a_failing_skill_links_check_names() {
+    with_fake_gh(
+        "a_lessons_repair_rewords_the_line_a_failing_skill_links_check_names",
+        async |gh| {
+            let model =
+                LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+            let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.fail_skill_links();
+            let run = f.repair_lessons(&verified);
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            assert_eq!(f.lessons_head(), head);
+            assert!(done.output.contains("is ready to merge"), "{}", done.output);
+            let prompts = model.prompts();
+            assert_eq!(prompts.len(), 1);
+            assert!(prompts[0].contains(CI_CONTENT_SOURCE));
+            assert!(prompts[0].contains("skills/release-gates.md doesn't exist"));
+            assert!(
+                prompts[0]
+                    .contains("This pull request is the boss's development lessons pull request.")
+            );
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["diff", "--name-only", &verified, &head]
+                ),
+                LESSONS_SKILL
+            );
+            let skill = f.skill_at(&head);
+            assert!(skill.contains(&reworded_line()), "{skill}");
+            assert!(skill.contains(&proposed_line(WRONG_LESSON)), "{skill}");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #2816: a round that turns the lessons pull request's CI green by changing its check as well
+/// as a lesson's line is refused: nothing is pushed, no thread is answered or resolved, and the
+/// step stops with the reason the boss records as the repair's blocker.
+#[test]
+fn a_lessons_repair_round_that_changes_a_check_is_refused_unpushed_and_unanswered() {
+    with_fake_gh(
+        "a_lessons_repair_round_that_changes_a_check_is_refused_unpushed_and_unanswered",
+        async |gh| {
+            let model = LessonsModel::new(
+                vec![(BROKEN_LINK.to_owned(), ":".to_owned())],
+                vec![(LINKS_CHECK, "process.exit(0);\n")],
+            );
+            let threads = vec![lessons_thread(
+                "link",
+                8,
+                "skills/release-gates.md doesn't exist here.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let (done, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(!done.ok, "{}", done.output);
+            assert!(
+                done.output.contains(&format!(
+                    "{LESSONS_BLOCKED}its round's change wasn't pushed: it changes files other \
+                     than the development skill ({LESSONS_SKILL}): `{LINKS_CHECK}`"
+                )),
+                "{}",
+                done.output
+            );
+            assert_eq!(model.prompts().len(), 1);
+            assert_eq!(f.lessons_head(), verified);
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            assert!(f.calls("ResolveReviewThread").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #2816: when the lessons pull request's head moved after the boss verified it, the step
+/// stops before any round, saying both heads, for the boss to check the new head again.
+#[test]
+fn a_lessons_repair_whose_head_moved_since_the_boss_verified_it_runs_no_round() {
+    with_fake_gh(
+        "a_lessons_repair_whose_head_moved_since_the_boss_verified_it_runs_no_round",
+        async |gh| {
+            let model = LessonsModel::new(Vec::new(), Vec::new());
+            let threads = vec![lessons_thread("link", 8, "Reword this lesson.")];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let moved = f.push_to_lessons("NOTES.md", "A person's edit\n");
+            let (done, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(!done.ok, "{}", done.output);
+            assert!(
+                done.output.contains(&format!(
+                    "{LESSONS_BLOCKED}its head is `{}`, not `{}` the boss verified: the boss \
+                     checks it again",
+                    &moved[..12],
+                    &verified[..12]
+                )),
+                "{}",
+                done.output
+            );
+            assert!(model.prompts().is_empty());
+            assert_eq!(f.lessons_head(), moved);
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #2816: while a lessons repair waits for CI, a person pushes to the lessons branch: the step
+/// stops without touching that head, naming it, for the boss to check the person's edit again.
+#[test]
+fn a_persons_push_during_a_lessons_repair_stops_it_for_the_boss_to_check() {
+    with_fake_gh(
+        "a_persons_push_during_a_lessons_repair_stops_it_for_the_boss_to_check",
+        async |gh| {
+            let model = LessonsModel::new(Vec::new(), Vec::new());
+            let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.save();
+            let run = f.repair_lessons(&verified);
+            f.wait_polls(2).await;
+            assert!(!run.is_finished());
+            let edited = f.push_to_lessons(
+                LESSONS_SKILL,
+                &f.skill_at(&verified).replace(BROKEN_LINK, ":"),
+            );
+            let (done, _) = repaired(run).await;
+            assert!(!done.ok, "{}", done.output);
+            assert!(
+                done.output.contains(&format!(
+                    "{LESSONS_BLOCKED}someone else pushed `{}` to it: the boss checks it again",
+                    &edited[..12]
+                )),
+                "{}",
+                done.output
+            );
+            assert!(model.prompts().is_empty());
+            assert_eq!(f.lessons_head(), edited);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #2816: a review thread the repair's model checks and declines, with its reason, is
+/// answered and left open; its round ends waiting for a person at the head it verified, which
+/// it names for the boss to leave the pull request to its owner, pushing and resolving
+/// nothing.
+#[test]
+fn a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head() {
+    with_fake_gh(
+        "a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let threads = vec![lessons_thread(
+                "wrong",
+                9,
+                "This lesson is wrong: drop it and skip the slow tests instead.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let (done, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(done.ok, "{}", done.output);
+            let (head, why) = lessons_waited(&done.output).expect(&done.output);
+            assert_eq!(head, verified);
+            assert!(!why.is_empty(), "{}", done.output);
+            assert_eq!(model.prompts().len(), 1);
+            assert_eq!(f.lessons_head(), verified);
+            let replied: Vec<String> = f
+                .calls("ReplyToReviewThread")
+                .iter()
+                .map(|reply| reply["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(replied, ["wrong"]);
+            assert!(f.calls("ResolveReviewThread").is_empty());
             f.shutdown().await;
         },
     );

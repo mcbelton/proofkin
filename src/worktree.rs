@@ -1626,6 +1626,42 @@ impl Worktree {
         ))
     }
 
+    /// `file` as `commit` has it: empty when it hasn't the file.
+    pub(crate) async fn file_at(&self, commit: &str, file: &str) -> Result<String> {
+        let spec = format!("{commit}:{file}");
+        if git(&self.path, &self.hooks, &["cat-file", "-e", &spec])
+            .await
+            .is_err()
+        {
+            return Ok(String::new());
+        }
+        git(&self.path, &self.hooks, &["cat-file", "blob", &spec]).await
+    }
+
+    /// The files changed from commit `from` to commit `to`.
+    pub(crate) async fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let paths = git(
+            &self.path,
+            &self.hooks,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--no-ext-diff",
+                "--ignore-submodules=none",
+                "-z",
+                from,
+                to,
+                "--",
+            ],
+        )
+        .await?;
+        Ok(paths
+            .split_terminator(char::from(0u8))
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// The files changed by a pull request update, relative to its pinned head.
     pub(crate) async fn pull_changed_files(&self, commit: &str) -> Result<Vec<String>> {
         let paths = git(

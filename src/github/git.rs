@@ -421,7 +421,8 @@ impl GithubCredentials {
     /// Publishes a commit made on `head`, but only if the remote branch is still at `head`.
     /// With `merge`, the commit is made on `merge`, a merge of the base into `head`, and both
     /// are published. The lease also prevents recreating a branch that was deleted while the
-    /// model worked.
+    /// model worked. The branch is a task's (`p2p/...`) or a lessons pull request's
+    /// (`proofkin/lessons-...`) that a worker repairs for the boss (#2816).
     pub(crate) async fn push_pr_commit(
         &self,
         repo: &Repo,
@@ -430,7 +431,7 @@ impl GithubCredentials {
         merge: Option<&str>,
         commit: &str,
     ) -> Result<()> {
-        if !crate::pulls::task_branch_ok(branch) {
+        if !crate::pulls::task_branch_ok(branch) && !crate::repo_lessons::lessons_branch(branch) {
             bail!("only branches agents' tasks made (p2p/...) are pushed from here");
         }
         let dir = Some(repo.path.as_path());

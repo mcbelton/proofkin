@@ -33,6 +33,7 @@ mod devbox_wakes;
 mod housekeeping;
 mod knowledge_shares;
 mod lead;
+mod lessons_repairs;
 mod member_quotas;
 mod moved_rounds;
 mod offers;
@@ -1094,6 +1095,11 @@ struct PullAsks {
     /// A round merges the base branch in, resolving its conflicts: each progress it reports
     /// says so, as its requester's timeout leaves that time out (#1943).
     merging: AtomicBool,
+    /// The boss's lessons pull request it repairs (#2816): each round's change is checked
+    /// against its lessons before it is pushed.
+    lessons: Mutex<Option<crate::pulls::LessonsRepair>>,
+    /// Why a round of that repair was refused before it pushed: the step stops with it.
+    lessons_stopped: Mutex<Option<String>>,
 }
 
 struct TaskRun {

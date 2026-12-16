@@ -21153,7 +21153,9 @@ fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
 /// linked, with who merges it and why it waits. Approve merge… shows only where the boss asks
 /// for it, asks first, says "Approving…" while it sends, and shows a refusal under the list in
 /// the agent's words; Hold holds one at once and Release… asks first; the empty list says none
-/// is open (tests/settings.test.cjs lessons).
+/// is open. Issue #2816: a repair shows its worker, round, progress, verified head, retries and
+/// next round, a warning with its blocker once the boss stops, and, under ask, that the repaired
+/// head still needs its owner's approval (tests/settings.test.cjs lessons).
 #[test]
 fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for() {
     settings_cases("lessons");
@@ -37652,7 +37654,10 @@ async fn a_linked_repositorys_lessons_merge_setting_is_set_through_the_api_and_t
     );
     let pulls = page.call("GET", "/api/lessons/pulls", None).await;
     assert_eq!(pulls.status, 200, "{}", pulls.body);
-    assert_eq!(pulls.json(), json!({ "pulls": [] }));
+    assert_eq!(
+        pulls.json(),
+        json!({ "pulls": [], "repair": { "rounds": 5, "tries": 2 } })
+    );
     page.agent.shutdown().await;
 
     let proofkin = |args: &[&str]| {
