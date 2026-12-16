@@ -971,7 +971,7 @@ function standinSetupDrawProgress() {
     });
     if (!place) continue;
     const fresh = standinSetupRow(kind, place, standinPlaceName(kind, place));
-    for (const name of ["data-icon", "aria-label", "aria-describedby"]) button.setAttribute(name, fresh.control.getAttribute(name));
+    for (const name of ["aria-label", "aria-describedby", "data-icon"]) button.setAttribute(name, fresh.control.getAttribute(name));
     button.textContent = fresh.control.textContent;
     const note = button.closest("li.standin-entry")?.querySelector(".standin-setup-progress");
     if (note) note.replaceWith(fresh.note);
