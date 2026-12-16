@@ -4198,6 +4198,7 @@ pub(crate) mod tests {
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 2100,
             output: "ok".into(),
             cost: None,

@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "CHANGED-CHECK-LEAVES-LARGE-SELECTIONS-TO-CI-2790",
+      "area": "checks",
+      "claim": "Where a step's work goes to a pull request whose CI runs the folder's tests, the built-in changed check leaves its selection to that CI, runs none of it and passes saying 'left to CI: changed selects N of M tests', when this worker's recorded time for the suite, scaled by the share of the suite's tests selected, estimates it at over 10 minutes, or, with no recorded time, when it is more than a third of the suite's tests. The step's record then lists changed as left to the pull request's CI, not as a pass, so the pull request step signs its merged head's CI. Smaller selections, and folders whose pull request CI doesn't run the tests, run as before (issue #2790).",
+      "tests": [
+        "lib::changed_tests::a_changed_selection_estimated_over_ten_minutes_is_left_to_the_pull_requests_ci",
+        "lib::changed_tests::with_no_timings_a_changed_selection_over_a_third_of_the_suite_is_left_to_ci",
+        "lib::changed_tests::a_folder_without_ci_tests_still_runs_its_whole_changed_selection",
+        "lib::agent::tasks::a_changed_check_left_to_ci_is_recorded_as_left_to_the_pull_requests_ci",
+        "lib::github::proof::the_proof_lists_a_changed_check_left_to_the_pull_requests_ci"
+      ]
+    },
+    {
+      "id": "CHECKS-TOOL-CHANGED-MATCHES-THE-RUNTIME-2790",
+      "area": "checks",
+      "claim": "The model's checks tool runs check changed with the same selection and the same left-to-CI rule as the runtime's check: for the same change both select the same tests, and both run them or both leave them to the pull request's CI, from this worker's recorded time for the folder's suite check or, with none recorded, from the share of the suite selected. When the tool's run can't run a selected test by name, its answer names each such test and says it ran a subset, never plainly that it passed (issue #2790).",
+      "tests": [
+        "lib::checks_mcp::the_tool_and_the_runtime_choose_the_same_changed_tests_and_leave_the_same_to_ci",
+        "lib::checks_mcp::the_tools_changed_run_names_each_test_it_skipped_and_says_it_ran_a_subset"
+      ]
+    }
+  ]
+}

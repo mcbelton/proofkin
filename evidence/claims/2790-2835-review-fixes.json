@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "CHANGED-LEAVES-TO-CI-ONLY-WHERE-CI-RUNS-THE-SUITE-2790",
+      "area": "checks",
+      "claim": "Check changed leaves its tests to the pull request's CI only where that CI runs them: the plan left it a check that runs the whole suite, the folder's CI checks include one, or the repository's plan conventions say checks: ci. A plan that left it only checks like fmt or clippy is no such reason (issue #2790).",
+      "tests": [
+        "lib::agent::pull_rounds::only_a_whole_suite_check_left_to_ci_lets_check_changed_leave_tests_there"
+      ]
+    },
+    {
+      "id": "CHANGED-TIMEOUT-AFTER-A-FAILURE-STILL-FAILS-2790",
+      "area": "checks",
+      "claim": "When a later target's run of check changed times out after an earlier one found a failed test or a build error, the check fails on that failure and is not left to the pull request's CI as a timeout; a timeout with no failure before it still is (issue #2790).",
+      "tests": [
+        "lib::changed_tests::a_timeout_after_a_known_failure_fails_check_changed_rather_than_go_to_ci"
+      ]
+    },
+    {
+      "id": "NEGATIVE-SUITE-DECISION-KEEPS-SUITE-IN-CI-2835",
+      "area": "plans",
+      "claim": "A // decision: line that says not to run the whole suite, or leaves it to CI, is no reason to run it on a worker, whether it names a verify= check or the suite; one that says why the worker runs it still is (issue #2835).",
+      "tests": [
+        "lib::plan::conventions::a_decision_against_running_the_whole_suite_is_no_reason_to_run_it"
+      ]
+    }
+  ]
+}

@@ -79,7 +79,7 @@ fn failed_checks(state: &StepState) -> Vec<&CheckResult> {
         } => evidence
             .checks
             .iter()
-            .filter(|c| !c.passed && !c.fails_without_change)
+            .filter(|c| !c.passed && !c.deferred())
             .collect(),
         _ => Vec::new(),
     }
@@ -260,6 +260,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 101 }),
             passed,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1200,
             output: output.into(),
             cost: None,

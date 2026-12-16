@@ -45,7 +45,11 @@
 //! first lines, and applies them to every
 //! plan it drafts ([`Linked::apply`]): steps in a folder of a repository with conventions
 //! get its squad (unless the owner's words name the peer or squad they are on), its
-//! `verify=` checks, and the plan its `checks:` and `wait:` lines. The model writes each
+//! `verify=` checks, and the plan its `checks:` and `wait:` lines. Where they leave the whole
+//! suite to the pull request's CI (`checks: ci`, and a `verify:` without `test` or `claims`,
+//! [`Conventions::leaves_suite_to_ci`], #2835), drafts give their model steps neither `test`
+//! nor `claims`, unless a `// decision:` line says why, and the plan check warns of a step
+//! that runs them ([`Linked::suite_runs`]). The model writes each
 //! step's `model=` and `effort=` from its `models:`, as it is told them. The plan check warns
 //! where a plan written by hand departs from them ([`Linked::departures`],
 //! [`Linked::overlap_problems`]), or has a step change a shared doc its repository's branch
@@ -306,6 +310,14 @@ impl Conventions {
         each.join(", ")
     }
 
+    /// Whether they leave the whole test suite to the pull request's CI (#2835): checks run
+    /// there (`checks: ci`), and their `verify:` names no check that runs the whole suite
+    /// ([`runs_whole_suite`]). Their model steps then run only their own checks, with `changed`
+    /// for the tests a step adds or changes, never `test` or `claims`.
+    pub fn leaves_suite_to_ci(&self) -> bool {
+        self.checks == Some(PlanChecks::Ci) && !self.verify.iter().any(|c| runs_whole_suite(c))
+    }
+
     /// The patterns of the shared docs: those `shared:` names, else README.md and
     /// CHANGELOG.md.
     pub fn shared_docs(&self) -> Vec<&str> {
@@ -439,6 +451,67 @@ fn one<'a>(key: &str, values: &'a [String]) -> Result<&'a str> {
     }
 }
 
+/// Whether check `name` runs the folder's whole test suite: its `test` check, or the claims
+/// gate's, which runs every test to match the claims.
+fn runs_whole_suite(name: &str) -> bool {
+    crate::run_bottlenecks::WHOLE_SUITE.contains(&name)
+}
+
+/// What a `// decision:` line of plan `text` says of running the whole suite on a worker
+/// (#2835): the first that names a check that runs it in a `verify=`, or names the suite on
+/// the worker or locally, in a clause that doesn't say not to (`never`, `don't`, `avoid`…).
+/// One that leaves the suite to CI ("the suite runs in CI") is no such reason either way.
+fn suite_decision(text: &str) -> Option<&str> {
+    const NEGATIONS: [&str; 15] = [
+        "never",
+        "not",
+        "no",
+        "nor",
+        "don't",
+        "dont",
+        "avoid",
+        "without",
+        "cannot",
+        "can't",
+        "shouldn't",
+        "mustn't",
+        "won't",
+        "doesn't",
+        "isn't",
+    ];
+    let names_suite = |said: &str| {
+        let lower = said.to_lowercase().replace('’', "'");
+        if ["in ci", "ci runs", "to ci", "to the ci", "by ci"]
+            .iter()
+            .any(|ci| lower.contains(ci))
+        {
+            return false;
+        }
+        let on_worker = lower.contains("worker") || lower.contains("local");
+        lower.split(|c: char| ".;:!?".contains(c)).any(|clause| {
+            let words: Vec<&str> = clause
+                .split(|c: char| c.is_whitespace() || "`\"()".contains(c))
+                .map(|word| word.trim_matches(|c: char| "',".contains(c)))
+                .filter(|word| !word.is_empty())
+                .collect();
+            let in_verify = |word: &&str| {
+                word.strip_prefix("verify=")
+                    .is_some_and(|checks| checks.split(',').any(runs_whole_suite))
+            };
+            let suite = words.iter().position(in_verify).or_else(|| {
+                on_worker
+                    .then(|| words.iter().position(|word| word.starts_with("suite")))
+                    .flatten()
+            });
+            suite.is_some_and(|at| !words[..at].iter().any(|word| NEGATIONS.contains(word)))
+        })
+    };
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix(crate::plan_draft::DECISION_PREFIX))
+        .map(str::trim)
+        .find(|said| !said.is_empty() && names_suite(said))
+}
+
 /// A linked repository's conventions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoConventions {
@@ -560,11 +633,13 @@ pub struct Applied {
     pub notes: Vec<String>,
 }
 
-/// What a step's line gets: who runs it, and the checks it adds.
+/// What a step's line gets: who runs it, the checks it adds, and those it drops.
 #[derive(Debug, Default)]
 struct StepEdit {
     target: Option<String>,
     verify: Vec<String>,
+    /// Its checks that run the whole suite, which its conventions leave to CI (#2835).
+    drop: Vec<String>,
 }
 
 impl Linked {
@@ -879,6 +954,23 @@ impl Linked {
             if !c.verify.is_empty() {
                 text += &format!("- Each model step has `verify={}`.\n", c.verify.join(","));
             }
+            if c.leaves_suite_to_ci() {
+                let own = if c.verify.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (`verify={}`)", c.verify.join(","))
+                };
+                text += &format!(
+                    "- The pull request's CI runs the whole suite (`checks: ci`): a model step \
+                     runs only the checks these conventions name{own}, with `changed` for the \
+                     tests it adds or changes where they allow it, and never {}, which run the \
+                     whole suite; Proofkin takes them out. Only one of the owner's decisions \
+                     (a `// decision:` line) that says why keeps them.\n",
+                    crate::run_bottlenecks::WHOLE_SUITE
+                        .map(|name| format!("`{name}`"))
+                        .join(" or ")
+                );
+            }
             if c.wait_on_overlap {
                 let shared = c.shared_docs();
                 text += "- The plan waits (`wait:`) for the plans running here that have started \
@@ -956,7 +1048,9 @@ impl Linked {
     /// Plan `text` with the conventions of its steps' folders applied: a step there that
     /// isn't a sign-off, a team or `@workiq` step and has neither a fallback nor `pin=strict`
     /// runs on the conventions' squad, unless `owner_words` name the peer or squad it is on;
-    /// its model steps get the conventions' `verify=` checks; the plan gets their `checks:`
+    /// its model steps get the conventions' `verify=` checks, and lose those that run the whole
+    /// suite where the conventions leave it to CI ([`Conventions::leaves_suite_to_ci`], #2835),
+    /// unless a `// decision:` line says why the plan needs them; the plan gets their `checks:`
     /// line if it has none and they agree on one, and the `wait:` lines of their `wait:
     /// overlapping` ([`Self::overlap_waits`]). `tracker` is the plans' tracker repository,
     /// which a plan can wait for a pull request of. A plan that doesn't parse is left as it is.
@@ -1020,8 +1114,23 @@ impl Linked {
                     .filter(|check| !step.checks.contains(check))
                     .cloned()
                     .collect();
+                // Where the conventions leave the whole suite to CI, the checks that run it go,
+                // unless the owner decided why the plan needs them (#2835), or the step would be
+                // left with no checks at all, which its attempts or claims may need.
+                if c.leaves_suite_to_ci() && suite_decision(text).is_none() {
+                    let drop: Vec<String> = step
+                        .checks
+                        .iter()
+                        .filter(|check| runs_whole_suite(check))
+                        .cloned()
+                        .collect();
+                    let kept = step.checks.len() - drop.len() + edit.verify.len();
+                    if kept > 0 {
+                        edit.drop = drop;
+                    }
+                }
             }
-            if edit.target.is_some() || !edit.verify.is_empty() {
+            if edit.target.is_some() || !edit.verify.is_empty() || !edit.drop.is_empty() {
                 changed_by.insert(&repo.repo);
                 edits.insert(&step.id, edit);
             }
@@ -1239,6 +1348,77 @@ impl Linked {
             }
         }
         used
+    }
+
+    /// The plan check's warnings (it runs anyway) for model steps of `plan`, as plan `text`
+    /// writes it, that run the whole suite (`verify=test`, `verify=claims`) where their
+    /// folder's plan conventions leave it to the pull request's CI
+    /// ([`Conventions::leaves_suite_to_ci`], #2835), each naming its step, with a fix that
+    /// takes those checks out when the step keeps others. A `// decision:` line that says why
+    /// the plan runs the suite ([`suite_decision`]) is named in each.
+    pub fn suite_runs(
+        &self,
+        plan: &Plan,
+        text: &str,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+    ) -> Vec<Problem> {
+        let decided = suite_decision(text);
+        let mut found = Vec::new();
+        for step in plan.steps.iter().filter(|s| s.runs_model()) {
+            let Some(repo) = self.of_step(step, peers, squads) else {
+                continue;
+            };
+            if !repo.conventions.leaves_suite_to_ci() {
+                continue;
+            }
+            let suite: Vec<&str> = step
+                .checks
+                .iter()
+                .map(String::as_str)
+                .filter(|check| runs_whole_suite(check))
+                .collect();
+            if suite.is_empty() {
+                continue;
+            }
+            let option = format!("verify={}", suite.join(","));
+            let mut message = format!(
+                "step {} runs the whole test suite ({option}), which {} leave to the pull \
+                 request's CI",
+                step.id,
+                of_all(&[repo])
+            );
+            match decided {
+                Some(why) => message += &format!(", though the plan decides why: {why}"),
+                None => {
+                    message += ": run only their checks, and `changed` for the tests the step \
+                                adds or changes"
+                }
+            }
+            message += " (checks: ci)";
+            let fixes = if step.checks.len() > suite.len() {
+                vec![Fix {
+                    label: format!("Remove {option}"),
+                    edits: vec![Edit::Remove {
+                        step: step.id.clone(),
+                        option,
+                    }],
+                }]
+            } else {
+                Vec::new()
+            };
+            found.push(Problem {
+                step: Some(step.id.clone()),
+                claim: None,
+                code: Some(CODE),
+                error: false,
+                info: false,
+                details: Vec::new(),
+                message,
+                fixes,
+            });
+        }
+        found
     }
 
     /// Where `plan`, written by hand, departs from the plan conventions of its steps'
@@ -1767,8 +1947,9 @@ fn word_spans(line: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// Step line `line` with `edit`: who runs it replaced, and its added checks as a `verify=`
-/// option after who runs it (and its fallback).
+/// Step line `line` with `edit`: who runs it replaced, its added checks as a `verify=`
+/// option after who runs it (and its fallback), and its dropped checks taken out of its own
+/// `verify=` options.
 fn edit_line(line: &str, edit: &StepEdit) -> String {
     let spans = word_spans(line);
     let word = |i: usize| spans.get(i).map(|&(a, b)| &line[a..b]);
@@ -1790,7 +1971,46 @@ fn edit_line(line: &str, edit: &StepEdit) -> String {
     if !edit.verify.is_empty() {
         out += &format!(" verify={}", edit.verify.join(","));
     }
-    out += &line[options_at..];
+    out += &without_checks(&line[options_at..], &edit.drop);
+    out
+}
+
+/// The rest of a step's line after who runs it, `rest`, with checks `drop` taken out of its
+/// `verify=` options, which come before what to do; one left with no check goes.
+fn without_checks(rest: &str, drop: &[String]) -> String {
+    if drop.is_empty() {
+        return rest.to_owned();
+    }
+    let spans = word_spans(rest);
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while let Some(&(start, end)) = spans.get(i) {
+        let word = &rest[start..end];
+        if word == "using" {
+            i += 2;
+            continue;
+        }
+        if !word.contains('=') {
+            break;
+        }
+        if let Some(checks) = word.strip_prefix("verify=") {
+            let kept: Vec<&str> = checks
+                .split(',')
+                .map(str::trim)
+                .filter(|check| !check.is_empty() && !drop.iter().any(|d| d == check))
+                .collect();
+            out += &rest[copied..start];
+            if kept.is_empty() {
+                out.truncate(out.trim_end().len());
+            } else {
+                out += &format!("verify={}", kept.join(","));
+            }
+            copied = end;
+        }
+        i += 1;
+    }
+    out += &rest[copied..];
     out
 }
 
@@ -2049,6 +2269,183 @@ mod tests {
             read.text.contains("only the tests it adds or changes"),
             "{}",
             read.text
+        );
+    }
+
+    /// Folder app's repository, acme/app, with plan conventions `text`.
+    fn app_with(text: &str) -> Linked {
+        Linked {
+            repos: vec![RepoConventions {
+                folder: "app".into(),
+                repo: "acme/app".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse(text).unwrap(),
+                missing_docs: Vec::new(),
+            }],
+            ..Linked::default()
+        }
+    }
+
+    /// Plan conventions that leave the whole suite to the pull request's CI, as this
+    /// repository's do (#2835).
+    const SUITE_IN_CI: &str = "---\nchecks: ci\nverify: fmt, clippy\n---\n\
+        - Each step runs only the tests it adds or changes, by name, never the whole suite.\n";
+
+    /// Issue #2835: where acme/app's plan conventions leave the whole suite to the pull
+    /// request's CI, the plan check warns of the review step that runs it (`verify=…,test`),
+    /// naming that step, with a fix that takes `test` out; with a `// decision:` line that says
+    /// why, the warning names that reason. Conventions that run it on the worker
+    /// (`verify: test`), or don't leave checks to CI, give the same step no warning.
+    #[test]
+    fn the_plan_check_warns_of_a_step_that_runs_the_whole_suite_its_conventions_leave_to_ci() {
+        let text = "fix @w1:app verify=fmt,clippy,changed Change src/parser.rs\n\
+                    review after fix @w1:app apply=fix verify=fmt,clippy,changed,test attempts=2 \
+                    Review it\n\
+                    ship after review pr @w1:app";
+        let squads = SquadStore::default();
+        let runs = |linked: &Linked, text: &str| {
+            linked.suite_runs(&Plan::parse(text).unwrap(), text, &[], &squads)
+        };
+
+        let warned = runs(&app_with(SUITE_IN_CI), text);
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+        assert_eq!(warned[0].step.as_deref(), Some("review"));
+        assert_eq!((warned[0].error, warned[0].code), (false, Some(CODE)));
+        assert_eq!(
+            warned[0].message,
+            "step review runs the whole test suite (verify=test), which the plan conventions of \
+             app (acme/app) leave to the pull request's CI: run only their checks, and \
+             `changed` for the tests the step adds or changes (checks: ci)"
+        );
+        assert_eq!(
+            warned[0].fixes,
+            [Fix {
+                label: "Remove verify=test".into(),
+                edits: vec![Edit::Remove {
+                    step: "review".into(),
+                    option: "verify=test".into(),
+                }],
+            }]
+        );
+
+        let why = "the review runs the whole suite on the worker: CI can't run the GPU tests";
+        let decided = format!("// decision: {why}\n{text}");
+        let warned = runs(&app_with(SUITE_IN_CI), &decided);
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+        assert_eq!(warned[0].step.as_deref(), Some("review"));
+        assert!(
+            warned[0].message.ends_with(&format!(
+                "CI, though the plan decides why: {why} (checks: ci)"
+            )),
+            "{}",
+            warned[0].message
+        );
+
+        for allows in [
+            "---\nchecks: ci\nverify: test, lint\n---\n",
+            "---\nverify: fmt, clippy\n---\n",
+            "---\nchecks: local\nverify: fmt, clippy\n---\n",
+        ] {
+            assert_eq!(runs(&app_with(allows), text), Vec::new(), "{allows}");
+        }
+
+        // A decision that leaves the suite to CI is no reason to run it on the worker.
+        let to_ci = format!("// decision: the pull request's CI runs the whole suite\n{text}");
+        let warned = runs(&app_with(SUITE_IN_CI), &to_ci);
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+        assert!(
+            !warned[0].message.contains("decides why") && warned[0].fixes.len() == 1,
+            "{}",
+            warned[0].message
+        );
+        let applied = app_with(SUITE_IN_CI)
+            .apply(&to_ci, "", &[], &squads, None)
+            .text;
+        let plan = Plan::parse(&applied).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| !s.checks.contains(&"test".to_owned())),
+            "{applied}"
+        );
+    }
+
+    /// Issue #2835: a `// decision:` line that says not to run the whole suite, or leaves it to
+    /// CI, is no reason to run it on the worker, whether it names a `verify=` or the suite; one
+    /// that says why the worker runs it is, even when another clause of it says no.
+    #[test]
+    fn a_decision_against_running_the_whole_suite_is_no_reason_to_run_it() {
+        let plan = |said: &str| format!("// decision: {said}\nfix @w1:app verify=test Do it");
+        for against in [
+            "Never use `verify=test`; CI runs the whole suite",
+            "Never use `verify=test`",
+            "Don’t add verify=fmt,claims to the review",
+            "don't run the whole suite on the worker",
+        ] {
+            assert_eq!(suite_decision(&plan(against)), None, "{against}");
+        }
+        for why in [
+            "the review keeps `verify=test`: CI can't run the GPU tests",
+            "the review runs the whole suite on the worker: CI can't run the GPU tests",
+        ] {
+            assert_eq!(suite_decision(&plan(why)), Some(why));
+        }
+    }
+
+    /// Issue #2835: drafting takes the checks that run the whole suite out of the model steps
+    /// of a folder whose conventions leave it to CI, and only there, but keeps them where a
+    /// `// decision:` line says why, and on a step they are the only checks of.
+    #[test]
+    fn drafts_take_the_whole_suite_out_of_steps_only_where_the_conventions_leave_it_to_ci() {
+        let text = "fix @w1:app verify=fmt,changed,test Change src/parser.rs\n\
+                    review after fix @w1:app apply=fix verify=test attempts=2 Review it\n\
+                    alone @w1:app verify=test,claims attempts=2 Run it";
+        let squads = SquadStore::default();
+        let apply = |linked: &Linked, text: &str| linked.apply(text, "", &[], &squads, None).text;
+
+        let applied = apply(&app_with("---\nchecks: ci\n---\n"), text);
+        assert!(
+            applied.ends_with(
+                "\nchecks: ci\n\
+                 fix @w1:app verify=fmt,changed Change src/parser.rs\n\
+                 review after fix @w1:app apply=fix verify=test attempts=2 Review it\n\
+                 alone @w1:app verify=test,claims attempts=2 Run it"
+            ),
+            "{applied}"
+        );
+        let applied = apply(&app_with(SUITE_IN_CI), text);
+        assert!(
+            applied.contains(
+                "\nfix @w1:app verify=clippy verify=fmt,changed Change src/parser.rs\n\
+                 review after fix @w1:app verify=fmt,clippy apply=fix attempts=2 Review it\n"
+            ),
+            "{applied}"
+        );
+        let plan = Plan::parse(&applied).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| !s.checks.iter().any(|c| c == "test" || c == "claims")),
+            "{applied}"
+        );
+
+        let decided = format!("// decision: the review runs the whole suite on the worker\n{text}");
+        let applied = apply(&app_with(SUITE_IN_CI), &decided);
+        let plan = Plan::parse(&applied).unwrap();
+        assert!(
+            plan.steps[1].checks.contains(&"test".to_owned()),
+            "{applied}"
+        );
+
+        let applied = apply(
+            &app_with("---\nchecks: ci\nverify: test, lint\n---\n"),
+            text,
+        );
+        assert!(
+            Plan::parse(&applied).unwrap().steps[0]
+                .checks
+                .contains(&"test".to_owned()),
+            "{applied}"
         );
     }
 

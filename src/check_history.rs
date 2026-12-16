@@ -741,6 +741,7 @@ pub(crate) mod testing {
                 exit_code,
                 passed: exit_code == Some(0),
                 fails_without_change: false,
+                timed_out_to_ci: false,
                 millis: secs * 1000,
                 output: String::new(),
                 cost: None,

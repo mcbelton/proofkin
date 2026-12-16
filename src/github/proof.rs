@@ -239,6 +239,11 @@ fn proof_markdown(
             md += &format!("- {}\n", c.line(true));
         }
     }
+    // Checks the worker left to the pull request's CI, such as a `changed` whose selection was
+    // too large for it (#2790): that CI runs them.
+    for name in &e.left_to_ci {
+        md += &format!("- ⏭️ `{}`: {}\n", code(name), crate::evidence::LEFT_TO_CI);
+    }
     if let Some(run) = run {
         md += &format!(
             "\nEvidence run `{}` of {}: **{}**\n",
@@ -314,6 +319,7 @@ mod tests {
                 exit_code: Some(if passed { 0 } else { 1 }),
                 passed,
                 fails_without_change,
+                timed_out_to_ci: false,
                 millis: 1_230_300,
                 output: String::new(),
                 cost: None,
@@ -333,6 +339,48 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("- ❌ `clippy`: exit 1 in 1230.3s\n"), "{md}");
+    }
+
+    /// Issue #2790: the pull request's description warns about a `changed` check that timed
+    /// out on its worker and was left to the pull request's CI.
+    #[test]
+    fn the_proof_warns_about_a_changed_check_that_timed_out_and_was_left_to_ci() {
+        let (mut e, git) = record();
+        let mut changed = crate::evidence::CheckResult {
+            name: crate::spec::CHANGED.into(),
+            command: "built-in changed".into(),
+            exit_code: None,
+            passed: false,
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            millis: 1_800_000,
+            output: "timed out after 1800s".into(),
+            cost: None,
+        };
+        changed.leave_timeout_to_ci();
+        e.checks = vec![changed];
+        let md = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(
+            md.contains(
+                "- ⚠️ `changed`: no exit code in 1800.0s; it timed out on this worker after the \
+                 model finished, and the pull request's CI runs the folder's tests, so that CI \
+                 decides\n"
+            ),
+            "{md}"
+        );
+    }
+
+    /// Issue #2790: the pull request's description lists a `changed` check whose selection the
+    /// worker left to the pull request's CI as left to it, after the checks that ran.
+    #[test]
+    fn the_proof_lists_a_changed_check_left_to_the_pull_requests_ci() {
+        let (mut e, git) = record();
+        e.left_to_ci = vec![crate::spec::CHANGED.into()];
+        let md = proof_markdown(&e, &git, None, &ProofContext::default());
+        assert!(
+            md.contains("- ⏭️ `changed`: left to the pull request's CI\n"),
+            "{md}"
+        );
     }
 
     #[test]

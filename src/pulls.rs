@@ -770,12 +770,41 @@ pub(crate) fn deferred_checks(signed: &Evidence) -> Vec<String> {
         .collect()
 }
 
+/// The checks of work `signed` that timed out on its worker after the model finished, which
+/// it left to the pull request's CI (#2790, see [`ci_decided_timed_out`]).
+pub(crate) fn timed_out_checks(signed: &Evidence) -> Vec<String> {
+    signed
+        .checks
+        .iter()
+        .filter(|check| check.timed_out_for_ci())
+        .map(|check| check.name.clone())
+        .collect()
+}
+
 /// Whether the pull request step that ships work `signed` signs its merged head's checks
 /// into its evidence ([`Evidence::pull_request`]): when its requester asked (`asked`), or
-/// when the work left checks to that CI or deferred checks that fail without the change too
-/// to it (#2853). That CI is then their gate (see [`crate::runs`]).
+/// when the work left checks to that CI, deferred checks that fail without the change too
+/// to it (#2853), or left it checks that timed out (#2790). That CI is then their gate (see
+/// [`crate::runs`]).
 pub(crate) fn signs_merged_checks(signed: &Evidence, asked: bool) -> bool {
-    asked || !signed.left_to_ci.is_empty() || !deferred_checks(signed).is_empty()
+    asked || !signed.left_to_ci.is_empty() || signed.checks.iter().any(|check| check.deferred())
+}
+
+/// What a pull request step says once its pull request merged, when its work's checks
+/// `timed_out` timed out on the worker after the model finished: which of the merged head's
+/// CI checks decided instead, and their verdict.
+pub(crate) fn ci_decided_timed_out(timed_out: &[String], pull: &MergedPullRequest) -> String {
+    let checks = if timed_out.len() == 1 {
+        "check"
+    } else {
+        "checks"
+    };
+    format!(
+        "The worker's {checks} {} timed out on the worker after the model finished, so the \
+         pull request's CI decided: {}.",
+        named_checks(timed_out),
+        ci_verdict(pull)
+    )
 }
 
 /// What a pull request step says once its pull request merged, when its work's checks

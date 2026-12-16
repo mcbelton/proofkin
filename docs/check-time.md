@@ -53,6 +53,26 @@ The boss counts them apart too when it estimates how long a step should take, to
 around a member's [usual absence](usual-absences.md#how-a-steps-expected-length-is-estimated):
 its timeout caps only its model's half hour, not its checks' usual time.
 
+## When `changed` would take too long
+
+Issue [#2790](https://github.com/mcbelton/proofkin/issues/2790). A change to core files can
+make `changed` select most of the suite, more than its 30 minutes allow, though the folder's
+CI runs the whole suite on the pull request. So, where that CI runs the tests:
+
+- **`changed` leaves them to CI** when the tests it would run are estimated at over 10 minutes
+  (the worker's recorded time for the folder's whole suite, its `test` check, scaled by the
+  share of the suite's tests selected), or, with no recorded time, when they are more than a
+  third of the suite. The step passes on fmt and clippy, the check says *left to CI: changed
+  selects N of M tests*, and the step's record lists `changed` as left to the pull request's
+  CI, whose verdict on the merged head then decides the step's claims. Where the folder's CI
+  doesn't run tests, `changed` runs them as before.
+- **A `changed` that times out after the model finished is a warning**, not a failure. The
+  step ends done with the warning on its card and in the pull request's description, and CI
+  decides. A test that fails, or a build error, still fails the check.
+- **The checks tool selects the same tests** as the runtime's `changed` and names any test it
+  skipped, saying it ran a subset, so the model isn't told a run passed that the runtime's
+  won't.
+
 ## A timeout while its checks run
 
 A member that doesn't say it runs a step's checks, only its words show it (*running check

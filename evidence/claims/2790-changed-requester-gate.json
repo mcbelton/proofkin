@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CHANGED-LEAVES-TO-CI-ONLY-FOR-REQUESTERS-THAT-KNOW-IT-2790",
+      "area": "checks",
+      "claim": "Check changed, the runtime's and the model's checks tool's, leaves a wide selection to the pull request's CI only when the step's requester sets timeouts_to_ci: for a requester that doesn't (one from before it), a folder whose pull request CI runs the tests still runs the whole selection on the worker, so it is never signed as passed with none of its tests run, and a check changed that times out still stops the step (issue #2790).",
+      "tests": [
+        "lib::agent::tasks::without_the_requesters_timeouts_to_ci_a_wide_changed_selection_runs_on_the_worker"
+      ]
+    }
+  ]
+}
