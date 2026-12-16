@@ -303,6 +303,13 @@ async function draftCases() {
   assert.equal(draftGoal.value, "Plan #2699, on #any:app, as high effort.");
   assert.deepEqual(asked, []);
 
+  // A 64-character squad with a folder, as the agent accepts it, goes into the draft whole.
+  const squad = `#${"s".repeat(64)}:${"f".repeat(20)}`;
+  await open();
+  await suggest({ body: { untrusted: true, suggestions: [{ item: 2780, title: "Long", why: [], target: { where: squad } }] } });
+  await fire(draftOf(shown()[0]), "click");
+  assert.equal(draftGoal.value, `Plan #2780, on ${squad}.`);
+
   // One in another repository, as the agent answers it (`repo`): named and drafted there, and
   // an item of the tracker's with the same number isn't taken for it.
   await open();

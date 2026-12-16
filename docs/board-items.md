@@ -29,7 +29,8 @@ Within each status group (*Ready*, *In progress* and the others), items are orde
 1. **priority**: `P0` first, `P4` last, and items with no priority label after all of them;
 2. then **severity**: `Sev1` first, and items with none last;
 3. then **kind**: bugs before enhancements (other items after them);
-4. then **age**: the oldest first.
+4. then **age**: the oldest first, by when each was opened (numbers say which is older only
+   within one repository), and by number where GitHub didn't say when.
 
 So a `P1` item comes ahead of every `P3` one and of every unlabeled one, whatever their
 numbers, and of two `P1` items, the one labeled `Sev1` comes first. An item's sub-issues
@@ -46,7 +47,9 @@ follow it. Its hint says that it matches labels too.
 
 An item still open whose sub-issues are all done, as listed under **All sub-issues done (N)**,
 has nothing left to plan. Its row offers **Close…** in place of **Plan it** and **Draft with a
-model…**. **Close…** asks for your confirmation, then closes the issue on GitHub.
+model…**. **Close…** asks for your confirmation, then closes the issue on GitHub. A sub-issue
+in an item's tree whose own sub-issues are all done offers **Close…** in place of its
+**Plan…** menu too.
 
 The same row says why there is nothing to plan, with the number of the plan that covers the
 sub-issues: *Plan 2451 covers all its open sub-issues: nothing is left to plan.*

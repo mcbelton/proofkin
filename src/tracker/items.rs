@@ -64,6 +64,9 @@ impl Tracker {
                     status: None,
                     url: text_of(s, "url"),
                     repo: self.other_repo(s),
+                    labels: labels_of(s),
+                    created: text_of(s, "createdAt"),
+                    sub_issues: None,
                     children: Vec::new(),
                     more_children: 0,
                     more_closed: 0,
@@ -588,6 +591,9 @@ impl Tracker {
                         .cloned(),
                     url: text_of(v, "url"),
                     repo,
+                    labels: labels_of(v),
+                    created: text_of(v, "createdAt"),
+                    sub_issues: (summary.1 > 0).then_some(summary),
                     children,
                     more_children,
                     more_closed,
@@ -760,16 +766,7 @@ impl Tracker {
                         .collect()
                 })
                 .unwrap_or_default(),
-            labels: v
-                .pointer("/labels/nodes")
-                .and_then(Value::as_array)
-                .map(|l| {
-                    l.iter()
-                        .filter_map(|n| n.get("name").and_then(Value::as_str))
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            labels: labels_of(v),
             children: Vec::new(),
             more_children: 0,
             more_closed: 0,
@@ -1026,7 +1023,7 @@ const MAX_NEEDS: usize = 20;
 const NEED_LOOKUPS: usize = 100;
 
 /// What [`sub_issues_query`] and [`more_sub_issues_query`] read of a page of sub-issues.
-const SUB_ISSUE_PAGE: &str = "{ totalCount pageInfo { hasNextPage endCursor } nodes { id number title url state repository { nameWithOwner } subIssuesSummary { total completed } } }";
+const SUB_ISSUE_PAGE: &str = "{ totalCount pageInfo { hasNextPage endCursor } nodes { id number title url state createdAt repository { nameWithOwner } subIssuesSummary { total completed } labels(first: 20) { nodes { name } } } }";
 
 /// The query for issues' sub-issues, by the issues' ids.
 fn sub_issues_query() -> String {
@@ -1075,6 +1072,19 @@ fn next_cursor(subs: &Value) -> Option<String> {
     subs.pointer("/pageInfo/endCursor")?
         .as_str()
         .map(str::to_owned)
+}
+
+/// The names of the labels of issue `v`, as GitHub lists them.
+fn labels_of(v: &Value) -> Vec<String> {
+    v.pointer("/labels/nodes")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter_map(|n| n.get("name").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn text_of(v: &Value, key: &str) -> Option<String> {
@@ -1258,6 +1268,12 @@ pub struct SubIssue {
     pub url: Option<String>,
     /// Its repository, when it isn't the tracker's.
     pub repo: Option<String>,
+    /// Its labels, so Board items can show and order it by them.
+    pub labels: Vec<String>,
+    /// When it was opened (RFC 3339), when GitHub said.
+    pub created: Option<String>,
+    /// Closed and all of its own sub-issues, when it has any and GitHub said.
+    pub sub_issues: Option<(u64, u64)>,
     /// Its own sub-issues (none below the third level).
     pub children: Vec<SubIssue>,
     /// How many of its sub-issues `children` leaves out.
@@ -1597,6 +1613,42 @@ mod tests {
                 json!(["I-acme/app-5"]),
             ]
         );
+    }
+
+    /// A sub-issue that isn't on the board says its own labels, when it was opened and how
+    /// many of its sub-issues are closed, so Board items can show, order and close it.
+    #[tokio::test]
+    async fn sub_issues_off_the_board_say_their_labels_age_and_sub_issues() {
+        let tree = |id: &str| -> Vec<Value> {
+            match id {
+                "I-acme/app-1" => {
+                    let mut sub = with_closed(gh_issue("acme/app", 2, true, 2, ""), 2);
+                    sub["labels"] = json!({ "nodes": [{ "name": "P0" }, { "name": "bug" }] });
+                    sub["createdAt"] = json!("2024-01-02T03:04:05Z");
+                    vec![sub, gh_issue("acme/app", 3, true, 0, "")]
+                }
+                _ => Vec::new(),
+            }
+        };
+        let (api, tracker) = canned(true, move |name, query, variables| match name {
+            "Items" => board_page(
+                vec![(Some("Todo"), gh_issue("acme/app", 1, true, 2, ""))],
+                None,
+            ),
+            "SubIssues" => sub_issues_reply(query, variables, tree),
+            other => panic!("unexpected query {other}"),
+        })
+        .await;
+        let found = tracker.items().await.unwrap();
+        let [done, plain] = &found.items[0].children[..] else {
+            panic!("{:?}", found.items);
+        };
+        assert_eq!(done.labels, ["P0", "bug"]);
+        assert_eq!(done.created.as_deref(), Some("2024-01-02T03:04:05Z"));
+        assert_eq!(done.sub_issues, Some((2, 2)));
+        assert!(plain.labels.is_empty() && plain.created.is_none() && plain.sub_issues.is_none());
+        let (query, _) = &api.asked("SubIssues")[0];
+        assert!(query.contains("createdAt") && query.contains("labels(first: 20)"));
     }
 
     #[tokio::test]

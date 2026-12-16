@@ -8928,7 +8928,7 @@ Labels show as chips after the facts: priority (`P0` to `P4`), then severity (`S
 `Sev4`), then kind (`bug`, `enhancement`, `documentation`), then the rest as GitHub lists
 them; a screen reader hears what each is (*priority P1*, *label dogfood*). Each group lists
 its items by priority (`P0` first, none last), then severity, then kind, then the oldest
-first. **Suggest next** asks the profile's model which *Ready* items to plan next and where:
+first (by when each was opened, then by number). **Suggest next** asks the profile's model which *Ready* items to plan next and where:
 up to 3, each with why now and a target (the squad or peer from the plan conventions, the
 effort and items to plan together), read from the items' labels, needs, age and title, the
 plans running and the files they change, recent failed runs and the plan conventions. It
@@ -8942,7 +8942,7 @@ says *part of #N*, with a link. Its tree opens
 and closes under it with the arrow before it, and starts closed when it has more than 5
 open sub-issues. The tree holds its open sub-issues and theirs, three levels down, as
 indented lists, in the order their needs set (what is needed first, else in the order of
-items above, by priority, severity, kind and number), each with its labels; a
+items above, by priority, severity, kind and age), each with its labels; a
 closed one shows only where an open one sits under it, dimmed, and the
 tree says how many closed sub-issues it hides (*3 closed sub-issues hidden*). **Show closed
 sub-issues** shows them all, and the page remembers it. Each sub-issue links to GitHub (in
@@ -8952,7 +8952,8 @@ plan that works on it, set apart with *·* (*Ready · needs #1849 · plan 1166 w
 still open with every sub-issue done go in a last group, **All sub-issues done (N)**,
 closed at first, so you can see what to close: each has **Close…** in place of **Plan it**,
 which asks first, then closes the issue on GitHub and reads the list again; a refusal, such
-as a sub-issue still open, shows in its row. An item whose open sub-issues plans already
+as a sub-issue still open, shows in its row; a sub-issue in a tree whose own sub-issues are
+all done has **Close…** in place of its **Plan…** menu too. An item whose open sub-issues plans already
 cover says which (*Plan 1166 covers all its open sub-issues: nothing is left to plan.*).
 **Filter** keeps the items and open
 sub-issues whose number, title or label has what you type (*P1*, *bug*), at once, from the

@@ -867,11 +867,17 @@ function trackerRank(labels = []) {
 
 /** The order of Board items `a` and `b` (items, or tree nodes of planTree.shown): by priority
  * (P0 first, none last), then severity (Sev1 first, none last), then kind (bugs, then
- * enhancements, then documentation), then the oldest (the lowest number) first. */
+ * enhancements, then documentation), then the oldest first: the first opened (numbers say
+ * which is older only within one repository), then, where GitHub didn't say when, the lowest
+ * number. */
 function trackerCompare(a, b) {
   const [x, y] = [trackerRank(a.labels), trackerRank(b.labels)];
   const far = Number.MAX_SAFE_INTEGER;
-  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || (a.number ?? far) - (b.number ?? far);
+  const opened = (i) => {
+    const at = Date.parse(i.created ?? "");
+    return Number.isNaN(at) ? far : at;
+  };
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || opened(a) - opened(b) || (a.number ?? far) - (b.number ?? far);
 }
 
 /** Issue labels `labels` as chips, or null for none: priority, then severity, then kind, then
@@ -888,7 +894,7 @@ function trackerLabelChips(labels = []) {
 
 /** Closes item `i` on GitHub (POST /api/tracker/close) once the owner confirms, with `button`
  * busy while it asks, then reads the list again. A refusal, such as a sub-issue still open,
- * shows in its row `row` in the agent's words. */
+ * shows in its row `row` (an item's, or a sub-issue's in a tree) in the agent's words. */
 async function trackerCloseItem(i, row, button) {
   const ok = await confirmDialog({
     title: `Close #${i.number}?`,
@@ -896,7 +902,8 @@ async function trackerCloseItem(i, row, button) {
     confirm: "Close the issue",
   });
   if (!ok) return;
-  row.querySelector(".tracker-close-error")?.remove();
+  // Its own refusal only, not one a sub-issue's row in its tree shows.
+  [...row.querySelectorAll(".tracker-close-error")].find((n) => n.parentNode === row)?.remove();
   try {
     const closed = await busyButton(button, "Closing…", () => api("/api/tracker/close", {
       method: "POST", body: JSON.stringify({ number: i.number }),
@@ -1143,17 +1150,25 @@ function trackerOrder(nodes) {
 /** Sub-issue `c`'s item in its tree: its link (its title whole, wrapping between its words,
  * the same in its tooltip), then its facts set apart with " · ": its status, open needs and
  * what plan has it or why it can't be planned; its labels (trackerLabelChips); its Plan… menu
- * when it can be (trackerPlanMenu), then its sub-issues. A cycle in what its issues need is
+ * when it can be (trackerPlanMenu), or Close… when every sub-issue of it is done
+ * (trackerCloseItem), then its sub-issues. A cycle in what its issues need is
  * said in it. */
 function trackerSubNode(c, ctx) {
   const name = `${c.ref} ${c.title}`;
   const facts = trackerFacts([c.open ? c.status ?? "open" : "closed", planTree.needsWords(c.needs), trackerPlanNote(c)]);
   const li = el("li", { class: c.open ? "tracker-node" : "tracker-node closed" });
+  // As on an item's own row: an open issue of the tracker's that no plan holds (c.plan).
+  const closable = Boolean(c.plan) && trackerAllDone(c);
+  const close = closable ? el("button", {
+    type: "button", class: "btn small", "aria-label": `Close: ${c.ref}`,
+    title: "Every sub-issue of it is done: close it on GitHub, once you confirm",
+    onclick: () => trackerCloseItem(c, li, close),
+  }, "Close…") : null;
   li.append(el("span", { class: "tracker-node-line" },
     c.url ? externalLink(c.url, wholeWords(name), name, { title: name }) : el("span", { title: name }, ...wholeWords(name)),
     el("span", { class: "tracker-node-facts muted small" }, ...facts),
     trackerLabelChips(c.labels),
-    c.plan?.can ? trackerPlanMenu(c, ctx, li) : null));
+    close ?? (c.plan?.can ? trackerPlanMenu(c, ctx, li) : null)));
   const subs = trackerTreeNode(c, ctx);
   if (subs) li.append(subs);
   return li;
@@ -1361,7 +1376,8 @@ function trackerSuggestRef(s) {
 function trackerSuggestTarget(s) {
   const t = s.target && typeof s.target === "object" ? s.target : {};
   const typed = typeof t.where === "string" ? t.where.trim() : "";
-  const where = /^[#@][A-Za-z0-9_][A-Za-z0-9._:-]{0,63}$/.test(typed) ? typed : null;
+  // As the agent checks it (PLACE in src/tracker/suggest.rs): a name, and a folder after it.
+  const where = /^[#@][A-Za-z0-9_.-]{1,64}(:[A-Za-z0-9_.-]{1,64})?$/.test(typed) ? typed : null;
   const effort = ["low", "medium", "high"].includes(t.effort) ? t.effort : null;
   const own = trackerSuggestRef(s);
   const together = [...new Set((Array.isArray(t.together) ? t.together : [])

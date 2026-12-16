@@ -68,8 +68,9 @@ fn item_key(repo: Option<&str>, number: u64) -> String {
 /// The open issues among the board's `items` (the tracker `tracker_repo`'s) that are Ready to
 /// plan: on a board (`board`), those whose status is Ready, else every open issue. Left out
 /// are those whose sub-issues are all closed (they are done, for the owner to close) and those
-/// a plan running here works on. They come in Board items' order ([`rank`], then the lowest
-/// number), so those past [`MAX_READY`] are the least urgent.
+/// a plan running here works on. They come in Board items' order ([`rank`], then the oldest:
+/// the first opened, then the lowest number), so those past [`MAX_READY`] are the least
+/// urgent.
 pub fn ready_items(
     items: &[Item],
     board: bool,
@@ -86,7 +87,7 @@ pub fn ready_items(
             })
         })
         .collect();
-    let mut ready: Vec<ReadyItem> = items
+    let mut ready: Vec<(Option<i64>, ReadyItem)> = items
         .iter()
         .filter(|item| item.kind == "issue" && item.open)
         .filter(|item| !board || item.status.as_deref().is_some_and(is_ready))
@@ -99,7 +100,8 @@ pub fn ready_items(
             if worked_on.contains(&(repo.to_ascii_lowercase(), number)) {
                 return None;
             }
-            Some(ReadyItem {
+            let opened = item.created.as_deref().and_then(opened_at);
+            let ready = ReadyItem {
                 number,
                 repo: item.repo.clone(),
                 title: item.title.clone(),
@@ -119,11 +121,15 @@ pub fn ready_items(
                     .created
                     .as_deref()
                     .and_then(|at| age_days(at, now_unix)),
-            })
+            };
+            Some((opened, ready))
         })
         .collect();
-    ready.sort_by_key(|item| (rank(&item.labels), item.number));
+    // Numbers say which is older only within one repository: when each was opened says it
+    // across them, and the number only where GitHub didn't say.
     ready
+        .sort_by_key(|(opened, item)| (rank(&item.labels), opened.is_none(), *opened, item.number));
+    ready.into_iter().map(|(_, item)| item).collect()
 }
 
 /// Where `labels` put an issue on Board items, as trackerRank in ui/app/60-workiq.js does:
@@ -166,9 +172,13 @@ fn is_ready(status: &str) -> bool {
     plain == "ready"
 }
 
+/// When an issue was opened, as GitHub's RFC 3339 time `at` says, in Unix seconds.
+fn opened_at(at: &str) -> Option<i64> {
+    Some(chrono::DateTime::parse_from_rfc3339(at).ok()?.timestamp())
+}
+
 fn age_days(at: &str, now_unix: u64) -> Option<u64> {
-    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?.timestamp();
-    let at = u64::try_from(at).ok()?;
+    let at = u64::try_from(opened_at(at)?).ok()?;
     Some(now_unix.saturating_sub(at) / 86_400)
 }
 
@@ -660,6 +670,35 @@ mod tests {
             ..Running::default()
         }];
         (items, running)
+    }
+
+    /// Of equally ranked Ready items, the first opened comes first, across repositories, where
+    /// their numbers say nothing of it: a years-old #900 before another repository's new #1.
+    /// Those GitHub gave no time for come after them, by number.
+    #[test]
+    fn ready_items_of_equal_rank_come_oldest_first_across_repositories() {
+        let at = |days: u64| {
+            chrono::DateTime::from_timestamp((NOW - days * 86_400) as i64, 0)
+                .map(|t| t.to_rfc3339())
+        };
+        let items = vec![
+            Item {
+                repo: Some("acme/docs".into()),
+                created: at(1),
+                ..item(1, "Ready")
+            },
+            Item {
+                created: at(900),
+                ..item(900, "Ready")
+            },
+            item(5, "Ready"),
+            item(2, "Ready"),
+        ];
+        let keys: Vec<String> = ready_items(&items, true, "acme/app", &[], NOW)
+            .iter()
+            .map(ReadyItem::key)
+            .collect();
+        assert_eq!(keys, ["#900", "acme/docs#1", "#2", "#5"]);
     }
 
     /// Suggest next asks the fake model with the Ready items and what runs here, and answers

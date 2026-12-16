@@ -1092,6 +1092,13 @@ const labelled = (closed = []) => ({
     item(2802, "Urgent", { parent: 2800, labels: ["P0", "flaky"] }),
     item(2810, "Finished", { status: "Ready", sub_issues: [2, 2], children: [done(2811, "X"), done(2812, "Y")] }),
     item(2820, "Covered", { status: "Ready", sub_issues: [0, 2], children: [sub(2821, "P"), sub(2822, "Q")] }),
+    // Unlabeled, and as old as GitHub says they are: a years-old #2700 before another
+    // repository's new #1, whatever their numbers.
+    item(2700, "Years old", { status: "Ready", created: "2020-01-01T00:00:00Z" }),
+    item(1, "New elsewhere", { status: "Ready", repo: "acme/lib", created: "2026-12-01T00:00:00Z" }),
+    // A sub-issue, not on the board, whose own sub-issues are all done.
+    item(2830, "Phase", { status: "Ready", sub_issues: [0, 1],
+      children: [sub(2831, "Step one", { sub_issues: [1, 1], more_children: 1, more_closed: 1 })] }),
   ].map((i) => (closed.includes(i.number) ? { ...i, open: false, status: "Done" } : i)),
 });
 const covering = () => [
@@ -1115,11 +1122,12 @@ async function labelCases() {
   assert.deepEqual(chips.children.map((c) => c.lastChild.textContent), ["P1", "Sev2", "bug", "dogfood"]);
   assert.equal(chipsOf("#2760"), null, "no labels, no chips");
 
-  // Ready: by priority (P0 first, none last), then severity, then kind, then the oldest.
-  assert.deepEqual(groups(), ["Ready (7)", "All sub-issues done (1)"]);
+  // Ready: by priority (P0 first, none last), then severity, then kind, then the oldest: the
+  // first opened, then, where GitHub didn't say when, the lowest number.
+  assert.deepEqual(groups(), ["Ready (10)", "All sub-issues done (1)"]);
   const ready = list.querySelector(".tracker-group ul");
   assert.deepEqual(ready.children.map((r) => r.querySelector(".tracker-item-title").textContent.split(" ")[0]),
-    ["#2790", "#2785", "#2780", "#2770", "#2760", "#2800", "#2820"]);
+    ["#2790", "#2785", "#2780", "#2770", "#2700", "#1", "#2760", "#2800", "#2820", "#2830"]);
   // Sub-issues alike, each with its own labels from its item on the board.
   await fire(toggleOf("#2800"), "click");
   assert.deepEqual(outline(treeOf("#2800")), ["#2802 Urgent | open", "#2801 Later | open", "#2803 Some day | open"]);
@@ -1147,6 +1155,11 @@ async function labelCases() {
   const close = actions()[0];
   assert.equal(close.getAttribute("aria-label"), "Close: #2810");
   assert.equal(row("#2800").querySelectorAll(".tracker-item-actions button").find((b) => b.textContent === "Close…"), undefined);
+
+  // A sub-issue in a tree whose own sub-issues are all done: Close…, not its Plan… menu.
+  const step = ownLine(nodeOf(treeOf("#2830"), "#2831"));
+  assert.deepEqual(step.querySelectorAll("button").map((b) => [b.textContent, b.getAttribute("aria-label")]),
+    [["Close…", "Close: #2831"]]);
 
   // It asks first; Cancel sends nothing.
   const asks = [];
@@ -1199,6 +1212,20 @@ async function labelCases() {
   assert.ok(sent.slice(1).some((r) => r.path.startsWith("/api/tracker/items?")), "the list is read again");
   assert.equal(toasts.at(-1), "Closed #2810");
   assert.equal(row("#2810"), undefined);
+
+  // A sub-issue's Close… asks and closes it by its number; a refusal shows in its tree item.
+  sent.length = 0;
+  answer = (r) => {
+    sent.push(r);
+    return { status: 409, body: { error: "#2832 is still open: close it first." } };
+  };
+  const nested = nodeOf(treeOf("#2830"), "#2831");
+  await fire(ownLine(nested).querySelector("button"), "click");
+  await settle();
+  assert.equal(asks.at(-1).title, "Close #2831?");
+  assert.deepEqual(sent.map((r) => [r.path, r.body]), [["/api/tracker/close", '{"number":2831}']]);
+  assert.equal(nested.querySelector("p.form-error").textContent, "#2832 is still open: close it first.");
+  assert.equal(row("#2830").children.find((c) => c.localName === "p" && c.className.includes("form-error")), undefined);
   sandbox.confirmDialog = realConfirm;
   sandbox.state.tasks = [];
 }

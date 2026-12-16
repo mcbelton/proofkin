@@ -391,7 +391,8 @@ const planTree = (() => {
 
   /** `item`'s tree as Board items reads it: the item and its sub-issues (to MAX_LEVELS
    * levels, each once), each with its reference and number, title, URL, whether it is open, its status
-   * on the board, its labels (a sub-issue's from its own item on the board) and what it
+   * on the board, its labels, when it was opened and how many of its sub-issues are closed
+   * (`sub_issues`, each its own as the tracker read it, else from its item on the board) and what it
    * needs (with each need's state), how many of its sub-issues
    * aren't shown (`below`: because they are under the third level) and how many of those
    * are closed. Each says what plan has it (`claim`, from `claimed` as claims gives it, with
@@ -412,6 +413,8 @@ const planTree = (() => {
       return {
         key: n.key, ref: ref(n), number: n.number, title: n.title, url: n.url, open: n.open, status: n.status,
         labels: n.raw.labels ?? tree.board.get(n.key)?.labels ?? [],
+        created: n.raw.created ?? tree.board.get(n.key)?.created ?? null,
+        sub_issues: n.raw.sub_issues ?? tree.board.get(n.key)?.sub_issues ?? null,
         needs: n.needs.map((need) => ({
           ref: ref({ repo: tree.own(need.repo), number: need.number }), state: needState(tree, need),
         })),
