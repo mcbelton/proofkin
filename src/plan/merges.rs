@@ -3477,34 +3477,18 @@ pub(super) async fn watch_without_peer(
         sent.task_id,
     );
     evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
-    let deferred: Vec<String> = pull
-        .request
-        .signed
-        .checks
-        .iter()
-        .filter(|check| check.fails_anyway())
-        .map(|check| check.name.clone())
-        .collect();
-    // The work's checks this boss left to the pull request's CI: that CI is their gate.
-    let left = &pull.request.signed.left_to_ci;
-    let record_checks = record_checks || !left.is_empty();
+    let signed = &pull.request.signed;
+    let record_checks = crate::pulls::signs_merged_checks(signed, record_checks);
     // Azure Pipelines' builds aren't recorded in a merged pull request's evidence.
     if merged
-        && (record_checks || !deferred.is_empty())
+        && record_checks
         && let Some(github) = creds.github()
     {
         let api = GhApi::new(github.clone());
         match crate::pulls::ci::merged_checks(&api, slug, pr.number, &git.branch).await {
             Ok(checks) => {
-                if !deferred.is_empty() {
-                    output += &format!(". {}", crate::pulls::ci_decided(&deferred, &checks));
-                }
-                if !left.is_empty() {
-                    let after = if deferred.is_empty() { ". " } else { " " };
-                    output += &format!("{after}{}", crate::pulls::ci_left(left, &checks));
-                }
                 evidence.pull_request =
-                    Some(checks).filter(|checks| record_checks && checks.has_passing_checks());
+                    merged_head_checks(signed, record_checks, checks, &mut output);
             }
             Err(error) => {
                 output += &format!(
@@ -3528,9 +3512,102 @@ fn waiting_reason(error: &anyhow::Error) -> String {
     super::cut_text(&crate::runs::one_line(&why), 500)
 }
 
+/// What the pull request step the boss watched for work `signed` adds once its pull request
+/// merged, from its merged head's `checks`: what that CI decided for the work's checks that
+/// fail without the change too, and for those it left to that CI (appended to `output`);
+/// and the checks it signs, when they passed and it signs them (`record`, see
+/// [`crate::pulls::signs_merged_checks`]).
+fn merged_head_checks(
+    signed: &Evidence,
+    record: bool,
+    checks: crate::pulls::MergedPullRequest,
+    output: &mut String,
+) -> Option<crate::pulls::MergedPullRequest> {
+    let deferred = crate::pulls::deferred_checks(signed);
+    if !deferred.is_empty() {
+        *output += &format!(". {}", crate::pulls::ci_decided(&deferred, &checks));
+    }
+    let left = &signed.left_to_ci;
+    if !left.is_empty() {
+        let after = if deferred.is_empty() { ". " } else { " " };
+        *output += &format!("{after}{}", crate::pulls::ci_left(left, &checks));
+    }
+    Some(checks).filter(|checks| record && checks.has_passing_checks())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2853: a pull request the boss watched without its peer, for work that only
+    /// deferred its `test` check because it fails on its worker without the change too,
+    /// signs the merged head's passing checks (`pull_request`) though the run asked for no
+    /// CI evidence. Its output says what that CI decided as before, and `proofkin runs
+    /// verify` accepts the saved record.
+    #[test]
+    fn a_watched_pull_request_signs_the_merged_heads_checks_for_work_that_only_deferred_checks() {
+        use crate::evidence::CheckResult;
+        use crate::pulls::{MergedPullRequest, PullRequestCheck};
+        use crate::runs::RunRecord;
+        let text = "claim: C-1 it works\n\
+                    work @w:app verify=test claims=C-1 Do it\n\
+                    ship after work pr @w:app";
+        let (worker, boss) = (iroh::SecretKey::generate(), iroh::SecretKey::generate());
+        let mut signed = Evidence::new(EvidenceKind::Task, "w", worker.public(), boss.public(), 1);
+        signed.checks.push(CheckResult {
+            name: "test".into(),
+            command: "cargo test".into(),
+            exit_code: Some(101),
+            passed: false,
+            fails_without_change: true,
+            millis: 1000,
+            output: "boom".into(),
+            cost: None,
+        });
+        let merged = MergedPullRequest {
+            number: 7,
+            head: "e8bf51e8".into(),
+            checks: vec![PullRequestCheck {
+                name: "CI / test".into(),
+                required: true,
+                result: "SUCCESS".into(),
+                millis: None,
+            }],
+        };
+        let record = crate::pulls::signs_merged_checks(&signed, false);
+        let mut output = "Pull request #7 was merged: https://github.com/o/r/pull/7".to_owned();
+        let pull = merged_head_checks(&signed, record, merged.clone(), &mut output);
+        assert_eq!(pull.as_ref(), Some(&merged));
+        assert_eq!(
+            output,
+            format!(
+                "Pull request #7 was merged: https://github.com/o/r/pull/7. {}",
+                crate::pulls::ci_decided(&["test".into()], &merged)
+            )
+        );
+
+        let mut evidence =
+            Evidence::new(EvidenceKind::Task, "boss", boss.public(), boss.public(), 2);
+        evidence.pull_request = pull;
+        let ship = StepState::Done {
+            peer: "boss".into(),
+            output: output.clone(),
+            evidence: Some(evidence.sign(&output, &boss)),
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let plan = Plan::parse(text).unwrap();
+        let states = BTreeMap::from([("ship".to_owned(), ship)]);
+        let run = RunRecord::new("boss", &boss.public().to_string(), text, &plan, &states, 0);
+        let saved: RunRecord = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        let checks = saved.verify(None);
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].1.is_ok(), "{:?}", checks[0]);
+    }
 
     /// Issue #1132: two ready pull requests of one repository merge one after the other, never
     /// at the same time, whatever the merge queue: the second waits for the first's turn to
