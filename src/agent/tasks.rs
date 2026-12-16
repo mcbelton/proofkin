@@ -1568,9 +1568,7 @@ impl Inner {
             })
             .collect();
         let defer_to_ci = task.for_pull_request && use_worktree && share.pull_requests;
-        // Its check changed leaves a selection too large for this worker to the pull request's
-        // CI, where that CI runs the folder's tests (#2790).
-        let pull_request_ci = defer_to_ci && ci_runs_tests(share, &ctx.workspace, &task.left_to_ci);
+        let pull_request_ci = pull_request_ci(task, defer_to_ci, share, &ctx.workspace);
         // With full access, the model's checks tool also runs check changed (below), from the
         // commit the task started from.
         let full = ctx.access >= Access::Full;
@@ -2686,6 +2684,16 @@ pub(super) fn with_task_notes(mut output: String, notes: &[String]) -> String {
     output
 }
 
+/// Whether check changed of `task`, whose work goes to a pull request when `defer_to_ci`,
+/// leaves a selection too large for this worker to that pull request's CI (#2790), both the
+/// runtime's and the checks tool's: where that CI runs the folder's tests in `dir`
+/// ([`ci_runs_tests`]) and the requester knows such a record
+/// ([`crate::llm::LlmTask::timeouts_to_ci`]). For other requesters it runs its selection as
+/// before, so it is never signed as passed without running its tests.
+fn pull_request_ci(task: &LlmTask, defer_to_ci: bool, share: &Share, dir: &Path) -> bool {
+    defer_to_ci && task.timeouts_to_ci && ci_runs_tests(share, dir, &task.left_to_ci)
+}
+
 /// Leaves check changed's `result` to the pull request's CI when it timed out after the model
 /// finished (#2790), where that CI runs the folder's tests (`pull_request_ci`) and the step's
 /// requester leaves such timeouts to it (`timeouts_to_ci`, see
@@ -2975,5 +2983,67 @@ mod tests {
             checks_end(&[failed], true),
             ChecksEnd::Failed(vec!["changed".into()])
         );
+    }
+
+    /// Issue #2790: a requester that doesn't set `timeouts_to_ci` (one from before it) gets a
+    /// `changed` that runs its whole selection, however wide, in a folder whose pull request CI
+    /// runs the tests, so it is never signed as passed with none of its tests run; and a
+    /// `changed` that times out still stops its step. One that sets it leaves both to that CI.
+    #[test]
+    fn without_the_requesters_timeouts_to_ci_a_wide_changed_selection_runs_on_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        let lib = "pub fn x() {}\n#[cfg(test)]\nmod tests {\n#[test]\nfn t0() {}\n#[test]\nfn t1() {}\n}\n";
+        std::fs::write(dir.path().join("src/lib.rs"), lib).unwrap();
+        let change = [crate::changed_tests::FileChange {
+            path: "src/lib.rs".into(),
+            before: Some(lib.replace("pub fn x() {}", "pub fn x() { }")),
+            after: Some(lib.into()),
+        }];
+        let share = Share {
+            name: "app".into(),
+            path: dir.path().to_path_buf(),
+            max_access: Access::Full,
+            checks: BTreeMap::from([("test".to_owned(), "cargo test --locked".to_owned())]),
+            worktrees: true,
+            task_limit: None,
+            mcp: BTreeMap::new(),
+            team: None,
+            team_model: false,
+            team_approval: false,
+            pull_requests: true,
+            pull_request_approval: false,
+            pull_request_checks: Vec::new(),
+            ci_checks: vec!["test".into()],
+            review_from: Vec::new(),
+            merge_without_ci: false,
+            skill: None,
+        };
+        let mut task = LlmTask::new(Provider::Copilot, "work");
+        task.for_pull_request = true;
+        let timed_out = || check(crate::spec::CHANGED, None, "timed out after 1800s");
+
+        let ci = pull_request_ci(&task, true, &share, dir.path());
+        assert!(!ci);
+        let ci = ci.then(crate::changed_tests::PullRequestCi::default);
+        let runs = crate::changed_tests::choose(dir.path(), &change, ci.as_ref());
+        assert_eq!((runs.selection.tests.len(), runs.left_to_ci), (2, None));
+        let mut changed = timed_out();
+        changed_timeout(&mut changed, false, task.timeouts_to_ci);
+        assert_eq!(
+            checks_end(&[changed], true),
+            ChecksEnd::Stopped("check changed timed out after 1800s".into())
+        );
+
+        task.timeouts_to_ci = true;
+        let ci = pull_request_ci(&task, true, &share, dir.path());
+        assert!(ci);
+        let ci = ci.then(crate::changed_tests::PullRequestCi::default);
+        let left = crate::changed_tests::choose(dir.path(), &change, ci.as_ref());
+        assert!(left.left_to_ci.is_some(), "{left:?}");
+        let mut changed = timed_out();
+        changed_timeout(&mut changed, true, task.timeouts_to_ci);
+        assert_eq!(checks_end(&[changed], true), ChecksEnd::Passed);
     }
 }
