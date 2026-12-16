@@ -130,4 +130,5 @@ repository linked to the profile.
 Response: `{"closed": true, "repo": "owner/name", "number": N, "url": "…"}`.
 
 It answers **409** while any of the issue's sub-issues is open, and closes nothing. Close or
-plan those first. It answers 409 too when the issue is closed already.
+plan those first. It answers 409 too when the issue has no sub-issues (close it on GitHub)
+or is closed already.

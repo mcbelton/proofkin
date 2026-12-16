@@ -9058,7 +9058,8 @@ An answer that isn't JSON is asked for again, and after the last try the endpoin
 502. `POST /api/tracker/close` with `{"number": N}` (and `"repo"` for another tracker
 repository) closes an item from **All sub-issues done**: it comments, closes the issue as
 completed and sets its board item to Done. It answers 409 while one of the item's sub-issues
-is still open (*still has 1 of its 2 sub-issues open*) or when the issue is closed already.
+is still open (*still has 1 of its 2 sub-issues open*), when the issue has no sub-issues, or
+when it is closed already.
 
 GitHub sometimes answers a batch of board adds with an error after carrying out some or
 all of them (an HTTP 502), and a board whose **Auto-add sub-issues** workflow is on puts

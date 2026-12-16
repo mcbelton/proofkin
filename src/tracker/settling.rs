@@ -78,14 +78,17 @@ impl Tracker {
     }
 
     /// Closes issue `number` as [`Tracker::close_completed`] does, but only once every one of
-    /// its sub-issues is closed (an issue with none closes too): the board's "All sub-issues
-    /// done" items (#2812). Says why it refused otherwise.
+    /// its sub-issues is closed: the board's "All sub-issues done" items (#2812). Refused for
+    /// an issue with no sub-issues, which isn't one of them. Says why it refused otherwise.
     pub async fn close_done(&self, number: u64, body: &str) -> Result<Closing> {
         let issue = self.issue_to_close(number).await?;
         if !issue.open {
             return Ok(Closing::ClosedAlready);
         }
         let (completed, total) = issue.summary;
+        if total == 0 {
+            return Ok(Closing::NoSubIssues);
+        }
         if completed < total {
             return Ok(Closing::SubIssuesOpen {
                 open: total - completed,
@@ -237,6 +240,8 @@ pub enum Closing {
     Closed { url: String },
     /// Refused: `open` of its `total` sub-issues are still open.
     SubIssuesOpen { open: u64, total: u64 },
+    /// Refused: it has no sub-issues.
+    NoSubIssues,
     /// Refused: it was closed already.
     ClosedAlready,
 }
@@ -540,6 +545,30 @@ mod tests {
             Closing::ClosedAlready
         );
         assert!(tracker.close_done(99, body).await.is_err());
+    }
+
+    /// An open issue with no sub-issues isn't an "All sub-issues done" item: closing it from
+    /// the board is refused, without commenting or closing it.
+    #[tokio::test]
+    async fn close_refuses_an_open_issue_with_no_sub_issues() {
+        let fake = Fake::with(&[FakeIssue {
+            number: 30,
+            open: true,
+            body: "Backlog work".into(),
+            status: Some("Todo".into()),
+            item: Some("PVTI30".into()),
+            ..FakeIssue::default()
+        }]);
+        let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        assert_eq!(
+            tracker
+                .close_done(30, "Closed from the board.")
+                .await
+                .unwrap(),
+            Closing::NoSubIssues
+        );
+        assert!(fake.open(30) && fake.status(30).as_deref() == Some("Todo"));
+        assert!(fake.issues.lock().unwrap()[&30].comments.is_empty());
     }
 
     #[test]

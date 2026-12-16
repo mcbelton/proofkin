@@ -872,7 +872,7 @@ pub(super) struct CloseBody {
 }
 
 /// Closes a board item whose sub-issues are all closed (#2812), as completed with its board
-/// item Done; 409 while one of them is open, or when it is closed already.
+/// item Done; 409 while one of them is open, when it has none, or when it is closed already.
 pub(super) async fn tracker_close(
     State(s): State<AppState>,
     Json(body): Json<CloseBody>,
@@ -911,6 +911,9 @@ pub(super) async fn tracker_close(
         tracker::Closing::SubIssuesOpen { open, total } => Err(conflict(format!(
             "issue {repo}#{number} still has {open} of its {total} sub-issues open: close them \
              first"
+        ))),
+        tracker::Closing::NoSubIssues => Err(conflict(format!(
+            "issue {repo}#{number} has no sub-issues: close it on GitHub"
         ))),
         tracker::Closing::ClosedAlready => {
             Err(conflict(format!("issue {repo}#{number} is closed already")))
