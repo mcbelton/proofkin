@@ -516,7 +516,8 @@ too, they run in two halves at once (#2059): `test-windows (half 1)` and
 the `test-windows` job checks the claims on both halves' JUnit results, with the same report,
 step summary and `evidence-report-windows` artifact as the one job that ran them all before,
 so a check named `test-windows` still stands for all of them. GitHub adds its check run only
-once both halves finished, so on a pull request `wait-for-test-windows` keeps a check of the
+once both halves finished, so on a pull request and on a merge-queue batch branch
+`wait-for-test-windows` keeps a check of the
 run in progress until `test-windows` is on it: a boss on an earlier release, or a merge that
 reads only the head's checks, never finds them all passed in between. The boss waits for both
 halves and then for `test-windows` before it merges a pull request its step labeled `windows`

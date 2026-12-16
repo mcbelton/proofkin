@@ -711,8 +711,8 @@ fn test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran() {
 
 /// Issue #2059: GitHub adds the check run of a job that needs others only once they finished,
 /// as test-windows needs both halves, so between the halves' end and test-windows's start every
-/// check on a pull request's head would have finished. On a pull request labeled `windows`,
-/// wait-for-test-windows keeps a check of the run in progress from the run's start until GitHub
+/// check on a pull request's head would have finished. On a pull request labeled `windows`, and
+/// on a push to a merge-queue batch branch (#2780), wait-for-test-windows keeps a check of the run in progress from the run's start until GitHub
 /// lists test-windows on it, by the name its check run has (test-windows, or `<calling job> /
 /// test-windows` in ci.yml's call), queued, running or finished: so neither a boss on a release
 /// before this one nor a merge that reads only the head's checks finds them all passed in
@@ -723,12 +723,14 @@ fn a_pull_requests_windows_checks_keep_running_until_test_windows_is_on_the_run(
     let windows = workflow("windows.yml");
     let wait = job(&windows, "wait-for-test-windows");
 
-    // For a pull request labeled `windows` only, from the run's start.
+    // For a pull request labeled `windows` and a push to a batch branch only, from the run's
+    // start.
     assert_eq!(
         job_block(wait, "if").join(" "),
-        "github.event_name == 'pull_request' && ((github.event.action == 'labeled' \
+        "(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/')) \
+         || (github.event_name == 'pull_request' && ((github.event.action == 'labeled' \
          && github.event.label.name == 'windows') || (github.event.action != 'labeled' \
-         && contains(github.event.pull_request.labels.*.name, 'windows')))"
+         && contains(github.event.pull_request.labels.*.name, 'windows'))))"
     );
     assert!(!wait.contains("\n    needs:"), "{wait}");
     // Nothing waits for it: on main, where it doesn't run, the failure issue's jobs still run.

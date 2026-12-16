@@ -7,8 +7,9 @@ name: windows
 # The tests run in two halves at once, each in a job of its own, and fmt and clippy once, in
 # another; then test-windows checks the claims on both halves' results (#2059). It has the name
 # of the one job that ran them all before, so a check named test-windows still stands for all
-# of the Windows tests. On a pull request, wait-for-test-windows keeps a check running until
-# test-windows starts, so the head's checks never all look finished before it.
+# of the Windows tests. On a pull request and a batch branch, wait-for-test-windows keeps a
+# check running until test-windows starts, so the head's checks never all look finished before
+# it.
 run-name: >-
   Windows tests: ${{ github.event_name == 'pull_request'
   && format('{0} (#{1})', github.event.pull_request.title, github.event.pull_request.number)
@@ -153,20 +154,21 @@ jobs:
             target/nextest/evidence/junit.xml
             target/evidence/logs/test.log
 
-  # On a pull request, a check of the run that runs until test-windows's is on it. GitHub adds
-  # the check run of a job that needs others only once they finished, so between the halves'
-  # end and test-windows's start every check on the head has finished: a boss on a release
-  # before #2059, which doesn't wait for a job yet to start, or a merge that reads only the
-  # head's checks (a merge-queue batch, or one without the step's peer) could merge then,
-  # without the claims. It ends once GitHub lists test-windows on the run (queued, running,
+  # On a pull request or a push to a merge-queue batch branch, a check of the run that runs
+  # until test-windows's is on it. GitHub adds the check run of a job that needs others only
+  # once they finished, so between the halves' end and test-windows's start every check on the
+  # head has finished: a boss on a release before #2059, which doesn't wait for a job yet to
+  # start, or a merge that reads only the head's checks (a merge-queue batch, or one without
+  # the step's peer) could merge then, without the claims. It ends once GitHub lists test-windows on the run (queued, running,
   # finished or skipped). It never fails: after 110 minutes, or when GitHub doesn't list the
   # run's jobs within 60 s 10 times in a row, it ends with a warning.
   wait-for-test-windows:
     if: >-
-      github.event_name == 'pull_request'
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/'))
+      || (github.event_name == 'pull_request'
       && ((github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
-      && contains(github.event.pull_request.labels.*.name, 'windows')))
+      && contains(github.event.pull_request.labels.*.name, 'windows'))))
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'

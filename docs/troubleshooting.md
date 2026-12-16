@@ -805,7 +805,7 @@ each job does to stay short (issue #1120):
   results or a job it needs failed. `report-failure` and `close-failure-issue` follow it, and
   the boss waits for both halves and then for `test-windows` before it merges a pull request
   its step labeled `windows` ([the checks a label starts](../README.md#labeled-checks)). On a
-  pull request, `wait-for-test-windows` keeps a check of the run in progress until
+  pull request and on a merge-queue batch branch, `wait-for-test-windows` keeps a check of the run in progress until
   `test-windows` starts, as GitHub adds that check run only once both halves finished: a boss
   on an earlier release, or a merge that reads only the head's checks, never finds them all
   passed in between. In a trial (run 48718290308), each half's tests took 345 to 395 s
