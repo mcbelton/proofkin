@@ -509,9 +509,14 @@ pub async fn read_conversation(
     Ok(ConversationRead { mails, since })
 }
 
+/// Why a source Microsoft 365 marked as not to be handed out goes unread.
+const WITHHELD: &str = "withheld by Microsoft 365";
+
 /// The data of the entities one `fetch` of `urls` through `work` gave, for `call`: the
 /// first's, which must be there, and each other's when Microsoft Graph gave it; or why there
-/// is none, `what` naming what was read.
+/// is none, `what` naming what was read. Nothing is kept of an answer with a
+/// `contentProtection` mark other than `allowed` anywhere in it (as for a reply's item, see
+/// [`crate::chat_actions::keep_items`]): the source is withheld.
 async fn fetched(
     work: &dyn WorkContext,
     call: &CallContext,
@@ -523,6 +528,9 @@ async fn fetched(
         .await
         .map_err(|e| Failure::of(&e).describe())?;
     let (answer, _) = result.answer_with_status();
+    if crate::chat_actions::withheld(&answer) {
+        return Err(WITHHELD.to_owned());
+    }
     let found = entities(&answer, urls).ok_or_else(|| unreadable(what))?;
     let mut data = found.into_iter().map(|entity| {
         let status = number(entity.get("statusCode"));
@@ -993,6 +1001,12 @@ impl Context {
                 let count = chosen.len();
                 self.mails = newest(chosen, MAX_MESSAGES, MAX_CHARS);
                 self.over_limits += count - self.mails.len();
+                // The newest mail the draft gets is the latest, though the owner left out
+                // newer ones.
+                let last = self.mails.len().saturating_sub(1);
+                for (at, mail) in self.mails.iter_mut().enumerate() {
+                    mail.latest = at == last;
+                }
                 (label, true, None)
             }
         };
@@ -1536,6 +1550,58 @@ mod tests {
         );
         assert!(prompt.contains("Reply to the latest mail"));
         assert!(!prompt.contains("color: red"));
+    }
+
+    #[tokio::test]
+    async fn a_conversation_microsoft_365_withholds_reaches_no_draft() {
+        let asked = Asked::Mail(MailMessage {
+            id: "m1".to_owned(),
+            conversation: Some("conv-1".to_owned()),
+            at: ASKED,
+        });
+        let mut blocked = mail("m2", "Dana", 10, "<p>The secret plan.</p>");
+        blocked["contentProtection"] = json!("blocked");
+        let mut attached = mail("m3", "Dana", 20, "<p>See the attached plan.</p>");
+        attached["attachments"] = json!([{ "name": "plan.docx", "contentProtection": "blocked" }]);
+        for withheld in [blocked, attached] {
+            let mails = vec![mail("m1", "Megan", 0, "<p>Who approves it?</p>"), withheld];
+            let work = FakeWork::answering(answer(vec![(200, json!({ "value": mails }))]));
+            let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+            assert!(context.mails.is_empty(), "{:?}", context.mails);
+            assert_eq!(
+                context.without,
+                ["the mail's conversation couldn't be read: withheld by Microsoft 365"]
+            );
+            assert_eq!(context.prompt(), "");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conversation_without_its_newest_mail_marks_the_newest_kept_latest() {
+        let mails = vec![
+            mail("m1", "Megan", 0, "<p>Who approves it?</p>"),
+            mail("m2", "Dana", 10, "<p>Dana does.</p>"),
+            mail("m3", "Megan", 30, "<p>Any news?</p>"),
+        ];
+        let work = FakeWork::answering(answer(vec![(200, json!({ "value": mails }))]));
+        let asked = Asked::Mail(MailMessage {
+            id: "m1".to_owned(),
+            conversation: Some("conv-1".to_owned()),
+            at: ASKED,
+        });
+        let choice = Choice {
+            left_out: ["m3".to_owned()].into(),
+            ..Choice::default()
+        };
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &choice).await;
+        let latest: Vec<(&str, bool)> = context
+            .mails
+            .iter()
+            .map(|m| (m.id.as_str(), m.latest))
+            .collect();
+        assert_eq!(latest, [("m1", false), ("m2", true)]);
+        let prompt = context.prompt();
+        assert!(prompt.contains("[latest] From Dana"), "{prompt}");
     }
 
     #[tokio::test]

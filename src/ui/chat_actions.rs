@@ -648,10 +648,11 @@ const NO_FETCH: &str = "Work IQ doesn't offer fetch to this account";
 /// Reads around each reply among `actions` before its card shows it (#2826, see
 /// [`chat_actions::asked`]), as the owner chose in `choices` by action id (the default for the
 /// others): its Teams chat or channel thread, or its mail's conversation, each in one Work IQ
-/// call (purpose `chat-action`). A mail reply then answers its conversation's latest mail from
-/// someone else than the owner, and this agent's model redrafts, in one call, the replies that
-/// read anything, from `turn` (the owner's question and its answer). Each reply keeps what it
-/// used; one that read nothing keeps its words and says why.
+/// call (purpose `chat-action`). This agent's model redrafts, in one call, the replies that
+/// read anything, from `turn` (the owner's question and its answer); a mail reply then answers
+/// its conversation's latest mail from someone else than the owner, once its words fit it (see
+/// [`chat_actions::settle_reply`]). Each reply keeps what it used; one that read nothing keeps
+/// its words and says why.
 async fn read_around(
     s: &AppState,
     around: &Around<'_>,
@@ -662,7 +663,7 @@ async fn read_around(
     let call = CallContext::local(Purpose::ChatAction);
     let work = draft_context::Through(around.client);
     let no_mcp = BTreeMap::new();
-    let mut read: Vec<(usize, String)> = Vec::new();
+    let mut read: Vec<(usize, String, Option<draft_context::Mail>)> = Vec::new();
     for (at, action) in actions.iter_mut().enumerate() {
         let Some(asked) = chat_actions::asked(action) else {
             continue;
@@ -687,13 +688,11 @@ async fn read_around(
                     draft_context::gather(Err("Work IQ took too long to answer"), &request).await
                 }
             };
-        if let Some(mail) = context.reply_to(Some(around.own)) {
-            chat_actions::answer_latest(action, mail, around.own);
-        }
+        let latest = context.reply_to(Some(around.own)).cloned();
         action.context = Some(context.record(&choice, Some(around.own)));
         let prompt = context.prompt();
         if !prompt.trim().is_empty() {
-            read.push((at, prompt));
+            read.push((at, prompt, latest));
         }
     }
     if read.is_empty() {
@@ -702,7 +701,7 @@ async fn read_around(
     let prompt = {
         let replies: Vec<Redraft<'_>> = read
             .iter()
-            .map(|(at, prompt)| Redraft {
+            .map(|(at, prompt, _)| Redraft {
                 action: &actions[*at],
                 around: prompt.clone(),
             })
@@ -722,18 +721,25 @@ async fn read_around(
         anyhow::Ok(ran.output)
     };
     let Ok(Ok(output)) = tokio::time::timeout(PROPOSE_WAIT, asked).await else {
-        for (at, _) in &read {
-            if let Some(used) = &mut actions[*at].context {
+        for (at, _, latest) in &read {
+            let action = &mut actions[*at];
+            chat_actions::settle_reply(action, latest.as_ref(), false, around.own);
+            if let Some(used) = &mut action.context {
                 used.line += NOT_REDRAFTED;
             }
         }
         return;
     };
-    for (id, text) in chat_actions::redrafted(&output) {
-        if let Some((at, _)) = read.iter().find(|(at, _)| actions[*at].id == id) {
-            // Words the kind's rules refuse leave the draft as it was.
-            let _ = actions[*at].redraft(&text);
-        }
+    let redrafts = chat_actions::redrafted(&output);
+    for (at, _, latest) in &read {
+        let action = &mut actions[*at];
+        // A reply the model left out is right as it is. Words the kind's rules refuse leave
+        // the draft, and the mail it answers, as they were.
+        let fit = redrafts
+            .iter()
+            .find(|(id, _)| *id == action.id)
+            .is_none_or(|(_, text)| action.redraft(text).is_ok());
+        chat_actions::settle_reply(action, latest.as_ref(), fit, around.own);
     }
 }
 
@@ -743,8 +749,9 @@ const NOT_REDRAFTED: &str = " This agent's model couldn't redraft the reply with
 
 /// `POST /api/chat/conversations/{id}/actions/{action}/context`: the owner's choice of what a
 /// reply's draft reads around it (`off`, `left_out` and `added`, see [`draft_context::Choice`]).
-/// It is read again with that choice and redrafted from its first words (or from the owner's,
-/// when they edited it), as when it was proposed. A draft that changed meanwhile (409) keeps
+/// It is read again with that choice and redrafted from its first words and the mail it was
+/// proposed to answer (or from the owner's words, when they edited it), as when it was
+/// proposed. A draft that changed meanwhile (409) keeps
 /// what it had.
 pub(super) async fn choose_context(
     State(s): State<AppState>,
@@ -811,11 +818,9 @@ pub(super) async fn choose_context(
     let client = client_for_profile(&holder).map_err(internal)?;
     let digest = found.digest();
     let mut redrafted = found.clone();
-    if let Some(first) = redrafted.first_draft.clone().filter(|_| !redrafted.edited) {
-        redrafted
-            .redraft(&first)
-            .map_err(|why| internal(anyhow::anyhow!(why)))?;
-    }
+    redrafted
+        .restore_first()
+        .map_err(|why| internal(anyhow::anyhow!(why)))?;
     let around = Around {
         executor: executor.as_ref(),
         provider,

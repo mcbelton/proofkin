@@ -744,9 +744,14 @@ async fn gather(
             gathered.recall = Some(recall);
         }
     }
-    gathered
-        .items
-        .extend(earlier(profile, entry, &placed.allowed, &kb));
+    // A topic the owner turned off gives no FAQ entry either.
+    let kept: Vec<&Topic> = placed
+        .allowed
+        .iter()
+        .copied()
+        .filter(|topic| choice.is_on(&topic_key(&topic.name), true))
+        .collect();
+    gathered.items.extend(earlier(profile, entry, &kept, &kb));
     // Microsoft 365 is searched only for the question's own topic, with the queries and the
     // scopes of that topic's search sources the owner keeps on: never for the asker's words,
     // nor without a topic.
@@ -1676,6 +1681,28 @@ mod tests {
               question was asked"
             ]
         );
+    }
+
+    /// A topic the owner turned off in the Context choice gives no knowledge and none of its
+    /// FAQ entries.
+    #[tokio::test]
+    async fn a_topic_turned_off_adds_none_of_its_faq() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        with_faq_and_search(&profile, "Who signs off the payments release?");
+        let entry = taken(&profile, QUESTION, 8, "no answer", Some("payments-release"));
+        let model = FakeModel::new(Some(json!({ "answer": DRAFT })));
+        let choice = Choice {
+            off: [topic_key("payments-release")].into(),
+            ..Choice::default()
+        };
+
+        drafted_choosing(&profile, &entry, choice, &model, &FakeReach::default()).await;
+
+        let prompt = &model.prompts()[0];
+        for part in ["Dana signs it off", "an FAQ entry", "ships on Friday"] {
+            assert!(!prompt.contains(part), "{part:?} is in {prompt}");
+        }
     }
 
     /// What a Microsoft 365 search finds with a sensitivity label the stand-in's askers may

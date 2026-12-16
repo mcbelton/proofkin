@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-CONTEXT-WITHHELD",
+      "area": "drafting",
+      "claim": "Draft context, withheld content (#2826): a thread or a conversation Microsoft 365 withholds, the answer or any entity in it marked contentProtection blocked, reaches no draft: the source is left out and the draft says it was withheld by Microsoft 365.",
+      "tests": [
+        "lib::draft_context::a_conversation_microsoft_365_withholds_reaches_no_draft"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-LATEST-KEPT",
+      "area": "drafting",
+      "claim": "Draft context, the latest mail (#2826): only the newest mail the draft keeps, after the owner's choice and the limits, is marked [latest]; a mail left out is never marked.",
+      "tests": [
+        "lib::draft_context::a_conversation_without_its_newest_mail_marks_the_newest_kept_latest"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-TOPIC-FAQ",
+      "area": "drafting",
+      "claim": "Draft context, a topic turned off (#2826): a topic the owner turned off for a draft adds none of its earlier answers (FAQ) to the draft either.",
+      "tests": [
+        "lib::standin::drafting::a_topic_turned_off_adds_none_of_its_faq"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-REPLY-TARGET",
+      "area": "drafting",
+      "claim": "Draft context, the reply's target (#2826): a mail reply moves to the conversation's latest mail only when its words were redrafted for it; otherwise it keeps its first target and says it replies to no other mail, and choosing the context again starts from the first target.",
+      "tests": [
+        "lib::chat_actions::a_reply_answers_the_latest_mail_only_with_words_redrafted_for_it"
+      ]
+    },
+    {
+      "id": "STAND-TEAMS-HTML-QUESTION-PRE",
+      "area": "stand-in",
+      "claim": "Teams HTML, a question's block code (#2825): a question's pre keeps its line breaks and indentation in question_html, sanitized again the same, and the reading pane draws it as block code; a reply's pre stays a paragraph.",
+      "tests": [
+        "lib::standin::teams_html::a_questions_block_code_keeps_its_lines_and_indentation"
+      ]
+    }
+  ]
+}

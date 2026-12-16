@@ -3878,6 +3878,8 @@ details.form-section { display: block; }
 /* A question's or a draft's Teams formatting, drawn inert (#2825): in the card's own text size,
    its whitespace read as HTML's, its lists with their markers and none of a list row's look. */
 .standin-formatted.md { font-size: inherit; white-space: normal; }
+/* A question's block code keeps its line breaks and indentation, scrolling sideways. */
+.standin-formatted.md pre { white-space: pre; overflow-x: auto; }
 .standin-question-text.standin-formatted p, .standin-question-text.standin-formatted ul,
 .standin-question-text.standin-formatted ol { margin: 0; }
 .list .standin-formatted li { display: list-item; padding: 0; border-radius: 0; }

@@ -3339,7 +3339,7 @@ function standinQuestionNodes(blocks) {
 
 // The tags of the sanitized Teams HTML the API gives (src/standin/teams_html.rs TAGS) but
 // links, and the element the page draws each as.
-const STANDIN_HTML_TAGS = { p: "p", br: "br", ul: "ul", ol: "ol", li: "li", b: "strong", i: "em", code: "code" };
+const STANDIN_HTML_TAGS = { p: "p", br: "br", ul: "ul", ol: "ol", li: "li", b: "strong", i: "em", code: "code", pre: "pre" };
 // The entities such HTML is written with, and those a browser reads as often.
 const STANDIN_HTML_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: "\u00a0" };
 

@@ -674,7 +674,8 @@ reply, and shows `question_shown`:
   markdown: a tag, a link or a `*star*` in it is shown as typed, and no part of it is run,
   opened or styled. A Teams question's formatting comes too, as `question_html` in the queue's
   and the log's entries: its HTML as Teams sent it, through the allowlist sanitizer, so it holds
-  only `p`, `br`, lists, `b`, `i`, `code` and web links, with scripts, event handlers, styles
+  only `p`, `br`, lists, `b`, `i`, `code`, block code (`pre`, its line breaks and indentation
+  kept) and web links, with scripts, event handlers, styles
   and images (remote ones included) taken out and a table as one paragraph of rows. It is
   sanitized again each time it is served, and null for a question with none
   ([#2825](https://github.com/mcbelton/proofkin/issues/2825)). The card shows that formatting

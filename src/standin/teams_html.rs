@@ -764,7 +764,9 @@ impl<'a> Builder<'a> {
         if !self.dropping.is_empty() || text.is_empty() {
             return;
         }
-        // Line breaks in HTML's text are spaces: only a <br> breaks a line.
+        // Line breaks in HTML's text are spaces: only a <br> breaks a line. In a question's
+        // <pre>, its line breaks and tabs stay.
+        let pre = self.question && self.open.iter().any(|open| open.tag == "pre");
         let chars: Vec<char> = text.chars().collect();
         let mut cleaned = String::with_capacity(text.len());
         let mut at = 0;
@@ -776,9 +778,13 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let c = chars[at];
-            let hidden = invisible(c) && !self.question;
-            cleaned.push(if c.is_control() || hidden { ' ' } else { c });
             at += 1;
+            if pre && c == '\r' {
+                continue;
+            }
+            let hidden = invisible(c) && !self.question;
+            let control = c.is_control() && !(pre && matches!(c, '\n' | '\t'));
+            cleaned.push(if control || hidden { ' ' } else { c });
         }
         if !self.question {
             cleaned = self.screen_links(&cleaned);
@@ -880,6 +886,7 @@ impl<'a> Builder<'a> {
             "em" => "i",
             "tt" | "kbd" | "samp" | "var" => "code",
             "table" if self.question => "p",
+            "pre" if self.question => "pre",
             name if BLOCKS.contains(&name) => "p",
             name => match TAGS.iter().find(|tag| **tag == name) {
                 Some(tag) => tag,
@@ -900,12 +907,12 @@ impl<'a> Builder<'a> {
                     None => {}
                 }
             }
-            "p" => {
+            "p" | "pre" => {
                 if self.open.last().is_some_and(|open| open.tag == "p") {
                     self.close_last();
                 }
                 if !void {
-                    self.open_element("p", None);
+                    self.open_element(tag, None);
                 }
             }
             tag if !void => self.open_element(tag, None),
@@ -951,6 +958,7 @@ impl<'a> Builder<'a> {
             "em" => "i",
             "tt" | "kbd" | "samp" | "var" => "code",
             "table" if self.question => "p",
+            "pre" if self.question => "pre",
             name if BLOCKS.contains(&name) => "p",
             name => match TAGS.iter().find(|tag| **tag == name) {
                 Some(tag) => tag,
@@ -1281,6 +1289,25 @@ mod tests {
             "<p>Hi Alice, <b>is</b> it <a href=\"https://wiki.contoso.com/x\">ready</a>?</p>\
              <p>Step | Owner<br>Build | Dana</p><ul><li>one</li></ul><p>See \
              www.example.com\u{200B}now here</p>"
+        );
+    }
+
+    /// A question's block code keeps its line breaks and indentation, sanitized again as it
+    /// is served; a reply's <pre> stays a paragraph, its lines joined.
+    #[test]
+    fn a_questions_block_code_keeps_its_lines_and_indentation() {
+        let question =
+            "<p>Why does this fail?</p><pre><code>fn main() {\r\n\tok();\n}</code></pre>";
+        let shown = question_html(question);
+        assert_eq!(
+            shown,
+            "<p>Why does this fail?</p><pre><code>fn main() {\n\tok();\n}</code></pre>"
+        );
+        assert_eq!(question_html(&shown), shown);
+        let reply = html(&parts("<pre>a\n\tb</pre>"));
+        assert!(
+            reply.starts_with("<p>a") && !reply.contains(['\n', '\t']),
+            "{reply}"
         );
     }
 }

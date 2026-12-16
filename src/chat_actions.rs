@@ -1242,7 +1242,7 @@ pub fn item_paths(actions: &[Action]) -> Vec<String> {
 }
 
 /// Whether `value` has a `contentProtection` mark other than `allowed`, anywhere in it.
-fn withheld(value: &Value) -> bool {
+pub(crate) fn withheld(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, value)| {
             (key == "contentProtection" && value.as_str().map(str::trim) != Some("allowed"))
@@ -1343,6 +1343,12 @@ pub fn answer_latest(action: &mut Action, mail: &Mail, own: &str) -> bool {
     if segments(&change.path).is_none() || action.kind.check(&change).is_err() {
         return false;
     }
+    if action.first_target.is_none() {
+        action.first_target = Some(FirstTarget {
+            path: action.change.path.clone(),
+            item: action.item.clone(),
+        });
+    }
     action.change = change;
     let others = |list: &[String]| -> Vec<String> {
         list.iter()
@@ -1361,6 +1367,28 @@ pub fn answer_latest(action: &mut Action, mail: &Mail, own: &str) -> bool {
         ..Item::default()
     });
     true
+}
+
+/// Settles a mail reply's target once its context was read and its words redrafted: it
+/// answers `latest` (see [`answer_latest`]) only when its words `fit` it (the model redrafted
+/// them from what was read, or left them as right). Otherwise it keeps the mail it answers,
+/// and what it used names no other mail as the one it replies to.
+pub fn settle_reply(action: &mut Action, latest: Option<&Mail>, fit: bool, own: &str) {
+    let answered = match latest {
+        Some(mail) if fit => answer_latest(action, mail, own),
+        _ => false,
+    };
+    if answered {
+        return;
+    }
+    let target =
+        segments(&action.change.path).and_then(|parts| parts.get(2).map(|id| id.to_string()));
+    if let Some(used) = &mut action.context
+        && used.reply_to.is_some()
+        && used.reply_to != target
+    {
+        used.reply_to = None;
+    }
 }
 
 /// One reply to redraft from what was read around it: the action and what of it the model
@@ -1460,6 +1488,23 @@ impl Action {
         self.first_draft.get_or_insert(first);
         Ok(())
     }
+
+    /// Gives a reply back the words and the mail it was proposed with, unless the owner
+    /// edited it: what a new choice of its context redrafts from.
+    pub fn restore_first(&mut self) -> Result<(), String> {
+        if self.edited {
+            return Ok(());
+        }
+        if let Some(first) = self.first_target.clone() {
+            self.change.path = first.path;
+            self.item = first.item;
+            self.signed_off = None;
+        }
+        if let Some(first) = self.first_draft.clone() {
+            self.redraft(&first)?;
+        }
+        Ok(())
+    }
 }
 
 /// One of the next steps an answer offers, kept in its conversation.
@@ -1506,6 +1551,18 @@ pub struct Action {
     /// what a new choice of its context redrafts from, unless the owner edited it since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_draft: Option<String>,
+    /// For a mail reply made to answer its conversation's latest mail (see [`answer_latest`]),
+    /// the mail it was proposed to answer: restored with [`Action::first_draft`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_target: Option<FirstTarget>,
+}
+
+/// The mail a reply was proposed to answer: its path, and its item as its card showed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstTarget {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Item>,
 }
 
 /// What the owner changes in a draft: each field given replaces what the draft has (its
@@ -1946,6 +2003,7 @@ fn from_proposal(
         ended: None,
         context: None,
         first_draft: None,
+        first_target: None,
     })
 }
 
@@ -2871,6 +2929,59 @@ mod tests {
         assert_ne!(reply.digest(), before);
         assert!(reply.redraft("   ").is_err(), "a reply needs words");
         assert_eq!(reply.words(), "Dana, Sam approves the hotfix.");
+    }
+
+    /// A mail reply answers its conversation's latest mail only once its words fit it: words
+    /// the model couldn't redraft keep the mail they were proposed for. A new choice of its
+    /// context starts again from its first words and the mail they answer.
+    #[test]
+    fn a_reply_answers_the_latest_mail_only_with_words_redrafted_for_it() {
+        let mail = json!({ "tool": "do_action", "path": "/me/messages/m1/reply",
+                           "body": { "comment": "Thanks." } });
+        let because = "Ana asked in the launch chat whether the deck is ready";
+        let mut actions = check(vec![proposal("mail_reply", because, mail)], &launch(), 7, 1);
+        let first = Item {
+            from: Some("ben@contoso.example".into()),
+            conversation: Some("conv-1".into()),
+            ..Item::default()
+        };
+        actions[0].item = Some(first.clone());
+        actions[0].context = Some(crate::draft_context::Used {
+            reply_to: Some("m3".into()),
+            ..Default::default()
+        });
+        let latest = Mail {
+            id: "m3".into(),
+            at: 3,
+            by: "Dana".into(),
+            address: "dana@contoso.example".into(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: "RE: the release".into(),
+            text: "Who approves the hotfix?".into(),
+            latest: true,
+            asked: false,
+        };
+
+        let mut failed = actions[0].clone();
+        settle_reply(&mut failed, Some(&latest), false, "ada@contoso.example");
+        assert_eq!(failed.change.path, "/me/messages/m1/reply");
+        assert_eq!(failed.item, Some(first.clone()));
+        assert_eq!(failed.context.unwrap().reply_to, None);
+
+        let mut reply = actions[0].clone();
+        reply.redraft("Dana, Sam approves the hotfix.").unwrap();
+        settle_reply(&mut reply, Some(&latest), true, "ada@contoso.example");
+        assert_eq!(reply.change.path, "/me/messages/m3/reply");
+        assert_eq!(
+            reply.context.as_ref().unwrap().reply_to.as_deref(),
+            Some("m3")
+        );
+
+        reply.restore_first().unwrap();
+        assert_eq!(reply.change.path, "/me/messages/m1/reply");
+        assert_eq!(reply.item, Some(first));
+        assert_eq!(reply.words(), "Thanks.");
     }
 
     /// A change ends done with its item's link (else where the action's item lives), refused
