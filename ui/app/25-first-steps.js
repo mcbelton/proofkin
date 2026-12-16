@@ -1235,9 +1235,9 @@ const openOverlaps = new Set();
 
 /** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting;
  * a wait for an overlap with Not a real overlap, which stops that wait alone, and under it the
- * sentences that made it (#2346); and the running plans and open pull requests that change the
- * same files on one line (#1171), whose Details list each with Run after it when the plan can
- * wait for it. */
+ * sentences that made it (#2346); and one short line counting the running plans and open pull
+ * requests that change the same files (#1171, #2739), whose View shared files lists each with its
+ * files and Run after it when the plan can wait for it. */
 function planWaitParts(planId, steps) {
   const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
   const waits = paused.waits ?? [];
@@ -1310,40 +1310,31 @@ function overlapWho(o) {
   return o.pull == null ? `plan ${o.plan}` : `plan ${o.plan}, #${o.pull}`;
 }
 
-/** The overlaps of plan `planId` on one line: each file once with who else changes it, those
- * both sides change for sure (a commit or a pull request's diff) first; Details lists each
- * overlap with Run after it. */
+/** The overlaps of plan `planId` (#1171): one short warning line that counts the plans and
+ * pull requests it shares files with, naming no file (#2739); View shared files lists each of
+ * them under its own line, with Run after it when the plan can wait for it, and the files it
+ * shares as code, those both sides change for sure first. */
 function planOverlaps(planId, overlaps) {
-  const files = new Map();
-  for (const o of overlaps) {
-    for (const file of o.files) {
-      const seen = files.get(file) ?? { sure: 0, who: [], order: files.size };
-      const sure = o.sure?.[file] ?? 0;
-      seen.sure = Math.max(seen.sure, sure);
-      seen.who.push({ name: overlapWho(o), sure });
-      files.set(file, seen);
-    }
-  }
-  const who = (list) => [...list].sort((a, b) => b.sure - a.sure).map((w) => w.name).join("; ");
-  const listed = [...files].sort(([, a], [, b]) => b.sure - a.sure || a.order - b.order)
-    .map(([file, seen]) => `${file} (${who(seen.who)})`).join(", ");
   const plans = overlaps.filter((o) => o.plan != null).length;
   const pulls = overlaps.length - plans;
   const count = (n, what) => n ? `${n} ${what}${n === 1 ? "" : "s"}` : null;
   const sharers = [count(plans, "plan"), count(pulls, "pull request")].filter(Boolean).join(" and ");
   const details = el("details", { class: "plan-overlaps-details", open: openOverlaps.has(planId) || undefined },
-    el("summary", { text: "Details" }),
+    el("summary", { text: "View shared files" }),
     el("p", {
       class: "muted small",
       text: "Run after it holds this plan's steps that haven't started until that plan or pull request has merged; steps already running finish.",
     }),
     el("ul", { class: "plan-overlaps", "aria-label": "Plans and pull requests that change the same files" },
       ...overlaps.map((o) => el("li", { class: "task-meta" },
-        `${o.message}.`,
-        o.wait ? waitButton(planId, o.wait, {
-          label: "Run after it", busy: "Adding…",
-          title: `No step that hasn't started starts until ${o.wait} has merged`,
-        }) : null))));
+        el("div", { class: "plan-overlap-who" },
+          `${o.message}.`,
+          o.wait ? waitButton(planId, o.wait, {
+            label: "Run after it", busy: "Adding…",
+            title: `No step that hasn't started starts until ${o.wait} has merged`,
+          }) : null),
+        el("ul", { class: "plan-overlap-files", "aria-label": `Files shared with ${overlapWho(o)}` },
+          ...sureFirst(o).map((file) => el("li", {}, el("code", { text: file }))))))));
   details.addEventListener("toggle", () => {
     if (details.open) openOverlaps.add(planId);
     else openOverlaps.delete(planId);
@@ -1351,8 +1342,15 @@ function planOverlaps(planId, overlaps) {
   return el("div", { class: "plan-overlap" },
     el("p", { class: "task-meta" },
       el("span", { class: "badge warn", text: "Warning" }),
-      `Shares files with ${sharers}: ${listed}. Both run: their pull requests may conflict.`),
+      `File overlap: ${sharers}. Non-blocking — their pull requests may conflict.`),
     details);
+}
+
+/** The files of overlap `o`, those more sides change for sure first, in their order otherwise. */
+function sureFirst(o) {
+  return o.files.map((file, order) => ({ file, order, sure: o.sure?.[file] ?? 0 }))
+    .sort((a, b) => b.sure - a.sure || a.order - b.order)
+    .map((f) => f.file);
 }
 
 /** Wait requests under way, by plan and what it is to wait for (`7:` to stop waiting,

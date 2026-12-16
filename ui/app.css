@@ -2048,7 +2048,8 @@ mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radiu
 .step-chip.paused .chip-review { color: var(--warn); }
 .plan-paused .badge.paused { margin-right: 6px; }
 /* What a plan waits for, and the plans and pull requests that change the same files (#1094):
-   one line, whose Details list each with Run after it (#1171). */
+   one short line, whose View shared files lists each with Run after it (#1171) and its files
+   as code, wrapping at any width (#2739). */
 .plan-waits .badge, .plan-overlap .badge { margin-right: 6px; }
 .plan-waits .btn, .plan-overlaps .btn { margin-left: 8px; }
 .plan-overlap { margin: 4px 0; }
@@ -2056,7 +2057,9 @@ mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radiu
 .plan-overlaps-details > summary { cursor: pointer; font-size: 13px; width: fit-content; }
 .plan-overlaps-details > .muted { margin: 4px 0; }
 .plan-overlaps { list-style: none; margin: 4px 0; padding: 0; }
-.plan-overlaps > li { margin: 2px 0; }
+.plan-overlaps > li { margin: 6px 0; overflow-wrap: anywhere; }
+.plan-overlap-files { list-style: disc; margin: 2px 0 0; padding: 0 0 0 20px; }
+.plan-overlap-files code { overflow-wrap: anywhere; }
 /* Under a wait for an overlap, the sentences that made it (#2346): close to its line, within
    the card's gap. */
 .plan-wait-guesses { list-style: none; margin: -4px 0 0; padding: 0 0 0 16px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }

@@ -1432,9 +1432,10 @@ impl Linked {
     }
 
     /// The plan check's warnings about `overlaps`, the running plans and open pull requests
-    /// that change the files `plan` does ([`Overlap::problem`]). Where the conventions of its
+    /// that change the files `plan` does ([`Overlap::problem`]): each on one short line that
+    /// counts the files, which its details list (#2739). Where the conventions of its
     /// steps' folders make a plan wait for them, one it can wait for says so
-    /// (`(wait: overlapping)`), naming only the files that make it wait, then the shared docs
+    /// (`(wait: overlapping)`), listing the files that make it wait first, then the shared docs
     /// it changes besides, apart (#2034), and says plainly that they add the wait when the plan
     /// starts, so that deleting its `wait:` lines doesn't stop it: beside **Run after it**, it
     /// offers **Run without waiting**, which sets `wait: off` (#2577). A plan with `wait: off`
@@ -1512,7 +1513,15 @@ impl Linked {
                      once, and their pull requests may conflict"
                 )
             };
-            problem.message = format!("{}: {why}", overlap.naming(&files, &docs));
+            problem.message = format!("{}: {why}", overlap.naming(&docs));
+            // The files that make it wait first, then the shared docs, apart (#2034, #2739).
+            problem.details = files
+                .into_iter()
+                .chain(
+                    docs.iter()
+                        .map(|doc| format!("{doc} (shared doc: makes no wait)")),
+                )
+                .collect();
             found.push(problem);
         }
         found.extend(shared_note(&only_shared, &waiting));
@@ -2160,7 +2169,7 @@ mod tests {
             plan: Some(7),
             pull: None,
             pulls: Vec::new(),
-            message: "This plan changes src/parser.rs, like plan 7 (Speed up the parser)".into(),
+            message: "Shares 1 file with plan 7 (Speed up the parser)".into(),
             guesses: Vec::new(),
             wait: Some(Wait::Plan(7)),
         };
@@ -2170,10 +2179,9 @@ mod tests {
         assert_eq!(problems.len(), 1, "{problems:#?}");
         assert_eq!(
             problems[0].message,
-            format!(
-                "This plan changes src/parser.rs, like plan 7 (Speed up the parser): {WAITS_AT_START}"
-            )
+            format!("Shares 1 file with plan 7 (Speed up the parser): {WAITS_AT_START}")
         );
+        assert_eq!(problems[0].details, ["src/parser.rs"]);
         let mut fixes = overlap.problem().fixes;
         fixes.push(run_without_waiting(&plan));
         assert_eq!(problems[0].fixes, fixes);
@@ -2424,7 +2432,7 @@ mod tests {
         assert_eq!(problems.len(), 1, "{problems:#?}");
         assert_eq!(
             problems[0].message,
-            format!("This plan changes src/x.rs, like plan 1879 (Inbox): {WAITS_AT_START}")
+            format!("Shares 1 file with plan 1879 (Inbox): {WAITS_AT_START}")
         );
         let labels: Vec<&str> = problems[0].fixes.iter().map(|f| f.label.as_str()).collect();
         assert_eq!(labels, ["Run after it", "Run without waiting"]);
@@ -2677,7 +2685,7 @@ mod tests {
         assert_eq!(problems.len(), 1, "{problems:#?}");
         assert_eq!(
             problems[0].message,
-            "This plan changes src/x.rs, like plan 668 (Attach images): plan 668 hasn't started, \
+            "Shares 1 file with plan 668 (Attach images): plan 668 hasn't started, \
              so it makes no plan wait: whichever of the two starts first goes first, and the \
              other waits for it when it starts, as the plan conventions of app (acme/app) say \
              (wait: overlapping)"
@@ -2747,9 +2755,13 @@ mod tests {
         assert_eq!(
             problems[0].message,
             format!(
-                "This plan changes src/x.rs (README.md too, which makes no wait), like plan 698 \
-                 (Repository links): {WAITS_AT_START}"
+                "Shares 2 files with plan 698 (Repository links), 1 of them a shared doc, which \
+                 makes no wait: {WAITS_AT_START}"
             )
+        );
+        assert_eq!(
+            problems[0].details,
+            ["src/x.rs", "README.md (shared doc: makes no wait)"]
         );
         assert_eq!(
             problems[0].fixes,
@@ -2828,8 +2840,11 @@ mod tests {
         let files: Vec<String> = files.iter().map(|f| (*f).to_owned()).collect();
         Overlap {
             message: format!(
-                "This plan changes {}, like plan {plan} ({title})",
-                files.join(", ")
+                "Shares {} with plan {plan} ({title})",
+                match files.len() {
+                    1 => "1 file".to_owned(),
+                    n => format!("{n} files"),
+                }
             ),
             files,
             sure: Default::default(),
@@ -2843,8 +2858,9 @@ mod tests {
 
     /// Issue #2034: plan 1381 has started and changes README.md and ui/app/70-live.js, as
     /// this plan of folder app does. With `wait: overlapping` the overlap makes the plan wait
-    /// for plan 1381 because of ui/app/70-live.js alone: the warning names that file, and
-    /// README.md after it, apart, as shared docs that make no wait.
+    /// for plan 1381 because of ui/app/70-live.js alone. Issue #2739: the warning's text is one
+    /// short line that names plan 1381 and counts the files without listing them; its details
+    /// list ui/app/70-live.js, then README.md apart, as a shared doc that makes no wait.
     #[test]
     fn an_overlap_that_makes_a_plan_wait_names_only_its_files_and_the_shared_docs_apart() {
         let linked = linked_app("---\nwait: overlapping\n---\n", Vec::new());
@@ -2864,9 +2880,13 @@ mod tests {
         assert_eq!(
             problems[0].message,
             format!(
-                "This plan changes ui/app/70-live.js (README.md too, which makes no wait), like \
-                 plan 1381 (Track runs in Azure Boards): {WAITS_AT_START}"
+                "Shares 2 files with plan 1381 (Track runs in Azure Boards), 1 of them a shared \
+                 doc, which makes no wait: {WAITS_AT_START}"
             )
+        );
+        assert_eq!(
+            problems[0].details,
+            ["ui/app/70-live.js", "README.md (shared doc: makes no wait)"]
         );
         assert!(!problems[0].info && !problems[0].error);
         let mut fixes = overlap.problem().fixes;
@@ -2901,7 +2921,7 @@ mod tests {
         assert!(
             said[0]
                 .0
-                .starts_with("This plan changes ui/app/70-live.js (README.md too"),
+                .starts_with("Shares 2 files with plan 1381 (Live), 1 of them a shared doc"),
             "{problems:#?}"
         );
         assert_eq!((said[0].1, said[0].2, said[0].3), (false, false, 2));
@@ -3086,10 +3106,7 @@ mod tests {
         let found = waits::overlaps(&files, &[], &running, &[], true);
         assert_eq!(found.len(), 1, "{found:#?}");
         assert_eq!(found[0].files, ["ui/app/70-live.js"]);
-        assert_eq!(
-            found[0].message,
-            "This plan changes ui/app/70-live.js, like plan 1381 (Live)"
-        );
+        assert_eq!(found[0].message, "Shares 1 file with plan 1381 (Live)");
 
         // A commit's README.md is the one at the top: it stays.
         let mut docs = waits::PlanFiles::guessed(["docs/README.md"]);

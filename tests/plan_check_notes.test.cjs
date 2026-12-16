@@ -4,6 +4,7 @@
 // - the overlaps only in shared docs, folded into one info note at the end of the check, show
 //   under the plan as an info line after the warnings, collapsed to what it says until opened
 //   to say why, with no fix; a check with only info notes says the plan is ready to run;
+// - an overlap warning counts the files it shares, which fold under it, collapsed (#2739);
 // - a wait's text, which names the files that make the plan wait, is what its card says and
 //   what the tooltip of its wait: line's chip says.
 "use strict";
@@ -39,9 +40,10 @@ const planSummary = vm.runInContext("planSummary", sandbox);
 
 const warning = {
   step: null, code: "plan_overlap", error: false,
-  message: "This plan changes ui/app/70-live.js (README.md too, which makes no wait), like plan 1381 "
-    + "(Track runs in Azure Boards): the plan conventions of proofkin (mcbelton/proofkin) make a plan "
+  message: "Shares 2 files with plan 1381 (Track runs in Azure Boards), 1 of them a shared doc, which "
+    + "makes no wait: the plan conventions of proofkin (mcbelton/proofkin) make a plan "
     + "wait for the running plans and open pull requests that change the same files (wait: overlapping)",
+  details: ["ui/app/70-live.js", "README.md (shared doc: makes no wait)"],
   fixes: [{ label: "Run after it", edits: [{ do: "add_header", header: "wait", value: "plan 1381" }] }],
 };
 const gist = "Like plans 1396, 1406, 1340, 1346 and 1411, it changes README.md, which is shared docs and "
@@ -59,10 +61,15 @@ const note = { step: null, code: "plan_overlap", error: false, info: true, messa
   assert.equal(await checkPlan(text), true);
   assert.equal(box.hidden, false);
   assert.equal(box.querySelector("p").textContent, "Ready to run, with warnings:");
-  const items = box.querySelectorAll("li");
+  const items = box.querySelectorAll("li").filter((li) => li.className !== "mono");
   assert.equal(items.length, 2, box.textContent);
   assert.equal(items[0].className, "warn");
   assert.ok(items[0].textContent.startsWith(`Warning: ${warning.message}`), items[0].textContent);
+  // The warning counts the files it shares; they fold under it, collapsed (#2739).
+  const shared = items[0].querySelector("details");
+  assert.equal(shared.open, false, "the shared files are collapsed until opened");
+  assert.equal(shared.querySelector("summary").textContent, "Shared files (2)");
+  assert.deepEqual(shared.querySelectorAll("li").map((li) => li.textContent), warning.details);
   assert.equal(items[1].className, "info");
   const details = items[1].querySelector("details");
   assert.ok(details, "the info line folds");
@@ -103,7 +110,7 @@ const note = { step: null, code: "plan_overlap", error: false, info: true, messa
   vm.runInContext("developState", sandbox).checks.set("req-1", { ok: true, problems: [warning, note] });
   await vm.runInContext("developCheckNode", sandbox)("req-1", text, developBox);
   assert.equal(developBox.querySelector("p").textContent, "Its check found warnings:");
-  assert.deepEqual(developBox.querySelectorAll("li").map((li) => li.className), ["warn", "info"]);
+  assert.deepEqual(developBox.querySelectorAll("li").map((li) => li.className), ["warn", "mono", "mono", "info"]);
   assert.equal(developBox.querySelector("li.info summary").textContent, `Info: ${gist}`);
   mount(read("index.html"), "div", 'class="plan-problems" id="idea-preview-check"');
   vm.runInContext("ideaShowPlanCheck", sandbox)({ ok: true, problems: [note] });

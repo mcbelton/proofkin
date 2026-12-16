@@ -1,7 +1,7 @@
 //! The work of earlier runs: a step's start from an earlier run's commit (`base=`), and what a
 //! finished run's work can open a pull request from.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -49,6 +49,37 @@ pub fn base_patch(runs_dir: &Path, base: &str) -> Result<String> {
     }
     std::fs::read_to_string(runs_dir.join(run_id).join(format!("{step}.patch")))
         .with_context(|| format!("evidence run {run_id} kept no patch of step {step}"))
+}
+
+/// The files the steps whose work is in the patch `base=RUN:STEP` names ([`base_patch`]) name
+/// as files they change, as evidence run RUN in `runs_dir` keeps its steps: step STEP's own,
+/// and those of the chain of earlier work it holds, the earlier runs it started from too
+/// ([`super::fan_in::named_in`]). Of `.proofkin/`, that patch may change these (#2795).
+pub(super) fn base_changes(runs_dir: &Path, base: &str) -> Result<BTreeSet<String>> {
+    base_changes_within(runs_dir, base, MAX_BASE_DEPTH)
+}
+
+/// How many earlier runs deep [`base_changes`] follows `base=`: a chain of records that names
+/// itself ends there.
+const MAX_BASE_DEPTH: usize = 16;
+
+fn base_changes_within(runs_dir: &Path, base: &str, depth: usize) -> Result<BTreeSet<String>> {
+    let (run_id, step) = base
+        .split_once(':')
+        .context("base= names an evidence run and its step: RUN:STEP")?;
+    if depth == 0 {
+        bail!("base={base} starts from more than {MAX_BASE_DEPTH} earlier runs");
+    }
+    let run = crate::runs::RunRecord::load(runs_dir, run_id)
+        .with_context(|| format!("there is no evidence run {run_id} in this profile"))?;
+    let plan = plan_of(&run);
+    if !plan.steps.iter().any(|s| s.id == step) {
+        bail!("evidence run {run_id} has no step {step}");
+    }
+    let earlier = |base: &str| base_changes_within(runs_dir, base, depth - 1);
+    Ok(super::fan_in::named_in(&plan, step, &earlier)?
+        .into_iter()
+        .collect())
 }
 
 /// Work of a finished run that a pull request can be opened from, as [`run_work`] finds it.

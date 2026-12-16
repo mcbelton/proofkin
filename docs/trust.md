@@ -68,6 +68,19 @@ section is the source.
   ([step options](../README.md#evidence-driven-development-with-agents)). The facts of
   development lessons are redacted before they are cut
   ([redaction, limits and the audit](skills.md#redaction-limits-and-the-audit)).
+- **What a task may change in `.proofkin/`**
+  ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
+  [#2795](https://github.com/mcbelton/proofkin/issues/2795)). A task may change a
+  repository's `.proofkin/` plan conventions and skills only when its step names each file as
+  one it changes. A step that starts from earlier work (`apply=`, `base=`) takes that work's
+  changes to those files only when a step whose work it holds, along its own chain, named
+  them: each step a fan-in merges is checked by its own chain's names, `base=RUN:STEP` by the
+  earlier run's steps, and never by the names of the plan's other steps. The step may commit
+  such a file only as that work left it: its own edit or deletion there is refused unless its
+  own words name the file, and a worker from before #2795 checks the work against the step's
+  own names alone
+  ([changing them with a plan](plan-conventions.md#changing-them-with-a-plan),
+  [what tasks may do](../README.md#what-tasks-may-do)).
 - **Who can reach Proofkin.**
   - Only people of the owner's organization, in places only the organization reads, and only
     private repositories count; the Inbox's rules keep only these before any model is asked

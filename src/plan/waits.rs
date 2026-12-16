@@ -1096,6 +1096,19 @@ struct Aside {
     depth: usize,
 }
 
+/// The words a sentence starts with that list the paths the step fixes, each one a file it
+/// changes (#2795): `Fix what you find in A, B and C`.
+const FIX_WHAT_YOU_FIND_IN: &[&str] = &["fix", "what", "you", "find", "in"];
+
+/// Whether the sentence `words` starts with [`FIX_WHAT_YOU_FIND_IN`].
+fn fixes_what_is_found(words: &[&str]) -> bool {
+    words.len() > FIX_WHAT_YOU_FIND_IN.len()
+        && words
+            .iter()
+            .zip(FIX_WHAT_YOU_FIND_IN)
+            .all(|(word, start)| bare_word(word) == *start)
+}
+
 /// The files the sentence `words` says the step changes, read as the lead-in of the list it
 /// starts an item of says (`start`), and what it says of a list under it. See
 /// [`changes_named`].
@@ -1117,6 +1130,7 @@ fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
     let located = words
         .first()
         .is_some_and(|word| matches!(bare_word(word).as_str(), "in" | "inside" | "within"));
+    let listing = fixes_what_is_found(words);
     let mut depth = 0;
     for (i, word) in words.iter().enumerate() {
         depth += word.matches('(').count();
@@ -1125,6 +1139,20 @@ fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
             .checked_sub(1)
             .map(|b| bare_word(words[b]))
             .unwrap_or_default();
+        // In the list of `Fix what you find in A, B and C`, a clause in one item ends with it:
+        // `the pages in docs/ that link it and C` (#2795).
+        let next_item = listing
+            && i > FIX_WHAT_YOU_FIND_IN.len()
+            && (bare == "and"
+                || words[i - 1]
+                    .trim_end_matches(['"', '\'', '`', '*', '\u{201d}'])
+                    .ends_with(','));
+        if next_item
+            && depth == 0
+            && aside.is_some_and(|part| part.kind == AsideKind::Clause && part.depth == 0)
+        {
+            aside = None;
+        }
         let reads = (READ_WORDS.contains(&bare.as_str()) && !(bare == "follows" && before == "as"))
             || (bare == "following"
                 && words.get(i + 1).is_some_and(|w| !files_named(w).is_empty()));
@@ -1279,7 +1307,10 @@ impl Open<'_> {
 ///   that ends the phrase a sentence starts with where: `In src/x.rs, add …`, where that
 ///   change word applies to it: not after words that read it or leave it out (`X: follow it,
 ///   and add …`), nor to make no change (`In X, make no changes`, #2443);
-/// - in the list under a line that ends such a sentence with a colon: `Change these files:`.
+/// - in the list under a line that ends such a sentence with a colon: `Change these files:`;
+/// - in the list of a sentence that starts `Fix what you find in`, each path its items name,
+///   separated by commas and "and", even after a clause in an item before it: `Fix what you
+///   find in X, the pages in docs/ that link it and Y` (#2795).
 ///
 /// Not where the sentence says the step doesn't change it, cites it as context or cause, or
 /// names it as what reads or runs something:
@@ -1578,9 +1609,13 @@ fn guesses(both: &[String], files: &PlanFiles, plan: Option<u64>) -> Vec<Guess> 
     found
 }
 
-/// "This plan changes ui/app.js, src/plan.rs": the start of an overlap's warning.
-fn changes(files: &[String]) -> String {
-    format!("This plan changes {}", files.join(", "))
+/// "Shares 2 files with": the start of an overlap's warning, which names none of them: its
+/// details list them (#2739).
+fn shares(files: &[String]) -> String {
+    match files.len() {
+        1 => "Shares 1 file with".to_owned(),
+        n => format!("Shares {n} files with"),
+    }
 }
 
 /// "a", "a and b", "a, b and c".
@@ -1671,7 +1706,9 @@ pub struct Overlap {
     /// rest of the plan (#1582).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulls: Vec<u64>,
-    /// What the warning says.
+    /// What the warning says, on one short line: who it shares how many files with, "Shares 2
+    /// files with plan 7 (Parser)", without the files, which [`Self::problem`]'s details list
+    /// (#2739).
     pub message: String,
     /// What made the guesses that this plan, or the running plan, changes `files` (#2346):
     /// this plan's first. None for a file a side changes for sure, nor from an open pull
@@ -1687,7 +1724,8 @@ pub struct Overlap {
 impl Overlap {
     /// The plan check's warning, with **Run after it** when the plan can wait for it; when it
     /// comes only from the running plan's [`Self::pulls`], **Wait for #N** for each of them
-    /// first, then **Run after plan N**.
+    /// first, then **Run after plan N**. Its details list the shared files, which its message
+    /// only counts (#2739).
     pub fn problem(&self) -> Problem {
         let fix = |label: String, wait: &Wait| Fix {
             label,
@@ -1714,7 +1752,7 @@ impl Overlap {
             code: Some("plan_overlap"),
             error: false,
             info: false,
-            details: Vec::new(),
+            details: self.files.clone(),
             message: self.message.clone(),
             fixes,
         }
@@ -1727,19 +1765,20 @@ impl Overlap {
             .map(|number| Wait::Issue(NamedIssue::Local(*number)))
     }
 
-    /// Its warning naming `files`, those of [`Self::files`] that make a plan wait, then
-    /// `too`, the shared docs it changes besides, which make none (#2034): "This plan changes
-    /// ui/app.js (README.md too, which makes no wait), like plan 7 (Parser)".
-    pub fn naming(&self, files: &[String], too: &[String]) -> String {
-        let Some(like) = self.message.strip_prefix(&changes(&self.files)) else {
-            return self.message.clone();
-        };
-        let apart = match too {
-            [] => String::new(),
-            [one] => format!(" ({one} too, which makes no wait)"),
-            many => format!(" ({} too, which make no wait)", listed(many)),
-        };
-        format!("{}{apart}{like}", changes(files))
+    /// Its warning when `docs` of its files are shared docs, which make no wait (#2034): "Shares
+    /// 2 files with plan 7 (Parser), 1 of them a shared doc, which makes no wait".
+    pub fn naming(&self, docs: &[String]) -> String {
+        match docs.len() {
+            0 => self.message.clone(),
+            1 => format!(
+                "{}, 1 of them a shared doc, which makes no wait",
+                self.message
+            ),
+            n => format!(
+                "{}, {n} of them shared docs, which make no wait",
+                self.message
+            ),
+        }
     }
 
     /// The `wait:` lines that settle it waiting least: one for each of [`Self::pulls`], else
@@ -1864,7 +1903,7 @@ pub fn overlaps(
         let mut guessed = guesses(&both, files, None);
         guessed.extend(guesses(&both, &touched, Some(plan.plan)));
         found.push(Overlap {
-            message: format!("{}, like plan {} ({what})", changes(&both), plan.plan),
+            message: format!("{} plan {} ({what})", shares(&both), plan.plan),
             files: both,
             sure,
             plan: Some(plan.plan),
@@ -1887,8 +1926,8 @@ pub fn overlaps(
         }
         found.push(Overlap {
             message: format!(
-                "{}, like open pull request #{} ({})",
-                changes(&both),
+                "{} open pull request #{} ({})",
+                shares(&both),
                 pull.number,
                 pull.title
             ),
@@ -2567,11 +2606,14 @@ mod tests {
         assert_eq!(
             messages,
             [
-                "This plan changes ui/app.js, like plan 175 (open pull request #1082)",
-                "This plan changes docs/x.md, like open pull request #1090 (Docs)",
-                "This plan changes src/plan.rs, like plan 176 (Parser)",
+                "Shares 1 file with plan 175 (open pull request #1082)",
+                "Shares 1 file with open pull request #1090 (Docs)",
+                "Shares 1 file with plan 176 (Parser)",
             ]
         );
+        // The warnings name no file: their details list them (#2739).
+        let details: Vec<Vec<String>> = found.iter().map(|o| o.problem().details).collect();
+        assert_eq!(details, [["ui/app.js"], ["docs/x.md"], ["src/plan.rs"]]);
         assert_eq!(found[0].files, ["ui/app.js"]);
         assert_eq!((found[0].plan, found[0].pull), (Some(175), Some(1082)));
         // The pull requests' diffs are sure on their side; the guess on this one isn't.
@@ -2652,7 +2694,7 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:#?}");
         assert_eq!(
             found[0].message,
-            "This plan changes src/x.rs, like plan 698 (Repository links)"
+            "Shares 1 file with plan 698 (Repository links)"
         );
         assert_eq!((found[0].plan, found[0].pull), (Some(698), None));
         // #7's diff, and the commit in it, are left out: what is left is the later step's guess.
@@ -2701,8 +2743,9 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:#?}");
         assert_eq!(
             found[0].message,
-            "This plan changes src/x.rs, src/y.rs, like plan 698 (open pull request #7)"
+            "Shares 2 files with plan 698 (open pull request #7)"
         );
+        assert_eq!(found[0].problem().details, ["src/x.rs", "src/y.rs"]);
         assert_eq!(found[0].pulls, [7, 8]);
         assert_eq!(
             found[0].problem().fixes,
@@ -2794,6 +2837,35 @@ mod tests {
         assert!(overlaps(&files, &[], &running, &[], true).is_empty());
     }
 
+    #[test]
+    fn fix_what_you_find_in_names_each_path_it_lists_as_one_the_step_changes() {
+        let changed = |text: &str| files_changed(text).into_iter().collect::<Vec<_>>();
+        // Plan 2332's review step (#2795): the words that aren't paths add nothing.
+        let fix = "Fix what you find in docs/trust.md, README.md, the pages in docs/ that link \
+                   it and .proofkin/plan-conventions.md.";
+        let all = [
+            ".proofkin/plan-conventions.md",
+            "README.md",
+            "docs/trust.md",
+        ];
+        assert_eq!(changed(fix), all);
+        // Only the paths it lists: not one it says not to change, nor one a clause cites.
+        assert_eq!(
+            changed(
+                "Fix what you find in docs/a.md, which src/b.rs reads, and README.md, and don't \
+                 change src/c.rs."
+            ),
+            ["README.md", "docs/a.md"]
+        );
+        // A "Read first:" sentence after it still adds nothing.
+        assert_eq!(
+            changed(&format!(
+                "{fix} Read first: docs/ux-guidelines.md, src/plan.rs and tests/ui.rs."
+            )),
+            all
+        );
+    }
+
     /// Running plan `plan` (`title`), whose steps are `text`.
     fn running_text(plan: u64, title: &str, text: &str) -> Running {
         Running {
@@ -2858,7 +2930,7 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:#?}");
         assert_eq!(
             found[0].message,
-            "This plan changes src/mcp.rs, like plan 1824 (Lead tools)"
+            "Shares 1 file with plan 1824 (Lead tools)"
         );
         let said = |step: &str, text: &str| Sentence {
             step: step.into(),
@@ -3286,7 +3358,7 @@ mod tests {
         );
         assert_eq!(
             found[2].message,
-            "This plan changes ui/app.css, like open pull request #1167 (Outline)"
+            "Shares 1 file with open pull request #1167 (Outline)"
         );
     }
 }

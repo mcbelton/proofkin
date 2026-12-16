@@ -3,10 +3,10 @@
 //! onto it in the order `apply=` names them. Work they share from an earlier step is merged
 //! once: each goes with the part of it already there, so only what it adds is merged.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{Plan, Resume, Step, StepState};
-use crate::llm::{FanIn, StepWork};
+use crate::llm::{FanIn, LlmTask, StepWork};
 
 /// How `apply=` is saved (see [`Step::apply`]): one step's name as a string, as before
 /// fan-ins, so that older agents read a run's steps as they did; several as a list; none as
@@ -60,6 +60,50 @@ fn work_in(plan: &Plan, id: &str) -> Vec<String> {
     let mut found = Vec::new();
     walk(plan, id, &mut found);
     found
+}
+
+/// The files the steps whose work is in step `id`'s patch ([`work_in`]: its own, and the chain
+/// of earlier work it holds) name as files they change ([`super::waits::files_changed`]), as
+/// each one's task was told: of `.proofkin/`, that patch may change these files, which the plan
+/// allowed those steps to (#2795). An earlier run's work it holds (`base=RUN:STEP`) names
+/// what `base_named` gives for `RUN:STEP`. Never those of steps whose work it doesn't hold.
+pub(super) fn named_in(
+    plan: &Plan,
+    id: &str,
+    base_named: &dyn Fn(&str) -> anyhow::Result<BTreeSet<String>>,
+) -> anyhow::Result<Vec<String>> {
+    let mut named = BTreeSet::new();
+    for work in work_in(plan, id) {
+        if let Some(base) = work.strip_prefix("base=") {
+            named.extend(base_named(base)?);
+        } else if let Some(step) = (plan.steps.iter())
+            .find(|s| s.id == work)
+            .filter(|s| s.runs_model())
+        {
+            named.extend(super::waits::files_changed(step.own_text()));
+        }
+    }
+    Ok(named.into_iter().collect())
+}
+
+/// Has `task` say what its earlier work may change in `.proofkin/` ([`named_in`]): its patch,
+/// the work of `patch_from` (the step it applies, `base=RUN:STEP`, or its own id for its own
+/// earlier work), what that one's chain names ([`LlmTask::patch_changes`]); each step a fan-in
+/// merges, what its own chain names ([`StepWork::changes`]).
+pub(super) fn name_makers(
+    plan: &Plan,
+    task: &mut LlmTask,
+    patch_from: Option<&str>,
+    base_named: &dyn Fn(&str) -> anyhow::Result<BTreeSet<String>>,
+) -> anyhow::Result<()> {
+    task.patch_changes = match patch_from {
+        Some(id) if task.patch.is_some() => Some(named_in(plan, id, base_named)?),
+        _ => None,
+    };
+    for work in task.fan_in.iter_mut().flat_map(|f| f.merges.iter_mut()) {
+        work.changes = Some(named_in(plan, &work.step, base_named)?);
+    }
+    Ok(())
 }
 
 /// The work `step` starts from, as `states` has it: the patch of the first step it applies,
@@ -146,6 +190,7 @@ pub(super) fn applied_work(
             step: other.clone(),
             patch: theirs,
             shared: shared.map(|(_, patch)| patch),
+            changes: None,
         });
         for (work, made_on) in made {
             match there.get(&work) {
@@ -220,6 +265,7 @@ mod tests {
             step: step.into(),
             patch: patch.into(),
             shared: shared.map(Into::into),
+            changes: None,
         }
     }
 
@@ -327,6 +373,82 @@ mod tests {
         let mut empty = states.clone();
         empty.extend([done("d", None)]);
         assert_eq!(applied("join", &empty), Err("d".to_owned()));
+    }
+
+    /// Issue #2795: of `.proofkin/`, a step's earlier work may change the files the steps whose
+    /// work it holds name: along its chain (the step it applies, and the ones that one applied),
+    /// with an earlier run's it starts from; a fan-in's merged step by its own chain; and never
+    /// the files the plan's other steps name. An earlier run's that can't be read fails.
+    #[test]
+    fn earlier_work_may_change_the_files_named_along_its_own_chain_only() {
+        let plan = Plan::parse(
+            "links @w1:app Change .proofkin/plan-conventions.md.\n\
+             review after links @w1:app apply=links Change README.md.\n\
+             skills @w1:app base=r1:x Change .proofkin/skills/x.md.\n\
+             other @w1:app Change .proofkin/skills/y.md.\n\
+             join after review,skills @w1:app apply=review,skills Change docs/trust.md.",
+        )
+        .unwrap();
+        let base = |base: &str| -> anyhow::Result<BTreeSet<String>> {
+            assert_eq!(base, "r1:x");
+            Ok(BTreeSet::from(["docs/x.md".to_owned()]))
+        };
+        let named = |id: &str| named_in(&plan, id, &base).unwrap();
+        assert_eq!(named("links"), [".proofkin/plan-conventions.md"]);
+        // review applies links: its own earlier work holds links' too.
+        assert_eq!(
+            named("review"),
+            [".proofkin/plan-conventions.md", "README.md"]
+        );
+        // join starts from review's work and merges skills', each by its own chain.
+        assert_eq!(named("skills"), [".proofkin/skills/x.md", "docs/x.md"]);
+        assert_eq!(
+            named("join"),
+            [
+                ".proofkin/plan-conventions.md",
+                ".proofkin/skills/x.md",
+                "README.md",
+                "docs/trust.md",
+                "docs/x.md",
+            ]
+        );
+        let unread = |_: &str| -> anyhow::Result<BTreeSet<String>> { anyhow::bail!("no run r1") };
+        assert!(named_in(&plan, "skills", &unread).is_err());
+        assert!(named_in(&plan, "review", &unread).is_ok());
+    }
+
+    /// Issue #2795: a fan-in's task says, for the patch it starts from, what the chain of the step
+    /// it applies first names, and for each step it merges, what that one's chain names; a task
+    /// with no earlier work says nothing, so its worker checks against the step's own names.
+    #[test]
+    fn a_fan_ins_task_names_each_works_files_by_the_steps_that_made_it() {
+        let plan = Plan::parse(
+            "links @w1:app Change .proofkin/plan-conventions.md.\n\
+             skills @w1:app Change .proofkin/skills/x.md.\n\
+             join after links,skills @w1:app apply=links,skills Change docs/trust.md.",
+        )
+        .unwrap();
+        let no_base = |_: &str| -> anyhow::Result<BTreeSet<String>> { unreachable!() };
+        let mut task = LlmTask::new(crate::llm::Provider::Copilot, "join");
+        task.patch = Some("links' work".into());
+        task.fan_in = Some(FanIn {
+            first: "links".into(),
+            merges: vec![work("skills", "skills' work", None)],
+        });
+        name_makers(&plan, &mut task, Some("links"), &no_base).unwrap();
+        let names = |files: &[&str]| Some(files.iter().map(|&f| f.to_owned()).collect());
+        assert_eq!(
+            task.patch_changes,
+            names(&[".proofkin/plan-conventions.md"])
+        );
+        assert_eq!(
+            task.fan_in.unwrap().merges[0].changes,
+            names(&[".proofkin/skills/x.md"])
+        );
+
+        let mut fresh = LlmTask::new(crate::llm::Provider::Copilot, "join");
+        name_makers(&plan, &mut fresh, Some("links"), &no_base).unwrap();
+        assert_eq!(fresh.patch_changes, None);
     }
 
     /// Issue #2309: after a sign-off's rework, a step done in parallel keeps work built on

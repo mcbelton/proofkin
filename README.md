@@ -3340,7 +3340,9 @@ changes it: after a word such as *Change*, *Add … to*, *Edit*, *Remove … fro
 *Fix* or *Update* given as an instruction (not *the change in X*), before a colon that starts
 such a sentence (*`src/x.rs`: add …*) or the comma after the place it starts with (*In
 src/x.rs, add …*) when that word applies to it (not *`X`: follow it, and add …*), and in the
-list under a line that ends such a sentence with a colon (*Change these files:*). A path the
+list under a line that ends such a sentence with a colon (*Change these files:*). In a sentence
+that starts *Fix what you find in*, each path it lists counts, after commas and *and*, even
+after an item such as *the pages in docs/ that link it*, which adds nothing (#2795). A path the
 step says it doesn't change doesn't count: *don't change X*, *never touch X*, *avoid changing
 X*, *leave X as it is*, *keep X unchanged* (#2443). Nor does a path the sentence only cites
 as context or cause, or names as what reads or runs something, for example *the claims file
@@ -3358,14 +3360,16 @@ still change them. The plan drafter writes what a step changes apart from what i
 its plans count right. The same count decides which files of a repository's `.proofkin/` a
 step's model may change, and which paths the plan check refuses a step for
 ([What tasks may do](#what-tasks-may-do)).
-The plan check lists each overlap, for example *This plan changes ui/app.js, like plan
-175 (open pull request #1082)*, with **Run after it**, or, when the files come only from
+The plan check lists each overlap on one short line, for example *Shares 1 file with plan
+175 (open pull request #1082)*, with the files it shares folded under it (*Shared files*,
+in the API its `details`), and **Run after it**, or, when the files come only from
 the running plan's open pull requests, with **Wait for #N** for each of them first, such
 as **Wait for #1082**, then **Run after plan 175**. The plan's card shows them on one
-line marked *Warning*, files that both sides change for sure first, for example *Shares
-files with 2 plans: ui/app.css (plan 284, #1167), docs/ux-guidelines.md (plan 241). Both
-run: their pull requests may conflict.* Its **Details** list each overlap with **Run
-after it**:
+short line marked *Warning* that names no file, for example *File overlap: 11 plans and 2
+pull requests. Non-blocking — their pull requests may conflict.* Its **View shared files**
+lists each plan or pull request on its own line with **Run after it**, and the files it
+shares under it, those that both sides change for sure first
+([#2739](https://github.com/mcbelton/proofkin/issues/2739)):
 
 - In the plan check, **Run after it**, or **Run after plan 175** beside **Wait for #N**,
   adds the `wait:` line (`wait: plan 175`, or `wait: #1082` for a pull request of the
@@ -4507,9 +4511,9 @@ with it and come ahead of it ([plan priority](#plan-priority)), so whichever sta
 goes first. The plan check shows both kinds of overlap as notes, with no fix to wait for
 them; those only in shared docs fold into one info note at its end, which names each of
 their plans and shared docs once, collapsed in the web UI until you open it. The warning
-about an overlap that makes a plan wait names only the files that make it wait, and any
-shared docs after them, apart (*This plan changes ui/app/70-live.js (README.md too, which
-makes no wait), like plan 1381 ...*).
+about an overlap that makes a plan wait counts the files it shares and how many are shared
+docs (*Shares 2 files with plan 1381 (...), 1 of them a shared doc, which makes no wait*), and
+lists those that make it wait first, then the shared docs, apart.
 
 - **In the web UI:** in Plan mode, **Draft with a model…** (beside **Start from a
   playbook…**) opens the plan editor on its **Describe** view:
@@ -14948,8 +14952,11 @@ Always enforced, at every level and for local tasks too:
   not a path after *Read first*, *Follow* or *see*, nor one a sentence only cites, such as
   *as .proofkin/plan-conventions.md asks*, nor one it says not to change, such as *don't
   change X* or *leave X as it is*, #2443). Earlier
-  work a step applies (`apply=`, `base=`) follows the same rule, so a review step that
-  applies such a change names the file too. In a `--worktrees` folder, so does all
+  work a step applies (`apply=`, `base=`) may change there the files the steps that made it
+  name, along its own chain (each step a fan-in merges by its own, and `base=RUN:STEP` by the
+  earlier run's steps), not the files of the plan's other steps; the step's own further
+  changes to such a file still need its own words to name it (issue #2795). In a
+  `--worktrees` folder, so does all
   of a task's work before it is committed, however its model made it (its file tools, a shell
   command, Codex, a commit of its own): every file it changed, both paths of a move and new
   files too, is checked as the file tools check a file they write. When an attempt changed a

@@ -1,5 +1,6 @@
-// A plan card (#1171): `node tests/plan_card.test.cjs overlaps` checks that several overlaps
-// show as one warning line whose Details list each with Run after it; `issue` checks that the
+// A plan card (#1171): `node tests/plan_card.test.cjs overlaps` checks that many overlaps show
+// as one short warning line that names no file, whose View shared files lists each with its
+// files and Run after it (#2739); `issue` checks that the
 // card names the plan's own issue and its plan record apart; `project` (#1158) checks that a
 // project plan's card groups its pull requests by repository in the order they merge.
 const assert = require("node:assert/strict");
@@ -46,15 +47,23 @@ const direct = (node) => node.text + node.children.filter((c) => c.tag === null)
 
 const cases = {
   overlaps() {
-    // Plan 290 (#1168): plan 241 names ui/app.css and the guidelines; plan 284's open pull
-    // request #1167 changes ui/app.css for sure, so that file comes first.
+    // Plan 290 (#1168, #2739): eleven running plans and two open pull requests change the
+    // same files, long paths among them, and several change the same file. Plan 284's open
+    // pull request #1167 changes ui/app.css for sure, so that file comes first in its list.
+    const long = "ui/app/components/plan-card/overlaps/very/deeply/nested/folder/with-a-long-file-name.js";
     const overlaps = [
       { files: ["docs/ux-guidelines.md", "ui/app.css"], plan: 241, wait: "plan 241",
-        message: "This plan changes docs/ux-guidelines.md, ui/app.css, like plan 241 (Guidelines)" },
-      { files: ["ui/app.css"], plan: 284, pull: 1167, wait: "plan 284", sure: { "ui/app.css": 1 },
-        message: "This plan changes ui/app.css, like plan 284 (open pull request #1167)" },
+        message: "Shares 2 files with plan 241 (Guidelines)" },
+      { files: ["README.md", "ui/app.css"], plan: 284, pull: 1167, wait: "plan 284", sure: { "ui/app.css": 1 },
+        message: "Shares 2 files with plan 284 (open pull request #1167)" },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        files: [long, "ui/app.css"], plan: 300 + i, wait: `plan ${300 + i}`,
+        message: `Shares 2 files with plan ${300 + i} (Plan ${300 + i})`,
+      })),
       { files: ["README.md"], pull: 1090,
-        message: "This plan changes README.md, like open pull request #1090 (Docs)" },
+        message: "Shares 1 file with open pull request #1090 (Docs)" },
+      { files: [long], pull: 1091,
+        message: "Shares 1 file with open pull request #1091 (Card)" },
     ];
     const parts = card.parts(290, [{ id: 1, plan: 290, status: "waiting", paused: { overlaps } }]);
     assert.equal(parts.length, 1, "one part, not a row per overlap");
@@ -62,27 +71,39 @@ const cases = {
     const line = box.children[0];
     assert.equal(line.tag, "p");
     assert.equal(find(line, (n) => n.className === "badge warn").textContent, "Warning");
+    // Collapsed, the warning counts who it shares files with, and names no file.
     assert.equal(line.textContent,
-      "WarningShares files with 2 plans and 1 pull request: ui/app.css (plan 284, #1167; plan 241), "
-      + "docs/ux-guidelines.md (plan 241), README.md (#1090). Both run: their pull requests may conflict.");
+      "WarningFile overlap: 11 plans and 2 pull requests. Non-blocking — their pull requests may conflict.");
     assert.equal(find(line, (n) => n.tag === "button"), undefined, "no Run after it on the line");
+    assert.equal(find(line, (n) => n.tag === "code"), undefined, "no file on the line");
 
-    // Details: what Run after it does, and each overlap with it (not for a pull request the
-    // plan can't wait for).
+    // View shared files: what Run after it does, and each plan or pull request under its own
+    // line, with Run after it (not for a pull request the plan can't wait for) and its files
+    // as code.
     const details = box.children[1];
     assert.equal(details.tag, "details");
     assert.equal(details.attrs.open, undefined, "closed at first");
     assert.equal(details.children[0].tag, "summary");
-    assert.equal(details.children[0].textContent, "Details");
+    assert.equal(details.children[0].textContent, "View shared files");
     assert.ok(direct(details.children[1]).includes(
       "Run after it holds this plan's steps that haven't started until that plan or pull request has merged"));
-    const rows = all(details, (n) => n.tag === "li");
-    assert.equal(rows.length, 3);
-    assert.ok(rows[1].textContent.startsWith("This plan changes ui/app.css, like plan 284 (open pull request #1167)."));
-    const buttons = rows.map((row) => find(row, (n) => n.tag === "button"));
-    assert.deepEqual(buttons.map((b) => b?.textContent), ["Run after it", "Run after it", undefined]);
+    const list = details.children[2];
+    assert.equal(list.className, "plan-overlaps");
+    const rows = list.children;
+    assert.equal(rows.length, 13, "every plan and pull request");
+    assert.deepEqual(rows.map((row) => row.children[0].textContent.split(".")[0]), overlaps.map((o) => o.message));
+    const buttons = rows.map((row) => find(row.children[0], (n) => n.tag === "button"));
+    assert.deepEqual(buttons.map((b) => b?.textContent), [...Array(11).fill("Run after it"), undefined, undefined]);
     assert.equal(buttons[1].attrs["aria-label"], "Run after it: wait for plan 284");
     assert.equal(buttons[1].attrs.title, "No step that hasn't started starts until plan 284 has merged");
+    const files = rows.map((row) => row.children[1]);
+    assert.ok(files.every((ul) => ul.tag === "ul" && ul.className === "plan-overlap-files"));
+    assert.equal(files[1].attrs["aria-label"], "Files shared with plan 284, #1167");
+    const shown = files.map((ul) => ul.children.map((li) => find(li, (n) => n.tag === "code").textContent));
+    assert.deepEqual(shown[0], ["docs/ux-guidelines.md", "ui/app.css"]);
+    assert.deepEqual(shown[1], ["ui/app.css", "README.md"], "the file changed for sure first");
+    assert.deepEqual(shown[2], [long, "ui/app.css"]);
+    assert.deepEqual(shown.slice(-2), [["README.md"], [long]]);
 
     // Opened, it stays open when the card is drawn again.
     details.open = true;
@@ -92,9 +113,10 @@ const cases = {
     assert.ok(card.openOverlaps.has(290));
 
     // A single overlap reads as one too.
-    const one = card.parts(7, [{ id: 2, plan: 7, status: "waiting", paused: { overlaps: [overlaps[2]] } }]);
-    assert.ok(one[0].children[0].textContent.startsWith("WarningShares files with 1 pull request: README.md (#1090)."));
-    return "several overlaps show as one line; Details lists each with Run after it";
+    const one = card.parts(7, [{ id: 2, plan: 7, status: "waiting", paused: { overlaps: [overlaps[11]] } }]);
+    assert.equal(one[0].children[0].textContent,
+      "WarningFile overlap: 1 pull request. Non-blocking — their pull requests may conflict.");
+    return "many overlaps show as one short line; View shared files lists each with its files and Run after it";
   },
 
   issue() {

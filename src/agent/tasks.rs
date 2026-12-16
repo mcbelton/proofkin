@@ -1497,9 +1497,13 @@ impl Inner {
         };
         // Earlier work that no longer applies as it is (the repository moved on since it was
         // made) is merged onto the worktree's commit, its conflicts left for the model. It may
-        // change the files in `.proofkin/` the task's step names, as its model may.
+        // change the files in `.proofkin/` the steps that made it name, as the plan allowed
+        // them to (#2795); from an older requester, those the task's step names.
         let applied = match (&task.patch, &worktree) {
-            (Some(patch), Some(wt)) => wt.apply_for_step(patch, &task.changes).await?,
+            (Some(patch), Some(wt)) => {
+                let made_by = task.patch_changes.as_deref().unwrap_or(&task.changes);
+                wt.apply_for_step(patch, made_by).await?
+            }
             _ => crate::worktree::Applied::default(),
         };
         // A fan-in's other earlier work, merged onto the first's in order (#2309): their
@@ -1514,8 +1518,9 @@ impl Inner {
         let mut left: Vec<String> = Vec::new();
         if let (Some(fan_in), Some(wt)) = (fan_in, &worktree) {
             for work in &fan_in.merges {
+                let made_by = work.changes.as_deref().unwrap_or(&task.changes);
                 let merged = wt
-                    .merge_work(&work.patch, work.shared.as_deref(), &task.changes)
+                    .merge_work(&work.patch, work.shared.as_deref(), made_by)
                     .await
                     .with_context(|| format!("merging the work of step {}", work.step))?;
                 for path in merged.conflicts {

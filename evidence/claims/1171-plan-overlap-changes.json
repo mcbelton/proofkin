@@ -14,7 +14,7 @@
     {
       "id": "PLAN-OVERLAP-LINE-1171",
       "area": "web-ui",
-      "claim": "A plan card shows its overlaps as one warning line, such as \"Shares files with 2 plans: ui/app.css (plan 284, #1167), docs/ux-guidelines.md (plan 241). Both run: their pull requests may conflict.\", files changed for sure first. Its Details say that Run after it holds this plan's steps that haven't started until that plan or pull request has merged, and list each overlap with its Run after it button; Details stay open while the card is drawn again.",
+      "claim": "A plan card shows its overlaps as one warning line that counts them and names no file, such as \"File overlap: 2 plans and 1 pull request. Non-blocking — their pull requests may conflict.\" (#2739). Its View shared files says that Run after it holds this plan's steps that haven't started until that plan or pull request has merged, and lists each overlap with its Run after it button and the files it shares, those changed for sure first; it stays open while the card is drawn again.",
       "tests": [
         "ui::several_overlaps_show_as_one_line_and_details_list_each_with_run_after_it",
         "ui::the_plan_card_shows_its_waits_and_overlaps_with_run_after_it"

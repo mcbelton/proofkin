@@ -88,7 +88,15 @@ pub struct Worktree {
     /// The files its task's step names as files it changes, when it holds a model step's work
     /// ([`Worktree::limit_to_step`]): what it commits is checked against them first.
     step_changes: Option<Vec<String>>,
+    /// The files in `.proofkin/` that earlier work applied here changed, as the steps that made
+    /// it were allowed to ([`Worktree::apply_for_step`]), each as that work left it: those its
+    /// own step doesn't name may be committed only as they are (#2795).
+    inherited: StdMutex<Inherited>,
 }
+
+/// Files earlier work applied to a worktree changed, by path, each as it left it: its mode
+/// and blob as `git add` stages it, or None when it deleted it.
+type Inherited = BTreeMap<String, Option<(String, String)>>;
 
 /// What a worktree hands on as it goes, when asked to before (see [`Worktree::hand_on`]):
 /// what is left in it, as a patch from its base. A pull request step's review or CI-fix round
@@ -875,8 +883,16 @@ pub fn markers_named(found: &[Markers]) -> String {
 /// with the named files allowed in `.proofkin/` ([`Workspace::with_changes`]); and a symbolic
 /// link or submodule, as a pull request round refuses them
 /// ([`Worktree::stage_pull_changes`]), since a link is checked where it leads, not where it
-/// is. Empty if none is refused.
-fn refused_changes(dir: &Path, named: &[String], raw: &str) -> Result<Vec<String>> {
+/// is. A file earlier work applied there changed in `.proofkin/`, as the steps that made it were
+/// allowed to, is not refused when it is as that work left it (`inherited`, see
+/// [`Worktree::apply_for_step`]): the step changed nothing in it. Empty if none is refused.
+/// `raw` must name objects in full (`--no-abbrev`).
+fn refused_changes(
+    dir: &Path,
+    named: &[String],
+    inherited: &Inherited,
+    raw: &str,
+) -> Result<Vec<String>> {
     let workspace = Workspace::new(dir)?.with_changes(named);
     let mut refused = Vec::new();
     let mut fields = raw.split_terminator('\0');
@@ -884,9 +900,16 @@ fn refused_changes(dir: &Path, named: &[String], raw: &str) -> Result<Vec<String
         let path = fields
             .next()
             .context("git didn't report the changed path")?;
-        if let Some(reason) = workspace.check_write(path) {
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        let staged = match parts.as_slice() {
+            [_, _, _, _, status] if status.starts_with('D') => None,
+            [_, mode, _, blob, _] => Some(((*mode).to_owned(), (*blob).to_owned())),
+            _ => bail!("git reported a change it didn't describe: {header}"),
+        };
+        let as_left = inherited.get(path) == Some(&staged);
+        if let Some(reason) = workspace.check_write(path).filter(|_| !as_left) {
             refused.push(reason);
-        } else if matches!(header.split_whitespace().nth(1), Some("120000" | "160000")) {
+        } else if matches!(parts.get(1), Some(&("120000" | "160000"))) {
             refused.push(format!(
                 "{path} is a symbolic link or submodule, which a task may not commit"
             ));
@@ -961,6 +984,7 @@ impl Worktree {
             head: StdMutex::new(base.to_owned()),
             folded: AtomicUsize::new(0),
             step_changes: None,
+            inherited: StdMutex::default(),
         };
         wt.restore_caches().await;
         Ok(wt)
@@ -1086,6 +1110,7 @@ impl Worktree {
             head: StdMutex::new(head.to_owned()),
             folded: AtomicUsize::new(0),
             step_changes: None,
+            inherited: StdMutex::default(),
         })
     }
 
@@ -1765,20 +1790,24 @@ impl Worktree {
     /// Applies `patch` to the worktree's files. Refused if it would create a symlink
     /// or write any file a task's model may not write (credentials, git hooks and
     /// config, editor tasks, agent settings, and files in a repository's `.proofkin/` but
-    /// those among `changes`, the files the task's step names as files it changes), so a peer
-    /// can't plant them by patch.
+    /// those among `made_by`, the files the steps that made the patch name as files they
+    /// change, along the chain of earlier work it holds), so a peer can't plant them by patch.
+    /// The plan allowed those steps to change those files, so the step that starts from their
+    /// work needn't name them too (#2795); it may commit them only as that work left them
+    /// unless it names them itself ([`Worktree::limit_to_step`]).
     /// A patch that doesn't apply as it is (the repository moved on since its work was made)
     /// is merged onto the worktree's commit with git's three-way merge, from the versions of
     /// the files it was made on: files that don't merge cleanly keep conflict markers, and
     /// are listed.
-    pub async fn apply_for_step(&self, patch: &str, changes: &[String]) -> Result<Applied> {
-        self.apply_with(patch, changes, false).await
+    pub async fn apply_for_step(&self, patch: &str, made_by: &[String]) -> Result<Applied> {
+        self.apply_with(patch, made_by, false).await
     }
 
     /// Merges `patch`, another step's work, onto the worktree's files after the work already
     /// in them, which isn't committed: a fan-in's, which starts from the first step it applies
     /// and merges the others' onto it, in order (#2309). As [`Worktree::apply_for_step`] does,
-    /// with the same refusals and `changes`, but git's three-way merge takes the work there as
+    /// with the same refusals, but `made_by` names the files that step and the chain of
+    /// earlier work in its patch name, and git's three-way merge takes the work there as
     /// ours. `shared` is the earlier work `patch` builds on that is there already (an earlier
     /// step's both build on), both made from the worktree's commit: only what `patch` adds to
     /// it is merged, from the files as `shared` leaves them, so that work isn't merged twice.
@@ -1793,7 +1822,7 @@ impl Worktree {
         &self,
         patch: &str,
         shared: Option<&str>,
-        changes: &[String],
+        made_by: &[String],
     ) -> Result<Applied> {
         let own = match shared {
             Some(shared) => self.added_to(shared, patch).await?,
@@ -1804,10 +1833,11 @@ impl Worktree {
         }
         let file = self.path.with_extension("joined.patch");
         std::fs::write(&file, &own)?;
-        let listing = self.refusals(&own, &file.to_string_lossy(), changes).await;
+        let listing = self.refusals(&own, &file.to_string_lossy(), made_by).await;
         let _ = std::fs::remove_file(&file);
-        let Some(parts) = file_parts(&own, &listing?) else {
-            return self.apply_with(&own, changes, true).await;
+        let (listing, inherited) = listing?;
+        let Some(parts) = file_parts(&own, &listing) else {
+            return self.apply_with(&own, made_by, true).await;
         };
         let mut rest = String::new();
         let mut deleted = Vec::new();
@@ -1836,13 +1866,15 @@ impl Worktree {
         let mut applied = if rest.trim().is_empty() {
             Applied::default()
         } else {
-            self.apply_with(&rest, changes, true).await?
+            self.apply_with(&rest, made_by, true).await?
         };
         if let Some(index) = versions {
             let mut args = vec!["checkout-index", "-f", "--"];
             args.extend(theirs.iter().map(|part| part.new.as_str()));
             index.git(&args).await?;
         }
+        // As the merge left them all, those it checked out or left as they were too.
+        self.remember_inherited(&inherited).await?;
         for file in deleted {
             applied.merged = true;
             if !applied.conflicts.contains(&file.left) {
@@ -1983,15 +2015,15 @@ impl Worktree {
     async fn apply_with(
         &self,
         patch: &str,
-        changes: &[String],
+        made_by: &[String],
         over_work: bool,
     ) -> Result<Applied> {
         let file = self.path.with_extension("incoming.patch");
         std::fs::write(&file, patch)?;
         let file_arg = file.to_string_lossy().into_owned();
         let result = async {
-            self.refusals(patch, &file_arg, changes).await?;
-            if git(
+            let (_, inherited) = self.refusals(patch, &file_arg, made_by).await?;
+            let applied = if git(
                 &self.path,
                 &self.hooks,
                 &["apply", "--whitespace=nowarn", &file_arg],
@@ -1999,11 +2031,14 @@ impl Worktree {
             .await
             .is_ok()
             {
-                return Ok(Applied::default());
-            }
-            self.merge(patch, &file_arg, over_work)
-                .await
-                .context("applying the patch from the earlier step")
+                Applied::default()
+            } else {
+                self.merge(patch, &file_arg, over_work)
+                    .await
+                    .context("applying the patch from the earlier step")?
+            };
+            self.remember_inherited(&inherited).await?;
+            Ok(applied)
         }
         .await;
         let _ = std::fs::remove_file(&file);
@@ -2011,9 +2046,15 @@ impl Worktree {
     }
 
     /// Fails if `patch` (in file `file_arg`) would create a symlink or write a file a task's
-    /// model may not write (see [`Worktree::apply_for_step`]); else its `git apply --numstat
-    /// -z` listing.
-    async fn refusals(&self, patch: &str, file_arg: &str, changes: &[String]) -> Result<String> {
+    /// model may not write (see [`Worktree::apply_for_step`]), where the files in `.proofkin/`
+    /// among `made_by` may be written; else its `git apply --numstat -z` listing, and the
+    /// files in `.proofkin/` it changes that only `made_by` allows.
+    async fn refusals(
+        &self,
+        patch: &str,
+        file_arg: &str,
+        made_by: &[String],
+    ) -> Result<(String, Vec<String>)> {
         if patch.lines().any(|l| {
             let l = l.trim_end();
             (l.starts_with("new file mode ") || l.starts_with("new mode ")) && l.ends_with("120000")
@@ -2027,13 +2068,55 @@ impl Worktree {
         )
         .await
         .context("reading the patch from the earlier step")?;
-        let workspace = Workspace::new(&self.path)?.with_changes(changes);
+        let unnamed = Workspace::new(&self.path)?;
+        let workspace = unnamed.clone().with_changes(made_by);
+        let mut inherited = Vec::new();
         for path in numstat_paths(&listing) {
             if let Some(reason) = workspace.check_write(&path) {
                 bail!("the patch may not change {path}: {reason}");
             }
+            if unnamed.check_write(&path).is_some() {
+                inherited.push(path);
+            }
         }
-        Ok(listing)
+        Ok((listing, inherited))
+    }
+
+    /// Remembers each of `paths`, files in `.proofkin/` that earlier work applied here changed,
+    /// as it is in the worktree now (see [`Worktree::apply_for_step`]).
+    async fn remember_inherited(&self, paths: &[String]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let index = self.copy_index().await?;
+        index.git(&["add", "-A"]).await?;
+        let mut args = vec![
+            "-c".to_owned(),
+            "core.quotepath=off".to_owned(),
+            "ls-files".to_owned(),
+            "-s".to_owned(),
+            "-z".to_owned(),
+            "--".to_owned(),
+        ];
+        args.extend(paths.iter().map(|path| format!(":(literal){path}")));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let listed = index.git(&args).await?;
+        let mut staged = BTreeMap::new();
+        for entry in listed.split_terminator('\0') {
+            let Some((info, path)) = entry.split_once('\t') else {
+                bail!("git listed a staged file without its path: {entry}");
+            };
+            let mut info = info.split_whitespace();
+            let (Some(mode), Some(blob)) = (info.next(), info.next()) else {
+                bail!("git listed a staged file without its mode and blob: {entry}");
+            };
+            staged.insert(path.to_owned(), (mode.to_owned(), blob.to_owned()));
+        }
+        let mut inherited = self.inherited.lock().unwrap();
+        for path in paths {
+            inherited.insert(path.clone(), staged.remove(path));
+        }
+        Ok(())
     }
 
     /// Merges `patch` (in file `file_arg`), which doesn't apply as it is, onto the worktree's
@@ -2315,9 +2398,18 @@ impl Worktree {
         };
         let own = self.head.lock().unwrap().clone();
         let raw = index
-            .git(&["diff", "--cached", "--raw", "--no-renames", "-z", &own])
+            .git(&[
+                "diff",
+                "--cached",
+                "--raw",
+                "--no-renames",
+                "--no-abbrev",
+                "-z",
+                &own,
+            ])
             .await?;
-        refused_changes(&self.path, named, &raw)
+        let inherited = self.inherited.lock().unwrap().clone();
+        refused_changes(&self.path, named, &inherited, &raw)
     }
 
     /// The work in the worktree as it is now, new files too and caches left out, as a tree,
@@ -2591,9 +2683,18 @@ impl Worktree {
             let raw = git_blocking(
                 &self.path,
                 &self.hooks,
-                &["diff", "--cached", "--raw", "--no-renames", "-z", &own],
+                &[
+                    "diff",
+                    "--cached",
+                    "--raw",
+                    "--no-renames",
+                    "--no-abbrev",
+                    "-z",
+                    &own,
+                ],
             )?;
-            let refused = refused_changes(&self.path, named, &raw)?;
+            let inherited = self.inherited.lock().unwrap().clone();
+            let refused = refused_changes(&self.path, named, &inherited, &raw)?;
             if !refused.is_empty() {
                 git_blocking(&self.path, &self.hooks, &["reset", "--soft", "-q", &own])?;
                 bail!("{}", refused_work(&refused));
@@ -3703,7 +3804,8 @@ pub(crate) mod tests {
     }
 
     /// #2300: earlier work applied to a task's worktree may change the files in `.proofkin/`
-    /// that the task's step names as files it changes, as its model may, and no other.
+    /// that the steps that made it name as files they change (#2795: before, the task's own
+    /// step), and no other.
     #[tokio::test]
     async fn a_patch_changes_the_proofkin_files_its_tasks_step_names_and_no_other() {
         let repo = repo().await;
@@ -3972,8 +4074,8 @@ pub(crate) mod tests {
     }
 
     /// #2300 with #2309: another step's work merged into a fan-in's worktree may change the
-    /// files in `.proofkin/` that the fan-in's step names as files it changes, as the first
-    /// step's work applied there may, and no other.
+    /// files in `.proofkin/` that the steps that made it name (#2795: before, the fan-in's
+    /// step), as the first step's work applied there may, and no other.
     #[tokio::test]
     async fn a_fan_ins_merged_work_changes_the_proofkin_files_its_step_names_and_no_other() {
         let repo = repo().await;
@@ -4002,6 +4104,176 @@ pub(crate) mod tests {
             fs::read_to_string(fan_in.path.join(conventions)).unwrap(),
             "- Steps of about an hour.\n"
         );
+    }
+
+    /// The patch of a step's work in a new worktree of `repo` on `branch`: each of `files`
+    /// written, then committed, as a model step's whose step names `named` when it is limited
+    /// to them ([`Worktree::limit_to_step`]), else as a peer's work that no step limited.
+    async fn step_work(
+        repo: &Path,
+        root: &Path,
+        branch: &str,
+        named: Option<&[&str]>,
+        files: &[(&str, &str)],
+    ) -> String {
+        let mut wt = Worktree::create(repo, root, branch).await.unwrap();
+        if let Some(named) = named {
+            let named: Vec<String> = named.iter().map(|&file| file.to_owned()).collect();
+            wt.limit_to_step(&named);
+        }
+        for (path, text) in files {
+            write_file(&wt.path, path, text);
+        }
+        wt.commit("Task work").await.unwrap().1.unwrap()
+    }
+
+    /// A repository whose `.proofkin/plan-conventions.md` has one line, the plan conventions file
+    /// of #2795's plan; the file's path, and the folder for the steps' worktrees.
+    async fn with_conventions() -> (tempfile::TempDir, &'static str, tempfile::TempDir) {
+        let repo = repo().await;
+        let conventions = ".proofkin/plan-conventions.md";
+        write_file(repo.path(), conventions, "- Steps of about an hour.\n");
+        commit_all(repo.path(), &repo.path().join("hooks"), "conventions").await;
+        (repo, conventions, tempfile::tempdir().unwrap())
+    }
+
+    /// #2795: `links` names the plan conventions file in `.proofkin/` and changes it; `review
+    /// apply=links` doesn't name it and changes nothing there. The review's worktree takes links'
+    /// patch, checked against the files links named, and commits it with its own work.
+    #[tokio::test]
+    async fn a_step_takes_earlier_work_on_a_proofkin_file_that_step_named_though_it_doesnt() {
+        let (repo, conventions, root) = with_conventions().await;
+        let added = "- Steps of about an hour.\n- Link docs/trust.md.\n";
+        let links = step_work(
+            repo.path(),
+            root.path(),
+            "p2p/boss/2795-1",
+            Some(&[conventions, "README.md"]),
+            &[(conventions, added), ("README.md", "See docs/trust.md.\n")],
+        )
+        .await;
+
+        let mut review = Worktree::create(repo.path(), root.path(), "p2p/boss/2795-2")
+            .await
+            .unwrap();
+        review.limit_to_step(&["docs/trust.md".to_owned()]);
+        let made_by = [conventions.to_owned(), "README.md".to_owned()];
+        review.apply_for_step(&links, &made_by).await.unwrap();
+        write_file(&review.path, "docs/trust.md", "Trust.\n");
+        assert_eq!(review.step_refusals().await.unwrap(), Vec::<String>::new());
+        let (record, _) = review.commit("Review").await.unwrap();
+        assert_eq!(
+            record.files,
+            [conventions, "README.md", "docs/trust.md"],
+            "links' work and the review's, in one commit"
+        );
+        let commit = record.commit.unwrap();
+        let shown = git(
+            &review.path,
+            &review.hooks,
+            &["show", &format!("{commit}:{conventions}")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown, added);
+    }
+
+    /// #2795: the same plan, where the review changes the plan conventions file itself, which its
+    /// step doesn't name, after taking links' work on it: the review's own change is refused, and
+    /// none of its work is committed, as when it starts from nothing.
+    #[tokio::test]
+    async fn a_steps_own_change_to_an_inherited_proofkin_file_it_doesnt_name_is_refused() {
+        let (repo, conventions, root) = with_conventions().await;
+        let added = "- Steps of about an hour.\n- Link docs/trust.md.\n";
+        let links = step_work(
+            repo.path(),
+            root.path(),
+            "p2p/boss/2795-3",
+            Some(&[conventions]),
+            &[(conventions, added)],
+        )
+        .await;
+
+        let mut review = Worktree::create(repo.path(), root.path(), "p2p/boss/2795-4")
+            .await
+            .unwrap();
+        review.limit_to_step(&["docs/trust.md".to_owned()]);
+        let base = review.base.clone();
+        review
+            .apply_for_step(&links, &[conventions.to_owned()])
+            .await
+            .unwrap();
+        write_file(&review.path, "docs/trust.md", "Trust.\n");
+        let changed = format!("{added}- Approve every plan.\n");
+        write_file(&review.path, conventions, &changed);
+        let refused = review.step_refusals().await.unwrap();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].starts_with(&format!("{conventions} is in .proofkin/")),
+            "{refused:?}"
+        );
+        let error = format!("{:#}", review.commit("Review").await.unwrap_err());
+        assert!(error.contains(conventions), "{error}");
+        assert!(commits_after(&review, &base).await.is_empty());
+
+        // Deleting it is a change of its own too.
+        fs::remove_file(review.path.join(conventions)).unwrap();
+        let refused = review.step_refusals().await.unwrap();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        // As links left it, it is taken again.
+        write_file(&review.path, conventions, added);
+        assert_eq!(review.step_refusals().await.unwrap(), Vec::<String>::new());
+    }
+
+    /// #2795 with #2309: a fan-in checks each step's work it takes against the files that step
+    /// named, never all its steps' together: the first named the plan conventions file and
+    /// changed it, and is taken; the other changed it too without naming it, and is refused.
+    #[tokio::test]
+    async fn a_fan_in_refuses_a_steps_proofkin_change_another_step_named() {
+        let (repo, conventions, root) = with_conventions().await;
+        let first = step_work(
+            repo.path(),
+            root.path(),
+            "p2p/boss/2795-5",
+            Some(&[conventions]),
+            &[(
+                conventions,
+                "- Steps of about an hour.\n- Link docs/trust.md.\n",
+            )],
+        )
+        .await;
+        let other = step_work(
+            repo.path(),
+            root.path(),
+            "p2p/boss/2795-6",
+            None,
+            &[
+                ("docs/trust.md", "Trust.\n"),
+                (conventions, "- Approve every plan.\n"),
+            ],
+        )
+        .await;
+
+        let mut fan_in = Worktree::create(repo.path(), root.path(), "p2p/boss/2795-7")
+            .await
+            .unwrap();
+        fan_in.limit_to_step(&[]);
+        fan_in
+            .apply_for_step(&first, &[conventions.to_owned()])
+            .await
+            .unwrap();
+        let err = fan_in
+            .merge_work(&other, None, &["docs/trust.md".to_owned()])
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with(&format!("the patch may not change {conventions}")),
+            "{err}"
+        );
+        assert!(!fan_in.path.join("docs/trust.md").exists());
+        let (record, _) = fan_in.commit("Join").await.unwrap();
+        assert_eq!(record.files, [conventions]);
     }
 
     #[tokio::test]

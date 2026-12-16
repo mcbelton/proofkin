@@ -451,8 +451,10 @@ function planCheckFixes(p, fix) {
  * take, folded under it: null when it has none. */
 function planCheckDetails(p) {
   if (!p.details?.length) return null;
+  // An overlap warning counts the files it shares; its details list them (#2739).
+  const what = p.code === "plan_overlap" ? "Shared files" : "Members and commands";
   return el("details", { class: "plan-check-details small" },
-    el("summary", { text: `Members and commands (${p.details.length})` }),
+    el("summary", { text: `${what} (${p.details.length})` }),
     el("ul", {}, ...p.details.map((d) => el("li", { class: "mono", text: d }))));
 }
 
