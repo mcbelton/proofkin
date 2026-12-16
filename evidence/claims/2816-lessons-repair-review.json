@@ -19,7 +19,7 @@
     {
       "id": "LESSONS-REPAIR-WORKER-MODELS-2816",
       "area": "repo-lessons",
-      "claim": "A peer with no model to run a lessons repair's rounds is not eligible to repair it, even when it shares a folder for it, so another peer that has one gets the repair.",
+      "claim": "A peer that doesn't serve Copilot, which runs a lessons repair's rounds, is not eligible to repair it, even when it shares a folder for it and serves other models, so another peer that serves Copilot gets the repair.",
       "tests": [
         "lib::ui::repo_lessons::a_peer_without_a_model_may_not_repair_a_lessons_pull_request"
       ]

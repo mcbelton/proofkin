@@ -313,15 +313,16 @@ fn repair_folder<'a>(peer: &'a PeerInfo, repo: &Repo) -> Option<&'a ShareInfo> {
 }
 
 /// Whether `peer`, one of its owner's own, may repair `repo`'s pull requests now: it says its
-/// release, which knows the repair, isn't paused, has models to run its rounds, and shares a
+/// release, which knows the repair, isn't paused, serves Copilot to run its rounds, and shares a
 /// folder for it (see [`repair_folder`]).
 fn may_repair(peer: &PeerInfo, repo: &Repo) -> bool {
     // A peer that doesn't say its release may not know the repair: it gets none.
     peer.version.is_some()
         && !peer.older_than(crate::pulls::LESSONS_REPAIR_SINCE)
         && peer.pause().is_none()
-        // A peer without a model can't run its rounds, while another may.
-        && !peer.capabilities.is_empty()
+        // A peer without Copilot, which runs every round (see `assign`), can't run them,
+        // while another may.
+        && peer.capabilities.contains(&Provider::Copilot)
         && repair_folder(peer, repo).is_some()
 }
 
@@ -510,8 +511,8 @@ mod tests {
         }
     }
 
-    /// A peer that shares a folder for the repair but has no model to run its rounds gets
-    /// none, so another that has one does.
+    /// A peer that shares a folder for the repair but doesn't serve Copilot, which runs its
+    /// rounds, gets none, even with other models, so another that serves it does.
     #[test]
     fn a_peer_without_a_model_may_not_repair_a_lessons_pull_request() {
         let repo = Repo {
@@ -523,5 +524,9 @@ mod tests {
         };
         assert!(may_repair(&peer(vec![Provider::Copilot]), &repo));
         assert!(!may_repair(&peer(Vec::new()), &repo));
+        assert!(!may_repair(
+            &peer(vec![Provider::Claude, Provider::Codex]),
+            &repo
+        ));
     }
 }
