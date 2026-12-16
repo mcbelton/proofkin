@@ -37,7 +37,7 @@ use serde_json::{Map, Value, json};
 use super::away::Failure;
 use super::chats::{
     Asked, ChatKind, Listener, MAX_PAGES, Skip, entities, graph_link, next_link, question, said,
-    str_of, thread_before, time_of, values,
+    str_of, thread_around, time_of, values,
 };
 use super::listening::{
     Listen, Mode, OffSubject, PlaceStatus, PlaceTopics, When, answers_shown, is_default,
@@ -145,8 +145,8 @@ pub(super) struct Watched {
 /// budget, for the questions to the owner, whose Teams user ID is `owner` and whom `names`
 /// name, and the answers the clarifying questions `awaited` await (see [`Listener`]), each
 /// since its `since`, from their `checkpoints`, which it advances, dropping those of channels
-/// not read now. Each question comes with the messages before it in its thread that it read
-/// (see [`thread_before`]). A channel Work IQ doesn't give keeps its checkpoint, and doesn't
+/// not read now. Each question comes with the messages before and after it in its thread that
+/// it read (see [`thread_around`]). A channel Work IQ doesn't give keeps its checkpoint, and doesn't
 /// stop the others; throttling, the budget and failures that stop every call skip the whole
 /// poll.
 pub(super) async fn read(
@@ -433,8 +433,10 @@ async fn one(
     for asked in &mut read.questions {
         let root = asked.thread.as_ref().map(|thread| thread.root.as_str());
         let messages = root.and_then(|root| threads.get(root));
-        let before = messages.map_or_else(Vec::new, |messages| thread_before(asked, messages));
+        let (before, after) =
+            messages.map_or_else(Default::default, |messages| thread_around(asked, messages));
         asked.before = before;
+        asked.after = after;
     }
     if failed {
         // The same changes are read again at the next poll; the log decides each once.

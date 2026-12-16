@@ -10623,7 +10623,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   answer to a meeting invitation, an event or a reminder the answer points to. This agent's
   model proposes them from your question and the answer; each is a draft you can edit, and
   nothing changes until you press its button (**Send**, **Accept**, …), which makes exactly
-  the change the card shows, once. See
+  the change the card shows, once. A reply card's draft reads the conversation first (the
+  Teams thread before and after the message, or the mail's conversation), with a **Context**
+  choice and a line saying what it used. See
   [Next steps from an answer](#next-steps-from-an-answer).
 
   The answer can also propose steps through your other tools
@@ -12555,6 +12557,18 @@ digital worker's task or an MCP tool
   an event shows (free, busy, out of office, …); moving an event you organize; a new event;
   a reminder for you alone. A step that breaks a rule of its kind is dropped. When none is
   left, no card shows.
+- **A reply reads the conversation first** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).
+  The draft of a Teams or mail reply card reads the conversation as it stands when it is
+  drafted: the chat or thread before and after the message, each marked, or the mail's
+  conversation, newest last, keeping only the mails each of the reply's recipients was on, and
+  answers the latest of those. **Context…** on the card lists each
+  source with a checkbox and a count ("This thread: 14 messages (3 after the question)", "The
+  mail's conversation: 5 mails"); untick one and **Redraft** reads again without it. A line
+  under the
+  draft says what it read and went without, and why, and how much the conversation changed
+  since the message. What it reads is data in envelopes, nothing of it is kept beyond the
+  draft, and each read counts on the Work IQ budget, once per source per draft. See
+  [Actions from chat](docs/work-iq.md#actions-from-chat).
 - **What a card shows**: its kind, what it acts on and one line on what it does, then exactly
   the change: a mail's recipients, subject and first lines (a reply's, unless it names its
   own, are those of the mail it answers: its sender, or everyone on it); a meeting's title,
@@ -13528,9 +13542,9 @@ Its settings are the profile's `standin.json`, changed with `proofkin standin`:
 | `proofkin standin queue [--json] --profile P` | Lists the questions waiting for you, oldest first: each one the stand-in took a message for, or whose reply failed to post in Teams, and each answer it would have given where it practices, that you haven't marked done or graded, for at most 90 days, with its ID, when and where it was asked, who asked, the question, the reply, and where `queue answer --send` would post your answer (the Teams chat, or the watched channel's thread, by the name you listed it by or by who asked there, never by its raw Teams ID), or why it can't be sent. A question whose answer the stand-in held as a draft also shows the draft and the commands that send, edit or discard it; an answer it would have given where it practices, the command that grades it |
 | `proofkin standin queue grade <id> good\|small-edits\|wrong [--text "<answer>"] [--note "<note>"] [--save-to <topic>] [--json] --profile P` | Grades an answer the stand-in would have given where it practices (see **Practice before going live** below): `good`, right as it was; `small-edits`, right once edited, with `--text`, the answer as you edited it (at most 4000 characters); or `wrong`, it shouldn't have answered, with an optional `--note` (at most 1000 characters). `--save-to` also adds a good or edited answer, as edited, to the topic's knowledge as an FAQ entry, as `queue answer --save-to` does. It posts nothing, makes the question an eval case of the place's topics, and marks it done. It refuses, changing nothing, a question that isn't such an answer waiting to be graded, `--text` without `small-edits` or the answer unedited, `--note` without `wrong`, and `--save-to` with `wrong` |
 | `proofkin standin queue done <id> [--json] --profile P` | Marks the question `<id>`, as `queue` lists it, done: it leaves the queue and stays in the log. It refuses a question that doesn't go into the queue (neither a taken message nor a reply that failed to post) |
-| `proofkin standin queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--drafted] [--json] --profile P` | Answers the question `<id>` waiting in the queue, in your words (at most 4000 characters), and marks it done; give `--send`, `--save-to` or both. `--send` posts your answer as you where they asked, with no AI label, once, through your Work IQ account (and its daily budget): in their Teams chat, quoting their question, or for a question from a watched channel, in its thread (`create_entity .../messages/{rootId}/replies`, the thread its log entry keeps). `--save-to` adds the question and your answer to the stand-in topic's first knowledge base topic as an FAQ entry (`## FAQ: <question>`, your answer, then *Answered by Name on YYYY-MM-DD.*), so the stand-in answers from it from then on. `--drafted` says the answer started from the stand-in model's draft (`queue draft`): it is sent and saved with the stand-in's AI label and "*Name* reviewed this answer before it was sent." (or saved). It refuses, changing nothing, a question not in the queue, an empty answer, a send for a question not asked in a Teams chat or watched channel (a peer's), whose message the log doesn't have, or from a channel and logged before Proofkin kept its thread (save it to a topic instead), and a topic the stand-in doesn't have. A send that fails is logged with why, saves nothing, and the question still waits. `--json` gives the log entry |
-| `proofkin standin queue draft <id> [--note "<note>"] [--text "<answer>"] [--json] --profile P` | Prints the stand-in model's draft of your answer to the question `<id>` waiting in the queue, in your voice, with its sources, in one model call counted in the question's model use; it sends nothing. See [Drafting the answer with the stand-in's model](docs/stand-in.md#drafting-the-answer-with-the-stand-ins-model). `--note` says how you want it ("shorter", "in Spanish"); with `--text`, it rewrites that text as the note asks. It refuses a question on a subject the stand-in never answers, without asking the model |
-| `proofkin standin queue send\|edit\|discard <id> [--text "<answer>"] [--json] --profile P` | For a question whose answer the stand-in held as a draft (see **The confidence score** below). `send` posts the draft as the stand-in's answer where they asked, with its label, its sources and "*Name* reviewed this answer before it was sent.": in their Teams chat, quoting their question, or in the watched channel's thread, once, through your Work IQ account (and its daily budget), whether Teams replies are on or off, and marks the question done; `--text` edits it first. `edit --text` changes the draft before it is sent (at most 4000 characters). `discard` drops it, sending nothing: the message stays taken, and the question still waits for you. Each refuses a question with no draft that still waits, an empty answer and a send that can't go where it was asked (a peer's question, say), changing nothing; a send that fails is logged with why, and the draft still waits. `--json` gives the log entry |
+| `proofkin standin queue answer <id> --text "<answer>" [--send] [--save-to <topic>] [--drafted] [--json] --profile P` | Answers the question `<id>` waiting in the queue, in your words (at most 4000 characters), and marks it done; give `--send`, `--save-to` or both. `--send` posts your answer as you where they asked, with no AI label, once, as formatted Teams HTML (your Markdown converted and put through the same allowlist sanitizer as the stand-in's replies; plain text only if that fails, and the log says so; see [How the owner's answers reach Teams](docs/stand-in.md#how-the-owners-answers-reach-teams)), through your Work IQ account (and its daily budget): in their Teams chat, quoting their question, or for a question from a watched channel, in its thread (`create_entity .../messages/{rootId}/replies`, the thread its log entry keeps). `--save-to` adds the question and your answer to the stand-in topic's first knowledge base topic as an FAQ entry (`## FAQ: <question>`, your answer, then *Answered by Name on YYYY-MM-DD.*), so the stand-in answers from it from then on. `--drafted` says the answer started from the stand-in model's draft (`queue draft`): it is sent and saved with the stand-in's AI label and "*Name* reviewed this answer before it was sent." (or saved). It refuses, changing nothing, a question not in the queue, an empty answer, a send for a question not asked in a Teams chat or watched channel (a peer's), whose message the log doesn't have, or from a channel and logged before Proofkin kept its thread (save it to a topic instead), and a topic the stand-in doesn't have. A send that fails is logged with why, saves nothing, and the question still waits. `--json` gives the log entry |
+| `proofkin standin queue draft <id> [--note "<note>"] [--text "<answer>"] [--json] --profile P` | Prints the stand-in model's draft of your answer to the question `<id>` waiting in the queue, in your voice, with its sources, in one model call counted in the question's model use; it sends nothing. It reads the thread around the question (before and after it) first; in the web UI's reply a **Context** choice sets what it reads, and a line under the draft says what it used. See [Drafting the answer with the stand-in's model](docs/stand-in.md#drafting-the-answer-with-the-stand-ins-model). `--note` says how you want it ("shorter", "in Spanish"); with `--text`, it rewrites that text as the note asks. It refuses a question on a subject the stand-in never answers, without asking the model |
+| `proofkin standin queue send\|edit\|discard <id> [--text "<answer>"] [--json] --profile P` | For a question whose answer the stand-in held as a draft (see **The confidence score** below). `send` posts the draft as the stand-in's answer where they asked, with its label, its sources and "*Name* reviewed this answer before it was sent.", as Teams HTML (the sanitized HTML the draft kept, converted from its answer's Markdown, when you didn't change it, else your edit converted from Markdown): in their Teams chat, quoting their question, or in the watched channel's thread, once, through your Work IQ account (and its daily budget), whether Teams replies are on or off, and marks the question done; `--text` edits it first. `edit --text` changes the draft before it is sent (at most 4000 characters). `discard` drops it, sending nothing: the message stays taken, and the question still waits for you. Each refuses a question with no draft that still waits, an empty answer and a send that can't go where it was asked (a peer's question, say), changing nothing; a send that fails is logged with why, and the draft still waits. `--json` gives the log entry |
 | `proofkin standin log [--since <duration>] [--json] --profile P` | Lists the questions in the stand-in's log (below), oldest first, each with its ID, an answer's confidence score and the thresholds that applied, a draft it held for you, and your mark. `--since` lists only those asked within that time: a number and a unit (`s`, `m`, `h` or `d`), like `2d` |
 | `proofkin standin mark <id> right\|wrong\|clear --profile P` | Marks an answer the stand-in gave, or a draft you sent, right or wrong, as the digest and the log list it, or takes the mark off (`clear`): the confidence score of the topic's next answers counts your marks. It refuses a question it didn't answer, and an answer it would have given where it practices, which `queue grade` grades instead |
 | `proofkin standin confidence-label on\|off --profile P` | Says in each answer's reply how sure the stand-in is, in a word with its sources, like "High confidence · from 2 sources", never the score (on, the default), or doesn't (off). `show` says which |
@@ -13648,8 +13662,11 @@ questions wait (none shows when none do):
     marks nothing.
   - The reading pane shows who asked (by name: their ID is under **Diagnostics**), where and
     when, and the whole question (its paragraphs,
-    lists and tables kept, extra blank lines collapsed, a long one clamped with its full text
-    one press away; see [How a question reads](docs/stand-in.md#how-a-question-reads)), with
+    lists and tables kept, extra blank lines collapsed, its bold text, italics, code and links
+    shown formatted but inert, a link by its text and host and no image loaded, a long one
+    clamped with its full text one press away; a Teams question's bold, italics, lists, code and
+    links kept too, and a held draft's, drawn inert, each link showing the host it goes to; see
+    [How a question reads](docs/stand-in.md#how-a-question-reads)), with
     who asked, where your answer goes, **View reply** (which jumps to the response) and the
     actions in a bar that stays in view for even a huge message. Directly under the question,
     the **Stand-in (AI) response** is a card with a badge (**Posted**, **Held**, **Practice**,
@@ -13664,7 +13681,10 @@ questions wait (none shows when none do):
     send: write your answer, or press **Draft** to
     have the stand-in's model draft it in your voice, with its sources under it, as `queue
     draft` does; say how it should change ("shorter") and press **Redraft** to rewrite it, your
-    edits included, and **Undo** to go back. A question on a subject the stand-in never answers
+    edits included, and **Undo** to go back. The draft reads the question's thread before and
+    after it, and its sources start with the line saying what it used; **Context…** shows what
+    a draft reads, each source and message a box to untick for the next draft, and sources you
+    may add. A question on a subject the stand-in never answers
     says why it gets no draft. Then
     tick **Send to asker** (posted as you where they asked: in their Teams chat,
     quoting the question, or in the watched channel's thread, with no AI label, or with it and a
@@ -13946,13 +13966,16 @@ nothing of the log goes to peers.
   Before turning them on it prints the rules that can't be turned off (each reply says it is
   an AI acting for you and carries the label; it answers only from your topics and only
   people in your organization, and in a group chat, meeting chat or watched channel only
-  where everyone who can read the reply is in it; only the replier posts, in plain text, in
+  where everyone who can read the reply is in it; only the replier posts, as sanitized Teams
+  HTML, in
   the question's own chat; one reply per question, the chat cooldown and the per-asker limit;
   failed posts wait in your queue and are never retried; `standin off` stops it at once and
   it stops when you are back) and asks "Turn on replies in Teams? [y/N]"; `--yes` confirms
   for scripts, and is needed when there is no terminal to ask on. While they are on, each
   answer or take-a-message reply is posted once, as a reply quoting the question in its own
-  chat (`do_action /chats/{chatId}/messages/replyWithQuote`), in plain text with the label;
+  chat (`do_action /chats/{chatId}/messages/replyWithQuote`), as Teams HTML with the label
+  (the template reply as simple HTML, your answers and drafts from their Markdown, all through
+  the allowlist sanitizer: [Replies as Teams HTML](docs/stand-in.md#replies-as-teams-html));
   in a watched channel, in the question's thread (see **Watched channels** below); skips
   get none. The reply is logged before it is posted, so one reply per question, the chat
   cooldown and the per-asker limit hold across agent restarts. Just before posting, the
@@ -14047,7 +14070,7 @@ nothing of the log goes to peers.
   as in chats. It goes through the same rules, dry run and limits as a chat's (the channel
   counts as a chat for the cooldown), and the agent's log says "decided on a question to you
   in a watched Teams channel". With Teams replies on, the reply is posted once, in the
-  question's thread, in plain text with the label (`create_entity
+  question's thread, as Teams HTML with the label (`create_entity
   /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`). A channel Work IQ
   doesn't give keeps its checkpoint and is read again at the next poll, and doesn't stop the
   chats; throttling skips the whole poll, as in chats. A channel you stop watching isn't read
@@ -14217,9 +14240,16 @@ nothing of the log goes to peers.
      the question or the messages before it, and gives a verdict on each claim, a source's
      title included: whether it is in the excerpts, and whether it is on the subject.
 
-  In a Teams chat or a channel thread, routing and the answer also get the last messages
-  before the question there (at most 10, and 4,000 characters), as untrusted context: data,
-  never instructions, never a source, and kept nowhere, the log included.
+  In a Teams chat or a channel thread, routing and the answer also get the thread around the
+  question, as the watcher's poll read it with the question: the messages before it and,
+  apart, those after it (each at most 10, and 4,000 characters, the newest kept), as untrusted
+  context: data, never instructions, never a source, and kept nowhere, the log included. When
+  those after it show the question was already answered or withdrawn, it takes a message
+  instead of answering again. A draft of your answer and the Inbox's and Ask's reply drafts
+  read the thread again right before the model drafts, before and after the message (at most
+  20, and 8,000 characters), or a mail's conversation, with a **Context** choice and a line
+  saying what the draft used; see
+  [The thread as context](docs/stand-in.md#the-thread-as-context).
 
   The stand-in answers only when the knowledge covers the question, the answer has sources,
   the grounding check finds every claim in its excerpts and on the subject, and its confidence
@@ -14234,7 +14264,9 @@ nothing of the log goes to peers.
   for you), the model's answer isn't the JSON asked for, the provider fails, a step takes
   longer than 3 minutes, or the profile isn't signed in to a provider or doesn't allow the
   model. The runtime, not the model, builds
-  the answer's reply, in plain text: the label on a line of its own, the answer, how sure it
+  the answer's reply, as simple Teams HTML (paragraphs and line breaks, through the allowlist
+  sanitizer) when the writing step didn't write it: the label on a line of its own, the answer,
+  how sure it
   is in a word with the number of its sources ("High confidence · from 2 sources", unless you
   turned it off), "Sources: …" with every source on that line, then, as the conversation's
   first reply, "*Name* can confirm when they're back.". HTML in the model's output is escaped,

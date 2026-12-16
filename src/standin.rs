@@ -2356,8 +2356,10 @@ mod tests {
             at: NOW,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         }
     }
 

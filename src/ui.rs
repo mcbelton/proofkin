@@ -2215,6 +2215,10 @@ async fn start_inner(
             "/api/chat/conversations/{id}/actions/{action}/dismiss",
             post(chat_actions::dismiss),
         )
+        .route(
+            "/api/chat/conversations/{id}/actions/{action}/context",
+            post(chat_actions::choose_context),
+        )
         .route("/api/chat/archive", get(chats::list_archived))
         .route("/api/chat/search", get(chats::search))
         .route(
@@ -2670,6 +2674,10 @@ async fn start_inner(
         .route("/api/standin/queue/{id}/done", post(standin::queue_done))
         .route("/api/standin/queue/{id}/draft", post(standin::queue_draft))
         .route(
+            "/api/standin/queue/{id}/context",
+            get(standin::queue_context),
+        )
+        .route(
             "/api/standin/queue/{id}/answer",
             post(standin::queue_answer),
         )
@@ -2718,6 +2726,10 @@ async fn start_inner(
         .route("/api/inbox/requests/{id}/ignore", post(inbox::ignore))
         .route("/api/inbox/requests/{id}/unignore", post(inbox::unignore))
         .route("/api/inbox/requests/{id}/retriage", post(inbox::retriage))
+        .route(
+            "/api/inbox/requests/{id}/context",
+            post(inbox::choose_context),
+        )
         .route("/api/inbox/requests/{id}/grade", post(inbox::grade))
         .route(
             "/api/inbox/repos",

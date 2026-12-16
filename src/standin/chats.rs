@@ -84,6 +84,7 @@ use super::conversations;
 use super::listening::{Listen, Mode, Place, PlaceStatus, UnlistedChats, When};
 use super::log::{self, Entry, Posting};
 use super::polls::{self, Polls};
+use super::teams_html;
 use super::{
     Asker, Away, Decision, Judgment, Owner, Question, Reply, Said, StandIn, stand_in_label,
 };
@@ -283,15 +284,22 @@ pub struct Asked {
     /// chat, where everyone who can is in it, and for a question the owner has read.
     pub outsiders: Option<Outsiders>,
     /// The messages before it in its chat, or in its thread in a channel, oldest first, as
-    /// the watcher read them with it (see [`thread_before`]): context for the model, held in
+    /// the watcher read them with it (see [`thread_around`]): context for the model, held in
     /// memory only and never kept (see [`Question::before`]).
     pub before: Vec<Said>,
+    /// The messages after it there that the same read found, oldest first (see
+    /// [`Question::after`]).
+    pub after: Vec<Said>,
     /// Whether the stand-in hears it only as the answer its clarifying question awaits there
     /// from its asker (see [`log::awaiting`]), not as a question it hears otherwise.
     pub awaited: bool,
     /// The chat or channel, named for the owner to read (see [`names`]); none where nothing
     /// names it.
     pub chat_name: Option<String>,
+    /// The message's formatting, for the owner's reading pane: its Teams HTML through the
+    /// sanitizer (see [`teams_html::question_html`]); none for a message in plain text. Never
+    /// given to the model, which reads [`Asked::text`].
+    pub html: Option<String>,
 }
 
 impl Asked {
@@ -317,8 +325,10 @@ impl Asked {
             at: u64::try_from(self.at / 1000).unwrap_or_default(),
             outsiders: self.outsiders,
             before: self.before.clone(),
+            after: self.after.clone(),
             clarifies: None,
             chat_name: self.chat_name.clone(),
+            html: self.html.clone(),
         }
     }
 }
@@ -558,9 +568,20 @@ pub(super) fn question(
         read: false,
         outsiders: None,
         before: Vec::new(),
+        after: Vec::new(),
         awaited,
         chat_name: None,
+        html: body_html(message),
     })
+}
+
+/// The formatting of `message`'s body for the owner's reading pane, when Teams gave it as
+/// HTML: through the sanitizer (see [`teams_html::question_html`]), if anything is left.
+fn body_html(message: &Value) -> Option<String> {
+    let body = message.get("body")?;
+    let html = str_of(body, "contentType").is_some_and(|t| t.eq_ignore_ascii_case("html"));
+    let content = body.get("content")?.as_str().filter(|_| html)?;
+    Some(teams_html::question_html(content)).filter(|kept| !kept.trim().is_empty())
 }
 
 /// The text of `message`'s body in plain text that reads like the message (see
@@ -582,7 +603,7 @@ fn body_text(message: &Value) -> Option<String> {
 /// sent, in milliseconds since the Unix epoch, if it is a message (not a system event), not
 /// deleted, with text: whoever sent it, the owner, a bot or a stand-in included, by the name
 /// they show.
-pub(super) fn said(message: &Value) -> Option<(i64, Said)> {
+pub(crate) fn said(message: &Value) -> Option<(i64, Said)> {
     if str_of(message, "messageType") != Some("message") {
         return None;
     }
@@ -604,14 +625,12 @@ pub(super) fn said(message: &Value) -> Option<(i64, Said)> {
     Some((at, Said { by, text }))
 }
 
-/// The thread before the question `asked` among `messages`, those of its chat or thread the
-/// watcher read with it, each with when it was sent (see [`said`]): those sent before it,
-/// oldest first, as the model gets them (see [`Said::thread`]).
-pub(super) fn thread_before(asked: &Asked, messages: &[(i64, Said)]) -> Vec<Said> {
-    let mut earlier: Vec<&(i64, Said)> = messages.iter().filter(|(at, _)| *at < asked.at).collect();
-    earlier.sort_by_key(|(at, _)| *at);
-    let earlier: Vec<Said> = earlier.into_iter().map(|(_, said)| said.clone()).collect();
-    Said::thread(&earlier)
+/// The thread around the question `asked` among `messages`, those of its chat or thread the
+/// watcher read with it, each with when it was sent (see [`said`]): those sent before it and
+/// those sent after it, each oldest first, as the model gets them (see [`Said::thread`]).
+pub(super) fn thread_around(asked: &Asked, messages: &[(i64, Said)]) -> (Vec<Said>, Vec<Said>) {
+    let read = crate::draft_context::ThreadRead::around(asked.at, messages);
+    (Said::thread(&read.before()), Said::thread(&read.later()))
 }
 
 /// Whether `message` @mentions the user `owner`.

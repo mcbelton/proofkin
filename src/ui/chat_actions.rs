@@ -28,7 +28,7 @@
 //! told the tools the owner has now, and these routes serve those cards too, by their ids (see
 //! [`super::chat_tools`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -44,15 +44,16 @@ use serde_json::{Value, json};
 use super::{ApiError, AppState, Shared, bad_request, internal, now_ms};
 use crate::audit::{AuditLog, ChatActionOutcome, ChatActionRecord};
 use crate::chat_actions::{
-    self, Action, Availability, CHANGED, Clicked, Edit, Ended, Grounds, Kind, Missing, SignedOff,
-    Status,
+    self, Action, Availability, CHANGED, Clicked, Edit, Ended, Grounds, Kind, Missing, Redraft,
+    SignedOff, Status,
 };
 use crate::chat_tools::{Act as ToolAct, Toolbox};
 use crate::chats::{self, Conversation, Conversations, Message, Role, With};
-use crate::llm::{Access, LlmTask, Provider, TaskContext};
+use crate::draft_context::{self, Choice};
+use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext};
 use crate::workiq::audit::{CallContext, Purpose};
 use crate::workiq::client::Client;
-use crate::workiq::context::client_for_profile;
+use crate::workiq::context::{WorkContext, client_for_profile};
 use crate::workiq::gateway::{Approval, ChangeApprover};
 
 /// How long this agent's model may take to propose an answer's next steps.
@@ -535,7 +536,7 @@ async fn propose_turn(s: &AppState, id: &str, task: u64, turn: &Turn, others: bo
             &toolbox,
         );
         let mut ask = LlmTask::new(provider, prompt);
-        ask.model = model;
+        ask.model = model.clone();
         ask.question_only = true;
         let folder = crate::factory::draft::EmptyFolder::new()?;
         let ctx = TaskContext::new(Access::ReadOnly, folder.path());
@@ -562,6 +563,22 @@ async fn propose_turn(s: &AppState, id: &str, task: u64, turn: &Turn, others: bo
                 chat_actions::keep_items(&mut actions, &paths, &result, &account.upn);
             }
         }
+        let around = Around {
+            executor: executor.as_ref(),
+            provider,
+            model: model.clone(),
+            client: &client,
+            own: &account.upn,
+            fetches: tools.iter().any(|tool| tool.name == "fetch"),
+        };
+        read_around(
+            s,
+            &around,
+            (&turn.question, &turn.answer),
+            &mut actions,
+            &HashMap::new(),
+        )
+        .await;
         let room = chat_actions::MAX_PER_ANSWER.saturating_sub(actions.len());
         let mut tool_actions = if others {
             let proposed = crate::chat_tools::proposed(&output);
@@ -611,6 +628,229 @@ async fn propose_turn(s: &AppState, id: &str, task: u64, turn: &Turn, others: bo
     drop(proposing);
     super::chats::told(s, id);
     super::chat_tools::draft_plans(s, id, drafting).await;
+}
+
+/// What reading around replies needs: this agent's model, which redrafts them, and the
+/// owner's Work IQ client, which reads, as `own` (the account's address).
+struct Around<'a> {
+    executor: &'a dyn Executor,
+    provider: Provider,
+    model: Option<String>,
+    client: &'a Client,
+    own: &'a str,
+    /// Whether Work IQ offers `fetch` to the account.
+    fetches: bool,
+}
+
+/// Why a reply's draft goes without what is around it when Work IQ can't read it.
+const NO_FETCH: &str = "Work IQ doesn't offer fetch to this account";
+
+/// Reads around each reply among `actions` before its card shows it (#2826, see
+/// [`chat_actions::asked`]), as the owner chose in `choices` by action id (the default for the
+/// others): its Teams chat or channel thread, or its mail's conversation, each in one Work IQ
+/// call (purpose `chat-action`). This agent's model redrafts, in one call, the replies that
+/// read anything, from `turn` (the owner's question and its answer); a mail reply's draft gets
+/// only the mails each of its recipients was on (see [`chat_actions::reply_recipients`]), and
+/// it then answers the newest of those from someone else than the owner, once its words fit it
+/// (see [`chat_actions::settle_reply`]). Each reply keeps what it used; one that read nothing
+/// keeps its words and says why.
+async fn read_around(
+    s: &AppState,
+    around: &Around<'_>,
+    turn: (&str, &str),
+    actions: &mut [Action],
+    choices: &HashMap<String, Choice>,
+) {
+    let call = CallContext::local(Purpose::ChatAction);
+    let work = draft_context::Through(around.client);
+    let no_mcp = BTreeMap::new();
+    let mut read: Vec<(usize, String, Option<draft_context::Mail>)> = Vec::new();
+    for (at, action) in actions.iter_mut().enumerate() {
+        let Some(asked) = chat_actions::asked(action) else {
+            continue;
+        };
+        let choice = choices.get(&action.id).cloned().unwrap_or_default();
+        let recipients = chat_actions::reply_recipients(action);
+        let request = draft_context::Request {
+            asked: &asked,
+            topic: None,
+            allowed_mcp: &no_mcp,
+            choice: &choice,
+            call: &call,
+            recipients: &recipients,
+        };
+        let through: Result<&dyn WorkContext, &str> = if around.fetches {
+            Ok(&work)
+        } else {
+            Err(NO_FETCH)
+        };
+        let context =
+            match tokio::time::timeout(READ_WAIT, draft_context::gather(through, &request)).await {
+                Ok(context) => context,
+                Err(_) => {
+                    draft_context::gather(Err("Work IQ took too long to answer"), &request).await
+                }
+            };
+        let latest = context.reply_to(Some(around.own), &recipients).cloned();
+        action.context = Some(context.record(&choice, Some(around.own), &recipients));
+        let prompt = context.prompt();
+        if !prompt.trim().is_empty() {
+            read.push((at, prompt, latest));
+        }
+    }
+    if read.is_empty() {
+        return;
+    }
+    let prompt = {
+        let replies: Vec<Redraft<'_>> = read
+            .iter()
+            .map(|(at, prompt, _)| Redraft {
+                action: &actions[*at],
+                around: prompt.clone(),
+            })
+            .collect();
+        chat_actions::redraft_prompt(turn.0, turn.1, &replies)
+    };
+    let mut ask = LlmTask::new(around.provider, prompt);
+    ask.model = around.model.clone();
+    ask.question_only = true;
+    let asked = async {
+        let folder = crate::factory::draft::EmptyFolder::new()?;
+        let ctx = TaskContext::new(Access::ReadOnly, folder.path());
+        let ran = s
+            .agent
+            .while_online(around.executor.execute(&ask, &ctx))
+            .await?;
+        anyhow::Ok(ran.output)
+    };
+    let Ok(Ok(output)) = tokio::time::timeout(PROPOSE_WAIT, asked).await else {
+        for (at, _, latest) in &read {
+            let action = &mut actions[*at];
+            chat_actions::settle_reply(action, latest.as_ref(), false, around.own);
+            if let Some(used) = &mut action.context {
+                used.line += NOT_REDRAFTED;
+            }
+        }
+        return;
+    };
+    let redrafts = chat_actions::redrafted(&output);
+    for (at, _, latest) in &read {
+        let action = &mut actions[*at];
+        // A reply the model left out is right as it is. Words the kind's rules refuse leave
+        // the draft, and the mail it answers, as they were.
+        let fit = redrafts
+            .iter()
+            .find(|(id, _)| *id == action.id)
+            .is_none_or(|(_, text)| action.redraft(text).is_ok());
+        chat_actions::settle_reply(action, latest.as_ref(), fit, around.own);
+    }
+}
+
+/// What a reply's line adds when this agent's model couldn't redraft it from what was read.
+const NOT_REDRAFTED: &str = " This agent's model couldn't redraft the reply with it, so its \
+                             first words stay.";
+
+/// `POST /api/chat/conversations/{id}/actions/{action}/context`: the owner's choice of what a
+/// reply's draft reads around it (`off`, `left_out` and `added`, see [`draft_context::Choice`]).
+/// It is read again with that choice and redrafted from its first words and the mail it was
+/// proposed to answer (or from the owner's words, when they edited it), as when it was
+/// proposed. A draft that changed meanwhile (409) keeps
+/// what it had.
+pub(super) async fn choose_context(
+    State(s): State<AppState>,
+    Path((id, action)): Path<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let refuse = |why: &str| -> ApiError {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": why, "field": "context" })),
+        )
+    };
+    let Ok(Json(body)) = body else {
+        return Err(refuse(
+            "Give what the draft reads: off, left_out and added.",
+        ));
+    };
+    let choice: Choice = serde_json::from_value(body)
+        .map_err(|_| refuse("Give what the draft reads: off, left_out and added, as lists."))?;
+    choice.check().map_err(|why| refuse(&why))?;
+    if !chats::is_id(&id) {
+        return Err(no_conversation());
+    }
+    let store = Conversations::of(&s.info.profile);
+    let conversation = store
+        .get(&id)
+        .map_err(internal)?
+        .ok_or_else(no_conversation)?;
+    if conversation.archived_ms.is_some() {
+        return Err(conflict(ARCHIVED));
+    }
+    let found = conversation
+        .actions
+        .iter()
+        .find(|a| a.id == action)
+        .cloned()
+        .ok_or_else(|| not_found("there is no such action in this conversation"))?;
+    if !conversation.still_offers(&found) {
+        return Err(conflict(Missing::Gone.describe()));
+    }
+    draft(&found).map_err(|refusal| conflict(refusal.to_string()))?;
+    if chat_actions::asked(&found).is_none() {
+        return Err(bad_request("Only a reply reads what is around it."));
+    }
+    let Some(executor) = s.executor.clone() else {
+        return Err(bad_request(
+            "This agent has no model to redraft the reply with.",
+        ));
+    };
+    let profile = s.profile_now();
+    let (holder, account) = profile
+        .workiq_account()
+        .map_err(|e| bad_request(e.to_string()))?;
+    let (provider, model) = proposer(&s, &executor.providers(), found.task)
+        .ok_or_else(|| bad_request("This agent has no model to redraft the reply with."))?;
+    let (question, answer) = conversation
+        .turn(found.task)
+        .map(|(question, answer)| (question.text.clone(), answer.text.clone()))
+        .ok_or_else(|| conflict(Missing::Gone.describe()))?;
+    let _work = s
+        .agent
+        .try_new_work(crate::agent::WorkKind::ChatQuestion)
+        .map_err(|e| conflict(e.to_string()))?;
+    let client = client_for_profile(&holder).map_err(internal)?;
+    let digest = found.digest();
+    let mut redrafted = found.clone();
+    redrafted
+        .restore_first()
+        .map_err(|why| internal(anyhow::anyhow!(why)))?;
+    let around = Around {
+        executor: executor.as_ref(),
+        provider,
+        model,
+        client: &client,
+        own: &account.upn,
+        fetches: true,
+    };
+    let choices = HashMap::from([(found.id.clone(), choice)]);
+    read_around(
+        &s,
+        &around,
+        (&question, &answer),
+        std::slice::from_mut(&mut redrafted),
+        &choices,
+    )
+    .await;
+    let (conversation, changed) = change_action(&s, &id, &action, |now| {
+        draft(now)?;
+        if now.digest() != digest {
+            return Err(Refusal::Conflict(CHANGED.into()));
+        }
+        *now = redrafted;
+        Ok(now.clone())
+    })?;
+    super::chats::told(&s, &id);
+    Ok(Json(shown_one(&s, Some(&conversation), &changed)))
 }
 
 /// `POST /api/chat/conversations/{id}/actions/{action}`: edits a draft's words, subject or

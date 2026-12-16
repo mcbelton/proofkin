@@ -214,6 +214,13 @@ pub struct Request {
     /// [`Back`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back: Option<Back>,
+    /// The owner's Context choice for its reply drafts: what they read around the message
+    /// they answer (see [`crate::draft_context::Choice`]).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::draft_context::Choice::is_default"
+    )]
+    pub context: crate::draft_context::Choice,
 }
 
 impl Request {
@@ -390,6 +397,7 @@ impl Requests {
                 grades: Vec::new(),
                 held: None,
                 back: None,
+                context: Default::default(),
             });
             return Added::New(id);
         };
@@ -518,6 +526,14 @@ impl Requests {
         request.state = State::New;
         request.held = None;
         Ok(())
+    }
+
+    /// The owner's Context choice for request `id`'s reply drafts (see [`Request::context`]):
+    /// it is triaged again, so its handlers draft again with it.
+    pub fn choose_context(&mut self, id: &str, choice: crate::draft_context::Choice) -> Result<()> {
+        choice.check().map_err(anyhow::Error::msg)?;
+        self.get_mut(id)?.context = choice;
+        self.retriage(id)
     }
 
     /// The handler of the kind `handler` hands request `id` over to the owner at `at`, for
@@ -650,6 +666,7 @@ mod tests {
             cc_only: false,
             answered: false,
             ask: None,
+            conversation: None,
         };
         Item::keep(source, arrived, seen)
     }

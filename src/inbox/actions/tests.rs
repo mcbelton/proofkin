@@ -1106,6 +1106,7 @@ async fn a_handler_runs_once_per_triage_on_the_requests_of_its_kind_from_every_s
         text: text.into(),
         at: Value::Null,
         acted: None,
+        context: None,
     };
     let named = |repo: &str, number: u64| On::Named {
         named: pull(repo, number),
@@ -1115,8 +1116,16 @@ async fn a_handler_runs_once_per_triage_on_the_requests_of_its_kind_from_every_s
         id: format!("{CHAT}/t1"),
     };
     let pr12 = format!("pull request {WIDGETS}#12");
+    // The reply was drafted after reading its thread, which the fake Work IQ doesn't serve.
+    let mut proposals = run.proposals.clone();
+    let around = proposals[0].context.take().expect("the reply's context");
     assert_eq!(
-        run.proposals,
+        around.line,
+        "Used the message alone. Drafted without the thread couldn't be read: Microsoft Graph \
+         answered 404."
+    );
+    assert_eq!(
+        proposals,
         [
             proposal(
                 ActionKind::Reply,
@@ -1137,7 +1146,8 @@ async fn a_handler_runs_once_per_triage_on_the_requests_of_its_kind_from_every_s
         ]
     );
     assert_eq!(run.model.as_deref(), Some("copilot"));
-    assert_eq!((run.model_calls, run.workiq_calls), (1, 1));
+    // Reading the chat's members, then the reply's thread.
+    assert_eq!((run.model_calls, run.workiq_calls), (1, 2));
     assert_eq!((run.revision, run.summary.as_str()), (0, "A review"));
     assert_eq!(runs.of_request(&mail_id)[0].workiq_calls, 0);
     let approved = &runs.of_request(&boards_id)[0].proposals;
@@ -1185,7 +1195,7 @@ async fn a_handler_runs_once_per_triage_on_the_requests_of_its_kind_from_every_s
         record.describe(),
         format!(
             "Inbox: the handler review ran on request {teams_id} (run {}): proposed reply, \
-             review; 1 model call, 1 Work IQ call; read who can read {WIDGETS}",
+             review; 1 model call, 2 Work IQ calls; read who can read {WIDGETS}",
             record.run
         )
     );
@@ -1195,7 +1205,9 @@ async fn a_handler_runs_once_per_triage_on_the_requests_of_its_kind_from_every_s
     for said in ["Can you review", "It needs a test", "Approved.", "Ping on"] {
         assert!(!log.contains(said), "{said}: {log}");
     }
-    assert_eq!(alice.workiq_purposes(), ["inbox", "inbox"]);
+    // The chat's members, read on both runs, and the thread of each Teams item a reply answers:
+    // the first run's, then both items' once the ping joined.
+    assert_eq!(alice.workiq_purposes(), ["inbox"; 5]);
 }
 
 /// Proofkin's rules, before any model: a handler acts only for people of the owner's
@@ -1672,10 +1684,10 @@ async fn calls_counted_while_a_handler_runs_stay_on_its_daily_budget() {
         .await
         .unwrap();
     assert_eq!((looked.runs, looked.stopped.len()), (1, 0), "{looked:?}");
-    // The run's model call and its Work IQ call reading the chat's members, and the sign-off's
-    // 3 Work IQ calls.
+    // The run's model call and its Work IQ calls reading the chat's members and the reply's
+    // thread, and the sign-off's 3 Work IQ calls.
     let used = alice.runs().used("question");
-    assert_eq!((used.model_on(&today), used.workiq_on(&today)), (1, 4));
+    assert_eq!((used.model_on(&today), used.workiq_on(&today)), (1, 5));
 }
 
 /// What a built-in handler was given to read with: the refs, the repository and how many

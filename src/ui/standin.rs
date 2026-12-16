@@ -1154,16 +1154,35 @@ fn with_writing(value: &mut Value) {
 /// (`chat_name`, see [`Entry::chat_shown`]), whether it waits in the queue at `now`
 /// (`waits`), and where sending the owner's answer posts it (`send_to`: its `place`,
 /// `chat` or `thread`, and in words, `shown`; or no place, and why it can't be sent); each of
-/// the owner's answers with when it was written (`at_ms`); and the stand-in's draft answer
-/// when it still waits for the owner (`held_draft`: its `text`, `topic` and `sources`), which
-/// the answer dialog opens with.
+/// the owner's answers with when it was written (`at_ms`); the question's formatting as
+/// sanitized Teams HTML (`question_html`, sanitized again as it is given, see
+/// [`teams_html::question_html`]), for the reading pane to show inert, or null for a question
+/// in plain text; and the stand-in's draft answer when it still waits for the owner
+/// (`held_draft`: its `text`, its sanitized Teams HTML `html`, which Send posts, its `topic`
+/// and `sources`), which the answer dialog opens with.
 fn entry_of(entry: &Entry, now: u64) -> Value {
     let mut value = json!(entry);
     value["question_shown"] = json!(entry.question_shown());
+    value["question_html"] = json!(
+        entry
+            .question_html
+            .as_deref()
+            .map(teams_html::question_html)
+    );
     value["chat_name"] = json!(entry.chat_shown());
+    let draft_html = |draft: &crate::standin::drafts::Draft| {
+        draft
+            .html
+            .as_deref()
+            .map(|html| teams_html::html(&teams_html::parts(html)))
+    };
+    if let Some(html) = entry.draft.as_ref().and_then(draft_html) {
+        value["draft"]["html"] = json!(html);
+    }
     value["held_draft"] = match entry.draft.as_ref().filter(|draft| draft.held()) {
         Some(draft) => json!({
             "text": draft.answer,
+            "html": draft_html(draft),
             "topic": draft.topic,
             "sources": draft.sources,
         }),
@@ -1320,24 +1339,46 @@ pub(super) async fn queue_answer(
     })))
 }
 
+/// What a draft of the owner's answer to the question `id` waiting in the queue would read,
+/// for the answer dialog's reading pane (see [`drafting::context`]): each source (`key`,
+/// `kind`, `label` with its count, `on`, `default_on` and `why` it goes without), the
+/// thread's messages it gets (`thread`, each with `id`, `at`, `by`, `text` and `when`), what it
+/// goes without (`without`), how many came `since` the question, and the line of what it uses
+/// (`used`). It reads the thread through Work IQ once and asks no model. Refuses what can't be
+/// drafted as Draft does, naming the field.
+pub(super) async fn queue_context(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let request = drafting::request(&profile, &id, None, None, now).map_err(draft_refusal)?;
+    let reach = drafting::WorkIq::for_profile(&profile);
+    let context = drafting::context(&profile, &request, &reach).await;
+    let mut answer = serde_json::to_value(&context).map_err(internal)?;
+    answer["used"] = json!(context.used());
+    Ok(Json(answer))
+}
+
 /// Drafts the owner's answer to the question `id` waiting in the queue with the stand-in's
-/// model, `{"note", "text"}` both optional, as `proofkin standin queue draft <id>` does (see
-/// [`drafting`]): from the question, the messages before it, the topic's knowledge, the
-/// owner's earlier answers and Microsoft 365, as `note` asks; or, given `text` and `note`,
-/// rewrites the text as the note asks. One call of the stand-in's model, on the running
-/// agent's executor when it runs that provider (else one started for the draft). Nothing is
-/// sent. Answers the draft (`text`, `sources`, each with `shown`, `left_out`, `model` and
-/// `model_use`). Refuses what can't be drafted, in its words, naming the field (`id`, `note`,
-/// `text`, or `never` for a question about a subject the stand-in never answers), without
-/// asking the model; a model call that fails is answered 502 with its error, changing
-/// nothing.
+/// model, `{"note", "text", "context"}` all optional, as `proofkin standin queue draft <id>`
+/// does (see [`drafting`]): from the question, understood with its thread, the topic's
+/// knowledge, its searches and MCP tools, and the owner's earlier answers, as `note` asks; or,
+/// given `text` and `note`, rewrites the text as the note asks. `context` is the owner's
+/// choice of what it reads (`off`, `left_out` and `added`, see [`drafting::context`]'s keys).
+/// One call of the stand-in's model, on the running agent's executor when it runs that
+/// provider (else one started for the draft). Nothing is sent. Answers the draft (`text`,
+/// `sources`, each with `shown`, `left_out`, `used`, `model` and `model_use`). Refuses what
+/// can't be drafted, in its words, naming the field (`id`, `note`, `text`, `context`, or
+/// `never` for a question about a subject the stand-in never answers), without asking the
+/// model; a model call that fails is answered 502 with its error, changing nothing.
 pub(super) async fn queue_draft(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body = object("draft", &body)?;
-    only("draft", body, &["note", "text"])?;
+    only("draft", body, &["note", "text", "context"])?;
     let given = |field: &str| -> Result<Option<String>, ApiError> {
         match body.get(field) {
             None | Some(Value::Null) => Ok(None),
@@ -1345,10 +1386,21 @@ pub(super) async fn queue_draft(
         }
     };
     let (note, text) = (given("note")?, given("text")?);
+    let choice = match body.get("context") {
+        None | Some(Value::Null) => crate::draft_context::Choice::default(),
+        Some(given) => serde_json::from_value(given.clone()).map_err(|e| {
+            refused(
+                "context",
+                format!("context is {{\"off\", \"left_out\", \"added\"}}, each a list: {e}"),
+            )
+        })?,
+    };
+    choice.check().map_err(|why| refused("context", why))?;
     let profile = s.profile_now();
     let now = crate::runs::unix_now();
     let request = drafting::request(&profile, &id, note.as_deref(), text.as_deref(), now)
-        .map_err(draft_refusal)?;
+        .map_err(draft_refusal)?
+        .choosing(choice);
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let drafted = match (standin.answerer(&profile), &s.executor) {
         (Ok(answerer), Some(executor)) if executor.providers().contains(&answerer.provider) => {
@@ -1640,4 +1692,53 @@ pub(super) async fn digest_view(
     let owner = owner_name(&profile);
     answer["shown"] = json!(view.describe(&owner, &profile.name, &chrono::Local));
     Ok(Json(answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The queue's and the log's entries give a Teams question's formatting and a held draft's
+    /// HTML for the reading pane sanitized again as they are served (#2825): the question's
+    /// bold, link and list stay, and a script, an event handler, a style or a remote image the
+    /// log holds never reaches the page; a question in plain text, and a draft saved without
+    /// HTML, give none.
+    #[test]
+    fn an_entry_gives_its_questions_and_its_drafts_html_sanitized_again() {
+        let unsafe_html = "<script>alert(1)</script><style>p { color: red }</style>\
+                           <img src=\"https://tracker.example/t.png\" onerror=\"z()\">";
+        let entry = |question_html: Option<String>, draft_html: Option<String>| {
+            let entry = json!({
+                "id": "a1a1a1a1",
+                "at": 1_800_000_000_u64,
+                "asker": { "id": "megan@contoso.com", "name": "Megan Bowen" },
+                "where": "19:design@thread.v2",
+                "question": "Is it ready? one",
+                "question_html": question_html,
+                "decision": "take-message",
+                "rule": 8,
+                "reason": "held",
+                "draft": { "topic": "payments-release", "answer": "Friday.", "html": draft_html },
+            });
+            entry_of(&serde_json::from_value(entry).unwrap(), 1_800_000_000)
+        };
+        let question = format!(
+            "<p><b>Is</b> it <a href=\"https://wiki.contoso.com/x\" onclick=\"y()\">ready</a>?\
+             </p><ul><li>one</li></ul>{unsafe_html}"
+        );
+
+        let shown = entry(Some(question), Some(format!("<p>Friday.</p>{unsafe_html}")));
+
+        assert_eq!(
+            shown["question_html"],
+            "<p><b>Is</b> it <a href=\"https://wiki.contoso.com/x\">ready</a>?</p>\
+             <ul><li>one</li></ul>"
+        );
+        assert_eq!(shown["held_draft"]["html"], "<p>Friday.</p>");
+        assert_eq!(shown["draft"]["html"], "<p>Friday.</p>");
+        let plain = entry(None, None);
+        assert_eq!(plain["question_html"], Value::Null);
+        assert_eq!(plain["held_draft"]["html"], Value::Null);
+        assert_eq!(plain["held_draft"]["text"], "Friday.");
+    }
 }

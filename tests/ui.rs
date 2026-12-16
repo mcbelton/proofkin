@@ -25426,7 +25426,9 @@ fn the_chat_lists_kept_conversations_to_open_rename_pin_archive_delete_and_searc
 /// removes a recipient the card flags. The button names the action and signs off exactly the
 /// change shown, by its digest, once; a draft edited since needs a new sign-off; being made and
 /// after, after a reload too, nothing sends it again. The card says how it ended or what it
-/// lacks, with its draft to copy and its item to open (tests/chat_action_cards.test.cjs, run in
+/// lacks, with its draft to copy and its item to open. A reply card that read around its message
+/// shows what it used, and its Context… redrafts it with the sources ticked, saying
+/// "Redrafting…", keeping them on a refusal (#2826) (tests/chat_action_cards.test.cjs, run in
 /// node).
 #[test]
 fn chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once() {
@@ -30250,6 +30252,28 @@ fn the_standin_shows_a_question_as_it_was_laid_out_in_the_queue_the_log_and_the_
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Stand-in's reading pane shows a Teams question's formatting and a held draft's, from the
+/// sanitized HTML the API gives (tests/standin.test.cjs `formatted`, #2825), drawn inert: bold,
+/// italics, lists, code and paragraphs kept; a link shows the host it goes to after its text and
+/// opens in a new tab with no referrer; a hidden character shows as a marker with the count of
+/// them first. An image, an event handler, a style, a comment and a link to anything but a web
+/// address in it are never drawn, escaped HTML stays text, nothing is requested, and a question
+/// in plain text and a draft without HTML stay text. Runs on the page's own scripts with the
+/// entries given, so no agent is needed.
+#[test]
+fn the_standin_reading_pane_shows_a_questions_and_a_held_drafts_formatting_inert() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/standin.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .args(["formatted", "no-agent", "no-token"])
+        .output()
+        .expect("node must be installed to run the Stand-in card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The Stand-in card's Messages (tests/standin.test.cjs `messages`, #2749) list what waits for
 /// you and the log once each, in two views, Waiting for you (n), first when something waits, and
 /// All messages (n). Search by sender, place or question and the decision filter narrow the rows,
@@ -31512,7 +31536,8 @@ async fn the_standin_try_it_box_shows_the_decision_and_the_reply() {
 /// page, the tabs are one stop that the arrow keys, Home and End move between (wrapping),
 /// Escape gives focus back to the button that opened the dialog, Try it's result is
 /// announced, and text (errors and warnings too) meets WCAG AA contrast in the light and
-/// dark themes. The reply Answer… opens in the reading pane does too: Escape hides it, focus
+/// dark themes. The reply Answer… opens in the reading pane does too, with its Context… open
+/// (#2826): Escape hides it, focus
 /// on Resume, and discarding it gives focus back to Answer….
 #[tokio::test]
 async fn the_standin_card_is_labelled_keyboard_usable_and_meets_text_contrast_in_both_themes() {
@@ -31800,6 +31825,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         off_subject: None,
         lacking: None,
         held_by: None,
+        question_html: None,
     };
     let entries = [
         Entry {
@@ -31935,6 +31961,7 @@ fn standin_suggested(profile: &Profile) {
         off_subject: None,
         lacking: None,
         held_by: None,
+        question_html: None,
     };
     let answered = Entry {
         id: "a7a7a7a7".into(),
@@ -32496,7 +32523,9 @@ async fn the_standin_api_answers_a_queued_question_sending_it_to_the_asker_and_s
             "actionUrl": "/chats/19:design@thread.v2/messages/replyWithQuote",
             "jsonBody": {
                 "messageIds": ["1700000000002"],
-                "replyMessage": { "body": { "contentType": "text", "content": answer } },
+                "replyMessage": {
+                    "body": { "contentType": "html", "content": format!("<p>{answer}</p>") },
+                },
             },
         })],
         "posted in Megan's chat, quoting her question, without a label"
@@ -33587,7 +33616,9 @@ async fn the_standin_try_it_box_asks_in_a_listed_place_and_shows_its_topic_or_it
 /// Redraft sends the note and the current text; Undo brings back the text from before; a
 /// failed draft keeps what was typed and says why; a draft still working when its reply is
 /// discarded shows nowhere; a question about a never-answer subject
-/// says why it gets no draft, with no Draft to press. Only a model's draft says it is sent
+/// says why it gets no draft, with no Draft to press. Context… (#2826) lists what a draft reads,
+/// read from the agent once it opens; a source unticked goes with Draft, which then shows the
+/// line saying what it used. Only a model's draft says it is sent
 /// with the AI label. Send and save posts the
 /// answer in Megan's chat through Work IQ (the fake Work IQ CLI) and adds the FAQ entry; the
 /// question leaves the queue, the log shows the answer, and focus goes to the next question's
@@ -33617,7 +33648,7 @@ async fn the_standin_card_answers_a_queued_question_inline_sending_and_saving_it
     assert_eq!(posted[0]["actionUrl"], url);
     assert_eq!(
         posted[0]["jsonBody"]["replyMessage"]["body"]["content"],
-        "Yes: I'll review it on Thursday."
+        "<p>Yes: I'll review it on Thursday.</p>"
     );
     let faq = kb.read_if_exists("payments-release").unwrap().unwrap();
     assert!(
@@ -36533,7 +36564,9 @@ fn an_ignored_request_back_says_why_and_the_ignored_fold_offers_stop_ignoring_an
 /// shows the change as it is now; a change made offers Undo, asking first, where its host allows,
 /// and says why not where it doesn't. Focus goes to how a proposal ended once its buttons go.
 /// A proposal's text and its exact change show each hidden character a model drafted from what
-/// other people wrote as a marker (#2624) (tests/inbox_runs.test.cjs, run in node).
+/// other people wrote as a marker (#2624). A reply proposal shows the line saying what its draft
+/// used, and its Context… saves what its replies read on the request, saying "Saving…", keeping
+/// what was ticked on a refusal (#2826) (tests/inbox_runs.test.cjs, run in node).
 #[test]
 fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_runs.test.cjs");

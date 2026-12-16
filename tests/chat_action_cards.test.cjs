@@ -8,7 +8,8 @@
 // edits a draft's words and recipients in its card, and removes a recipient the question and the
 // answer don't name, which the card flags. The button names the action and signs off exactly the
 // change shown, by its digest; a draft edited since needs a new sign-off; while the change is made,
-// and after, nothing can send it again, after a reload too. The card says how it ended (done with
+// and after, nothing can send it again, after a reload too. A reply's card says what its draft
+// used, and Context… redrafts it with the sources the owner ticks (#2826). The card says how it ended (done with
 // the item's link, refused with who can fix it, failed with why, of unknown outcome), or what it
 // lacks to be made, offering its draft to copy and its item to open. The page is ui/index.html's
 // markup and app.js's own code on the small fake page of tests/fake-page.cjs, the agent played by
@@ -631,6 +632,83 @@ async function reloadCases() {
   assert.equal(made(), before);
 }
 
+async function contextCases() {
+  // A reply's card says what its draft used (#2826), and Context… lists what it can read, each
+  // source a box ticked as the draft read it, the MCP source it may add unticked.
+  const sources = [
+    { key: "thread", kind: "thread", label: "This thread: 4 messages (1 after the question)", on: true, default_on: true },
+    { key: "topic:launch", kind: "topic", label: "The topic launch: 3 entries", on: true, default_on: true },
+    { key: "mcp:team-wiki", kind: "mcp", label: "The MCP server team-wiki", on: false, default_on: false },
+  ];
+  const line = "Used: This thread: 4 messages (1 after the question). No new messages since the question.";
+  server.conversation.actions.push(action("d1", 14, "teams_reply", "Reply in Teams", "Send", {
+    target: "the thanks chat", summary: "Say you're glad to help",
+    change: { tool: "create_entity", path: "/chats/19:thanks@thread.v2/messages", body: { body: { contentType: "text", content: "Any time." } } },
+    fields: { text: "Any time." }, editable: ["text"], copy: "Any time.", context: { line, sources },
+  }));
+  await sandbox.chatReloadThread();
+  sandbox.renderAskConversation();
+  await tick();
+  assert.equal(button("d1", "used").textContent, line);
+  assert.deepEqual(buttons("d1"), ["Edit", "Context…", "Dismiss", "Send"]);
+  assert.equal(button("d1", "context").getAttribute("aria-describedby"), "chat-action-d1-used");
+  assert.ok(!buttons("a2").includes("Context…") && !buttons("b6").includes("Context…"), "only a reply that read around it offers it");
+  await fire(button("d1", "context"), "click");
+  const boxes = () => button("d1", "context-form").querySelectorAll(".draft-context-list input");
+  assert.deepEqual(button("d1", "context-form").querySelectorAll(".draft-context-list label").map((l) => l.textContent),
+    [sources[0].label, sources[1].label, `${sources[2].label} (you may add)`]);
+  assert.deepEqual(boxes().map((b) => [b.getAttribute("data-source"), b.checked]), [["thread", true], ["topic:launch", true], ["mcp:team-wiki", false]]);
+  assert.equal(button("d1", "context-form").querySelector(".draft-context-sources legend").textContent, "What the redraft reads");
+  assert.match(button("d1", "context-hint").textContent, /you may add.* is off unless you tick it/);
+  assert.equal(document.activeElement, boxes()[0]);
+  assert.equal(button("d1", "make"), null, "no sign-off while the choice is open");
+  assert.deepEqual(button("d1", "context-form").querySelectorAll(".chat-action-form-buttons button").map((b) => b.textContent), ["Cancel", "Redraft"]);
+  // Turned off and added; a refusal shows under the sources in the agent's words, keeping what
+  // was ticked, Redraft busy while the agent redrafts.
+  boxes()[0].checked = false;
+  await fire(boxes()[0], "change");
+  boxes()[2].checked = true;
+  await fire(boxes()[2], "change");
+  routes[`POST ${route("d1", "/context")}`] = () => ({ status: 409, body: { error: "this draft changed since its card showed it: check it, then sign it off again" } });
+  const release = hold();
+  const saving = fire(button("d1", "context-form"), "submit");
+  await tick();
+  assert.equal(button("d1", "redraft").textContent, "Redrafting…");
+  assert.ok(busyHeld(button("d1", "redraft")) && busyHeld(button("d1", "context-cancel")));
+  release();
+  await saving;
+  await tick();
+  assert.equal(button("d1", "context-error").textContent, "This draft changed since its card showed it: check it, then sign it off again");
+  assert.deepEqual(boxes().map((b) => b.checked), [false, true, true]);
+  assert.equal(document.activeElement, button("d1", "redraft"));
+  // Redrafted: the whole choice goes, and the card shows the new draft and what it used.
+  const redrafted = "Used the message alone. Drafted without this thread: you turned it off.";
+  routes[`POST ${route("d1", "/context")}`] = (request) => ({ body: server.put("d1", {
+    digest: "d1-digest-2", fields: { text: "Any time!" },
+    change: { tool: "create_entity", path: "/chats/19:thanks@thread.v2/messages", body: { body: { contentType: "text", content: "Any time!" } } },
+    context: {
+      line: redrafted, choice: { off: request.body.off, added: request.body.added },
+      sources: [{ ...sources[0], on: false, why: "you turned it off" }, sources[1], { ...sources[2], on: true }],
+    },
+  }) });
+  await fire(button("d1", "context-form"), "submit");
+  await tick();
+  const choice = { off: ["thread"], left_out: [], added: ["mcp:team-wiki"] };
+  assert.deepEqual(posted(route("d1", "/context")), [choice, choice]);
+  assert.equal(button("d1", "context-form"), null);
+  assert.equal(button("d1", "used").textContent, redrafted);
+  assert.equal(rows("d1")[1][1], "Any time!");
+  assert.equal(document.activeElement, button("d1", "context"));
+  // Opened again, it is ticked as the draft read it; Escape cancels, sending nothing.
+  const before = requests.length;
+  await fire(button("d1", "context"), "click");
+  assert.deepEqual(boxes().map((b) => b.checked), [false, true, true]);
+  await fire(boxes()[1], "keydown", { key: "Escape" });
+  assert.equal(button("d1", "context-form"), null);
+  assert.equal(document.activeElement, button("d1", "context"));
+  assert.equal(requests.length, before);
+}
+
 (async () => {
   layoutCases();
   await openCases();
@@ -643,7 +721,8 @@ async function reloadCases() {
   await resignCases();
   await dismissCases();
   await reloadCases();
-  console.log("ok: an answer's next steps in Microsoft 365 show as cards, at most 6, none when there is none: each with its kind, target, summary and exactly its change, a flagged recipient to remove, a draft to edit; its button signs off exactly the change shown, once, an edited draft needs a new sign-off, and the card says how it ended or what is missing, with its draft to copy and its item to open");
+  await contextCases();
+  console.log("ok: an answer's next steps in Microsoft 365 show as cards, at most 6, none when there is none: each with its kind, target, summary and exactly its change, a flagged recipient to remove, a draft to edit; its button signs off exactly the change shown, once, an edited draft needs a new sign-off, and the card says how it ended or what is missing, with its draft to copy and its item to open; a reply's card says what its draft used, and Context… redrafts it with what the owner ticks");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

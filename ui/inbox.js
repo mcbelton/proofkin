@@ -1175,8 +1175,8 @@ function inboxExactChange(key, change, digest) {
 
 /** Proposal `p`'s card, number `n` of run `run`: its action and where it stands; what it acts
  * on and in which repository; the policy it went by and why; its title and text (the change its
- * action drafted, where it drafted one); what that came to; its exact change; the grade or edit
- * form open under it; its error; and its buttons. */
+ * action drafted, where it drafted one); what that came to; what a reply's draft read (#2826);
+ * its exact change; the grade, edit or Context form open under it; its error; and its buttons. */
 function inboxProposalNode(run, p, n) {
   const key = `${run.id}-${n}`;
   const id = `inbox-p-${key}`;
@@ -1184,7 +1184,8 @@ function inboxProposalNode(run, p, n) {
   const state = inboxProposalState(acted);
   const look = INBOX_PROPOSAL_STATES[state] ?? { text: state, chip: "waiting" };
   const open = inboxState.answerForms.get(key);
-  const form = (open?.kind === "grade" && acted?.status === "practice") || (open?.kind === "edit" && acted?.status === "asking") ? open : null;
+  const form = (open?.kind === "grade" && acted?.status === "practice") || (open?.kind === "edit" && acted?.status === "asking")
+    || (open?.kind === "context" && inboxContextChoosable(run, p)) ? open : null;
   const change = acted?.change ?? null;
   const title = change ? change.title : p.title;
   const text = change ? change.text : p.text;
@@ -1200,9 +1201,11 @@ function inboxProposalNode(run, p, n) {
       // people wrote: each hidden character shows as a marker (#2624).
       el("pre", { class: "inbox-proposal-text", tabindex: "0" }, mdShow(text ?? "", { untrusted: true }))),
     inboxProposalSaid(run, p, acted, key),
+    p.context?.line ? el("p", { class: "muted small inbox-proposal-used", id: `${id}-used` }, ...wholeWords(p.context.line)) : null,
     change && !form ? inboxExactChange(key, change, acted.digest) : null,
     form?.kind === "grade" ? inboxDraftGradeForm(run, p, n, form) : null,
     form?.kind === "edit" ? inboxEditForm(run, p, n, form) : null,
+    form?.kind === "context" ? inboxContextForm(run, p, n, form) : null,
     el("p", { class: "form-error", id: `${id}-error`, role: "alert", text: inboxState.answerErrors.get(key) ?? "" }),
     inboxRetryButton(run, p, n),
     inboxProposalButtons(run, p, n, form));
@@ -1211,7 +1214,7 @@ function inboxProposalNode(run, p, n) {
 /** Proposal `p`'s buttons, by where it stands: Grade… on a practice draft; Edit…, Decline and
  * the button that signs off exactly the change shown on one that waits for the owner's sign-off,
  * named for what it does (Post the reply, Approve, …); Undo on a change made whose host lets it
- * be undone. */
+ * be undone; and Context… on a reply's draft not yet made (#2826). */
 function inboxProposalButtons(run, p, n, form) {
   const key = `${run.id}-${n}`;
   const id = `inbox-p-${key}`;
@@ -1245,7 +1248,93 @@ function inboxProposalButtons(run, p, n, form) {
   if (acted?.status === "done" && acted.undo?.can) {
     buttons.push(button("undo", busy === "undo" ? "Undoing…" : "Undo", { onclick: () => inboxUndo(run, p, n) }));
   }
+  if (inboxContextChoosable(run, p)) {
+    buttons.push(button("context", "Context…", {
+      "aria-expanded": form?.kind === "context" ? "true" : "false", "aria-controls": `${id}-context`,
+      "aria-describedby": p.context?.line ? `${id}-h ${id}-used` : `${id}-h`,
+      onclick: () => inboxToggleContext(run, p, n),
+    }));
+  }
   return buttons.length ? el("div", { class: "inbox-answer-buttons" }, ...buttons) : null;
+}
+
+/** Whether a Context choice may be made for proposal `p` of run `run` (#2826): a reply's draft
+ * that read what is around it, not yet made, of a request still listed. */
+function inboxContextChoosable(run, p) {
+  const acted = p.acted ?? null;
+  return Boolean(p.context?.sources?.length) && (!acted || ["practice", "asking"].includes(acted.status))
+    && Boolean(run.request) && Boolean(inboxState.info?.requests?.some((r) => r.id === run.request));
+}
+
+/** Opens the Context form of proposal `p`, ticked as its request chose (else as its draft read),
+ * or closes it. */
+function inboxToggleContext(run, p, n) {
+  const key = `${run.id}-${n}`;
+  if (inboxState.answerForms.get(key)?.kind === "context") {
+    inboxCloseForm(key, `${key}-context`);
+    return;
+  }
+  const request = inboxState.info?.requests?.find((r) => r.id === run.request);
+  inboxState.answerForms.set(key, { kind: "context", pick: draftContextPick(request?.context ?? p.context.choice), busy: false, error: "" });
+  inboxState.answerErrors.delete(key);
+  renderInbox();
+  inboxFocus(`${key}-context-source-0`);
+}
+
+/** The Context form of proposal `p`: what its request's reply drafts read, each source a box,
+ * then Cancel and Draft again. */
+function inboxContextForm(run, p, n, form) {
+  const key = `${run.id}-${n}`;
+  const id = `inbox-p-${key}`;
+  const back = { "data-inbox-fallback": `${key}-context` };
+  const sources = draftContextSources(`${id}-context`, p.context.sources, form.pick, {
+    disabled: form.busy, legend: "What its reply drafts read", described: `${id}-context-error`,
+    boxAttrs: (at) => ({ "data-inbox-focus": `${key}-context-source-${at}`, ...back }),
+  });
+  const node = el("form", {
+    class: "inbox-answer-form", id: `${id}-context`, novalidate: true,
+    "aria-label": `What its reply drafts read: ${inboxAction(p.action)?.name ?? p.action}, ${p.target}`,
+  },
+  el("p", { class: "muted small", text: "Once saved, the request is triaged again, and its handlers draft its replies again with what you tick. Nothing is sent." }),
+  sources,
+  form.pick.leftOut.size ? el("p", { class: "muted small", text: "The messages you left out stay left out." }) : null,
+  el("p", { class: "form-error", id: `${id}-context-error`, role: "alert", text: form.error }),
+  el("div", { class: "form-actions" },
+    inboxHold(el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-context-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-context`) }, "Cancel"), form.busy),
+    inboxHold(el("button", { type: "submit", class: "btn small primary", "data-inbox-focus": `${key}-context-save`, ...back }, form.busy ? "Saving…" : "Draft again"), form.busy, true)));
+  node.addEventListener("submit", (e) => {
+    e.preventDefault();
+    return inboxSaveContext(run, p, n);
+  });
+  node.addEventListener("keydown", (e) => inboxFormKeys(e, key, `${key}-context`));
+  return node;
+}
+
+/** Saves the Context choice of proposal `p`'s request: the agent keeps it with the request and
+ * triages it again, so its handlers draft again with it. Draft again says "Saving…" meanwhile;
+ * a refusal shows in the form in the agent's words, keeping what was ticked. */
+async function inboxSaveContext(run, p, n) {
+  const key = `${run.id}-${n}`;
+  const form = inboxState.answerForms.get(key);
+  if (!form || form.kind !== "context" || form.busy) return;
+  form.busy = true;
+  form.error = "";
+  renderInbox();
+  try {
+    const answer = await api(`/api/inbox/requests/${encodeURIComponent(run.request)}/context`, {
+      method: "POST", body: JSON.stringify(draftContextChoice(form.pick, true)),
+    });
+    inboxKeep(answer);
+    inboxState.answerForms.delete(key);
+    renderInbox();
+    toast("Saved what its replies read: its handlers draft them again");
+    inboxFocus(`${key}-context`);
+  } catch (err) {
+    form.busy = false;
+    form.error = err.message;
+    renderInbox();
+    inboxFocus(`${key}-context-source-0`);
+  }
 }
 
 /** Opens the grade form of proposal `p`'s practice draft, with its grade if it has one, or

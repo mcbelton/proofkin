@@ -263,6 +263,7 @@ pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Valu
             "kind": back.kind,
             "at_ms": ms(back.at),
         })),
+        "context": request.context,
     });
     if full {
         value["items"] = request.items.iter().map(item_json).collect();
@@ -687,6 +688,7 @@ mod tests {
             grades: Vec::new(),
             held: None,
             back: None,
+            context: Default::default(),
         };
         let json = request_json(&request, false, domain);
         let from = json["from"].as_str().unwrap();
@@ -746,6 +748,7 @@ mod tests {
             grades: Vec::new(),
             held: None,
             back: None,
+            context: Default::default(),
         };
         let json = request_json(&request, false, None);
         let shown = [

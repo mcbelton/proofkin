@@ -156,6 +156,12 @@ pub struct Entry {
     pub root_id: Option<String>,
     /// The question.
     pub question: String,
+    /// The question's formatting, for the owner's reading pane: its Teams HTML through the
+    /// sanitizer (see [`Question::html`]), with secrets redacted; none for a question in plain
+    /// text, and in entries logged before the log kept it. The API sanitizes it again before
+    /// it gives it (see [`super::teams_html::question_html`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_html: Option<String>,
     /// What the stand-in decided.
     pub decision: Decision,
     /// The rule that decided it, 0 to 8 (see [`Judgment::rule`]).
@@ -350,6 +356,7 @@ impl Entry {
             team_id: thread.map(|thread| redacted(&thread.team)),
             root_id: thread.map(|thread| redacted(&thread.root)),
             question: redacted(&question.text),
+            question_html: question.html.as_deref().map(redacted),
             decision: judged.decision,
             rule: judged.rule,
             reason: redacted(&judged.reason),
@@ -556,12 +563,13 @@ fn redacted_source(source: &Source) -> Source {
     }
 }
 
-/// `draft` with secrets redacted from its topic, answer, sources, who it names for the rest
-/// and whether it was sent.
+/// `draft` with secrets redacted from its topic, answer and the answer's HTML, sources, who it
+/// names for the rest and whether it was sent.
 fn redacted_draft(draft: Draft) -> Draft {
     Draft {
         topic: redacted(&draft.topic),
         answer: redacted(&draft.answer),
+        html: draft.html.as_deref().map(redacted),
         sources: draft.sources.iter().map(redacted_source).collect(),
         ask_for_rest: draft.ask_for_rest.as_deref().map(redacted),
         sent: draft.sent.map(Posting::redacted),
@@ -1346,8 +1354,10 @@ mod tests {
             at: now - age,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         }
     }
 

@@ -482,10 +482,12 @@ async fn a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_t
         .iter()
         .map(|c| (c.tool.as_str(), c.purpose.as_str(), c.outcome.as_str()))
         .collect();
+    // The reply's draft read its chat first (#2826), which the fake answers with 404.
     assert_eq!(
         purposes,
         [
             ("ask", "chat-ask", "ok"),
+            ("fetch", "chat-action", "ok"),
             ("create_entity", "chat-action", "ok")
         ]
     );
@@ -501,8 +503,8 @@ async fn a_teams_reply_is_made_once_after_its_sign_off_and_audited_without_its_t
     }
     let (_, usage) = owner.call("GET", "/api/workiq", Value::Null).await;
     assert_eq!(
-        usage["usage"]["today"], 2,
-        "the ask and the change: {usage}"
+        usage["usage"]["today"], 3,
+        "the ask, the chat's read and the change: {usage}"
     );
     owner.agent.shutdown().await;
 }
@@ -752,7 +754,8 @@ async fn a_replys_card_shows_the_mail_it_answers_as_work_iq_reads_it() {
     assert_eq!(
         reads,
         [json!(
-            "/me/messages/AAMkAnaMail?$select=subject,from,toRecipients,ccRecipients"
+            "/me/messages/AAMkAnaMail?$select=subject,from,toRecipients,ccRecipients,\
+             conversationId"
         )]
     );
     let calls = read(&profile.dir.join(FILE)).unwrap();

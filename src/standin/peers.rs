@@ -206,8 +206,10 @@ pub async fn ask(
         at,
         outsiders: None,
         before: Vec::new(),
+        after: Vec::new(),
         clarifies,
         chat_name: None,
+        html: None,
     };
     let absence = away::Absence::now(standin.away, profile);
     let judged = standin

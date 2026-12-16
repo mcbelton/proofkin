@@ -283,6 +283,7 @@ async fn work_items(
             cc_only: false,
             answered: false,
             ask: None,
+            conversation: None,
         });
     }
     let described = project.account.describe(project.repo);
@@ -602,6 +603,7 @@ async fn pull_requests(
             cc_only: false,
             answered: false,
             ask: Some(Ask::ReviewRequest),
+            conversation: None,
         });
     }
     tools.record(

@@ -563,6 +563,7 @@ impl At<'_> {
                 text: text.to_owned(),
                 at: serde_json::Value::Null,
                 acted: None,
+                context: None,
             },
             summary: "Progress on the work it follows through".to_owned(),
             why: format!(
@@ -1151,6 +1152,7 @@ fn note_run(
             text: format!("I've stopped following this up: {owner} takes it from here."),
             at: serde_json::Value::Null,
             acted: None,
+            context: None,
         },
         summary: format!("{owner} takes it over"),
         why: format!("Its follow stopped: {why}"),

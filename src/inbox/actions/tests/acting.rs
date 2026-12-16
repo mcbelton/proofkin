@@ -536,6 +536,299 @@ async fn replies_in_teams_and_to_mail_carry_the_ai_label_by_practice_ask_and_aut
     );
 }
 
+/// A mail of a conversation, as Microsoft Graph lists it: `id`, from `by` (at contoso.com) to
+/// `to` and copying `cc` (addresses), sent `minutes` after `at`, saying `html`.
+fn conversation_mail(
+    at: u64,
+    (id, by, minutes): (&str, &str, u64),
+    (to, cc): (&[&str], &[&str]),
+    html: &str,
+) -> Value {
+    let secs = i64::try_from(at + minutes * 60).unwrap();
+    let people = |list: &[&str]| -> Vec<Value> {
+        list.iter()
+            .map(|address| json!({ "emailAddress": { "address": address } }))
+            .collect()
+    };
+    json!({
+        "id": id,
+        "from": { "emailAddress": { "name": by, "address": format!("{by}@contoso.com") } },
+        "toRecipients": people(to),
+        "ccRecipients": people(cc),
+        "sentDateTime": DateTime::from_timestamp(secs, 0).unwrap().to_rfc3339(),
+        "subject": "Re: the release",
+        "uniqueBody": { "contentType": "html", "content": html },
+    })
+}
+
+/// The conversation `conversation` of Ben's mail m1 to Alice, asked at `at`, as Microsoft
+/// Graph lists its mails: m1, Dana's answer to them both ten minutes later, and Ben's new
+/// question twenty minutes later, the latest.
+fn three_mails(alice: &Alice, conversation: &str, at: u64) {
+    let one = |id: &str, by: &str, minutes: u64, to: &[&str], html: &str| {
+        conversation_mail(at, (id, by, minutes), (to, &[]), html)
+    };
+    let mails = vec![
+        one(
+            "m3",
+            "ben",
+            20,
+            &["alice@contoso.com"],
+            "<p>Thanks. Who approves the hotfix, then?</p>",
+        ),
+        one(
+            "m1",
+            "ben",
+            0,
+            &["alice@contoso.com"],
+            "<p>Who approves the release?</p>",
+        ),
+        one(
+            "m2",
+            "dana",
+            10,
+            &["alice@contoso.com", "ben@contoso.com"],
+            "<p>I do.</p>",
+        ),
+    ];
+    let url = crate::draft_context::conversation_url(conversation);
+    alice.work_iq.serve(&url, list(mails, None));
+}
+
+/// Ben's mail m1 to Alice, of the conversation `conversation`, asked at `at`.
+fn in_conversation(conversation: &str, at: u64) -> Item {
+    let mut asked = mail("m1", "ben@contoso.com", "Who approves the release?", at);
+    asked.conversation = Some(conversation.into());
+    asked
+}
+
+/// Whether one of the Work IQ fetches so far read `url`.
+fn fetched(alice: &Alice, url: &str) -> usize {
+    let batches = alice.work_iq.batches();
+    batches.iter().flatten().filter(|read| *read == url).count()
+}
+
+/// #2826: a mail reply's draft reads the mail's conversation first, once, as the Inbox's Work
+/// IQ call: the model gets its three mails oldest first, the latest marked, in an envelope, as
+/// data; the drafted reply answers the latest mail, still to the asker alone; and the draft
+/// keeps the line saying what it used.
+#[tokio::test]
+async fn a_mail_reply_drafted_from_a_three_mail_conversation_answers_the_latest_mail() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let question = handler("question", &[ActionKind::ReplyMail], Policy::Practice);
+    handlers::add(&alice.profile, question, &[]).unwrap();
+    let answer = propose("reply-mail", "T1", None, "Dana approves the hotfix too.");
+    let model = Model::new(vec![proposing(json!([answer]))]);
+    let conversation = "AAQk-release=1";
+    three_mails(alice, conversation, alice.now());
+
+    let asked = in_conversation(conversation, alice.now());
+    let run = acts.ask(&model, asked, "question", None).await;
+
+    let url = crate::draft_context::conversation_url(conversation);
+    assert_eq!(fetched(alice, &url), 1);
+    assert_eq!(run.workiq_calls, 1);
+    let prompt = &model.prompts()[0];
+    let read = prompt.find("## The mail's conversation").expect(prompt);
+    let (first, latest) = (
+        prompt.find("[the mail asked about] From ben: Re: the release\nWho approves the release?"),
+        prompt.find("[latest] From ben: Re: the release\nThanks. Who approves the hotfix, then?"),
+    );
+    assert!(
+        read < first.unwrap() && first < prompt.find("From dana"),
+        "{prompt}"
+    );
+    assert!(prompt.find("From dana") < latest, "{prompt}");
+    let drafted = did(&run, 1).change.unwrap();
+    let to_ben = json!({ "mail": "m3", "to": "ben@contoso.com", "label": LABEL });
+    assert_eq!(drafted.at, to_ben);
+    let used = run.proposals[0].context.clone().unwrap();
+    assert_eq!(
+        used.line,
+        "Used: The mail's conversation: 3 mails. 2 new mails since the mail."
+    );
+    assert_eq!(used.reply_to.as_deref(), Some("m3"));
+    assert!(acts.posts().is_empty());
+}
+
+/// A colleague's reply to Alice alone, the conversation's newest mail, is one Ben wasn't on:
+/// by auto, the reply to Ben answers his own mail, so the mail it quotes is his, and the model
+/// never read the colleague's words; the line says what was left out.
+#[tokio::test]
+async fn a_mail_reply_by_auto_never_quotes_a_mail_its_recipient_was_not_on() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let question = handler("question", &[ActionKind::ReplyMail], Policy::Auto);
+    handlers::add(&alice.profile, question, &[]).unwrap();
+    let answer = propose("reply-mail", "T1", None, "Dana approves it.");
+    let model = Model::new(vec![proposing(json!([answer]))]);
+    let conversation = "AAQk-release=2";
+    let at = alice.now();
+    let mails = vec![
+        conversation_mail(
+            at,
+            ("m1", "ben", 0),
+            (&["alice@contoso.com"], &[]),
+            "<p>Who approves the release?</p>",
+        ),
+        conversation_mail(
+            at,
+            ("m2", "dana", 10),
+            (&["alice@contoso.com"], &[]),
+            "<p>Between us: the release slips to March.</p>",
+        ),
+    ];
+    let url = crate::draft_context::conversation_url(conversation);
+    alice.work_iq.serve(&url, list(mails, None));
+
+    let run = acts
+        .ask(&model, in_conversation(conversation, at), "question", None)
+        .await;
+
+    let prompt = &model.prompts()[0];
+    assert!(!prompt.contains("slips to March"), "{prompt}");
+    assert!(!prompt.contains("From dana"), "{prompt}");
+    let used = run.proposals[0].context.clone().unwrap();
+    assert_eq!(used.reply_to.as_deref(), Some("m1"));
+    assert!(
+        used.line
+            .contains("Left out 1 mail the recipient wasn't on"),
+        "{}",
+        used.line
+    );
+    let made = did(&run, 1);
+    assert_eq!((made.status, made.policy), (Status::Done, Policy::Auto));
+    let posts = acts.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0].1, "/me/messages/m1/reply");
+    let to_ben = json!([{ "emailAddress": { "address": "ben@contoso.com" } }]);
+    assert_eq!(posts[0].2["message"]["toRecipients"], to_ben);
+}
+
+/// A colleague's newer mail that copied Ben is one he was on: the reply to Ben answers it.
+#[tokio::test]
+async fn a_mail_reply_answers_a_newer_mail_that_copied_its_sender() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let question = handler("question", &[ActionKind::ReplyMail], Policy::Practice);
+    handlers::add(&alice.profile, question, &[]).unwrap();
+    let answer = propose("reply-mail", "T1", None, "Thanks, Dana.");
+    let model = Model::new(vec![proposing(json!([answer]))]);
+    let conversation = "AAQk-release=3";
+    let at = alice.now();
+    let mails = vec![
+        conversation_mail(
+            at,
+            ("m1", "ben", 0),
+            (&["alice@contoso.com"], &[]),
+            "<p>Who approves the release?</p>",
+        ),
+        conversation_mail(
+            at,
+            ("m2", "dana", 10),
+            (&["alice@contoso.com"], &["Ben@contoso.com"]),
+            "<p>I do.</p>",
+        ),
+    ];
+    let url = crate::draft_context::conversation_url(conversation);
+    alice.work_iq.serve(&url, list(mails, None));
+
+    let run = acts
+        .ask(&model, in_conversation(conversation, at), "question", None)
+        .await;
+
+    let prompt = &model.prompts()[0];
+    assert!(prompt.contains("[latest] From dana"), "{prompt}");
+    let drafted = did(&run, 1).change.unwrap();
+    let to_ben = json!({ "mail": "m2", "to": "ben@contoso.com", "label": LABEL });
+    assert_eq!(drafted.at, to_ben);
+    let used = run.proposals[0].context.clone().unwrap();
+    assert_eq!(used.reply_to.as_deref(), Some("m2"));
+    assert!(!used.line.contains("Left out"), "{}", used.line);
+}
+
+/// #2826: with the mail's conversation turned off in the request's Context choice, the reply
+/// is drafted without reading it, from the mail alone, answering the mail itself; the line
+/// says the owner turned it off.
+#[tokio::test]
+async fn a_mail_reply_with_its_conversation_turned_off_drafts_without_it_and_says_so() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let question = handler("question", &[ActionKind::ReplyMail], Policy::Practice);
+    handlers::add(&alice.profile, question, &[]).unwrap();
+    let answer = propose("reply-mail", "T1", None, "I'll ask Dana.");
+    let model = Model::new(vec![proposing(json!([answer]))]);
+    let conversation = "AAQk-release=1";
+    three_mails(alice, conversation, alice.now());
+    let id = alice.ask(
+        in_conversation(conversation, alice.now()),
+        Verdict::Act,
+        Some("question"),
+        None,
+    );
+    Requests::update(&alice.profile, |requests| {
+        let request = requests.requests.iter_mut().find(|r| r.id == id).unwrap();
+        request.context.off.insert("conversation".into());
+        Ok(())
+    })
+    .unwrap();
+
+    acts.look(&model).await;
+
+    let run = alice.runs().of_request(&id)[0].clone();
+    let url = crate::draft_context::conversation_url(conversation);
+    assert_eq!(fetched(alice, &url), 0);
+    assert_eq!(run.workiq_calls, 0);
+    let prompt = &model.prompts()[0];
+    assert!(!prompt.contains("## The mail's conversation"), "{prompt}");
+    assert!(!prompt.contains("I do."), "{prompt}");
+    let drafted = did(&run, 1).change.unwrap();
+    let to_ben = json!({ "mail": "m1", "to": "ben@contoso.com", "label": LABEL });
+    assert_eq!(drafted.at, to_ben);
+    let used = run.proposals[0].context.clone().unwrap();
+    assert_eq!(
+        used.line,
+        "Used the message alone. Drafted without the mail's conversation: you turned it off."
+    );
+    assert!(used.choice.off.contains("conversation"));
+    assert_eq!(used.reply_to, None);
+}
+
+/// #2826: a mail's conversation Microsoft Graph won't give leaves its reply drafted from the
+/// mail alone, answering the mail itself, and the line says why.
+#[tokio::test]
+async fn a_mail_reply_whose_conversation_cant_be_read_drafts_from_the_mail_alone_saying_why() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    let question = handler("question", &[ActionKind::ReplyMail], Policy::Practice);
+    handlers::add(&alice.profile, question, &[]).unwrap();
+    let answer = propose("reply-mail", "T1", None, "I'll ask Dana.");
+    let model = Model::new(vec![proposing(json!([answer]))]);
+    let conversation = "AAQk-release=1";
+    let url = crate::draft_context::conversation_url(conversation);
+    let forbidden = json!({ "statusCode": 403, "data": { "error": { "code": "Forbidden" } } });
+    alice.work_iq.serve(&url, forbidden);
+
+    let asked = in_conversation(conversation, alice.now());
+    let run = acts.ask(&model, asked, "question", None).await;
+
+    assert_eq!(fetched(alice, &url), 1);
+    let prompt = &model.prompts()[0];
+    assert!(!prompt.contains("## The mail's conversation"), "{prompt}");
+    let practiced = did(&run, 1);
+    assert_eq!(practiced.status, Status::Practice);
+    let to_ben = json!({ "mail": "m1", "to": "ben@contoso.com", "label": LABEL });
+    assert_eq!(practiced.change.unwrap().at, to_ben);
+    let used = run.proposals[0].context.clone().unwrap();
+    assert_eq!(
+        used.line,
+        "Used the message alone. Drafted without the mail's conversation couldn't be read: \
+         Microsoft Graph answered 403."
+    );
+    assert_eq!(used.reply_to, None);
+}
+
 /// Each action on a GitHub repository by each policy: reviewing a pull request and approving
 /// it, commenting on an issue, a plan for the repository and filing an issue. practice drafts
 /// each exact change (the pull request, with the head an approval approves; the issue; the
@@ -1092,6 +1385,7 @@ async fn an_action_posts_nothing_for_an_asker_outside_the_organization_or_where_
         text: "Here it is.".into(),
         at: Value::Null,
         acted: None,
+        context: None,
     };
     let outside = "its sender isn't in your organization: a handler replies only to askers in it";
     let drafted = ReplyMail.draft(&acting, &proposal).await;

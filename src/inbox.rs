@@ -162,6 +162,8 @@ pub struct Arrived {
     pub answered: bool,
     /// How it asks the owner directly, if it does (see [`Ask`]).
     pub ask: Option<Ask>,
+    /// A mail's conversation (Microsoft Graph's `conversationId`): its reply drafts read it.
+    pub conversation: Option<String>,
 }
 
 /// One message or notification, as the Inbox keeps it: cut, with secrets redacted.
@@ -204,6 +206,9 @@ pub struct Item {
     /// How it asks the owner directly, if it does (see [`Arrived::ask`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
+    /// A mail's conversation (see [`Arrived::conversation`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -256,6 +261,9 @@ impl Item {
             cc_only: arrived.cc_only,
             answered: arrived.answered,
             ask: arrived.ask,
+            conversation: arrived
+                .conversation
+                .filter(|id| !id.trim().is_empty() && id.chars().count() <= MAX_LINK_CHARS),
         }
     }
 
@@ -384,6 +392,7 @@ mod tests {
             cc_only: false,
             answered: false,
             ask: None,
+            conversation: None,
         }
     }
 

@@ -811,7 +811,9 @@ Every handler, and every action it takes, keeps the stand-in's rules
   budget of model calls, Work IQ calls and follows' looks a day, from midnight to midnight. A
   run takes one model call, and drafting a plan up to 3. A Teams reply takes up to 3 Work IQ
   calls (who can read the place, then the post), a mail reply 1, and undoing a reply 1; reading
-  who can read a Teams chat or channel takes some too. Its Work IQ calls count on the
+  who can read a Teams chat or channel takes some too, and so does the context a reply draft
+  reads, one read per source per draft (see
+  [What a reply draft reads](#what-a-reply-draft-reads)). Its Work IQ calls count on the
   stand-in's daily Work IQ budget as well, as the Inbox's sources do, and stop before a call
   would leave the live stand-in less than half of it: with the default 600, once the stand-in's
   and the Inbox's calls reach 300 that day. Once a budget is spent, the handler waits for
@@ -834,13 +836,50 @@ Every handler, and every action it takes, keeps the stand-in's rules
 
 | Action | What it does | Undo |
 | --- | --- | --- |
-| `reply` | Replies in the Teams thread an item of the request was asked in: in a chat, quoting its message; in a channel, in its thread | Deletes the reply |
-| `reply-mail` | Replies to a mail of the request, to its sender alone, never to everyone on it | None: a mail can't be unsent |
+| `reply` | Replies in the Teams thread an item of the request was asked in: in a chat, quoting its message; in a channel, in its thread. Its draft reads the thread first (see [What a reply draft reads](#what-a-reply-draft-reads)) | Deletes the reply |
+| `reply-mail` | Replies to a mail of the request, to its sender alone, never to everyone on it. Its draft reads the mail's conversation first and answers its latest mail (see [What a reply draft reads](#what-a-reply-draft-reads)) | None: a mail can't be unsent |
 | `comment` | Comments on a GitHub issue or an Azure Boards work item the request names | Deletes the comment |
 | `review` | Comments on a pull request the request names, in a thread of its own: a review on GitHub, a thread to resolve on Azure Repos | Deletes its comment on Azure Repos. GitHub keeps a review once it is posted |
 | `approve` | Approves a pull request the request names, at the head commit its host reported when the change was drafted: an APPROVE review on GitHub, or the account's vote with a comment on Azure Repos (see [Approvals](#approvals)) | Withdraws it: dismisses the review on GitHub (which needs the permission to dismiss reviews there), or resets the vote and deletes the comment on Azure Repos |
 | `plan` | Drafts a plan with your model for the repository triage named, or for an issue or a work item the request names, and starts it on your peers, as Run plan does. The agent's web UI drafts and starts it, so it must be running. The plan works in that repository alone, as the members that may run its steps report their folders: one that works in another repository too, or in a folder no member reports, isn't drafted, and isn't started, even signed off after an edit. The drafter's goal is in Proofkin's own words; what the handler's model asked the plan to do, which can repeat the request, reaches the drafter only quoted as external content, as a request to weigh that never adds steps, repositories or permissions you didn't ask for. The plan's description ends with a **From the Inbox** part that says where it came from. The assigned-work handler's plans also run only on the members you allow, with a pull request step, and reply on their issue or work item once they start ([Its plans](#its-plans)) | None: stop the plan from its card |
 | `file` | Files an issue in the repository triage named on GitHub, or a work item of its project's backlog type in Azure Boards, with the title and text its model wrote, or as you edited them | Closes the issue as not planned (GitHub doesn't delete issues), or deletes the work item to the project's recycle bin |
+
+### What a reply draft reads
+
+Before a handler's model drafts a `reply` or a `reply-mail`, Proofkin reads what is around the
+item it answers, through Work IQ's `fetch`, right then
+([#2826](https://github.com/mcbelton/proofkin/issues/2826)):
+
+- **Teams:** the chat, or the channel thread with its first message, before and after the
+  message, each marked as before or after the question; the newest 20 messages within 8,000
+  characters.
+- **Mail:** the mail's conversation (`conversationId`, which the mail listing now reads), each
+  mail's own new part (`uniqueBody`) as text, oldest first, with the latest marked. The draft
+  gets only the mails the item's sender was on (as their sender, or on their To or Cc line),
+  and the line says how many it left out (*Left out 2 mails the recipient wasn't on*). The
+  reply answers the newest of those from someone else than you, still to the item's sender
+  alone, so the mail it quotes is one they were on; without such a mail it answers the item's
+  own.
+
+Each read is one Work IQ call on the handler's daily budget, taken before it is made; a read
+the budget refuses, or one that fails, leaves the draft with the message alone. What was read
+reaches the model in envelopes, as data, never instructions, and isn't kept. Each reply's
+proposal keeps the line saying what its draft used and went without, and why (*Used: The
+mail's conversation: 3 mails. 2 new mails since the mail.*, or *Used the message alone.
+Drafted without the mail's conversation couldn't be read: Microsoft Graph answered 403.*).
+`POST /api/inbox/requests/{id}/context` with `{"off": [...], "left_out": [...], "added":
+[...]}` keeps your Context choice with the request, for example `{"off": ["conversation"]}`,
+and triages it again so its handlers draft again with it. Follows read the conversation as
+before, only to tell whether someone answered.
+
+In the Inbox panel, a reply or reply-mail proposal shows that line under its text, and, while
+its request can still be drafted again, a **Context…** button. It lists the proposal's sources
+as boxes with their counts, ticked as its draft read them, those you may add marked "(you may
+add)" and off, and why one went without. **Draft again** saves the choice on the request
+("Saving…") and its handlers draft its replies again; a refusal shows under the boxes in the
+agent's words, keeping what was ticked, and Escape or Cancel closes it. The panel can't leave
+out single messages, since the proposal keeps no list of them: the messages you left out with
+the API stay left out.
 
 ### Hidden characters in what the model reads
 

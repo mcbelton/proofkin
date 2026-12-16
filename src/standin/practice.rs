@@ -493,8 +493,10 @@ mod tests {
             at: NOW - 3600,
             outsiders: None,
             before: Vec::new(),
+            after: Vec::new(),
             clarifies: None,
             chat_name: None,
+            html: None,
         };
         let reason = "the confidence score 90 is at or above post-at 80".to_owned();
         let source = Source {

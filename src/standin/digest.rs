@@ -1600,8 +1600,10 @@ mod tests {
                 at: at as u64,
                 outsiders: None,
                 before: Vec::new(),
+                after: Vec::new(),
                 clarifies: None,
                 chat_name: None,
+                html: None,
             };
             let answer = decision == Decision::Answer;
             let sources = vec![Source {
