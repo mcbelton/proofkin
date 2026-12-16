@@ -1298,6 +1298,7 @@ mod tests {
                 exit_code: Some(101),
                 passed: false,
                 fails_without_change: anyway,
+                timed_out_to_ci: false,
                 millis: 1000,
                 output: "boom".into(),
                 cost: None,

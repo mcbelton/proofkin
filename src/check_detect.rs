@@ -1405,6 +1405,7 @@ jobs:
             exit_code: Some(if passed { 0 } else { 1 }),
             passed,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1200,
             output: String::new(),
             cost: None,

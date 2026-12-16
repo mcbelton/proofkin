@@ -2519,6 +2519,8 @@ pub(crate) async fn run_plan_reporting(
                     // The checks the folder's pull request CI also runs: left to that CI, or
                     // run on the worker, as the plan or the profile says.
                     if task.for_pull_request {
+                        // A check changed that times out may be left to that CI too (#2790).
+                        task.timeouts_to_ci = true;
                         let left = left_to_ci(checks_mode(), &peer, step, &history);
                         if !left.is_empty() {
                             task.checks.retain(|name| !left.contains(name));

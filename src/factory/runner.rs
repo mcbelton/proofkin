@@ -1788,6 +1788,7 @@ mod tests {
                 exit_code: Some(if *passed { 0 } else { 1 }),
                 passed: *passed,
                 fails_without_change: false,
+                timed_out_to_ci: false,
                 millis: 5,
                 output: String::new(),
                 cost: None,

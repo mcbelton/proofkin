@@ -107,6 +107,11 @@ fn merged_head_checks(
         let decided = crate::pulls::ci_decided(&deferred, pull);
         *output += &format!("\n\n{decided}");
     }
+    let timed_out = crate::pulls::timed_out_checks(signed);
+    if let Some(pull) = pull.as_ref().filter(|_| !timed_out.is_empty()) {
+        let decided = crate::pulls::ci_decided_timed_out(&timed_out, pull);
+        *output += &format!("\n\n{decided}");
+    }
     let left = &signed.left_to_ci;
     if let Some(pull) = pull.as_ref().filter(|_| !left.is_empty()) {
         *output += &format!("\n\n{}", crate::pulls::ci_left(left, pull));
@@ -2916,6 +2921,7 @@ mod tests {
             exit_code: Some(101),
             passed: false,
             fails_without_change: true,
+            timed_out_to_ci: false,
             millis: 1000,
             output: "boom".into(),
             cost: None,
