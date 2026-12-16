@@ -587,11 +587,15 @@ fn whole_suite(name: &str, command: &str) -> bool {
 }
 
 /// Whether the pull request's CI runs the folder's tests, for work in `dir` whose plan left
-/// `left_to_ci` to that CI: where CI-fix rounds leave the whole suite to it (#2246,
-/// [`crate::pulls::checks_run_in_ci`]), or the folder's CI checks include one that runs its
-/// whole suite ([`whole_suite`]).
+/// `left_to_ci` to that CI: the plan left it a check that runs the whole suite
+/// ([`whole_suite`]), the repository's plan conventions say `checks: ci`
+/// ([`crate::pulls::checks_run_in_ci`]), or the folder's CI checks include one that runs its
+/// whole suite. Leaving it only other checks, such as `fmt`, is no such reason.
 pub(super) fn ci_runs_tests(share: &Share, dir: &Path, left_to_ci: &[String]) -> bool {
-    crate::pulls::checks_run_in_ci(dir, left_to_ci)
+    left_to_ci
+        .iter()
+        .any(|name| whole_suite(name, share.checks.get(name).map_or("", String::as_str)))
+        || crate::pulls::checks_run_in_ci(dir, &[])
         || share.ci_checks.iter().any(|name| {
             share
                 .checks
@@ -4208,6 +4212,34 @@ mod tests {
         assert_eq!(run, ["fmt", "claims", "clippy"]);
         task.for_pull_request = false;
         assert!(checks_to_run(&task, &share, true).0.is_empty());
+    }
+
+    /// Issue #2790: check changed leaves its tests to the pull request's CI only where that CI
+    /// runs them: the plan left it a check that runs the whole suite, the folder's CI checks
+    /// include one, or the repository's conventions say `checks: ci`. A plan that left it only
+    /// `fmt` or `clippy` isn't one.
+    #[test]
+    fn only_a_whole_suite_check_left_to_ci_lets_check_changed_leave_tests_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = ci_share(&[]);
+        let left = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert!(!ci_runs_tests(&share, dir.path(), &left(&[])));
+        assert!(!ci_runs_tests(
+            &share,
+            dir.path(),
+            &left(&["fmt", "clippy"])
+        ));
+        assert!(ci_runs_tests(&share, dir.path(), &left(&["fmt", "test"])));
+        assert!(ci_runs_tests(&share, dir.path(), &left(&["claims"])));
+        assert!(ci_runs_tests(
+            &ci_share(&["test"]),
+            dir.path(),
+            &left(&["fmt"])
+        ));
+        std::fs::create_dir_all(dir.path().join(".proofkin")).unwrap();
+        let conventions = dir.path().join(crate::plan::conventions::FILE);
+        std::fs::write(conventions, "---\nchecks: ci\n---\n").unwrap();
+        assert!(ci_runs_tests(&share, dir.path(), &left(&["fmt"])));
     }
 
     /// A model that records each task's prompt and what `a.txt` held when it ran, then

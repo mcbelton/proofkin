@@ -865,10 +865,9 @@ pub(crate) async fn run_reporting(
         );
         return (done(true, notes.join("\n")), skipped);
     }
-    let ran = run_tests(dir, &tests, env, deadline, &mut progress).await;
-    if let Some(mut stopped) = ran.stopped {
-        stopped.name = CHANGED.to_owned();
-        return (stopped, skipped);
+    let mut ran = run_tests(dir, &tests, env, deadline, &mut progress).await;
+    if let Some(stopped) = ran.stopped.take() {
+        return (stopped_after(stopped, &ran, &tests, notes), skipped);
     }
     let names: Vec<String> = tests.iter().map(|t| t.name.clone()).collect();
     let mut summary = vec![format!(
@@ -944,6 +943,51 @@ pub(crate) async fn run_reporting(
     (done(passed, output), skipped)
 }
 
+/// The result of check changed whose runs of `tests` stopped (`stopped`) before they all ran
+/// (`ran`), with the check's `notes`. A run that timed out after earlier runs found failures
+/// (a failed test, or a failure that named none, such as a build error) fails the check on
+/// those failures, so it is no timeout that can be left to the pull request's CI (#2790):
+/// with no time left, a failed test the commit the step started from has isn't run there,
+/// and counts. Any other stop is the check's result as it was.
+fn stopped_after(
+    mut stopped: CheckResult,
+    ran: &Ran,
+    tests: &[&Selected],
+    notes: Vec<String>,
+) -> CheckResult {
+    stopped.name = CHANGED.to_owned();
+    let failed: Vec<String> = tests
+        .iter()
+        .filter(|t| ran.outcomes.get(&t.name) == Some(&Outcome::Failed))
+        .map(|t| t.name.clone())
+        .collect();
+    let timed_out = format!("check {CHANGED} timed out after ");
+    let Some(why) = stopped
+        .stop_reason()
+        .filter(|why| why.starts_with(&timed_out))
+    else {
+        return stopped;
+    };
+    if failed.is_empty() && !ran.unexplained {
+        return stopped;
+    }
+    let mut summary = vec![format!("Stopped before it ran every test: {why}.")];
+    if ran.unexplained {
+        summary.push("A run failed before it said which tests failed (see above).".to_owned());
+    }
+    if !failed.is_empty() {
+        summary.push(format!("Failed: {}.", named(&failed)));
+    }
+    summary.extend(notes);
+    stopped.passed = false;
+    stopped.exit_code = Some(1);
+    stopped.output = crate::evidence::tail(
+        &crate::redact::redact(&[ran.failed_runs.join("\n\n"), summary.join("\n")].join("\n\n")).0,
+        OUTPUT_KEPT,
+    );
+    stopped
+}
+
 /// The outcomes of `tests` on the commit the step started from, in a clean checkout of it.
 /// It builds into the step's folder's `target` unless `CARGO_TARGET_DIR` says where, so
 /// what both share is built once.
@@ -990,6 +1034,66 @@ fn named(names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2790: when a later target's run of check changed times out after an earlier
+    /// one found a failed test or a build error, the check fails on that failure, and isn't
+    /// left to the pull request's CI as a timeout. A timeout with no failure before it is.
+    #[test]
+    fn a_timeout_after_a_known_failure_fails_check_changed_rather_than_go_to_ci() {
+        let test = |name: &str| Selected {
+            unit: Unit {
+                package: String::new(),
+                target: Target::Lib,
+            },
+            name: name.to_owned(),
+            added: true,
+        };
+        let (added, slow) = (test("tests::added"), test("tests::slow"));
+        let tests = [&added, &slow];
+        let timed_out = CheckResult {
+            name: CHANGED.to_owned(),
+            command: "cargo test --lib".into(),
+            exit_code: None,
+            passed: false,
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            millis: 1_800_000,
+            output: "timed out after 1800s".into(),
+            cost: None,
+        };
+        let ran = |outcomes: &[(&str, Outcome)], unexplained: bool| Ran {
+            outcomes: outcomes
+                .iter()
+                .map(|(n, o)| ((*n).to_owned(), *o))
+                .collect(),
+            failed_runs: vec!["$ cargo test --lib\nerror".into()],
+            unexplained,
+            stopped: None,
+        };
+        let notes = || vec!["a note".to_owned()];
+
+        for (earlier, says) in [
+            (
+                ran(&[("tests::added", Outcome::Failed)], false),
+                "Failed: `tests::added`.",
+            ),
+            (ran(&[], true), "A run failed before it said"),
+        ] {
+            let mut result = stopped_after(timed_out.clone(), &earlier, &tests, notes());
+            result.leave_timeout_to_ci();
+            assert_eq!(result.stop_reason(), None, "{}", result.output);
+            assert!(result.blocks(true), "{}", result.output);
+            for part in [says, "timed out after 1800s", "a note"] {
+                assert!(result.output.contains(part), "{}", result.output);
+            }
+        }
+
+        let passed = ran(&[("tests::added", Outcome::Passed)], false);
+        let mut result = stopped_after(timed_out.clone(), &passed, &tests, notes());
+        assert_eq!(result, timed_out);
+        result.leave_timeout_to_ci();
+        assert!(!result.blocks(true));
+    }
 
     #[test]
     fn test_functions_are_found_by_their_attribute_with_their_module_path_and_text() {

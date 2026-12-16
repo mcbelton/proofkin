@@ -459,20 +459,52 @@ fn runs_whole_suite(name: &str) -> bool {
 
 /// What a `// decision:` line of plan `text` says of running the whole suite on a worker
 /// (#2835): the first that names a check that runs it in a `verify=`, or names the suite on
-/// the worker or locally without leaving it to CI ("the suite runs in CI" is no such reason).
+/// the worker or locally, in a clause that doesn't say not to (`never`, `don't`, `avoid`…).
+/// One that leaves the suite to CI ("the suite runs in CI") is no such reason either way.
 fn suite_decision(text: &str) -> Option<&str> {
+    const NEGATIONS: [&str; 15] = [
+        "never",
+        "not",
+        "no",
+        "nor",
+        "don't",
+        "dont",
+        "avoid",
+        "without",
+        "cannot",
+        "can't",
+        "shouldn't",
+        "mustn't",
+        "won't",
+        "doesn't",
+        "isn't",
+    ];
     let names_suite = |said: &str| {
-        let lower = said.to_lowercase();
-        let in_verify = lower
-            .split(|c: char| c.is_whitespace() || "`'\"()".contains(c))
-            .filter_map(|word| word.strip_prefix("verify="))
-            .any(|checks| checks.split(',').any(runs_whole_suite));
-        let on_worker = lower.contains("suite")
-            && (lower.contains("worker") || lower.contains("local"))
-            && !["in ci", "ci runs", "to ci", "to the ci", "by ci"]
-                .iter()
-                .any(|ci| lower.contains(ci));
-        in_verify || on_worker
+        let lower = said.to_lowercase().replace('’', "'");
+        if ["in ci", "ci runs", "to ci", "to the ci", "by ci"]
+            .iter()
+            .any(|ci| lower.contains(ci))
+        {
+            return false;
+        }
+        let on_worker = lower.contains("worker") || lower.contains("local");
+        lower.split(|c: char| ".;:!?".contains(c)).any(|clause| {
+            let words: Vec<&str> = clause
+                .split(|c: char| c.is_whitespace() || "`\"()".contains(c))
+                .map(|word| word.trim_matches(|c: char| "',".contains(c)))
+                .filter(|word| !word.is_empty())
+                .collect();
+            let in_verify = |word: &&str| {
+                word.strip_prefix("verify=")
+                    .is_some_and(|checks| checks.split(',').any(runs_whole_suite))
+            };
+            let suite = words.iter().position(in_verify).or_else(|| {
+                on_worker
+                    .then(|| words.iter().position(|word| word.starts_with("suite")))
+                    .flatten()
+            });
+            suite.is_some_and(|at| !words[..at].iter().any(|word| NEGATIONS.contains(word)))
+        })
     };
     text.lines()
         .filter_map(|line| line.trim().strip_prefix(crate::plan_draft::DECISION_PREFIX))
@@ -2336,6 +2368,28 @@ mod tests {
                 .all(|s| !s.checks.contains(&"test".to_owned())),
             "{applied}"
         );
+    }
+
+    /// Issue #2835: a `// decision:` line that says not to run the whole suite, or leaves it to
+    /// CI, is no reason to run it on the worker, whether it names a `verify=` or the suite; one
+    /// that says why the worker runs it is, even when another clause of it says no.
+    #[test]
+    fn a_decision_against_running_the_whole_suite_is_no_reason_to_run_it() {
+        let plan = |said: &str| format!("// decision: {said}\nfix @w1:app verify=test Do it");
+        for against in [
+            "Never use `verify=test`; CI runs the whole suite",
+            "Never use `verify=test`",
+            "Don’t add verify=fmt,claims to the review",
+            "don't run the whole suite on the worker",
+        ] {
+            assert_eq!(suite_decision(&plan(against)), None, "{against}");
+        }
+        for why in [
+            "the review keeps `verify=test`: CI can't run the GPU tests",
+            "the review runs the whole suite on the worker: CI can't run the GPU tests",
+        ] {
+            assert_eq!(suite_decision(&plan(why)), Some(why));
+        }
     }
 
     /// Issue #2835: drafting takes the checks that run the whole suite out of the model steps
