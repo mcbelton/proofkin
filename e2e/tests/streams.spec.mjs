@@ -203,6 +203,9 @@ test.describe("connections to the agent", () => {
       const failed = page.waitForEvent("requestfailed", (r) => r.url().includes(`/api/scopes/skills/${skill}`));
       const was = (await call(agent, "GET", `/api/skills/${skill}`)).sharing.scope;
       await pickOtherScope(page);
+      // Paused, the page's clock moves only as the test moves it: the time the steps below take
+      // (the click, waiting for the request to be held) doesn't bring its 15 s nearer.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
       const save = page.locator("#run-sharing-save");
       await save.click();
       await expect(save).toHaveText("Saving…");
