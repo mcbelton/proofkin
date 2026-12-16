@@ -1052,6 +1052,9 @@ struct ServedTask {
     /// The work it holds this agent busy with; a pull request step sets it aside between
     /// its looks at its pull request, so an upgrade can install meanwhile (#2782).
     work: peer_upgrade::WorkSlot,
+    /// Why its model works without the checks tool (#2781): each progress it reports says so,
+    /// its checks' and commit's too. A pull request step's rounds keep theirs in [`PullAsks`].
+    checks_tool: Option<Box<str>>,
 }
 
 impl ServedTask {

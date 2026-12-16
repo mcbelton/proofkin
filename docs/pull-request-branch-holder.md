@@ -175,7 +175,11 @@ hours it refused the upgrade (**this agent did not become idle within 6 hours**)
 step holds the member busy only while it looks at its pull request and runs its rounds and
 checks. Between its looks, the member is idle as far as an upgrade goes: it installs one it
 was asked for, or found itself, and restarts. Its branches stay: the branch is on GitHub and
-in its clone, and housekeeping keeps a branch with an open pull request.
+in its clone, and housekeeping keeps a branch with an open pull request. A round that waits
+to try again with checked work an earlier try kept, as when GitHub failed for a moment after
+its checks passed, still holds the member busy until that try: only the step has that work.
+Going offline when idle is not an upgrade: it waits for the step to end, as for any accepted
+work.
 
 As the member restarts, the step answers the boss as a member installing an upgrade does
 (**This agent is installing a Proofkin upgrade; try again shortly**), not as a member its

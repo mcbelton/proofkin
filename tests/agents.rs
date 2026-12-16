@@ -7369,22 +7369,21 @@ async fn run_empty_attempts_with(
     (states, asked)
 }
 
-/// Issue #2781: a step whose worker's `task-checks` program fails as it starts, as one of
-/// another release that doesn't take an argument it is given does, runs its model without
-/// the checks tool: its instructions don't mention `run_check`, and its output says why, with
-/// the program's exit code and first line on stderr.
-#[tokio::test]
-async fn a_step_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_run_check() {
-    const SAID: &str = "error: unexpected argument '--named-tests' found";
-    let bin = tempfile::tempdir().unwrap();
-    let program = if cfg!(windows) {
-        let path = bin.path().join("task-checks.cmd");
-        let script = format!("@echo off\r\n>&2 echo {SAID}\r\nexit /b 2\r\n");
+/// What [`failing_task_checks`] says on stderr as it fails at start.
+const TASK_CHECKS_REFUSAL: &str = "error: unexpected argument '--named-tests' found";
+
+/// A `task-checks` program in `dir` that fails as it starts, as one of another release that
+/// doesn't take an argument it is given does: it says so on stderr and exits 2.
+fn failing_task_checks(dir: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        let path = dir.join("task-checks.cmd");
+        let script = format!("@echo off\r\n>&2 echo {TASK_CHECKS_REFUSAL}\r\nexit /b 2\r\n");
         std::fs::write(&path, script).unwrap();
         path
     } else {
-        let path = bin.path().join("task-checks");
-        std::fs::write(&path, format!("#!/bin/sh\necho \"{SAID}\" >&2\nexit 2\n")).unwrap();
+        let path = dir.join("task-checks");
+        let script = format!("#!/bin/sh\necho \"{TASK_CHECKS_REFUSAL}\" >&2\nexit 2\n");
+        std::fs::write(&path, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -7392,7 +7391,17 @@ async fn a_step_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_
             std::fs::set_permissions(&path, executable).unwrap();
         }
         path
-    };
+    }
+}
+
+/// Issue #2781: a step whose worker's `task-checks` program fails as it starts, as one of
+/// another release that doesn't take an argument it is given does, runs its model without
+/// the checks tool: its instructions don't mention `run_check`, and its output says why, with
+/// the program's exit code and first line on stderr.
+#[tokio::test]
+async fn a_step_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_run_check() {
+    let bin = tempfile::tempdir().unwrap();
+    let program = failing_task_checks(bin.path());
     let text = "impl @worker:app verify=stamp make feature";
     let (states, asked) = run_empty_attempts_with(text, true, |config| {
         config.task_checks = Some(program);
@@ -7404,13 +7413,96 @@ async fn a_step_whose_checks_tool_fails_at_start_says_why_and_its_prompt_has_no_
     let StepState::Done { output, .. } = &states["impl"] else {
         panic!("{:?}", states["impl"]);
     };
-    let why = format!("checks tool unavailable: task-checks exited 2 at start: {SAID}");
+    let why =
+        format!("checks tool unavailable: task-checks exited 2 at start: {TASK_CHECKS_REFUSAL}");
     assert!(
         output.contains(&format!(
             "Its model worked without the checks tool ({why})."
         )),
         "{output}"
     );
+}
+
+/// Issue #2781: a step whose model had no checks tool, as its `task-checks` program failed at
+/// start, and whose model then changed nothing that a later step builds on, fails saying why
+/// its model had no tool too.
+#[tokio::test]
+async fn a_step_that_fails_for_no_changes_still_says_why_its_model_had_no_checks_tool() {
+    let bin = tempfile::tempdir().unwrap();
+    let program = failing_task_checks(bin.path());
+    let (states, _) = run_empty_attempts_with(EMPTY_WORK_WITH_REVIEW, false, |config| {
+        config.task_checks = Some(program);
+    })
+    .await;
+    let StepState::Failed { error, .. } = &states["impl"] else {
+        panic!("{:?}", states["impl"]);
+    };
+    let why =
+        format!("checks tool unavailable: task-checks exited 2 at start: {TASK_CHECKS_REFUSAL}");
+    assert!(
+        error.contains("the model changed nothing, and step review builds on this step's work"),
+        "{error}"
+    );
+    assert!(
+        error.ends_with(&format!(
+            "\n\nIts model worked without the checks tool ({why})."
+        )),
+        "{error}"
+    );
+}
+
+/// Issue #2781: a step whose model works without the checks tool says why in what it reports
+/// while its checks run after the model, not only while its model works.
+#[tokio::test]
+async fn a_step_without_its_checks_tool_says_why_while_its_checks_run() {
+    let bin = tempfile::tempdir().unwrap();
+    let program = failing_task_checks(bin.path());
+    let repo = git_repo();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::Full,
+            [("test".into(), "echo checked".into())].into(),
+            false,
+        )
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker
+        .start_with(|config| config.task_checks = Some(program))
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let task = LlmTask::new(Provider::Copilot, "read the code")
+        .in_share("app")
+        .with_checks(vec!["test".into()], None);
+    let mut seen = Vec::new();
+    let done = timeout(
+        wait(),
+        boss.send_task(worker.id(), task, None)
+            .unwrap()
+            .finish(|p| seen.push(p)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(done.ok, "{}", done.output);
+    let why =
+        format!("checks tool unavailable: task-checks exited 2 at start: {TASK_CHECKS_REFUSAL}");
+    let checking: Vec<&Progress> = seen.iter().filter(|p| p.phase == Phase::Checking).collect();
+    assert!(!checking.is_empty(), "{seen:?}");
+    for progress in checking {
+        assert_eq!(
+            progress.checks_tool.as_deref(),
+            Some(why.as_str()),
+            "{progress:?}"
+        );
+    }
 }
 
 /// Issue #1768: a step whose model's shell runs in the sandbox (full access in its folder) is

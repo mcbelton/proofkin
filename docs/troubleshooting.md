@@ -511,7 +511,8 @@ ran those tests in its shell and they failed
   a command of its own, or a `cargo test` check for tests named by `TARGET::NAME`);
 - the provider isn't Codex.
 
-If one doesn't, the model works without the tool, and its card says why while it works:
+If one doesn't, the model works without the tool, and its card says why while it works and
+while the checks after it run:
 `checks tool not offered:` no task-checks program, the task (or round) lacks full access,
 the task has no check the tool runs, or the provider is Codex.
 

@@ -860,6 +860,7 @@ impl Inner {
                 branch: task.pull_request.as_ref().map(|ask| ask.branch.clone()),
                 sessions: crate::housekeeping::SessionIds::default(),
                 work: peer_upgrade::WorkSlot::default(),
+                checks_tool: None,
             },
         );
         Some(stop)
@@ -1062,6 +1063,13 @@ impl Inner {
                     progress.checks_tool =
                         asks.checks_tool.lock().unwrap().as_deref().map(Into::into);
                 }
+            }
+            // A step's model's missing checks tool, in all it reports after it too (#2781).
+            if progress.checks_tool.is_none() {
+                progress.checks_tool = served
+                    .running
+                    .get(&(*peer, task_id))
+                    .and_then(|task| task.checks_tool.clone());
             }
         }
         if progress.retro.is_none() {

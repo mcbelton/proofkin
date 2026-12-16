@@ -870,7 +870,7 @@ impl Inner {
         let mut tried: HashMap<(String, String), RetryRound> = HashMap::new();
         // Heads whose CI this step cancelled, or tried to, because they conflicted.
         let mut cancelled_heads: HashSet<String> = HashSet::new();
-        let mut round_watch = None;
+        let mut round_watch: Option<std::sync::Arc<tokio::sync::Mutex<MaintenanceRounds>>> = None;
         let mut review_note = String::new();
         let mut ci_note = String::new();
         let mut last_wait = String::new();
@@ -991,7 +991,14 @@ impl Inner {
             if let Some(why) = asks.lessons_stopped.lock().unwrap().clone() {
                 bail!("{}{why}", crate::pulls::LESSONS_BLOCKED);
             }
-            work.set_aside();
+            // A round that waits to try again with checked work an earlier try kept still
+            // holds it: only this step has that work (#1588).
+            let keeps = round_watch
+                .as_ref()
+                .is_some_and(|rounds| rounds.try_lock().is_ok_and(|r| r.holds_kept_work()));
+            if !keeps {
+                work.set_aside();
+            }
             retry_requested |= tokio::select! {
                 () = tokio::time::sleep(poll_after) => false,
                 () = retry_signal.notified() => true,

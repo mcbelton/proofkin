@@ -1653,6 +1653,9 @@ impl Inner {
                 tool_guidance = crate::checks_mcp::sandbox_guidance(&offers);
             }
         }
+        if let Some(served) = self.served.lock().unwrap().running.get_mut(&(*id, task_id)) {
+            served.checks_tool = checks_tool.as_deref().map(Into::into);
+        }
         // A Work IQ server becomes this task's own address on this machine, with a bearer
         // that stops working when the task ends: the model never gets the account's token.
         // What it sees is for the task's requester (a grant revoked since counts). A task for
@@ -2282,10 +2285,12 @@ Your task:
                     let reply = reports.last().map_or("", String::as_str);
                     if used == attempts {
                         let reply = reply.trim_end();
-                        if reply.is_empty() {
-                            bail!("{why}");
-                        }
-                        bail!("{reply}\n\n{why}");
+                        let failed = if reply.is_empty() {
+                            why
+                        } else {
+                            format!("{reply}\n\n{why}")
+                        };
+                        bail!("{}", with_task_notes(failed, &updates));
                     }
                     prompt.prompt = crate::evidence::no_changes_prompt(&asked, &why, reply);
                     reports.push(format!(

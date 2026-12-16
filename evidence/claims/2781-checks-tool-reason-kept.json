@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "CHECKS-TOOL-REASON-KEPT-2781",
+      "area": "agents",
+      "claim": "A plan step whose model works without the checks tool says why in each progress it reports from then on, including while the checks after its model run, not only while its model works. A step whose task-checks program failed at start, and that fails because its model changed nothing a later step builds on, still ends its error with \"Its model worked without the checks tool (...).\" (issue #2781).",
+      "tests": [
+        "agents::a_step_without_its_checks_tool_says_why_while_its_checks_run",
+        "agents::a_step_that_fails_for_no_changes_still_says_why_its_model_had_no_checks_tool"
+      ]
+    }
+  ]
+}

@@ -178,6 +178,12 @@ impl WorkSlot {
         }
     }
 
+    /// It set its work aside: it holds off no upgrade, but is still accepted work, which going
+    /// offline when idle waits for (#2782).
+    pub(super) fn is_aside(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), Slot::Aside)
+    }
+
     /// It holds this agent busy.
     #[cfg(test)]
     pub(super) fn holds(&self) -> bool {
