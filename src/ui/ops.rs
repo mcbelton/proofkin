@@ -261,6 +261,8 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
         &skills,
         profile.config.plan_checks,
     ));
+    // Its steps that run the whole suite where the conventions leave it to CI (#2835).
+    problems.extend(conventions.suite_runs(&plan, text, &peers, &squads));
     // Its steps that change a shared doc their repository's branch doesn't have (#2487).
     if let Ok(store) = crate::github::RepoStore::load(&profile.repos_path()) {
         conventions.read_missing_docs(&store).await;

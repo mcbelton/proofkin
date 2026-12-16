@@ -528,6 +528,15 @@ pub struct Offers {
     /// With --changed-from: the folder the checkouts for its checks go in.
     #[arg(long, value_name = "PATH", requires = "changed_from")]
     pub changed_root: Option<PathBuf>,
+    /// With --changed-from: the task's work goes to a pull request whose CI runs the folder's
+    /// tests, so check changed leaves a selection too large for this worker to it, as the
+    /// runtime's does (#2790).
+    #[arg(long, requires = "changed_from")]
+    pub changed_ci: bool,
+    /// With --changed-ci: the folder's check that runs its whole suite with the test command,
+    /// whose recorded time on this worker estimates how long the selection takes.
+    #[arg(long, value_name = "CHECK", requires = "changed_from")]
+    pub suite_check: Option<String>,
     /// Offer tests the model names.
     #[arg(long)]
     pub named_tests: bool,
@@ -565,6 +574,35 @@ impl Offers {
             offers.changed_root = Some(root.to_path_buf());
         }
         offers
+    }
+
+    /// Has its check changed leave a selection too large for this worker to the pull request's
+    /// CI, as the runtime's does where the task's work goes to a pull request whose CI runs the
+    /// folder's tests (#2790): estimated from this worker's recorded time for the folder's
+    /// suite check of `checks` ([`suite_check`]). Only where it offers check changed.
+    pub fn leave_to_ci(&mut self, checks: &BTreeMap<String, String>) {
+        if self.changed_from.is_some() {
+            self.changed_ci = true;
+            self.suite_check = suite_check(checks).map(str::to_owned);
+        }
+    }
+
+    /// The pull request CI its check changed leaves a selection too large for this worker to
+    /// ([`Offers::leave_to_ci`]), with the suite's recorded time in `slots`, as the runtime's
+    /// check reads it when it runs.
+    fn changed_ci(
+        &self,
+        slots: Option<&CheckSlots>,
+    ) -> Option<crate::changed_tests::PullRequestCi> {
+        self.changed_ci
+            .then(|| crate::changed_tests::PullRequestCi {
+                suite_millis: slots
+                    .zip(self.suite_check.as_deref())
+                    .and_then(|(slots, name)| {
+                        let command = self.test_command.as_deref()?;
+                        slots.history(name, command).typical_millis()
+                    }),
+            })
     }
 
     /// Where check `changed` compares the workspace from, if it is offered.
@@ -605,6 +643,12 @@ impl Offers {
         }
         if self.named_tests {
             args.push("--named-tests".to_owned());
+        }
+        if self.changed_ci {
+            args.push("--changed-ci".to_owned());
+        }
+        if let Some(name) = &self.suite_check {
+            args.extend(["--suite-check".to_owned(), name.clone()]);
         }
         if let Some(command) = &self.test_command {
             args.extend(["--test-command".to_owned(), command.clone()]);
@@ -669,6 +713,17 @@ pub fn test_command(checks: &BTreeMap<String, String>) -> Option<&str> {
         .chain(checks.values())
         .map(String::as_str)
         .find(|command| TestCommand::parse(command).is_some())
+}
+
+/// The name of the folder's check, of its `checks`, that runs its whole suite with its test
+/// command ([`test_command`]): the one whose recorded time on this worker estimates how long
+/// check changed's selection takes (see [`crate::changed_tests::choose`]).
+pub fn suite_check(checks: &BTreeMap<String, String>) -> Option<&str> {
+    let command = test_command(checks)?;
+    checks
+        .iter()
+        .find(|(_, c)| c.as_str() == command)
+        .map(|(name, _)| name.as_str())
 }
 
 /// Whether a call naming `item` in the workspace `dir` would run it, with what `offers` offers:
@@ -1220,7 +1275,10 @@ impl Checks {
             )
         };
         if self.offers.start().is_some() {
-            description += " Check changed runs the Rust tests your change adds or edits, and the unit tests of the source files it changes, on your workspace as it is now, as the runtime runs it after you.";
+            description += " Check changed runs the Rust tests your change adds or edits, and the unit tests of the source files it changes, on your workspace as it is now, as the runtime runs it after you. If it can't run some of them by name, it names each and says it ran a subset.";
+            if self.offers.changed_ci {
+                description += " Where it selects too many for this worker, it runs none and passes saying they are left to the pull request's CI, as the runtime's check does.";
+            }
         }
         if self.offers.claims_tests.is_some() {
             description += &format!(
@@ -1560,16 +1618,30 @@ impl Checks {
                     !ran.passed(),
                 );
             }
-            // As the runtime runs it after the model, from the commit the task started from.
+            // As the runtime runs it after the model, from the commit the task started from, and
+            // leaving to CI what it does: a pass on fewer tests than it selected says so (#2790).
             Asked::Changed => {
-                let r = crate::changed_tests::run(
+                let ci = self.offers.changed_ci(self.slots.as_ref().ok());
+                let (r, skipped) = crate::changed_tests::run_reporting(
                     &self.dir,
                     self.offers.start(),
+                    ci,
                     timeout,
                     &self.env,
                     &mut count,
                 )
                 .await;
+                if let Some((subset, not_run)) = subset_of(&skipped) {
+                    return said(
+                        format!(
+                            "{first}{}, but ran a subset: {subset}; {} of {MAX_RUNS} runs left\n\n{}\n\n{not_run}",
+                            how_it_went(&r.name, &r, None),
+                            MAX_RUNS - self.runs,
+                            output_of(&r)
+                        ),
+                        !r.passed,
+                    );
+                }
                 (r, None)
             }
             // As the runtime runs it after the model: no test runs, so it takes no check slot.
@@ -1587,6 +1659,7 @@ impl Checks {
                         exit_code: Some(1),
                         passed: false,
                         fails_without_change: false,
+                        timed_out_to_ci: false,
                         millis: 0,
                         output: format!("couldn't read the tests CI ran: {error:#}"),
                         cost: None,
@@ -2252,6 +2325,42 @@ fn output_of(r: &CheckResult) -> String {
         "" => "(no output)".to_owned(),
         output => output.to_owned(),
     }
+}
+
+/// What a run of check changed that didn't run all it selected (`skipped`) ran, and each test
+/// and file it didn't run, every one named; none if it ran them all.
+fn subset_of(skipped: &crate::changed_tests::Skipped) -> Option<(String, String)> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut subset = Vec::new();
+    let mut not_run =
+        vec!["It ran a subset, so it passed or failed on the tests it ran alone.".to_owned()];
+    if !skipped.tests.is_empty() {
+        subset.push(format!(
+            "{} of the {} it selected, as it couldn't run {} by name",
+            skipped.selected - skipped.tests.len(),
+            plural(skipped.selected, "test", "tests"),
+            skipped.tests.len()
+        ));
+        not_run.push(format!(
+            "Not run, as it couldn't find them by name in their targets: {}.",
+            crate::worktree::conflicts_named(&skipped.tests)
+        ));
+    }
+    if !skipped.files.is_empty() {
+        subset.push(format!(
+            "none of the tests in {} with tests no Cargo target is known to hold",
+            plural(skipped.files.len(), "file", "files")
+        ));
+        not_run.push(format!(
+            "Not run, as no Cargo target is known to hold them: the tests in {}.",
+            crate::worktree::conflicts_named(&skipped.files)
+        ));
+    }
+    Some((subset.join(", and "), not_run.join("\n")))
 }
 
 /// Serves `checks` over stdin and stdout, a JSON-RPC message per line, until stdin closes
@@ -3191,6 +3300,8 @@ mod tests {
                 changed_prefix: Some("sub/".into()),
                 changed_repo: Some(repo.into()),
                 changed_root: Some(root.into()),
+                changed_ci: false,
+                suite_check: None,
                 named_tests: true,
                 test_command: Some("cargo test --locked".into()),
                 claims_tests: None,
@@ -3768,6 +3879,198 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Failed: `tests::fails`."), "{text}");
+    }
+
+    /// Runs git with `args` in `dir`, as a test's author, and what it printed.
+    fn git_at(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {err}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Commits the files of folder `dir` to a new Git repository there, and returns the commit.
+    fn committed(dir: &Path) -> String {
+        git_at(dir, &["init", "-q"]);
+        git_at(dir, &["config", "core.autocrlf", "false"]);
+        git_at(dir, &["add", "-A"]);
+        git_at(dir, &["commit", "-q", "-m", "start"]);
+        git_at(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// Issue #2790: a worker gives the tool of a task whose work goes to a pull request whose CI
+    /// runs the tests what its check changed needs to choose the tests as the runtime's does:
+    /// for the same change, both select the same tests, and both run them, or both leave them
+    /// to that CI, from this worker's recorded time for the folder's suite check, or with none
+    /// recorded, from the share of the suite selected. The tool's answer then says what the
+    /// runtime's check says.
+    #[tokio::test]
+    async fn the_tool_and_the_runtime_choose_the_same_changed_tests_and_leave_the_same_to_ci() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let units = |n: usize| {
+            let tests: String = (0..n)
+                .map(|i| format!("#[test]\nfn t{i}() {{}}\n"))
+                .collect();
+            format!("pub fn x() {{}}\n#[cfg(test)]\nmod tests {{\n{tests}}}\n")
+        };
+        // A suite of 6 tests, 4 of them in src/b.rs.
+        write_files(
+            dir,
+            &[
+                ("Cargo.toml", FIXTURE_MANIFEST),
+                ("src/lib.rs", "mod a;\nmod b;\n"),
+                ("src/a.rs", &units(2)),
+                ("src/b.rs", &units(4)),
+            ],
+        );
+        let base = committed(dir);
+        std::fs::write(
+            dir.join("src/b.rs"),
+            units(4).replace("pub fn x() {}", "pub fn x() { }"),
+        )
+        .unwrap();
+        let changes = crate::changed_tests::changes(dir, &base).await.unwrap();
+
+        let folder = BTreeMap::from([
+            ("lint".to_owned(), "cargo clippy".to_owned()),
+            ("test".to_owned(), "cargo test --locked".to_owned()),
+        ]);
+        let start = Some((base.as_str(), Path::new("")));
+        let mut offers = Offers::full_access(start, dir, &dir.join("co"), &folder);
+        let slots = CheckSlots {
+            home: home.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        };
+        assert_eq!(offers.changed_ci(Some(&slots)), None);
+        offers.leave_to_ci(&folder);
+        // As `proofkin task-checks` reads it back from its arguments.
+        #[derive(clap::Parser)]
+        struct TaskChecks {
+            #[command(flatten)]
+            offers: Offers,
+        }
+        let args = std::iter::once("task-checks".to_owned()).chain(offers.args());
+        let offers = <TaskChecks as clap::Parser>::try_parse_from(args)
+            .unwrap()
+            .offers;
+        assert_eq!(offers.suite_check.as_deref(), Some("test"));
+
+        // With a recorded time for the suite check, and with none, the tool and the runtime
+        // choose alike: 4 of 6 tests of a 9-minute suite run (an estimated 6 minutes), of a
+        // 16-minute one are left to CI (an estimated 10 min 40 s), and with no time recorded
+        // are left to CI (more than a third of the suite).
+        let record = |minutes: u64| {
+            let id = format!(
+                "test:{}",
+                crate::evidence::sha256_hex(b"cargo test --locked")
+            );
+            let mut runs = serde_json::Map::new();
+            runs.insert(
+                id,
+                json!([{ "millis": minutes * 60_000, "finished": true }]),
+            );
+            let file = home.path().join("check-slots/durations.json");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, Value::Object(runs).to_string()).unwrap();
+        };
+        for (minutes, left) in [(Some(9), false), (Some(16), true), (None, true)] {
+            if let Some(minutes) = minutes {
+                record(minutes);
+            } else {
+                std::fs::remove_file(home.path().join("check-slots/durations.json")).unwrap();
+            }
+            let runtime = crate::changed_tests::PullRequestCi {
+                suite_millis: minutes.map(|m| m * 60_000),
+            };
+            let tool = offers.changed_ci(Some(&slots));
+            assert_eq!(tool, Some(runtime), "{minutes:?}");
+            let by_tool = crate::changed_tests::choose(dir, &changes, tool.as_ref());
+            let by_runtime = crate::changed_tests::choose(dir, &changes, Some(&runtime));
+            assert_eq!(by_tool, by_runtime, "{minutes:?}");
+            assert_eq!(by_tool.selection.tests.len(), 4);
+            assert_eq!(by_tool.left_to_ci.is_some(), left, "{minutes:?}");
+        }
+
+        // With none recorded, the tool's run of check changed says what the runtime's does.
+        let start = offers.start().unwrap();
+        let runtime = crate::changed_tests::run(
+            dir,
+            Some(start),
+            Some(crate::changed_tests::PullRequestCi::default()),
+            RUN_TIMEOUT,
+            &[],
+            |_| {},
+        )
+        .await;
+        assert!(runtime.passed, "{}", runtime.output);
+        assert!(
+            runtime
+                .output
+                .starts_with("left to CI: changed selects 4 of 6 tests (more than 1 in 3 "),
+            "{}",
+            runtime.output
+        );
+        let mut server = Checks::new(dir.to_path_buf(), BTreeMap::new()).with_offers(offers);
+        server.slots = Ok(slots);
+        let left = call(&mut server, "changed").await;
+        let text = text_of(&left);
+        assert_eq!(left["isError"], false, "{text}");
+        assert!(
+            text.starts_with("check changed passed (exit code 0, ")
+                && text.ends_with(&format!("; 9 of 10 runs left\n\n{}", runtime.output)),
+            "{text}"
+        );
+    }
+
+    /// Issue #2790: a run of check changed through the tool that couldn't run a test it
+    /// selected by name names that test, and says it ran a subset, never plainly that it passed.
+    #[tokio::test]
+    async fn the_tools_changed_run_names_each_test_it_skipped_and_says_it_ran_a_subset() {
+        let (repo, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        write_files(
+            dir,
+            &[
+                (".cargo/config.toml", "[net]\noffline = true\n"),
+                (".gitignore", "/target\nCargo.lock\n"),
+                ("Cargo.toml", FIXTURE_MANIFEST),
+                ("src/lib.rs", FIXTURE_LIB),
+            ],
+        );
+        let base = committed(dir);
+        // The work adds a test the build leaves out, so no target lists it by its name.
+        let hidden = "\n    #[cfg(any())]\n    #[test]\n    fn never_built() {}\n}\n";
+        let lib = format!("{}{hidden}", FIXTURE_LIB.strip_suffix("}\n").unwrap());
+        std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
+
+        let mut server =
+            Checks::new(dir.to_path_buf(), BTreeMap::new()).with_offers(offered(dir, &base, None));
+        server.env = cargo_target(target.path());
+        let ran = call(&mut server, "changed").await;
+        let text = text_of(&ran);
+        assert_eq!(ran["isError"], false, "{text}");
+        assert!(
+            text.starts_with("check changed passed (exit code 0, ")
+                && text.contains(", but ran a subset: ")
+                && text.contains(" it selected, as it couldn't run 1 by name; 9 of 10 runs left"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "It ran a subset, so it passed or failed on the tests it ran alone.\nNot run, as \
+                 it couldn't find them by name in their targets: `tests::never_built`."
+            ),
+            "{text}"
+        );
     }
 
     /// Issue #1768: every call counts against the task's budget of runs, named tests and check

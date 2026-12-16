@@ -2782,6 +2782,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 101 }),
             passed,
             fails_without_change: without_change,
+            timed_out_to_ci: false,
             millis: 10,
             output: output.into(),
             cost: None,

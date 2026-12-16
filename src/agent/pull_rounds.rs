@@ -139,6 +139,14 @@ pub(super) struct CheckBaseline<'a> {
     pub(super) share: &'a Share,
     pub(super) start: Option<(&'a str, &'a Path)>,
     pub(super) defer_to_ci: bool,
+    /// The step's work goes to a pull request whose CI runs the folder's tests
+    /// ([`ci_runs_tests`]): check changed leaves a selection too large for this worker to that
+    /// CI (see [`crate::changed_tests::choose`]).
+    pub(super) pull_request_ci: bool,
+    /// Its requester leaves a check changed that times out to that CI too
+    /// ([`crate::llm::LlmTask::timeouts_to_ci`]), with `pull_request_ci`: the check then
+    /// doesn't block the step (see [`crate::evidence::CheckResult::leave_timeout_to_ci`]).
+    pub(super) timeouts_to_ci: bool,
     pub(super) comparisons: &'a mut CheckComparisons,
     /// In a CI fix's round: the checks of the tests CI's log names, and why they plainly fail
     /// because of the pull request's change (see [`plainly_caused`]). The round doesn't run
@@ -576,6 +584,31 @@ fn whole_suite(name: &str, command: &str) -> bool {
     name == "test"
         || name == crate::pulls::CLAIMS_CHECK
         || crate::checks_mcp::runs_whole_suite(command)
+}
+
+/// Whether the pull request's CI runs the folder's tests, for work in `dir` whose plan left
+/// `left_to_ci` to that CI: the plan left it a check that runs the whole suite
+/// ([`whole_suite`]), the repository's plan conventions say `checks: ci`
+/// ([`crate::pulls::checks_run_in_ci`]), or the folder's CI checks include one that runs its
+/// whole suite. Leaving it only other checks, such as `fmt`, is no such reason.
+pub(super) fn ci_runs_tests(share: &Share, dir: &Path, left_to_ci: &[String]) -> bool {
+    left_to_ci
+        .iter()
+        .any(|name| whole_suite(name, share.checks.get(name).map_or("", String::as_str)))
+        || crate::pulls::checks_run_in_ci(dir, &[])
+        || share.ci_checks.iter().any(|name| {
+            share
+                .checks
+                .get(name)
+                .is_some_and(|command| whole_suite(name, command))
+        })
+}
+
+/// This worker's recorded time for the folder's whole test suite ([`worker_check_millis`]):
+/// its check `test`, else the first that runs `cargo test` with options only.
+pub(super) fn suite_millis(share: &Share) -> Option<u64> {
+    let name = crate::checks_mcp::suite_check(&share.checks)?;
+    worker_check_millis(name, &share.checks[name])
 }
 
 /// The checks a CI fix of the claims runs (#2246), of those its round would run (`names`) and
@@ -3332,6 +3365,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             share,
                             start,
                             defer_to_ci,
+                            pull_request_ci: false,
+                            timeouts_to_ci: false,
                             comparisons: &mut retry.check_comparisons,
                             caused: caused.clone(),
                             limit_from_history: is_ci,
@@ -3363,6 +3398,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                                 share,
                                 start,
                                 defer_to_ci,
+                                pull_request_ci: false,
+                                timeouts_to_ci: false,
                                 comparisons: &mut retry.check_comparisons,
                                 caused: caused.clone(),
                                 limit_from_history: is_ci,
@@ -3648,6 +3685,7 @@ mod tests {
                 exit_code: Some(0),
                 passed: true,
                 fails_without_change: false,
+                timed_out_to_ci: false,
                 millis: 1,
                 output: String::new(),
                 cost: None,
@@ -3883,6 +3921,7 @@ mod tests {
                 exit_code: Some(0),
                 passed: true,
                 fails_without_change: false,
+                timed_out_to_ci: false,
                 millis: 1,
                 output: String::new(),
                 cost: None,
@@ -3962,6 +4001,7 @@ mod tests {
                 exit_code: Some(0),
                 passed: true,
                 fails_without_change: false,
+                timed_out_to_ci: false,
                 millis: 1,
                 output: String::new(),
                 cost: None,
@@ -4088,6 +4128,8 @@ mod tests {
             share: &share,
             start: Some(("0123abc", Path::new(""))),
             defer_to_ci: false,
+            pull_request_ci: false,
+            timeouts_to_ci: false,
             comparisons: &mut comparisons,
             caused: Some((
                 vec![FAILING_TESTS.to_owned(), "test".to_owned()],
@@ -4202,6 +4244,34 @@ mod tests {
         assert!(checks_to_run(&task, &share, true).0.is_empty());
     }
 
+    /// Issue #2790: check changed leaves its tests to the pull request's CI only where that CI
+    /// runs them: the plan left it a check that runs the whole suite, the folder's CI checks
+    /// include one, or the repository's conventions say `checks: ci`. A plan that left it only
+    /// `fmt` or `clippy` isn't one.
+    #[test]
+    fn only_a_whole_suite_check_left_to_ci_lets_check_changed_leave_tests_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = ci_share(&[]);
+        let left = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert!(!ci_runs_tests(&share, dir.path(), &left(&[])));
+        assert!(!ci_runs_tests(
+            &share,
+            dir.path(),
+            &left(&["fmt", "clippy"])
+        ));
+        assert!(ci_runs_tests(&share, dir.path(), &left(&["fmt", "test"])));
+        assert!(ci_runs_tests(&share, dir.path(), &left(&["claims"])));
+        assert!(ci_runs_tests(
+            &ci_share(&["test"]),
+            dir.path(),
+            &left(&["fmt"])
+        ));
+        std::fs::create_dir_all(dir.path().join(".proofkin")).unwrap();
+        let conventions = dir.path().join(crate::plan::conventions::FILE);
+        std::fs::write(conventions, "---\nchecks: ci\n---\n").unwrap();
+        assert!(ci_runs_tests(&share, dir.path(), &left(&["fmt"])));
+    }
+
     /// A model that records each task's prompt and what `a.txt` held when it ran, then
     /// finishes the fix there.
     #[derive(Default)]
@@ -4303,6 +4373,7 @@ mod tests {
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -4494,6 +4565,7 @@ mod tests {
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -4556,6 +4628,7 @@ mod tests {
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -5111,6 +5184,7 @@ mod tests {
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1,
             output: String::new(),
             cost: None,
@@ -5431,6 +5505,7 @@ mod tests {
                 exit_code: Some(0),
                 passed: true,
                 fails_without_change: false,
+                timed_out_to_ci: false,
                 millis: 1,
                 output: String::new(),
                 cost: None,

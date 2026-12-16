@@ -3527,9 +3527,19 @@ fn merged_head_checks(
     if !deferred.is_empty() {
         *output += &format!(". {}", crate::pulls::ci_decided(&deferred, &checks));
     }
+    let timed_out = crate::pulls::timed_out_checks(signed);
+    if !timed_out.is_empty() {
+        let after = if deferred.is_empty() { ". " } else { " " };
+        let decided = crate::pulls::ci_decided_timed_out(&timed_out, &checks);
+        *output += &format!("{after}{decided}");
+    }
     let left = &signed.left_to_ci;
     if !left.is_empty() {
-        let after = if deferred.is_empty() { ". " } else { " " };
+        let after = if deferred.is_empty() && timed_out.is_empty() {
+            ". "
+        } else {
+            " "
+        };
         *output += &format!("{after}{}", crate::pulls::ci_left(left, &checks));
     }
     Some(checks).filter(|checks| record && checks.has_passing_checks())
@@ -3560,6 +3570,7 @@ mod tests {
             exit_code: Some(101),
             passed: false,
             fails_without_change: true,
+            timed_out_to_ci: false,
             millis: 1000,
             output: "boom".into(),
             cost: None,

@@ -18779,6 +18779,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             exit_code,
             passed: exit_code == Some(0),
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: secs * 1000,
             output: String::new(),
             cost: None,

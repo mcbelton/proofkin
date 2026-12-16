@@ -936,6 +936,7 @@ pub(super) fn evidence(commit: Option<&str>) -> Evidence {
         exit_code: Some(0),
         passed: true,
         fails_without_change: false,
+        timed_out_to_ci: false,
         millis: 1500,
         output: "ok".into(),
         cost: None,
