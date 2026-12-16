@@ -900,6 +900,7 @@ async function trackerCloseItem(i, row, button) {
     title: `Close #${i.number}?`,
     body: `Every sub-issue of #${i.number} is done, so nothing is left to plan. It is closed on GitHub, where you can reopen it.`,
     confirm: "Close the issue",
+    irreversible: true,
   });
   if (!ok) return;
   // Its own refusal only, not one a sub-issue's row in its tree shows.
