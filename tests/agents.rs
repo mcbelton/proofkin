@@ -3920,14 +3920,15 @@ fn sleeping_process(cwd: &Path) -> Child {
 
 enum BackgroundProcess {
     Direct(Box<Child>),
-    Bridged(Pid),
+    // With the parent it started under: Windows soon gives a killed process's PID to another.
+    Bridged { pid: Pid, parent: Pid },
 }
 
 impl BackgroundProcess {
     fn running(&mut self) -> bool {
         match self {
             Self::Direct(child) => child.try_wait().unwrap().is_none(),
-            Self::Bridged(pid) => {
+            Self::Bridged { pid, parent } => {
                 let mut system = System::new().unwrap();
                 system.refresh_processes_specifics(
                     ProcessesToUpdate::Some(&[*pid]),
@@ -3935,10 +3936,11 @@ impl BackgroundProcess {
                     ProcessRefreshKind::nothing().without_tasks(),
                 );
                 system.process(*pid).is_some_and(|process| {
-                    !matches!(
-                        process.status(),
-                        ProcessStatus::Zombie | ProcessStatus::Dead
-                    )
+                    process.parent() == Some(*parent)
+                        && !matches!(
+                            process.status(),
+                            ProcessStatus::Zombie | ProcessStatus::Dead
+                        )
                 })
             }
         }
@@ -3973,7 +3975,18 @@ impl Executor for BackgroundModel {
         let child = if let Some(bridge) = &self.bridge {
             let request = LlmTask::new(Provider::Claude, "spawn background sleep");
             let reply = bridge.run(&request, &cwd, ctx.access).await?;
-            BackgroundProcess::Bridged(Pid::from_u32(reply.output.parse()?))
+            let pid = Pid::from_u32(reply.output.parse()?);
+            let mut system = System::new().unwrap();
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing().without_tasks(),
+            );
+            let parent = system.process(pid).and_then(|process| process.parent());
+            BackgroundProcess::Bridged {
+                pid,
+                parent: parent.expect("the background process has started"),
+            }
         } else {
             BackgroundProcess::Direct(Box::new(sleeping_process(&cwd)))
         };
