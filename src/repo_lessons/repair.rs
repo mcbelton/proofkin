@@ -1,0 +1,1651 @@
+//! Repairing a lessons pull request (#2816). When the boss follows its open lessons pull
+//! request (see [`super::merge::follow`]) and finds failed checks, an open review thread or a
+//! review asking for changes on a head that still changes only lines it proposed, it gives the
+//! pull request one repair assignment: its owner's own peer that shares a folder linked to the
+//! repository with pull request steps on follows it on its branch as a pull request step does,
+//! with its CI-fix and review rounds and their trust rules ([`crate::pulls::LessonsRepair`]).
+//!
+//! The assignment is kept with the pull request ([`Repair`]): its worker, the head the boss
+//! verified, its round, where it is, its failed tries and why it stopped. It is saved before
+//! the task is sent, so that a restart rejoins the same task on the same worker rather than
+//! sending another, and no second worker gets it: the boss waits up to [`AWAY`] for that worker
+//! to connect again. Rounds are bounded ([`MAX_ROUNDS`]), as are the rounds that end without
+//! changing the head ([`MAX_TRIES`], [`BACKOFF`] apart); then the boss stops, says why once,
+//! and leaves it to its owner. So does a round that ends waiting for a person, such as on a
+//! review thread its worker declined, or that its worker stopped on a rule. A commit someone
+//! else pushes starts the tries over, never the rounds.
+//!
+//! Holds and the merge setting come first: a held pull request, or one of a repository whose
+//! merge is off, gets no assignment. A repaired head is checked as any head is: it merges only
+//! while it changes nothing but the lines the boss proposed (a repair adds no lesson), and
+//! under `ask` its owner approves its merge at that head. A repair runs outside any plan run,
+//! so nothing is gathered from it.
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use super::Store;
+use super::merge::Followed;
+use super::proposals::LessonsPull;
+use crate::Profile;
+use crate::github::Repo;
+
+/// The most repair rounds the boss assigns one lessons pull request.
+pub const MAX_ROUNDS: u32 = 5;
+/// The most repair rounds in a row that end with the pull request's head as it was: then the
+/// boss stops until someone else pushes to it.
+pub const MAX_TRIES: u32 = 2;
+/// How long, in seconds, the boss waits after a round that changed nothing, times the tries.
+pub const BACKOFF: u64 = 30 * 60;
+/// How long, in seconds, the boss waits for a round's worker to connect again, as after the
+/// boss restarts, before it counts the round as ended: no other worker gets it meanwhile.
+pub const AWAY: u64 = 2 * 60 * 60;
+
+/// What a lessons pull request needs repaired, as GitHub says (see
+/// [`super::Readiness::Repair`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Needs {
+    /// Its head.
+    pub(crate) head: String,
+    /// Why it isn't ready, in words.
+    pub(crate) why: String,
+}
+
+/// Where a repair assignment is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairState {
+    /// Saved, and sent or being sent to its worker.
+    Assigned,
+    /// Its worker reports progress.
+    Running,
+    /// Its round ended: the boss counts it when it next looks.
+    Ended,
+    /// Counted: the next round may start.
+    Waiting,
+    /// The boss stopped repairing it: see [`Repair::blocker`].
+    Blocked,
+}
+
+/// A lessons pull request's repair assignment (see the module's docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repair {
+    /// Its worker's name on the allowlist.
+    pub worker: String,
+    /// Its worker's endpoint id.
+    pub worker_id: String,
+    /// The task its worker runs, saved before it is sent (0 in an assignment saved before
+    /// then).
+    #[serde(default)]
+    pub task: u64,
+    /// The head the boss verified when it assigned its round, or the head its round ended
+    /// waiting for a person at.
+    pub head: String,
+    /// Its rounds so far, the current one included.
+    pub round: u32,
+    /// Its rounds in a row that ended without changing the head.
+    #[serde(default)]
+    pub tries: u32,
+    pub state: RepairState,
+    /// What its worker last said, or how its round ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    /// Why the boss stopped repairing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
+    /// Not before then (Unix seconds) does its next round start.
+    #[serde(default)]
+    pub retry_unix: u64,
+    /// Since when (Unix seconds) its running round's worker isn't connected; 0 while it is.
+    #[serde(default)]
+    pub away_unix: u64,
+    /// When its state last changed (Unix seconds).
+    pub at_unix: u64,
+}
+
+/// A peer that may repair a lessons pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worker {
+    pub name: String,
+    pub id: String,
+}
+
+/// The boss's peers, for repairs. The web UI's are its agent's; tests fake them.
+pub trait Workers: Send + Sync {
+    /// Its owner's own connected peers that may repair `repo`'s pull requests now: each shares
+    /// a folder linked to it with pull request steps on, and runs [`crate::pulls::LESSONS_REPAIR_SINCE`]
+    /// or later.
+    fn eligible(&self, repo: &Repo) -> Vec<Worker>;
+    /// Whether repair task `task` runs, as this process sent or rejoined it.
+    fn live(&self, task: u64) -> bool;
+    /// A new task id, kept across restarts as task ids are, for a round it sends next: the
+    /// boss saves it with the round before it sends it, so a restart rejoins that task.
+    fn reserve(&self) -> u64;
+    /// Sends `worker` round `round` of lessons pull request `pull` of `repo` from `head` as
+    /// task `task`; with `rejoin`, the task it sent before this process restarted, which it
+    /// waits for again with the same request. Its progress goes to [`progress`], and its end
+    /// to [`ended`].
+    #[allow(clippy::too_many_arguments)]
+    fn assign(
+        &self,
+        profile: &Profile,
+        repo: &Repo,
+        pull: &LessonsPull,
+        worker: &Worker,
+        head: &str,
+        round: u32,
+        task: u64,
+        rejoin: bool,
+    ) -> Result<()>;
+}
+
+/// What following a pull request that needs repairs does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Waits, because of the words; and says the other once, if any.
+    Wait(String, Option<String>),
+    /// Sends `worker` round `round` from `head`, or rejoins `task`, sent from `head`.
+    Send {
+        worker: Worker,
+        round: u32,
+        head: String,
+        task: Option<u64>,
+    },
+}
+
+/// What lessons pull request `pull` of `repo`, which `needs` repairs, does next, at `now`,
+/// with its repair assignment `repair`, which this edits, and the workers `eligible` now.
+fn decide(
+    repair: &mut Option<Repair>,
+    needs: &Needs,
+    eligible: &[Worker],
+    live: impl Fn(u64) -> bool,
+    now: u64,
+) -> Next {
+    if let Some(r) = repair.as_mut() {
+        if r.state == RepairState::Blocked && r.head != needs.head && r.round < MAX_ROUNDS {
+            // Someone else pushed: the boss tries again.
+            *r = Repair {
+                head: needs.head.clone(),
+                tries: 0,
+                state: RepairState::Waiting,
+                blocker: None,
+                retry_unix: 0,
+                at_unix: now,
+                ..r.clone()
+            };
+        }
+        match r.state {
+            RepairState::Blocked => {
+                let why = r.blocker.clone().unwrap_or_default();
+                return Next::Wait(format!("left to you: {why}"), Some(why));
+            }
+            RepairState::Assigned | RepairState::Running if live(r.task) => {
+                let doing = r.progress.as_deref().unwrap_or(&needs.why);
+                return Next::Wait(
+                    format!(
+                        "{}: {} repairs it (round {} of {MAX_ROUNDS}): {doing}",
+                        needs.why, r.worker, r.round
+                    ),
+                    None,
+                );
+            }
+            RepairState::Assigned | RepairState::Running => {
+                // Sent before this process restarted: the same worker goes on with it, once it
+                // is connected again (#2816), and no other worker gets it meanwhile.
+                if r.task != 0 {
+                    if let Some(worker) = eligible.iter().find(|w| w.id == r.worker_id) {
+                        r.away_unix = 0;
+                        // The same request as it was sent, from the head it was sent from:
+                        // its worker answers a different one as a new task.
+                        return Next::Send {
+                            worker: worker.clone(),
+                            round: r.round,
+                            head: r.head.clone(),
+                            task: Some(r.task),
+                        };
+                    }
+                    if r.away_unix == 0 {
+                        r.away_unix = now;
+                    }
+                    if now < r.away_unix + AWAY {
+                        return Next::Wait(
+                            format!(
+                                "{}: {} repairs it (round {} of {MAX_ROUNDS}): waiting for it to \
+                                 connect again",
+                                needs.why, r.worker, r.round
+                            ),
+                            None,
+                        );
+                    }
+                }
+                r.state = RepairState::Ended;
+                r.progress = Some(format!("{} isn't connected to go on with it", r.worker));
+                r.away_unix = 0;
+                r.at_unix = now;
+            }
+            RepairState::Waiting if r.head != needs.head => {
+                // Someone else pushed while it waited: its tries start over, not its rounds.
+                r.head = needs.head.clone();
+                r.tries = 0;
+                r.retry_unix = 0;
+            }
+            RepairState::Ended | RepairState::Waiting => {}
+        }
+        if r.state == RepairState::Ended {
+            if r.head == needs.head {
+                r.tries += 1;
+                r.retry_unix = r.at_unix + BACKOFF * u64::from(r.tries);
+            } else {
+                r.tries = 0;
+                r.retry_unix = 0;
+            }
+            r.state = RepairState::Waiting;
+            r.head = needs.head.clone();
+        }
+        let blocker = if r.tries >= MAX_TRIES {
+            let last = r.progress.as_deref().unwrap_or("it changed nothing");
+            Some(format!(
+                "{} repair rounds in a row left its head as it was ({last}): fix it yourself, \
+                 or push a commit to it for the boss to try again",
+                r.tries
+            ))
+        } else if r.round >= MAX_ROUNDS {
+            Some(format!(
+                "the boss stopped repairing it after {MAX_ROUNDS} rounds ({}): fix it yourself",
+                needs.why
+            ))
+        } else {
+            None
+        };
+        if let Some(blocker) = blocker {
+            r.state = RepairState::Blocked;
+            r.blocker = Some(blocker.clone());
+            r.at_unix = now;
+            return Next::Wait(format!("left to you: {blocker}"), Some(blocker));
+        }
+        if now < r.retry_unix {
+            return Next::Wait(
+                format!(
+                    "{}: the last repair round left it as it was; the boss tries again in {} min",
+                    needs.why,
+                    (r.retry_unix - now).div_ceil(60)
+                ),
+                None,
+            );
+        }
+    }
+    let prefer = repair.as_ref().map(|r| r.worker_id.as_str());
+    let Some(worker) = eligible
+        .iter()
+        .find(|w| Some(w.id.as_str()) == prefer)
+        .or(eligible.first())
+    else {
+        let why = format!(
+            "{}; no worker can repair it: share a folder linked to it with pull request steps \
+             on (proofkin share pull-requests <folder>) from your own peer, at {} or later, and \
+             keep it connected",
+            needs.why,
+            crate::pulls::LESSONS_REPAIR_SINCE
+        );
+        return Next::Wait(why.clone(), Some(why));
+    };
+    let (round, tries) = repair.as_ref().map_or((0, 0), |r| (r.round, r.tries));
+    *repair = Some(Repair {
+        worker: worker.name.clone(),
+        worker_id: worker.id.clone(),
+        task: 0,
+        head: needs.head.clone(),
+        round: round + 1,
+        tries,
+        state: RepairState::Assigned,
+        progress: None,
+        blocker: None,
+        retry_unix: 0,
+        away_unix: 0,
+        at_unix: now,
+    });
+    Next::Send {
+        worker: worker.clone(),
+        round: round + 1,
+        head: needs.head.clone(),
+        task: None,
+    }
+}
+
+/// Edits lessons pull request `number` of `repo`, if it is still the open one.
+fn edit<T>(
+    profile: &Profile,
+    repo: &Repo,
+    number: u64,
+    change: impl FnOnce(&mut LessonsPull) -> T,
+) -> Result<Option<T>> {
+    Store::update(&profile.dir, repo, |store| {
+        store
+            .pull
+            .as_mut()
+            .filter(|pull| pull.number == number)
+            .map(change)
+    })
+}
+
+/// Edits round `round` of lessons pull request `number`'s repair, if it is still on it.
+fn on_round(
+    profile: &Profile,
+    repo: &Repo,
+    number: u64,
+    round: u32,
+    change: impl FnOnce(&mut Repair),
+) -> Result<()> {
+    edit(profile, repo, number, |pull| {
+        if let Some(repair) = pull.repair.as_mut().filter(|r| r.round == round) {
+            change(repair);
+        }
+    })?;
+    Ok(())
+}
+
+/// Follows lessons pull request `pull` of `repo`, which `needs` repairs, at `now`, with
+/// `workers`, or none (it then waits for its owner, as before #2816): assigns it, waits for its
+/// worker, or stops (see the module's docs). What it said.
+pub(super) fn needed(
+    profile: &Profile,
+    repo: &Repo,
+    pull: &LessonsPull,
+    workers: Option<&dyn Workers>,
+    needs: &Needs,
+    now: u64,
+) -> Result<Followed> {
+    let Some(workers) = workers else {
+        edit(profile, repo, pull.number, |open| {
+            wait(open, needs.why.clone());
+        })?;
+        return Ok(Followed::default());
+    };
+    let eligible = workers.eligible(repo);
+    let next = edit(profile, repo, pull.number, |open| {
+        let next = decide(&mut open.repair, needs, &eligible, |t| workers.live(t), now);
+        let (send, told) = match next {
+            Next::Wait(why, say) => {
+                wait(open, why);
+                let told = say
+                    .filter(|say| open.following.tell(format!("repair: {say}")))
+                    .map(|say| {
+                        format!("Lessons pull request {} of {}: {say}", open.url, repo.slug)
+                    });
+                (None, told)
+            }
+            Next::Send {
+                worker,
+                round,
+                head,
+                task,
+            } => {
+                wait(
+                    open,
+                    format!(
+                        "{}: {} repairs it (round {round} of {MAX_ROUNDS})",
+                        needs.why, worker.name
+                    ),
+                );
+                let told = task.is_none().then(|| {
+                    format!(
+                        "Lessons pull request {} of {}: {}: the boss asked {} to repair it \
+                         (round {round} of {MAX_ROUNDS})",
+                        open.url, repo.slug, needs.why, worker.name
+                    )
+                });
+                // A new round's task is saved with it before it is sent: a restart, even one
+                // before it was sent, rejoins that task rather than sending another.
+                let rejoin = task.is_some();
+                let task = task.unwrap_or_else(|| {
+                    let id = workers.reserve();
+                    if let Some(r) = open.repair.as_mut() {
+                        r.task = id;
+                    }
+                    id
+                });
+                (Some((worker, round, head, task, rejoin)), told)
+            }
+        };
+        (send, told, open.clone())
+    })?;
+    let Some((send, told, open)) = next else {
+        return Ok(Followed::default());
+    };
+    let mut followed = Followed::default();
+    followed.said.extend(told);
+    if let Some((worker, round, head, task, rejoin)) = send
+        && let Err(error) =
+            workers.assign(profile, repo, &open, &worker, &head, round, task, rejoin)
+    {
+        let why = super::line(&format!("{error:#}"));
+        ended(profile, repo, pull.number, round, Err(why), now)?;
+    }
+    Ok(followed)
+}
+
+/// It isn't ready to merge, because of `why`, as [`super::merge`] waits.
+fn wait(pull: &mut LessonsPull, why: String) {
+    let following = &mut pull.following;
+    following.waiting = Some(why);
+    following.ready = None;
+    following.asking = None;
+}
+
+/// Saves what round `round` of lessons pull request `number`'s repair reports: `text`.
+pub fn progress(profile: &Profile, repo: &Repo, number: u64, round: u32, text: &str) -> Result<()> {
+    on_round(profile, repo, number, round, |r| {
+        if matches!(r.state, RepairState::Assigned | RepairState::Running) {
+            r.state = RepairState::Running;
+            r.progress = Some(super::line(text)).filter(|text| !text.is_empty());
+        }
+    })
+}
+
+/// Saves that round `round` of lessons pull request `number`'s repair ended at `now`: its
+/// worker's step finished, with what it answered, or why it failed. The boss counts it when it
+/// next looks.
+pub fn ended(
+    profile: &Profile,
+    repo: &Repo,
+    number: u64,
+    round: u32,
+    outcome: std::result::Result<String, String>,
+    now: u64,
+) -> Result<()> {
+    on_round(profile, repo, number, round, |r| {
+        if matches!(r.state, RepairState::Assigned | RepairState::Running) {
+            r.state = RepairState::Ended;
+            r.away_unix = 0;
+            r.at_unix = now;
+            let why = match outcome {
+                Ok(said) => {
+                    // It waits for a person, such as on a thread it declined (#2816): that is
+                    // the blocker, until someone pushes to it.
+                    if let Some((head, waits)) = crate::pulls::lessons_waited(&said) {
+                        let waits = super::line(waits);
+                        r.state = RepairState::Blocked;
+                        r.head = head.to_owned();
+                        r.progress = Some(format!("its round waits for a person: {waits}"));
+                        r.blocker = Some(format!("{}'s round waits for you: {waits}", r.worker));
+                        return;
+                    }
+                    // What its round ended on, as its step's last paragraph says.
+                    let last = said.rsplit("\n\n").next().unwrap_or_default();
+                    if let Some(last) = Some(super::line(last)).filter(|last| !last.is_empty()) {
+                        r.progress = Some(last);
+                    }
+                    return;
+                }
+                Err(why) => why,
+            };
+            // Its worker stopped on a rule (#2816): what it says is the blocker, until someone
+            // else pushes to the pull request.
+            if let Some(at) = why.find(crate::pulls::LESSONS_BLOCKED) {
+                let blocker = super::line(&why[at + crate::pulls::LESSONS_BLOCKED.len()..]);
+                r.state = RepairState::Blocked;
+                r.progress = Some(format!("its worker stopped: {blocker}"));
+                r.blocker = Some(format!("{} stopped repairing it: {blocker}", r.worker));
+                return;
+            }
+            r.progress = Some(format!("it failed: {}", super::line(&why)));
+        }
+    })
+}
+
+/// Stops lessons pull request `number`'s repair because of `why`, if it has one: the boss
+/// leaves it to its owner.
+pub(super) fn block(
+    profile: &Profile,
+    repo: &Repo,
+    number: u64,
+    why: &str,
+    now: u64,
+) -> Result<()> {
+    edit(profile, repo, number, |pull| {
+        if let Some(r) = pull.repair.as_mut() {
+            r.state = RepairState::Blocked;
+            r.blocker = Some(why.to_owned());
+            r.at_unix = now;
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    use super::super::merge::{GRACE, MergeMode, approve, hold};
+    use super::super::proposals::{By, REMOVED, commit_file, tend_with};
+    use super::super::tests::{FakeGithub, Gathering, gathering, run_git};
+    use super::super::{Cited, Lesson};
+    use super::*;
+
+    const SKILL: &str = ".proofkin/skills/app-dev.md";
+    const URL: &str = "https://github.com/acme/app/pull/31";
+    const TEXTS: [&str; 5] = [
+        "Sum totals in integer cents: floats round, and the totals tests compare exact amounts.",
+        "Regenerate the report fixtures whenever the report's format changes: the snapshot tests \
+         compare them byte for byte.",
+        "Commit Cargo.lock with every dependency change: CI builds with --locked and fails.",
+        "Run clippy with -D warnings before pushing: CI treats every warning as an error.",
+        "Build paths with Path::join, never with slashes: the Windows job fails on them.",
+    ];
+    /// The lessons of a pull request like #2806, whose skill-links check fails: its second
+    /// lesson names a skill file the repository hasn't.
+    const LINKED: [&str; 5] = [
+        TEXTS[0],
+        "Bump a release gate's version when its feature ships, as skills/release-gates.md says: \
+         older peers refuse the new calls.",
+        TEXTS[2],
+        TEXTS[3],
+        TEXTS[4],
+    ];
+    /// The words of [`LINKED`]'s second lesson that name the missing skill.
+    const BROKEN_LINK: &str = ", as skills/release-gates.md says:";
+    const ASKS: &str = "Lessons pull request https://github.com/acme/app/pull/31 of acme/app is ready: approve \
+         its merge in the web UI";
+
+    fn boss() -> By {
+        By {
+            name: "boss".into(),
+            id: "boss-id".into(),
+        }
+    }
+
+    fn worker(name: &str) -> Worker {
+        Worker {
+            name: name.into(),
+            id: format!("{name}-id"),
+        }
+    }
+
+    /// An assignment a test's workers were sent: worker, round, task rejoined, head.
+    type Sent = (String, u32, Option<u64>, String);
+
+    /// The boss's peers, as a test sets them: who may repair, which tasks run, each assignment
+    /// sent, and the task its round saved when each was sent.
+    #[derive(Default)]
+    struct FakeWorkers {
+        eligible: Mutex<Vec<Worker>>,
+        live: Mutex<HashSet<u64>>,
+        sent: Mutex<Vec<Sent>>,
+        saved: Mutex<Vec<Option<u64>>>,
+        reserved: std::sync::atomic::AtomicU64,
+    }
+
+    impl FakeWorkers {
+        fn with(names: &[&str]) -> Self {
+            let workers = Self::default();
+            *workers.eligible.lock().unwrap() = names.iter().map(|name| worker(name)).collect();
+            workers
+        }
+
+        fn sent(&self) -> Vec<(String, u32, Option<u64>, String)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl Workers for FakeWorkers {
+        fn eligible(&self, _repo: &Repo) -> Vec<Worker> {
+            self.eligible.lock().unwrap().clone()
+        }
+
+        fn live(&self, task: u64) -> bool {
+            self.live.lock().unwrap().contains(&task)
+        }
+
+        fn reserve(&self) -> u64 {
+            100 + self
+                .reserved
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn assign(
+            &self,
+            profile: &Profile,
+            repo: &Repo,
+            _pull: &LessonsPull,
+            worker: &Worker,
+            head: &str,
+            round: u32,
+            task: u64,
+            rejoin: bool,
+        ) -> Result<()> {
+            let saved = Store::read(&profile.dir, repo)?
+                .pull
+                .and_then(|pull| pull.repair)
+                .map(|r| r.task);
+            self.saved.lock().unwrap().push(saved);
+            let mut sent = self.sent.lock().unwrap();
+            sent.push((
+                worker.name.clone(),
+                round,
+                rejoin.then_some(task),
+                head.to_owned(),
+            ));
+            self.live.lock().unwrap().insert(task);
+            Ok(())
+        }
+    }
+
+    /// Five lessons wait for acme/app, which opens lessons pull request #31 at `now` with
+    /// them: its branch.
+    async fn opened(g: &Gathering, github: &FakeGithub, now: u64) -> String {
+        opened_with(g, github, now, TEXTS).await
+    }
+
+    /// As [`opened`], with lessons that say `texts`.
+    async fn opened_with(g: &Gathering, github: &FakeGithub, now: u64, texts: [&str; 5]) -> String {
+        let five: Vec<Lesson> = (0..5u64)
+            .map(|n| Lesson {
+                id: format!("{n:016x}"),
+                text: texts[n as usize].to_owned(),
+                evidence: vec![Cited {
+                    pull_request: 20 + n,
+                    round: "ci-1".into(),
+                    commit: "d4".repeat(20),
+                }],
+                run: "run-0".into(),
+                at_unix: now,
+                review_trusted: None,
+            })
+            .collect();
+        Store::update(&g.profile.dir, &g.repo, |store| store.lessons = five).unwrap();
+        let said = tend_with(
+            github,
+            None,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            MergeMode::Ask,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        github.opened()[0].branch.clone()
+    }
+
+    async fn tend(
+        g: &Gathering,
+        github: &FakeGithub,
+        workers: &FakeWorkers,
+        mode: MergeMode,
+        now: u64,
+    ) -> Vec<String> {
+        let workers: &dyn Workers = workers;
+        tend_with(
+            github,
+            Some(workers),
+            &g.profile,
+            &g.repo,
+            &boss(),
+            mode,
+            now,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn open_pull(g: &Gathering) -> LessonsPull {
+        Store::read(&g.profile.dir, &g.repo).unwrap().pull.unwrap()
+    }
+
+    fn repair(g: &Gathering) -> Repair {
+        open_pull(g).repair.expect("it has a repair assignment")
+    }
+
+    /// Someone pushes a commit to `branch` that changes nothing in it: its new head.
+    async fn push_empty(g: &Gathering, github: &FakeGithub, branch: &str) -> String {
+        let head = github.branch(branch).unwrap();
+        let tree = format!("{head}^{{tree}}");
+        let commit = run_git(
+            &g.repo.path,
+            &["commit-tree", &tree, "-p", &head, "-m", "Retry"],
+        )
+        .await;
+        github.pushed_by_other(branch, &commit);
+        commit
+    }
+
+    /// Someone pushes a commit to `branch` whose development skill is its skill as `change`
+    /// makes it, and whose `others` files say what they give: its new head.
+    async fn push_skill(
+        g: &Gathering,
+        github: &FakeGithub,
+        branch: &str,
+        change: impl FnOnce(&str) -> String,
+        others: &[(&str, &str)],
+    ) -> String {
+        let mut head = github.branch(branch).unwrap();
+        let skill = run_git(&g.repo.path, &["show", &format!("{head}:{SKILL}")]).await;
+        let changed = change(&skill);
+        assert_ne!(changed, skill, "the change changes the skill");
+        head = commit_file(&g.profile, &g.repo, &head, SKILL, &changed, "Repair")
+            .await
+            .unwrap();
+        for (path, text) in others {
+            head = commit_file(&g.profile, &g.repo, &head, path, text, "Repair")
+                .await
+                .unwrap();
+        }
+        github.pushed_by_other(branch, &head);
+        head
+    }
+
+    /// The development skill at commit `commit`.
+    async fn skill_at(g: &Gathering, commit: &str) -> String {
+        run_git(&g.repo.path, &["show", &format!("{commit}:{SKILL}")]).await
+    }
+
+    /// Its owner, approving from the web UI.
+    fn owner() -> By {
+        By {
+            name: "alice".into(),
+            id: "alice-id".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_lessons_pull_request_is_assigned_once_and_a_restart_rejoins_its_worker() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let head = github.branch(&branch).unwrap();
+        // Opened before #2816, as one already open at the upgrade is: no assignment yet.
+        assert!(open_pull(&g).repair.is_none());
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop", "desktop"]);
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app: failed GitHub checks need to be fixed: \
+                 the boss asked laptop to repair it (round 1 of {MAX_ROUNDS})"
+            )]
+        );
+        assert_eq!(workers.sent(), [("laptop".into(), 1, None, head.clone())]);
+        let assigned = repair(&g);
+        assert_eq!(
+            (
+                assigned.worker.as_str(),
+                assigned.task,
+                assigned.round,
+                assigned.state
+            ),
+            ("laptop", 100, 1, RepairState::Assigned)
+        );
+        assert_eq!(assigned.head, head);
+
+        // While its task runs, no other worker gets it, however often the boss looks.
+        assert!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 60)
+                .await
+                .is_empty()
+        );
+        assert_eq!(workers.sent().len(), 1);
+        progress(
+            &g.profile,
+            &g.repo,
+            31,
+            1,
+            "fixing the failed check docs-lint",
+        )
+        .unwrap();
+        tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        let pull = open_pull(&g);
+        assert_eq!(pull.repair.as_ref().unwrap().state, RepairState::Running);
+        assert_eq!(
+            pull.following.waiting.as_deref(),
+            Some(
+                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5): fixing \
+                 the failed check docs-lint"
+            )
+        );
+
+        // After a restart, nothing runs in this process, and its worker isn't connected yet: no
+        // other worker gets it, no round is used and nothing is said.
+        let starting = FakeWorkers::with(&["desktop"]);
+        assert!(
+            tend(&g, &github, &starting, MergeMode::Ask, now + 150)
+                .await
+                .is_empty()
+        );
+        assert!(starting.sent().is_empty());
+        let away = repair(&g);
+        assert_eq!(
+            (away.state, away.round, away.tries, away.away_unix),
+            (RepairState::Running, 1, 0, now + 150)
+        );
+        assert_eq!(
+            open_pull(&g).following.waiting.as_deref(),
+            Some(
+                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5): \
+                 waiting for it to connect again"
+            )
+        );
+
+        // Once it is, the same task on the same worker is waited for again, even with another
+        // worker listed first, and no round is used.
+        let restarted = FakeWorkers::with(&["desktop", "laptop"]);
+        assert!(
+            tend(&g, &github, &restarted, MergeMode::Ask, now + 180)
+                .await
+                .is_empty()
+        );
+        assert_eq!(restarted.sent(), [("laptop".into(), 1, Some(100), head)]);
+        let rejoined = repair(&g);
+        assert_eq!((rejoined.round, rejoined.away_unix), (1, 0));
+        assert!(
+            tend(&g, &github, &restarted, MergeMode::Ask, now + 240)
+                .await
+                .is_empty()
+        );
+        assert_eq!(restarted.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rounds_that_leave_the_head_as_it_was_stop_with_a_blocker_until_someone_pushes() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now).unwrap();
+
+        // Its head is as it was: the boss waits before it tries again.
+        assert!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 60)
+                .await
+                .is_empty()
+        );
+        assert_eq!(workers.sent().len(), 1);
+        let waiting = repair(&g);
+        assert_eq!((waiting.tries, waiting.state), (1, RepairState::Waiting));
+        assert!(
+            open_pull(&g)
+                .following
+                .waiting
+                .unwrap()
+                .contains("the last repair round left it as it was; the boss tries again in")
+        );
+        tend(&g, &github, &workers, MergeMode::Ask, now + BACKOFF).await;
+        assert_eq!(workers.sent().len(), 2);
+        assert_eq!(repair(&g).round, 2);
+
+        // A second round that fails stops it, said once, and nothing more is sent.
+        let failed = "the step stopped: the model found no fix".to_owned();
+        ended(&g.profile, &g.repo, 31, 2, Err(failed), now + BACKOFF).unwrap();
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 9 * BACKOFF).await;
+        let blocker = "2 repair rounds in a row left its head as it was (it failed: the step \
+                       stopped: the model found no fix): fix it yourself, or push a commit to it \
+                       for the boss to try again";
+        assert_eq!(
+            said,
+            [format!("Lessons pull request {URL} of acme/app: {blocker}")]
+        );
+        let blocked = repair(&g);
+        assert_eq!(blocked.state, RepairState::Blocked);
+        assert_eq!(blocked.blocker.as_deref(), Some(blocker));
+        assert!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 99 * BACKOFF)
+                .await
+                .is_empty()
+        );
+        assert_eq!(workers.sent().len(), 2);
+
+        // Its owner pushes: the boss tries again from that head, with the rounds it has left.
+        let pushed = push_empty(&g, &github, &branch).await;
+        tend(&g, &github, &workers, MergeMode::Ask, now + 100 * BACKOFF).await;
+        assert_eq!(workers.sent()[2], ("laptop".into(), 3, None, pushed));
+        let again = repair(&g);
+        assert_eq!((again.round, again.tries, again.blocker), (3, 0, None));
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_stops_on_a_lessons_rule_blocks_the_repair_with_its_reason() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let why = format!(
+            "pull request step failed: {}its round changed files other than the development \
+             skill: `src/lib.rs`",
+            crate::pulls::LESSONS_BLOCKED
+        );
+        ended(&g.profile, &g.repo, 31, 1, Err(why), now).unwrap();
+        let blocker = "laptop stopped repairing it: its round changed files other than the \
+                       development skill: `src/lib.rs`";
+        let blocked = repair(&g);
+        assert_eq!(blocked.state, RepairState::Blocked);
+        assert_eq!(blocked.blocker.as_deref(), Some(blocker));
+
+        // Said once, at once rather than after its tries, and no other round is sent.
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 60).await;
+        assert_eq!(
+            said,
+            [format!("Lessons pull request {URL} of acme/app: {blocker}")]
+        );
+        assert!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 99 * BACKOFF)
+                .await
+                .is_empty()
+        );
+        assert_eq!(workers.sent().len(), 1);
+
+        // A person's push lets the boss try again from that head.
+        let pushed = push_empty(&g, &github, &branch).await;
+        tend(&g, &github, &workers, MergeMode::Ask, now + 100 * BACKOFF).await;
+        assert_eq!(workers.sent()[1], ("laptop".into(), 2, None, pushed));
+    }
+
+    /// Its worker's round ends waiting for a person, on a review thread it declined with its
+    /// reason, after it pushed a fix of another: the boss leaves it to its owner at once, at the
+    /// head the round ended at, says why once, and sends no other round until someone pushes.
+    /// A round that ends ready says so as its progress.
+    #[tokio::test]
+    async fn a_round_that_waits_for_a_person_leaves_the_repair_to_its_owner_at_once() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let fixed = push_empty(&g, &github, &branch).await;
+        let waits = "1 unresolved review thread: the lesson's evidence supports it";
+        let said = format!(
+            "Lessons pull request #31 repaired for the boss: {URL}\n\n{}",
+            crate::pulls::lessons_waits(&fixed, waits)
+        );
+        ended(&g.profile, &g.repo, 31, 1, Ok(said), now + 60).unwrap();
+        let blocked = repair(&g);
+        let blocker = format!("laptop's round waits for you: {waits}");
+        assert_eq!(
+            (
+                blocked.state,
+                blocked.head.as_str(),
+                blocked.blocker.as_deref()
+            ),
+            (RepairState::Blocked, fixed.as_str(), Some(blocker.as_str()))
+        );
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(
+            said,
+            [format!("Lessons pull request {URL} of acme/app: {blocker}")]
+        );
+        assert!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 99 * BACKOFF)
+                .await
+                .is_empty()
+        );
+        assert_eq!(workers.sent().len(), 1);
+
+        // Someone pushes: the boss tries again from that head, and a round that ends ready
+        // says so.
+        let pushed = push_empty(&g, &github, &branch).await;
+        tend(&g, &github, &workers, MergeMode::Ask, now + 100 * BACKOFF).await;
+        assert_eq!(workers.sent()[1], ("laptop".into(), 2, None, pushed));
+        let ready = format!(
+            "Lessons pull request #31 repaired for the boss: {URL}\n\nIts head `{}` is ready to \
+             merge.",
+            &fixed[..12]
+        );
+        ended(&g.profile, &g.repo, 31, 2, Ok(ready), now + 100 * BACKOFF).unwrap();
+        let done = repair(&g);
+        assert_eq!(done.state, RepairState::Ended);
+        assert_eq!(
+            done.progress,
+            Some(format!("Its head `{}` is ready to merge.", &fixed[..12]))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_boss_stops_after_its_last_round_whatever_is_pushed() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        for round in 1..=MAX_ROUNDS {
+            tend(&g, &github, &workers, MergeMode::Ask, now).await;
+            assert_eq!(repair(&g).round, round);
+            // Each round pushes a commit that still fails its checks.
+            push_empty(&g, &github, &branch).await;
+            ended(&g.profile, &g.repo, 31, round, Ok(String::new()), now).unwrap();
+        }
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert_eq!(workers.sent().len(), MAX_ROUNDS as usize);
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app: the boss stopped repairing it after 5 \
+                 rounds (failed GitHub checks need to be fixed): fix it yourself"
+            )]
+        );
+        push_empty(&g, &github, &branch).await;
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert_eq!(workers.sent().len(), MAX_ROUNDS as usize);
+        assert_eq!(repair(&g).state, RepairState::Blocked);
+    }
+
+    #[tokio::test]
+    async fn without_an_eligible_worker_the_boss_says_how_to_add_one_once_and_uses_no_round() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::default();
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let why = format!(
+            "failed GitHub checks need to be fixed; no worker can repair it: share a folder \
+             linked to it with pull request steps on (proofkin share pull-requests <folder>) \
+             from your own peer, at {} or later, and keep it connected",
+            crate::pulls::LESSONS_REPAIR_SINCE
+        );
+        assert_eq!(
+            said,
+            [format!("Lessons pull request {URL} of acme/app: {why}")]
+        );
+        let pull = open_pull(&g);
+        assert!(pull.repair.is_none());
+        assert_eq!(pull.following.waiting.as_deref(), Some(why.as_str()));
+        assert!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 60)
+                .await
+                .is_empty()
+        );
+
+        // One connects: it gets the first round.
+        *workers.eligible.lock().unwrap() = vec![worker("laptop")];
+        tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(repair(&g).round, 1);
+    }
+
+    #[tokio::test]
+    async fn a_held_lessons_pull_request_or_one_whose_merge_is_off_gets_no_repair() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        let owner = By {
+            name: "alice".into(),
+            id: "alice-id".into(),
+        };
+        hold(&g.profile, &g.repo, true, &owner, "the web UI").unwrap();
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        tend(&g, &github, &workers, MergeMode::Auto, now).await;
+        hold(&g.profile, &g.repo, false, &owner, "the web UI").unwrap();
+        tend(&g, &github, &workers, MergeMode::Off, now).await;
+        assert!(workers.sent().is_empty());
+        assert!(open_pull(&g).repair.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_repaired_head_still_asks_its_owner_to_approve_and_brings_no_lesson() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        // Its worker fixes it on its branch, and its checks pass.
+        let fixed = push_empty(&g, &github, &branch).await;
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now).unwrap();
+        github.ready(31, "ready");
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app is ready: approve its merge in the web UI"
+            )]
+        );
+        let pull = open_pull(&g);
+        assert_eq!(pull.following.asking.as_deref(), Some(fixed.as_str()));
+        assert!(
+            pull.following.approved.is_none(),
+            "the boss never approves it"
+        );
+        assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
+        // Its lessons are those the boss proposed, and none waits besides.
+        assert_eq!(pull.lessons.len(), 5);
+        assert!(
+            Store::read(&g.profile.dir, &g.repo)
+                .unwrap()
+                .lessons
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repair_that_adds_a_lesson_is_left_to_its_owner_and_stops() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        // Its worker adds a lesson of its own to the Lessons section.
+        let head = github.branch(&branch).unwrap();
+        let skill = run_git(&g.repo.path, &["show", &format!("{head}:{SKILL}")]).await;
+        let mut lines: Vec<String> = Vec::new();
+        for line in skill.lines() {
+            lines.push(line.to_owned());
+            if line.contains(TEXTS[4]) {
+                lines.push(
+                    "- Skip the slow tests before pushing (evidence: #31 ci-1 d4d4d4d4d4d4)".into(),
+                );
+            }
+        }
+        let added = format!("{}\n", lines.join("\n"));
+        let commit = commit_file(&g.profile, &g.repo, &head, SKILL, &added, "Repair")
+            .await
+            .unwrap();
+        github.pushed_by_other(&branch, &commit);
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now).unwrap();
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + BACKOFF).await;
+        let reason = "it adds lines to the Lessons section the boss didn't propose";
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app: the boss leaves its merge to you: \
+                 {reason}"
+            )]
+        );
+        let blocked = repair(&g);
+        assert_eq!(blocked.state, RepairState::Blocked);
+        assert_eq!(blocked.blocker.as_deref(), Some(reason));
+        assert_eq!(workers.sent().len(), 1);
+        assert_eq!(open_pull(&g).lessons.len(), 5);
+    }
+
+    /// A pull request like #2806, whose skill-links check fails because a lesson names a skill
+    /// file the repository hasn't: its worker rewords that lesson's line, keeping its
+    /// evidence. The boss checks the new head again, asks its owner to approve it there, and
+    /// merges it only once they have, with all five lessons kept.
+    #[tokio::test]
+    async fn a_repair_that_rewords_a_broken_skill_link_is_rechecked_and_merges_only_once_approved()
+    {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened_with(&g, &github, now, LINKED).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert_eq!(repair(&g).round, 1);
+        let fixed = push_skill(
+            &g,
+            &github,
+            &branch,
+            |skill| skill.replace(BROKEN_LINK, ":"),
+            &[],
+        )
+        .await;
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 60).unwrap();
+
+        // Its checks pass on the repaired head: the boss asks its owner, once, at that head.
+        github.ready(31, "ready");
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(said, [ASKS]);
+        let pull = open_pull(&g);
+        assert_eq!(pull.following.asking.as_deref(), Some(fixed.as_str()));
+        assert!(pull.following.approved.is_none());
+        assert!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 180)
+                .await
+                .is_empty()
+        );
+        assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
+        assert_eq!(workers.sent().len(), 1);
+
+        approve(&g.profile, &g.repo, &fixed, &owner(), "the web UI").unwrap();
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 240).await;
+        assert_eq!(
+            said,
+            [
+                format!(
+                    "Merged lessons pull request {URL} of acme/app: its owner approved its merge"
+                ),
+                format!(
+                    "Lessons pull request {URL} of acme/app merged: 5 lessons are in its \
+                     development skill now"
+                ),
+            ]
+        );
+        assert!(github.calls().contains(&"merged #31".to_owned()));
+        let merged = skill_at(&g, &fixed).await;
+        assert!(!merged.contains("skills/release-gates.md"), "{merged}");
+        assert!(
+            merged.contains(
+                "- Bump a release gate's version when its feature ships: older peers refuse the \
+                 new calls. (evidence: #21 ci-1 d4d4d4d4d4d4)"
+            ),
+            "{merged}"
+        );
+        assert!(open_pull_gone(&g));
+    }
+
+    /// Whether the boss no longer follows a lessons pull request.
+    fn open_pull_gone(g: &Gathering) -> bool {
+        Store::read(&g.profile.dir, &g.repo).unwrap().pull.is_none()
+    }
+
+    /// A review thread says one of the lessons is wrong, and its worker drops that lesson's
+    /// line. Once its owner approves the new head, the boss merges the other four and
+    /// remembers the dropped one as rejected, so it is never proposed again.
+    #[tokio::test]
+    async fn a_repair_that_drops_an_inaccurate_lesson_merges_the_others_and_rejects_it() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let fixed = push_skill(
+            &g,
+            &github,
+            &branch,
+            |skill| {
+                skill
+                    .lines()
+                    .filter(|line| !line.contains(TEXTS[2]))
+                    .map(|line| format!("{line}\n"))
+                    .collect()
+            },
+            &[],
+        )
+        .await;
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 60).unwrap();
+        github.ready(31, "ready");
+        assert_eq!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 120).await,
+            [ASKS]
+        );
+        approve(&g.profile, &g.repo, &fixed, &owner(), "the web UI").unwrap();
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 180).await;
+        assert!(github.calls().contains(&"merged #31".to_owned()));
+        assert_eq!(
+            said,
+            [
+                format!(
+                    "Merged lessons pull request {URL} of acme/app: its owner approved its merge"
+                ),
+                format!(
+                    "Lessons pull request {URL} of acme/app merged: 4 lessons are in its \
+                     development skill now; 1 is remembered as rejected: {REMOVED}"
+                ),
+            ]
+        );
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        assert!(store.pull.is_none());
+        let rejected: Vec<(&str, &str)> = store
+            .rejected
+            .iter()
+            .map(|gone| (gone.lesson.id.as_str(), gone.why.as_str()))
+            .collect();
+        assert_eq!(rejected, [("0000000000000002", REMOVED)]);
+    }
+
+    /// Several review threads open at once, and the boss's looks at it overlap: one round goes
+    /// to one worker, however many look and however many workers could take it.
+    #[tokio::test]
+    async fn overlapping_looks_at_several_open_threads_send_one_round_to_one_worker() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let head = github.branch(&branch).unwrap();
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop", "desktop"]);
+        let (first, second, third) = tokio::join!(
+            tend(&g, &github, &workers, MergeMode::Ask, now),
+            tend(&g, &github, &workers, MergeMode::Ask, now),
+            tend(&g, &github, &workers, MergeMode::Ask, now + 1),
+        );
+        let said = [first, second, third].concat();
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app: an open review thread needs to be \
+                 resolved: the boss asked laptop to repair it (round 1 of {MAX_ROUNDS})"
+            )]
+        );
+        assert_eq!(workers.sent(), [("laptop".into(), 1, None, head)]);
+        assert_eq!(repair(&g).round, 1);
+    }
+
+    /// Someone pushed to the branch after the boss checked its head, before its worker
+    /// started: the worker stops on the stale head without touching it. The boss assigns the
+    /// next round from the head GitHub reports now, with the rounds it has left, and its tries
+    /// start over.
+    #[tokio::test]
+    async fn a_round_sent_for_a_stale_head_stops_and_the_next_starts_from_the_new_head() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let verified = repair(&g).head;
+        let moved = push_empty(&g, &github, &branch).await;
+        let why = format!(
+            "pull request step failed: {}its head is `{}`, not `{}` the boss verified: the boss \
+             checks it again",
+            crate::pulls::LESSONS_BLOCKED,
+            &moved[..12],
+            &verified[..12]
+        );
+        ended(&g.profile, &g.repo, 31, 1, Err(why), now + 60).unwrap();
+        assert_eq!(repair(&g).state, RepairState::Blocked);
+
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app: failed GitHub checks need to be fixed: \
+                 the boss asked laptop to repair it (round 2 of {MAX_ROUNDS})"
+            )]
+        );
+        assert_eq!(workers.sent()[1], ("laptop".into(), 2, None, moved.clone()));
+        let again = repair(&g);
+        assert_eq!(
+            (again.head, again.tries, again.blocker, again.state),
+            (moved, 0, None, RepairState::Assigned)
+        );
+    }
+
+    /// A person edits the branch while a round runs: the boss sends no other round while that
+    /// one runs, and checks the person's head as any other. Its worker stops on the push; once
+    /// the person's head is ready, the boss asks its owner to approve it there. A later edit
+    /// that adds prose to the Lessons section is left to its owner.
+    #[tokio::test]
+    async fn a_persons_edit_during_a_round_is_rechecked_and_needs_its_owners_approval() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        progress(&g.profile, &g.repo, 31, 1, "answering 2 review threads").unwrap();
+        let edited = push_skill(
+            &g,
+            &github,
+            &branch,
+            |skill| skill.replace("before pushing", "before each push"),
+            &[],
+        )
+        .await;
+        assert!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 60)
+                .await
+                .is_empty()
+        );
+        assert_eq!(workers.sent().len(), 1);
+        assert_eq!(
+            open_pull(&g).following.waiting.as_deref(),
+            Some(
+                "an open review thread needs to be resolved: laptop repairs it (round 1 of 5): \
+                 answering 2 review threads"
+            )
+        );
+        let why = format!(
+            "{}someone else pushed `{}` to it: the boss checks it again",
+            crate::pulls::LESSONS_BLOCKED,
+            &edited[..12]
+        );
+        ended(&g.profile, &g.repo, 31, 1, Err(why), now + 120).unwrap();
+
+        // The person resolved the threads too: their head is ready, for its owner to approve.
+        github.ready(31, "ready");
+        assert_eq!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 180).await,
+            [ASKS]
+        );
+        assert_eq!(
+            open_pull(&g).following.asking.as_deref(),
+            Some(edited.as_str())
+        );
+        assert_eq!(workers.sent().len(), 1);
+
+        push_skill(
+            &g,
+            &github,
+            &branch,
+            |skill| {
+                let mut text = String::new();
+                for line in skill.lines() {
+                    text.push_str(line);
+                    text.push('\n');
+                    if line.contains(TEXTS[4]) {
+                        text.push_str("Ask Bob before merging any of these.\n");
+                    }
+                }
+                text
+            },
+            &[],
+        )
+        .await;
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 240).await;
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app: the boss leaves its merge to you: it \
+                 adds lines to the Lessons section that aren't lessons"
+            )]
+        );
+        let pull = open_pull(&g);
+        assert!(pull.following.asking.is_none());
+        assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
+        assert_eq!(workers.sent().len(), 1);
+    }
+
+    /// The boss restarts mid-round, and the round's worker doesn't connect again: the boss
+    /// waits for it for [`AWAY`], then the round ends as one that changed nothing, the boss
+    /// waits before it tries again, and then another worker gets the next round from the same
+    /// head. No second worker gets it while the first could still be at it.
+    #[tokio::test]
+    async fn after_a_restart_without_its_worker_the_next_round_goes_to_another_after_a_wait() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        progress(
+            &g.profile,
+            &g.repo,
+            31,
+            1,
+            "fixing the failed check skill-links",
+        )
+        .unwrap();
+        let head = repair(&g).head;
+
+        // Its worker may connect again soon: until AWAY has passed, no other worker gets it.
+        let restarted = FakeWorkers::with(&["desktop"]);
+        for at in [now + 60, now + 30 + AWAY] {
+            assert!(
+                tend(&g, &github, &restarted, MergeMode::Ask, at)
+                    .await
+                    .is_empty()
+            );
+        }
+        assert!(restarted.sent().is_empty());
+        assert_eq!(repair(&g).state, RepairState::Running);
+        let gone = now + 60 + AWAY;
+        assert!(
+            tend(&g, &github, &restarted, MergeMode::Ask, gone)
+                .await
+                .is_empty()
+        );
+        assert!(restarted.sent().is_empty());
+        let waiting = repair(&g);
+        assert_eq!(
+            (
+                waiting.state,
+                waiting.round,
+                waiting.tries,
+                waiting.away_unix
+            ),
+            (RepairState::Waiting, 1, 1, 0)
+        );
+        assert_eq!(
+            waiting.progress.as_deref(),
+            Some("laptop isn't connected to go on with it")
+        );
+        assert_eq!(
+            open_pull(&g).following.waiting.as_deref(),
+            Some(
+                "failed GitHub checks need to be fixed: the last repair round left it as it was; \
+                 the boss tries again in 30 min"
+            )
+        );
+        let said = tend(&g, &github, &restarted, MergeMode::Ask, gone + BACKOFF).await;
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app: failed GitHub checks need to be fixed: \
+                 the boss asked desktop to repair it (round 2 of {MAX_ROUNDS})"
+            )]
+        );
+        assert_eq!(restarted.sent(), [("desktop".into(), 2, None, head)]);
+    }
+
+    /// A repair that rewords the lesson's line but also changes the repository's code is never
+    /// merged, even once its checks pass and under auto: the boss leaves it to its owner, the
+    /// repair stops with that reason, and no other round is sent.
+    #[tokio::test]
+    async fn a_repair_that_also_changes_code_is_left_to_its_owner_and_stops() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened_with(&g, &github, now, LINKED).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        push_skill(
+            &g,
+            &github,
+            &branch,
+            |skill| skill.replace(BROKEN_LINK, ":"),
+            &[("src/lib.rs", "pub fn totals() -> u32 {\n    0\n}\n")],
+        )
+        .await;
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 60).unwrap();
+        let reason = format!("it changes files other than the development skill ({SKILL})");
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app: the boss leaves its merge to you: \
+                 {reason}"
+            )]
+        );
+        let blocked = repair(&g);
+        assert_eq!(blocked.state, RepairState::Blocked);
+        assert_eq!(blocked.blocker.as_deref(), Some(reason.as_str()));
+
+        github.ready(31, "ready");
+        for later in [now + 180, now + 2 * GRACE] {
+            assert!(
+                tend(&g, &github, &workers, MergeMode::Auto, later)
+                    .await
+                    .is_empty()
+            );
+        }
+        assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
+        assert_eq!(workers.sent().len(), 1);
+    }
+
+    /// A round's task is saved before it is sent, so a restart that came before its id was
+    /// known still rejoins it. Its worker pushed and finished while the boss was away: the
+    /// boss rejoins it with the same request, from the head it was sent from, and then
+    /// assesses the newer head in its next round.
+    #[tokio::test]
+    async fn a_rounds_task_is_saved_before_it_is_sent_and_rejoined_from_the_head_it_was_sent_from()
+    {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let head = github.branch(&branch).unwrap();
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert_eq!(*workers.saved.lock().unwrap(), [Some(100)]);
+
+        let pushed = push_empty(&g, &github, &branch).await;
+        let restarted = FakeWorkers::with(&["laptop"]);
+        restarted
+            .reserved
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            tend(&g, &github, &restarted, MergeMode::Ask, now + 60)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            restarted.sent(),
+            [("laptop".into(), 1, Some(100), head.clone())]
+        );
+        assert_eq!(repair(&g).head, head);
+
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 120).unwrap();
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 180).await;
+        assert_eq!(restarted.sent()[1], ("laptop".into(), 2, None, pushed));
+        let next = repair(&g);
+        assert_eq!((next.task, next.tries), (101, 0));
+    }
+
+    /// Someone pushes while the boss waits to try again after a round that changed nothing:
+    /// its tries start over, not its rounds, so the next round goes at once, and one more that
+    /// changes nothing doesn't stop it.
+    #[tokio::test]
+    async fn a_push_while_the_boss_waits_to_try_again_starts_its_tries_over() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now).unwrap();
+        tend(&g, &github, &workers, MergeMode::Ask, now + 60).await;
+        let waiting = repair(&g);
+        assert_eq!((waiting.tries, waiting.state), (1, RepairState::Waiting));
+
+        let pushed = push_empty(&g, &github, &branch).await;
+        tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(workers.sent()[1], ("laptop".into(), 2, None, pushed));
+        assert_eq!(repair(&g).tries, 0);
+
+        ended(&g.profile, &g.repo, 31, 2, Ok(String::new()), now + 180).unwrap();
+        tend(&g, &github, &workers, MergeMode::Ask, now + 240).await;
+        let again = repair(&g);
+        assert_eq!(
+            (again.state, again.round, again.tries),
+            (RepairState::Waiting, 2, 1)
+        );
+    }
+}

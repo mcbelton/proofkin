@@ -1949,6 +1949,61 @@ async function lessonsCases() {
   const approve = () => list.querySelector('[data-approve-lessons="app"]');
   assert.equal(approve().getAttribute("aria-label"), "Approve merge of #40 of ada/app");
 
+  // A repair (#2816) shows under its row: its worker, round and what the worker last said, the
+  // head the boss verified (whole in its tooltip), and its retries and next round.
+  const saved = pulls;
+  const head = "b2".repeat(20);
+  const at = Date.UTC(2026, 11, 15, 9, 30) / 1000;
+  const repaired = (i, repair, more = {}) => [{ ...saved[i], pull_request: { ...saved[i].pull_request, ...more, repair: { worker: "bob", worker_id: "e1", task: 9, head, round: 1, tries: 0, retry_unix: 0, at_unix: at, ...repair } } }];
+  const repairOf = (name) => ["", "-head", "-approval"].map((part) => list.querySelector(`[data-lessons-repair${part}="${name}"]`));
+  answer("GET /api/lessons/pulls", () => ({ pulls, repair: { rounds: 5, tries: 2 } }));
+  pulls = repaired(1, { round: 2, state: "running", progress: "fixing the failing check" });
+  await S.loadLessonsPulls();
+  let [status, verified, approval] = repairOf("site");
+  assert.equal(words(status), "Repair round 2 of 5: bob repairing it: fixing the failing check");
+  assert.equal(status.getAttribute("title"), `Since ${new Date(at * 1000).toISOString()}`);
+  assert.doesNotMatch(status.className, /warn-text/);
+  assert.equal(words(verified), "Verified head b2b2b2b2b2b2");
+  assert.equal(verified.querySelector(".mono").getAttribute("title"), head);
+  assert.equal(approval, null, "the boss merges it itself (auto): no approval");
+  pulls = repaired(1, { state: "assigned" });
+  await S.loadLessonsPulls();
+  assert.equal(words(repairOf("site")[0]), `Repair round 1 of 5: sent to bob, since ${new Date(at * 1000).toISOString()}`);
+
+  // A round that left the head as it was waits before the next, which its row says; under ask
+  // the repaired head still needs its owner's approval.
+  const retry = Math.ceil(Date.now() / 1000) + 1800;
+  pulls = repaired(0, { round: 2, tries: 1, state: "waiting", progress: "it failed: the build broke", retry_unix: retry }, { asking: false, asked: undefined, waiting: "failed GitHub checks need to be fixed" });
+  await S.loadLessonsPulls();
+  [status, verified, approval] = repairOf("app");
+  assert.equal(words(status), "Repair round 2 of 5 by bob ended: it failed: the build broke");
+  assert.equal(words(verified), `Verified head b2b2b2b2b2b2 · 1 of 2 rounds in a row left it as it was · next round not before ${new Date(retry * 1000).toISOString()}`);
+  assert.equal(words(approval), "Its merge still needs your approval: the boss asks once the repaired head is ready, and merges only that head");
+  assert.equal(list.querySelector('[data-approve-lessons="app"]'), null, "nothing to approve yet");
+
+  // Repaired and ready, it asks for the approval of that head, and Approve merge… shows.
+  pulls = repaired(0, { round: 2, state: "waiting", progress: "fixed the skill link" }, { asking: true, asked: "c3".repeat(20) });
+  await S.loadLessonsPulls();
+  [status, verified, approval] = repairOf("app");
+  assert.equal(words(verified), "Verified head b2b2b2b2b2b2 · next round when the boss next looks");
+  assert.equal(words(approval), "Repaired: its merge waits for your approval at commit c3c3c3c3c3c3");
+  assert.equal(approval.querySelector(".mono").getAttribute("title"), "c3".repeat(20));
+  assert.equal(words(list.querySelector('[data-approve-lessons="app"]')), "Approve merge…");
+
+  // Stopped, it is a warning, in words, with why and what to do.
+  pulls = repaired(0, { round: 5, tries: 1, state: "blocked", progress: "it failed", blocker: "the boss stopped repairing it after 5 rounds (failed GitHub checks need to be fixed): fix it yourself" });
+  await S.loadLessonsPulls();
+  [status, verified, approval] = repairOf("app");
+  assert.equal(words(status), "Warning: left to you after repair round 5 of 5 by bob: the boss stopped repairing it after 5 rounds (failed GitHub checks need to be fixed): fix it yourself");
+  assert.equal(words(status.querySelector("strong")), "Warning:");
+  assert.match(status.className, /\bwarn-text\b/);
+  assert.equal(words(verified), "Verified head b2b2b2b2b2b2 · 1 of 2 rounds in a row left it as it was");
+  assert.equal(approval, null, "left to its owner: no approval to say");
+  pulls = saved;
+  await S.loadLessonsPulls();
+  assert.equal(list.querySelector("[data-lessons-repair]"), null, "none without an assignment");
+  assert.equal(list.querySelector("[data-lessons-repair-head]"), null);
+
   // Approve merge… asks first; Cancel approves nothing.
   approve().focus();
   const cancelled = writes(() => fire(approve(), "click"));

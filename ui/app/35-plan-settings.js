@@ -421,6 +421,9 @@ async function releaseMergeHold(t, { inline = false } = {}) {
 let lessonsPulls;
 let lessonsPullsError = "";
 const lessonsActing = new Map();
+// How far the boss goes with a repair (#2816), as /api/lessons/pulls says: its most rounds, and
+// its most rounds in a row that leave the head as it was.
+let lessonsRepairLimits = null;
 
 /** Who merges a lessons pull request under its repository's merge setting `mode`. */
 function lessonsMergeSaid(mode) {
@@ -431,13 +434,63 @@ function lessonsMergeSaid(mode) {
 
 async function loadLessonsPulls() {
   try {
-    const { pulls } = await api("/api/lessons/pulls");
+    const { pulls, repair } = await api("/api/lessons/pulls");
     lessonsPulls = pulls ?? [];
+    lessonsRepairLimits = repair ?? null;
     lessonsPullsError = "";
   } catch (err) {
     lessonsPullsError = err.message;
   }
   renderLessonsPulls();
+}
+
+/** A commit `sha` in short, with the whole of it in its tooltip. */
+function lessonsCommit(sha) {
+  return el("span", { class: "mono", title: sha, text: String(sha).slice(0, 12) });
+}
+
+/** Lessons pull request `p`'s repair (#2816), as the Merging card shows it under its row: what
+ * it is doing now (its worker and round, what the worker last said, and since when), or a
+ * warning with why the boss stopped and what to do; the head the boss verified, the rounds in
+ * a row that left it as it was and when the next one starts; and, where its owner approves the
+ * merge, that the repaired head still needs their approval. None without a repair. */
+function lessonsRepairNodes(p) {
+  const r = p.pull_request.repair;
+  if (!r) return [];
+  const limits = lessonsRepairLimits;
+  const round = `Repair round ${r.round}${limits ? ` of ${limits.rounds}` : ""}`;
+  const since = stamp(r.at_unix * 1000);
+  const said = r.progress ? `: ${r.progress}` : "";
+  const blocked = r.state === "blocked";
+  const status = blocked
+    ? [el("strong", { text: "Warning: " }), `left to you after ${round.toLowerCase()} by ${r.worker}: ${r.blocker ?? "the boss stopped repairing it"}`]
+    : [{
+      assigned: `${round}: sent to ${r.worker}, since ${since}`,
+      running: `${round}: ${r.worker} repairing it${said}`,
+      ended: `${round} by ${r.worker} ended${said} · the boss checks its head when it next looks`,
+      waiting: `${round} by ${r.worker} ended${said}`,
+    }[r.state] ?? `${round} by ${r.worker}: ${r.state}`];
+  const head = ["Verified head ", lessonsCommit(r.head)];
+  if (r.tries) {
+    const most = limits ? ` of ${limits.tries}` : "";
+    head.push(` · ${r.tries}${most} ${r.tries === 1 && !limits ? "round" : "rounds"} in a row left it as it was`);
+  }
+  const retry = r.retry_unix * 1000;
+  if (r.state === "waiting" && retry > Date.now()) head.push(` · next round not before ${stamp(retry)}`);
+  else if (r.state === "waiting") head.push(" · next round when the boss next looks");
+  const pull = p.pull_request;
+  // Under ask, the head a repair ends on merges only once its owner approves it there.
+  const approval = p.merge !== "ask" || blocked ? null
+    : pull.asking && pull.asked ? ["Repaired: its merge waits for your approval at commit ", lessonsCommit(pull.asked)]
+    : ["Its merge still needs your approval: the boss asks once the repaired head is ready, and merges only that head"];
+  return [
+    el("p", {
+      class: `small lessons-repair-line ${blocked ? "warn-text" : "muted"}`, "data-lessons-repair": p.name,
+      title: `Since ${since}`,
+    }, ...status),
+    el("p", { class: "muted small lessons-repair-line", "data-lessons-repair-head": p.name }, ...head),
+    approval ? el("p", { class: "muted small lessons-repair-line", "data-lessons-repair-approval": p.name }, ...approval) : null,
+  ];
 }
 
 /** Lessons pull request `p` in the Merging card: the pull request (linked) and its repository,
@@ -460,6 +513,7 @@ function lessonsPullRow(p) {
   return el("li", { class: "merge-hold" },
     el("p", {}, externalLink(pull.url, `#${pull.number}`, `Lessons pull request ${name}`), ` · ${p.repository}`),
     el("p", { class: "muted small", text: why.join(" · ") }),
+    ...lessonsRepairNodes(p),
     el("div", { class: "row-actions" },
       pull.asking || approving ? el("button", {
         type: "button", class: "btn small", "data-approve-lessons": p.name,

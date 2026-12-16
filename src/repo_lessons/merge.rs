@@ -178,6 +178,9 @@ pub(crate) enum Readiness {
     Outdated,
     /// Not yet, and why.
     Waiting(String),
+    /// Its checks failed, or a review thread or review asks for changes: a worker repairs it
+    /// (#2816, see [`super::repair`]).
+    Repair(super::repair::Needs),
 }
 
 impl Readiness {
@@ -234,7 +237,7 @@ impl Following {
     }
 
     /// Whether `what` wasn't the last thing told of it: it is now.
-    fn tell(&mut self, what: String) -> bool {
+    pub(super) fn tell(&mut self, what: String) -> bool {
         let new = self.told.as_ref() != Some(&what);
         self.told = Some(what);
         new
@@ -338,9 +341,11 @@ pub fn approve(profile: &Profile, repo: &Repo, head: &str, by: &By, from: &str) 
 }
 
 /// Follows linked repository `repo`'s open lessons pull request, which GitHub says is open,
-/// at `now`, as `by`, merging it as `mode` lets the boss (see the module's docs).
+/// at `now`, as `by`, merging it as `mode` lets the boss (see the module's docs), and having
+/// one of `workers` repair it when it needs that (see [`super::repair`]).
 pub(super) async fn follow(
     github: &dyn Github,
+    workers: Option<&dyn super::repair::Workers>,
     profile: &Profile,
     repo: &Repo,
     by: &By,
@@ -377,7 +382,13 @@ pub(super) async fn follow(
     let base = github.fetch(repo).await?;
     let head = github.fetch_branch(repo, &pull.branch).await?;
     let lines = match follow.gate(&base, &head).await? {
-        Gate::Left(reason) => return follow.leave(&head, &reason).await,
+        Gate::Left(reason) => {
+            if matches!(readiness, Readiness::Repair(_)) {
+                // A repair that changed more than lessons stops here (#2816).
+                super::repair::block(profile, repo, pull.number, &reason, now)?;
+            }
+            return follow.leave(&head, &reason).await;
+        }
         Gate::Lines(lines) => lines,
     };
     let failing: Vec<(usize, &'static str)> = lines
@@ -391,6 +402,13 @@ pub(super) async fn follow(
     let (id, ready) = match readiness {
         Readiness::Ready { id, head } => (id, head),
         Readiness::Outdated => return follow.update(&base, &head, &lines).await,
+        Readiness::Repair(needs) if needs.head == head => {
+            return super::repair::needed(profile, repo, &pull, workers, &needs, now);
+        }
+        Readiness::Repair(_) => {
+            follow.wait("its branch moved: waiting for GitHub to check it".into())?;
+            return Ok(Followed::default());
+        }
         Readiness::Waiting(_) => unreachable!("it returned above"),
     };
     if ready != head {
@@ -455,7 +473,7 @@ pub(crate) fn merge_hold(profile: &Profile, repo: &Repo) -> Result<Option<String
 }
 
 /// Why `line`, lesson `lesson`'s line in a lessons pull request, fails the lesson checks.
-fn fails(line: &str, lesson: &Lesson) -> Option<&'static str> {
+pub(super) fn fails(line: &str, lesson: &Lesson) -> Option<&'static str> {
     if !cites(line, lesson) {
         return Some(UNCITED);
     }
@@ -915,6 +933,7 @@ impl Follow<'_> {
             lessons: kept,
             commit: resolved.to_owned(),
             following: Following::default(),
+            repair: None,
         };
         let old = pull.number;
         Store::update(&self.profile.dir, repo, |store| {
@@ -1069,7 +1088,7 @@ fn section(lines: &[&str]) -> Option<(usize, usize)> {
 
 /// A skill file's `text` as its lines outside its Lessons section, without its heading, and
 /// those in it, trimmed: blank lines left out.
-fn split(text: &str) -> (Vec<&str>, Vec<&str>) {
+pub(super) fn split(text: &str) -> (Vec<&str>, Vec<&str>) {
     let all: Vec<&str> = text.lines().collect();
     let range = section(&all);
     let (mut outside, mut inside) = (Vec::new(), Vec::new());
@@ -1111,7 +1130,7 @@ fn without(text: &str, lines: &[&str]) -> String {
 }
 
 /// Whether `line` holds a link.
-fn links(line: &str) -> bool {
+pub(super) fn links(line: &str) -> bool {
     let lower = line.to_lowercase();
     ["http://", "https://", "](", "www.", "<mailto:"]
         .iter()
@@ -1682,7 +1701,7 @@ mod tests {
 
     /// Tends as the web UI's hourly look does: with the repository's stored merge setting.
     async fn tend_stored(g: &Gathering, github: &FakeGithub, now: u64) -> Vec<String> {
-        super::super::proposals::tend(github, &g.profile, &g.repo, &boss(), now)
+        super::super::proposals::tend(github, None, &g.profile, &g.repo, &boss(), now)
             .await
             .unwrap()
     }

@@ -229,6 +229,7 @@ pub fn run_pull_request(
         copilot_review: false,
         work_item: None,
         supersedes: Vec::new(),
+        lessons: None,
     };
     Ok((work, ask))
 }

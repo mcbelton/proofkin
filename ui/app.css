@@ -3557,6 +3557,8 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .merge-hold .btn { margin-left: auto; }
 .merge-hold .row-actions { margin-left: auto; }
 .merge-hold .row-actions .btn { margin-left: 0; }
+/* A lessons pull request's repair (#2816): its lines under the row's, each a whole line. */
+.merge-hold .lessons-repair-line { flex-basis: 100%; }
 .merge-held .btn { margin-left: 8px; }
 /* A linked repository's dependency bots (#2529): its switch, then the bot pull requests the boss
    handled under it. */

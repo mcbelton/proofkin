@@ -1964,6 +1964,7 @@ impl StoppedPull<'_> {
             copilot_review: false,
             work_item: None,
             supersedes: Vec::new(),
+            lessons: None,
         }));
         ctx.moves = RunMoves::new([("ship".to_owned(), Target::Peer("replacement".into()))].into());
         ctx.resume.sent.insert(
@@ -3898,6 +3899,7 @@ async fn run_case(gh: &Path, case: Case) {
         copilot_review: false,
         work_item: None,
         supersedes: Vec::new(),
+        lessons: None,
     }));
     let original_ask = task.clone();
     let pending = boss
