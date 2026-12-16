@@ -1140,13 +1140,15 @@ fn sentence_changes(words: &[&str], start: Says) -> (Vec<String>, Says) {
             .map(|b| bare_word(words[b]))
             .unwrap_or_default();
         // In the list of `Fix what you find in A, B and C`, a clause in one item ends with it:
-        // `the pages in docs/ that link it and C` (#2795).
+        // `the pages in docs/ that link it and C` (#2795). Not after a path the clause cites,
+        // which goes on with its own list: `which is generated from src/b.rs and C`.
         let next_item = listing
             && i > FIX_WHAT_YOU_FIND_IN.len()
             && (bare == "and"
                 || words[i - 1]
                     .trim_end_matches(['"', '\'', '`', '*', '\u{201d}'])
-                    .ends_with(','));
+                    .ends_with(','))
+            && files_named(words[i - 1]).is_empty();
         if next_item
             && depth == 0
             && aside.is_some_and(|part| part.kind == AsideKind::Clause && part.depth == 0)
@@ -2856,6 +2858,21 @@ mod tests {
                  change src/c.rs."
             ),
             ["README.md", "docs/a.md"]
+        );
+        // Nor the paths a clause cites in a list of its own.
+        assert_eq!(
+            changed(
+                "Fix what you find in docs/a.md, which is generated from src/b.rs and \
+                 .proofkin/plan-conventions.md."
+            ),
+            ["docs/a.md"]
+        );
+        assert_eq!(
+            changed(
+                "Fix what you find in docs/a.md, which is generated from src/b.rs, src/c.rs \
+                 and .proofkin/plan-conventions.md."
+            ),
+            ["docs/a.md"]
         );
         // A "Read first:" sentence after it still adds nothing.
         assert_eq!(

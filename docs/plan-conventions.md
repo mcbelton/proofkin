@@ -626,7 +626,9 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
   fan-in merges is checked by its own chain's names, and `base=RUN:STEP` by the earlier run's
   steps, never by the names of every step in the plan. So a review step that applies such a
   change takes it without naming the file, but changing that file further still needs its
-  own words to name it ([#2795](https://github.com/mcbelton/proofkin/issues/2795)). Other
+  own words to name it, as do putting it back as it was and resolving a merge conflict in it:
+  earlier work that conflicts there fails the step before its model starts, saying to name
+  the file ([#2795](https://github.com/mcbelton/proofkin/issues/2795)). Other
   tasks, such as a pull request step's review and CI-fix rounds, change nothing there, and a
   credential file there stays refused even when named
   ([What tasks may do](../README.md#what-tasks-may-do)).

@@ -56,19 +56,17 @@ pub fn base_patch(runs_dir: &Path, base: &str) -> Result<String> {
 /// and those of the chain of earlier work it holds, the earlier runs it started from too
 /// ([`super::fan_in::named_in`]). Of `.proofkin/`, that patch may change these (#2795).
 pub(super) fn base_changes(runs_dir: &Path, base: &str) -> Result<BTreeSet<String>> {
-    base_changes_within(runs_dir, base, MAX_BASE_DEPTH)
+    base_changes_after(runs_dir, base, &[])
 }
 
-/// How many earlier runs deep [`base_changes`] follows `base=`: a chain of records that names
-/// itself ends there.
-const MAX_BASE_DEPTH: usize = 16;
-
-fn base_changes_within(runs_dir: &Path, base: &str, depth: usize) -> Result<BTreeSet<String>> {
+/// [`base_changes`], from the earlier work `on` names (`RUN:STEP`, each starting from the
+/// next): a chain of records that comes back to one of them fails, as it never ends.
+fn base_changes_after(runs_dir: &Path, base: &str, on: &[&str]) -> Result<BTreeSet<String>> {
     let (run_id, step) = base
         .split_once(':')
         .context("base= names an evidence run and its step: RUN:STEP")?;
-    if depth == 0 {
-        bail!("base={base} starts from more than {MAX_BASE_DEPTH} earlier runs");
+    if on.contains(&base) {
+        bail!("base={base} starts from work that starts from it");
     }
     let run = crate::runs::RunRecord::load(runs_dir, run_id)
         .with_context(|| format!("there is no evidence run {run_id} in this profile"))?;
@@ -76,7 +74,9 @@ fn base_changes_within(runs_dir: &Path, base: &str, depth: usize) -> Result<BTre
     if !plan.steps.iter().any(|s| s.id == step) {
         bail!("evidence run {run_id} has no step {step}");
     }
-    let earlier = |base: &str| base_changes_within(runs_dir, base, depth - 1);
+    let mut on = on.to_vec();
+    on.push(base);
+    let earlier = |base: &str| base_changes_after(runs_dir, base, &on);
     Ok(super::fan_in::named_in(&plan, step, &earlier)?
         .into_iter()
         .collect())
@@ -537,5 +537,36 @@ mod tests {
         );
         let steps: Vec<String> = run_work(&run).into_iter().map(|w| w.step).collect();
         assert_eq!(steps, ["docs"]);
+    }
+
+    /// #2795: the files the work `base=RUN:STEP` names may change in `.proofkin/` are found
+    /// along its whole chain of earlier runs, however long, and a chain that comes back to
+    /// work it holds fails rather than going round.
+    #[test]
+    fn base_work_names_the_files_of_its_whole_chain_of_earlier_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |id: &str, text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            let mut run =
+                crate::runs::RunRecord::new("boss", "boss-id", text, &plan, &BTreeMap::new(), 0);
+            run.id = id.into();
+            run.save(dir.path()).unwrap();
+        };
+        save("run-0", "s @bob:app Change docs/0.md.");
+        for k in 1..20 {
+            let text = format!("s @bob:app base=run-{}:s Change docs/{k}.md.", k - 1);
+            save(&format!("run-{k}"), &text);
+        }
+        let named = base_changes(dir.path(), "run-19:s").unwrap();
+        assert_eq!(named.len(), 20, "{named:?}");
+        assert!(named.contains("docs/0.md") && named.contains("docs/19.md"));
+
+        save("loop-a", "s @bob:app base=loop-b:s Change docs/a.md.");
+        save("loop-b", "s @bob:app base=loop-a:s Change docs/b.md.");
+        let err = format!("{:#}", base_changes(dir.path(), "loop-a:s").unwrap_err());
+        assert!(
+            err.contains("base=loop-a:s starts from work that starts from it"),
+            "{err}"
+        );
     }
 }

@@ -76,9 +76,11 @@ section is the source.
   changes to those files only when a step whose work it holds, along its own chain, named
   them: each step a fan-in merges is checked by its own chain's names, `base=RUN:STEP` by the
   earlier run's steps, and never by the names of the plan's other steps. The step may commit
-  such a file only as that work left it: its own edit or deletion there is refused unless its
-  own words name the file, and a worker from before #2795 checks the work against the step's
-  own names alone
+  such a file only as that work left it, or as git merges it onto a newer commit when its
+  worktree is brought up to date: its own edit or deletion there, or putting it back as it
+  was, is refused unless its own words name the file, earlier work that conflicts in it fails
+  the step before its model starts, and a worker from before #2795 checks the work against
+  the step's own names alone
   ([changing them with a plan](plan-conventions.md#changing-them-with-a-plan),
   [what tasks may do](../README.md#what-tasks-may-do)).
 - **Who can reach Proofkin.**

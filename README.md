@@ -3342,7 +3342,9 @@ such a sentence (*`src/x.rs`: add …*) or the comma after the place it starts w
 src/x.rs, add …*) when that word applies to it (not *`X`: follow it, and add …*), and in the
 list under a line that ends such a sentence with a colon (*Change these files:*). In a sentence
 that starts *Fix what you find in*, each path it lists counts, after commas and *and*, even
-after an item such as *the pages in docs/ that link it*, which adds nothing (#2795). A path the
+after an item such as *the pages in docs/ that link it*, which adds nothing, but not the paths
+such a clause cites in a list of its own (*which is generated from src/b.rs and X*) (#2795).
+A path the
 step says it doesn't change doesn't count: *don't change X*, *never touch X*, *avoid changing
 X*, *leave X as it is*, *keep X unchanged* (#2443). Nor does a path the sentence only cites
 as context or cause, or names as what reads or runs something, for example *the claims file
