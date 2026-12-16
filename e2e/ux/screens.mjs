@@ -931,7 +931,8 @@ export const SCREENS = [
       await expect(hide).toHaveAttribute("aria-expanded", "true");
       const table = page.getByRole("region", { name: "Chats and channels read in the last 24 h", exact: true });
       await expect(table.locator("tbody tr")).toHaveCount(29);
-      await table.scrollIntoViewIfNeeded();
+      // Measured whole, and shown from its top: Polls, below the form, scrolled its footer away.
+      await page.locator("#standin-panel-listening").evaluate((panel) => { panel.scrollTop = 0; });
     },
   },
   {

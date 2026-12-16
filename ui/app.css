@@ -3934,7 +3934,7 @@ details.form-section { display: block; }
 .standin-read-table table { border-collapse: collapse; font-size: 13px; }
 .standin-read-table caption { text-align: left; padding-bottom: 4px; }
 .standin-read-table th, .standin-read-table td {
-  padding: 3px 8px; text-align: left; vertical-align: baseline; border-bottom: 1px solid var(--border); overflow-wrap: anywhere;
+  padding: 3px 8px; text-align: left; vertical-align: baseline; border-bottom: 1px solid var(--border); overflow-wrap: break-word;
 }
 .standin-read-table thead th { color: var(--muted); font-weight: 600; white-space: nowrap; }
 #standin-learn-when:empty { display: none; }
