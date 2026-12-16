@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "TRK-BOARD-LABELS-2812",
+      "area": "tracking",
+      "claim": "Board items shows, orders and filters by labels, and closes finished items (issue #2812). Each item and each sub-issue shows its GitHub labels as chips after its facts: priority (P0 to P4), then severity (Sev1 to Sev4), then kind (bug, enhancement, documentation), then the rest as GitHub lists them; each chip shows the label's name and says what it is in words to screen readers (\"priority P1\", \"kind bug\", \"label dogfood\"), never by color alone, and a sub-issue's labels come from its own item on the board. Each group of items, and the sub-issues in a tree after what their needs set, show by priority (P0 first, none last), then severity, then kind, then the oldest (the lowest number) first. The filter keeps an item or a sub-issue whose number, title or a label has what is typed. An issue of the tracker's repository whose sub-issues are all done has Close… in place of Plan it: it asks first, sends POST /api/tracker/close with the issue's number, says Closing… while it asks, shows a refusal (such as a sub-issue still open) in the item's row in the agent's words, and once closed says so and reads the list again. An item whose open sub-issues plans cover says which: \"Plan N covers all its open sub-issues: nothing is left to plan.\" The UX check fails on a label chip that doesn't say what it is and its name, or that spills past or is cut in its card, and its self-test proves at 390 px that chips which wrap pass and chips kept on one line that spill past their card fail.",
+      "tests": [
+        "ui::board_items_show_labels_order_by_priority_filter_by_label_and_close_done_items"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/screens.spec.mjs Board items*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/self-test.spec.mjs Board items' label chips (#2812)*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-SUB-ISSUES-SAY-LABELS-AGE-AND-SUB-ISSUES",
+      "area": "tracker",
+      "claim": "Board items' sub-issue trees (#2812) read each sub-issue's labels, when it was opened and how many of its own sub-issues are closed, also for a sub-issue that isn't on the board, so its tree row shows and orders it by its labels and offers Close… once its sub-issues are all done.",
+      "tests": [
+        "lib::tracker::items::sub_issues_off_the_board_say_their_labels_age_and_sub_issues"
+      ]
+    },
+    {
+      "id": "TRACKER-SUGGEST-READY-OLDEST-FIRST-ACROSS-REPOSITORIES",
+      "area": "tracker",
+      "claim": "Suggest next (#2812) orders equally ranked Ready items by when they were opened, not by number, so an old item comes ahead of another repository's newer item with a lower number; those GitHub gave no time for come after them, by number.",
+      "tests": [
+        "lib::tracker::suggest::ready_items_of_equal_rank_come_oldest_first_across_repositories"
+      ]
+    }
+  ]
+}

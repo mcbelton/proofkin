@@ -15,6 +15,9 @@ const os = require("node:os");
 const path = require("node:path");
 
 const GH = path.join(__dirname, "..", "e2e", "agent", "gh.cjs");
+/** The labels the fake GitHub starts with; a label it creates gets the id after theirs. */
+const SEEDED = require(GH).seeded().labels;
+const labelId = (n) => `LA${SEEDED.length + n}`;
 
 /** A process that takes the state's lock, says so in its `ready` file, and then holds it until
  * its `go` file is there ("-": until it is killed), adding the label `label`. With `cut`, it
@@ -142,8 +145,8 @@ test("a lock whose owner was killed while holding it is taken back", { timeout: 
   const { code, stdout, stderr } = await createLabel(file, "after").done;
   assert.equal(code, 0, stderr);
   assert.ok(Date.now() - started < 5000, "the call didn't wait out the lock's timeout");
-  assert.deepEqual(JSON.parse(stdout), { data: { m1: { label: { id: "LA3" } } } });
-  assert.deepEqual(readJson(file).labels, [["LA1", "feature"], ["LA2", "bug"], ["LA3", "after"]]);
+  assert.deepEqual(JSON.parse(stdout), { data: { m1: { label: { id: labelId(1) } } } });
+  assert.deepEqual(readJson(file).labels, [...SEEDED, [labelId(1), "after"]]);
   assert.deepEqual(fs.readdirSync(dir), ["github.json"], "no lock, owner record or break file is left");
 });
 
@@ -165,7 +168,7 @@ test("a running writer's lock is waited on, not taken, and its write is kept", {
   assert.equal(await exited(writer), 0);
   const { code, stderr } = await call.done;
   assert.equal(code, 0, stderr);
-  assert.deepEqual(readJson(file).labels, [["LA1", "feature"], ["LA2", "bug"], ["LA-writer", "writer"], ["LA4", "cli"]]);
+  assert.deepEqual(readJson(file).labels, [...SEEDED, ["LA-writer", "writer"], [labelId(2), "cli"]]);
   assert.deepEqual(fs.readdirSync(dir).sort(), ["github.json", "go", "ready"]);
 });
 
@@ -186,7 +189,7 @@ test("a write stopped halfway leaves the state whole JSON", { timeout: 30000 }, 
   assert.equal(code, 0, stderr);
   const state = readJson(file);
   assert.equal(state.big, undefined);
-  assert.deepEqual(state.labels.map(([, name]) => name), ["feature", "bug", "first", "next"]);
+  assert.deepEqual(state.labels.map(([, name]) => name), [...SEEDED.map(([, name]) => name), "first", "next"]);
   assert.deepEqual(fs.readdirSync(dir), ["github.json"], "the dead writer's unfinished state is removed");
 });
 
@@ -210,7 +213,7 @@ test("a break file of a call killed while taking back a lock is passed over, a r
   const { code, stderr } = await createLabel(file, "after").done;
   assert.equal(code, 0, stderr);
   assert.ok(Date.now() - started < 5000, "the call didn't wait out the lock's timeout");
-  assert.deepEqual(readJson(file).labels.at(-1), ["LA3", "after"]);
+  assert.deepEqual(readJson(file).labels.at(-1), [labelId(1), "after"]);
   assert.deepEqual(fs.readdirSync(dir), ["github.json"], "no lock or break file is left");
 });
 
@@ -226,7 +229,7 @@ test("a lock that names no owner is waited on while new and taken back once old"
   fs.utimesSync(lock, old, old);
   const { code, stderr } = await call.done;
   assert.equal(code, 0, stderr);
-  assert.deepEqual(readJson(file).labels.at(-1), ["LA3", "late"]);
+  assert.deepEqual(readJson(file).labels.at(-1), [labelId(1), "late"]);
   assert.deepEqual(fs.readdirSync(dir), ["github.json"]);
 });
 
@@ -260,7 +263,7 @@ test("a taker delayed while publishing its lock can't take one a call is taking 
     assert.equal(code, 0, stderr);
     assert.ok(call.entered());
   }
-  assert.deepEqual(readJson(file).labels.slice(2).map(([, name]) => name).sort(), ["publisher", "reclaimer"]);
+  assert.deepEqual(readJson(file).labels.slice(SEEDED.length).map(([, name]) => name).sort(), ["publisher", "reclaimer"]);
   assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith("github")), ["github.json"]);
 });
 
@@ -300,7 +303,7 @@ test("a call delayed while making its break file isn't passed over for a new one
     assert.equal(code, 0, stderr);
     assert.ok(call.entered());
   }
-  assert.deepEqual(readJson(file).labels.slice(2).map(([, name]) => name).sort(), ["marker", "reclaimer"]);
+  assert.deepEqual(readJson(file).labels.slice(SEEDED.length).map(([, name]) => name).sort(), ["marker", "reclaimer"]);
   assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith("github")), ["github.json"]);
 });
 

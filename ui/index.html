@@ -4094,7 +4094,7 @@
         <div class="field tracker-items-filter">
           <label for="tracker-items-filter">Filter</label>
           <input type="search" id="tracker-items-filter" autocomplete="off" spellcheck="false" aria-controls="tracker-items" aria-describedby="tracker-items-filter-hint">
-          <span class="muted small" id="tracker-items-filter-hint">Keeps the items and open sub-issues whose number or title has what you type.</span>
+          <span class="muted small" id="tracker-items-filter-hint">Keeps the items and open sub-issues whose number, title or label has what you type.</span>
         </div>
         <label class="check">
           <input type="checkbox" id="tracker-items-closed" aria-controls="tracker-items">
@@ -4103,6 +4103,16 @@
       </div>
       <p class="small" id="tracker-items-status" role="status"></p>
       <p class="form-error" id="tracker-items-error" role="alert"></p>
+      <section class="tracker-suggest" aria-labelledby="tracker-suggest-h">
+        <div class="tracker-suggest-head">
+          <h3 id="tracker-suggest-h">What to plan next</h3>
+          <button type="button" class="btn small" id="tracker-suggest" data-icon="sparkle" aria-describedby="tracker-suggest-hint">Suggest next</button>
+        </div>
+        <p class="muted small" id="tracker-suggest-hint">Your profile's model reads the Ready items, the plans running now and recent failed runs, and suggests up to 3 to plan next, and where. It drafts nothing: check what it says.</p>
+        <p class="muted small" id="tracker-suggest-status" role="status" aria-live="polite"></p>
+        <p class="form-error" id="tracker-suggest-error" role="alert"></p>
+        <ol class="tracker-suggestions" id="tracker-suggestions" aria-label="The model's suggestions, the first one first" hidden></ol>
+      </section>
       <ul class="tracker-groups" id="tracker-items"></ul>
     </div>
   </dialog>

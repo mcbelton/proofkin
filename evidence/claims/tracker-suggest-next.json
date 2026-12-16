@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-SUGGEST-NEXT",
+      "area": "tracker",
+      "claim": "POST /api/tracker/suggest asks the profile's model which of the tracker board's Ready items to plan next and where (#2812). The Ready items are the open issues with a Ready board status, leaving out those whose sub-issues are all closed and those a running plan works on, in Board items' order: by priority, then severity (Sev1 before an item with none, whatever its number), then kind, then number. The model gets them with their labels, needs and age, along with the running plans and the files they change, recent failed runs and the linked repositories' plan conventions, all as external content under the rule for it, so a title can't close its envelope. With a fake model, the answer is ranked suggestions with reasons and targets (where, effort, items to plan together), titled from the board, in the JSON shape the web UI reads: item, repo only outside the tracker's repository, title, why, and target with where, effort and together as {item, repo, title}. Items that aren't Ready, repeated items and suggestions past the third are dropped; places and efforts the model may not name are left out; reasons are one line of plain text without tags, markup, links or @mentions, at most 4 of them. An answer that isn't JSON is refused, to be asked for again, and an empty list is a valid answer.",
+      "tests": [
+        "lib::tracker::suggest::suggest_next_with_a_fake_model_returns_ranked_suggestions_with_reasons_and_targets",
+        "lib::tracker::suggest::unknown_items_a_fourth_suggestion_and_markup_in_the_models_text_are_dropped_or_inert"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSE-DONE",
+      "area": "tracker",
+      "claim": "Closing a board item from All sub-issues done (POST /api/tracker/close, #2812) is refused while one of its sub-issues is open, without commenting or closing anything, and says how many are open. Once they are all closed, it comments, closes the issue and sets its board item to Done. It is refused for an issue that is closed already, and fails for one that doesn't exist.",
+      "tests": [
+        "lib::tracker::settling::close_refuses_an_item_with_an_open_sub_issue_and_closes_it_once_they_are_closed"
+      ]
+    }
+  ]
+}

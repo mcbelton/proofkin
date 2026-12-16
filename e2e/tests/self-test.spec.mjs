@@ -11,6 +11,7 @@ import { graphFit } from "../ux/plan-graph.mjs";
 import { tableFit } from "../ux/plan-table.mjs";
 import { planEditorFooter } from "../ux/plan-editor.mjs";
 import { standinLayout } from "../ux/standin.mjs";
+import { boardItemsFlow } from "../ux/board-items.mjs";
 import { cspFailures, hiddenMarker, outboundFailures, watchOutbound } from "../ux/untrusted.mjs";
 
 test.use({ viewport: { width: 1024, height: 768 } });
@@ -858,6 +859,51 @@ test.describe("the plan editor page's Run plan footer", () => {
     expect(await page.evaluate(planEditorFooter, { root: "#plan-editor-page" })).toEqual([
       { check: "plan-editor-footer", element: "#plan-editor-page", measurement: "isn't on the page" },
     ]);
+  });
+});
+
+test.describe("Board items' label chips (#2812)", () => {
+  /**
+   * The board-items failures at 390 px on a card of a long title whose labels are `labels`
+   * (each [what it is, its name]), laid out `wrap` (the .tracker-labels flex-wrap), with no
+   * run's card.
+   */
+  async function chips(page, { labels, wrap = "wrap" }) {
+    await page.setViewportSize({ width: 390, height: 800 });
+    const chip = ([kind, name]) => `<span class="tracker-label ${kind}"><span class="visually-hidden">${kind} </span>${name}</span>`;
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 14px/1.5 sans-serif; margin: 0; } #tracker-items-dialog { width: 358px; margin: 16px; }
+        ul { list-style: none; margin: 0; padding: 0; } .tracker-item { border: 1px solid #888; padding: 8px; }
+        .tracker-item-main { display: flex; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+        .tracker-labels { display: inline-flex; flex-wrap: ${wrap}; gap: 4px; min-width: 0; max-width: 100%; }
+        .tracker-label { position: relative; padding: 0 6px; border: 1px solid #888; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+        .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }</style>
+      </head><body><main><div id="tracker-items-dialog"><ul><li class="tracker-item">
+        <div class="tracker-item-main"><span class="tracker-item-title">#105 Fix the flaky upload test on Windows runners</span>
+          <span class="tracker-item-facts">open</span>
+          <span class="tracker-labels">${labels.map(chip).join("")}</span></div>
+      </li></ul></div></main></body></html>`);
+    return page.evaluate(boardItemsFlow, { root: "#tracker-items-dialog", run: null });
+  }
+  const MANY = [["priority", "P1"], ["severity", "Sev2"], ["kind", "bug"], ["label", "needs-triage"], ["label", "area-uploads"], ["label", "windows-only"], ["label", "good-first-issue"]];
+
+  test("leaves chips that wrap onto more lines at 390 px alone", async ({ page }) => {
+    expect(await chips(page, { labels: MANY })).toEqual([]);
+  });
+
+  test("catches chips on one line that spill past their card", async ({ page }) => {
+    const failures = await chips(page, { labels: MANY, wrap: "nowrap" });
+    expect(failures.length).toBeGreaterThan(0);
+    expect(failures.every((f) => f.check === "board-items")).toBe(true);
+    expect(failures[0].measurement).toMatch(/^spills [\d.]+ px past its card$/);
+  });
+
+  test("catches a chip that doesn't say what it is in words", async ({ page }) => {
+    const failures = await chips(page, { labels: [["priority", "P1"], ["", "bug"]] });
+    expect(failures).toEqual([{
+      check: "board-items", element: 'the label "bug" in the card of #105 Fix the flaky upload test on Window',
+      measurement: 'says "bug", not what it is and its name ("priority P1", "label docs")',
+    }]);
   });
 });
 

@@ -14,11 +14,15 @@
 //   the dialog is as wide at 1024 px as at 1440 px, and there they may fit beside the title.
 // - #101's sub-issues show in the order their needs set: #102 and #103, which no step needs
 //   and which GitHub listed before the run's, first.
+// - Each label chip (#2812) shows the label's name, says what it is in words ("priority P1",
+//   "kind bug"), and stays inside its card, whole: at 390 px the chips wrap onto more lines.
 //
-// boardItemsFlow is self-contained (Playwright sends its source to the page).
+// boardItemsFlow is self-contained (Playwright sends its source to the page). `run` is the
+// number of the card of the running plan's run, or null for a page without one (the
+// self-test's).
 
 /** The failures of Board items' text flow under `root` (a selector). */
-export function boardItemsFlow({ root = "#tracker-items-dialog", slack = 1 } = {}) {
+export function boardItemsFlow({ root = "#tracker-items-dialog", slack = 1, run: runNumber = "101" } = {}) {
   const scope = document.querySelector(root);
   if (!scope) return [{ check: "board-items", element: root, measurement: "isn't on the page" }];
   const failures = [];
@@ -41,15 +45,15 @@ export function boardItemsFlow({ root = "#tracker-items-dialog", slack = 1 } = {
   }
 
   // ---------- the run's card and its tree ----------
-  const run = listed.get("101");
-  if (!run) {
-    fail(root, "has no card for #101, the issue the running plan's run works on");
-  } else {
+  const run = runNumber ? listed.get(String(runNumber)) : null;
+  if (runNumber && !run) {
+    fail(root, `has no card for #${runNumber}, the issue the running plan's run works on`);
+  } else if (run) {
     const facts = words(run.querySelector(".tracker-item-facts")?.textContent);
     if (!/^\d+ of \d+ closed · plan \d+: \d+ of \d+ steps? done\b/.test(facts)) {
       fail(nameOf(run), `its facts "${facts}" don't say "N of M closed · plan P: D of S steps done"`);
     }
-    const tree = run.querySelector('ul.tracker-tree[aria-label="Sub-issues of #101"]');
+    const tree = run.querySelector(`ul.tracker-tree[aria-label="Sub-issues of #${runNumber}"]`);
     // A group of sub-issues that need one another shows its members in its place.
     const own = (li) => li.querySelector(":scope > .tracker-node-line > a")?.textContent;
     const subs = tree && shown(tree)
@@ -146,6 +150,22 @@ export function boardItemsFlow({ root = "#tracker-items-dialog", slack = 1 } = {
       // attributes.
       run.style.width = was;
       if (!run.style.length) run.removeAttribute("style");
+    }
+  }
+  // ---------- label chips: named in words, whole and inside their card ----------
+  for (const card of cards) {
+    const edge = card.getBoundingClientRect().right;
+    for (const chip of [...card.querySelectorAll(".tracker-label")].filter(shown)) {
+      const hidden = chip.querySelector(".visually-hidden");
+      const said = words(chip.textContent);
+      const seen = words(said.slice(words(hidden?.textContent).length));
+      const name = `the label "${seen || said}" in ${nameOf(card)}`;
+      if (!hidden || !seen || !/^(priority|severity|kind|label) \S/.test(said)) {
+        fail(name, `says "${said}", not what it is and its name ("priority P1", "label docs")`);
+      }
+      const r = chip.getBoundingClientRect();
+      if (r.right > edge + slack) fail(name, `spills ${round(r.right - edge)} px past its card`);
+      if (cut(chip)) fail(name, "is cut: an ellipsis or clipped text");
     }
   }
   return failures;
