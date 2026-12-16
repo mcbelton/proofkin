@@ -708,6 +708,47 @@ test("Done gives the focus back to a row that already says the flow finished, un
   assert.equal(document.querySelectorAll("#standin-listened-list li.standin-entry").indexOf(rowOf("Lunch")), 1);
 });
 
+test("However the flow closes, the focus the browser gives back lands on a row that already says where the flow is", async () => {
+  const skipped = (n) => STEPS.slice(0, n).map(([, shown]) => `${shown} skipped`).join(", ");
+  for (const how of ["cancel", "escape", "done"]) {
+    await reset();
+    const opener = setupOf("Lunch");
+    await openFlow("Lunch");
+    const steps = how === "done" ? STEPS.length : 1;
+    for (let step = 0; step < steps; step += 1) await fire($("#standin-setup-skip"), "click");
+    // As the browser closes a modal dialog: the focus goes back to what had it as it opened,
+    // if that is still in the page, before the dialog's close event fires.
+    const dialog = flowDialog();
+    const focus = Element.prototype.focus;
+    let first = null;
+    Element.prototype.focus = function () {
+      if (!first && !dialog.open) first = { at: this, says: refs(this, "aria-describedby").map(words).join(" ") };
+      return focus.call(this);
+    };
+    dialog.close = function (...args) {
+      if (this.open) {
+        this.removeAttribute("open");
+        if (opener.isConnected) opener.focus();
+      }
+      return Object.getPrototypeOf(this).close.apply(this, args);
+    };
+    try {
+      if (how === "done") {
+        await fire($("#standin-setup-form"), "submit");
+        await S.standinSetup.closing;
+      } else {
+        await leave(how);
+      }
+    } finally {
+      Element.prototype.focus = focus;
+      delete dialog.close;
+    }
+    assert.equal(first?.at, opener, `${how}: the focus goes back to the button that opened the flow`);
+    assert.equal(first.says, how === "done" ? `Set-up finished (${skipped(STEPS.length)}).` : `Set-up at ${STEPS[1][1]} (${skipped(1)}).`,
+      `${how}: as the focus lands, the row says where the flow is`);
+  }
+});
+
 test("Skip skips a step, leaving what it sets as it is, and the flow goes on", async () => {
   await reset();
   const before = JSON.stringify(agent.chats);

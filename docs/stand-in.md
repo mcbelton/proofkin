@@ -2049,15 +2049,18 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
   entries**, which picks it there.
 - **Polls**: when the agent last polled, by whom, and what that poll read ("3 chats read");
   then what the polls read in the last 24 hours, counted by kind ("29 chats (18 group, 8
-  meeting, 3 1:1) read"), with the gaps when they were due and the agent wasn't running, and
-  how many were read before then. Under it, one line per kind of chat or channel with no name
+  meeting, 3 1:1) read"), with the gaps when they were due and the agent wasn't running, or,
+  while it still isn't, that no poll came since one was due, and how many were read before
+  then. Under it, one line per kind of chat or channel with no name
   of its own ("17 group chats", last read when) and one line per place with a name, such as a
   listed chat or a team's channel ("Design review", Group chat, read when), the place read
   last first. However many chats a poll reads, these stay a few lines. **Show reads…** opens
   the reads of the last 24 hours in a table, a row per chat or channel (Place, Kind, Last
   read, and Found: the questions asked there in those hours that the stand-in's log holds,
   counted by what became of them, such as "2 questions: 1 answered, 1 skipped", or "No
-  question"), last first, up to 30 rows, saying how many more were read; **Hide reads** folds
+  question"; a reply that wasn't posted counts as "not posted (dry run)" or "not posted
+  (posting failed)", not as answered), last first, up to 30 rows, saying how many more were
+  read; **Hide reads** folds
   it again. Places are named as `proofkin standin show` names them (see
   [What `proofkin standin show` says](#what-proofkin-standin-show-says)). The card still lists
   what the last poll read. The polls keep only which chats they read and when, so Found comes

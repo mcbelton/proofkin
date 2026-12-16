@@ -30573,6 +30573,17 @@ fn the_standin_setup_rows_note_is_there_as_done_gives_the_focus_back_and_keeps_i
     );
 }
 
+/// However Set up answering here closes (Cancel, Escape, Done), the focus the browser gives
+/// back to the button that opened it, before the dialog's close event, lands on a row that
+/// already says where the flow is (tests/standin_setup.test.cjs, #2778).
+#[test]
+fn the_standin_setup_rows_note_says_where_the_flow_is_as_the_browser_gives_the_focus_back() {
+    standin_setup_case(
+        "However the flow closes, the focus the browser gives back lands on a row that already \
+         says where the flow is",
+    );
+}
+
 /// Set up answering here's Skip this step sends each step's skip, which leaves the place as it
 /// was; the flow says the step was skipped and goes on, past the last step to finished
 /// (tests/standin_setup.test.cjs).

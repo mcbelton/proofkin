@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SETUP-NOTE-2",
+      "area": "stand-in",
+      "claim": "In the web UI, each time the Set up answering here flow moves to another step, or finishes, its place's row in Where it listens is updated in place to say where the flow is, keeping the button that opened the flow. So however the flow closes (Cancel, Escape or Done), the focus the browser gives back to that button, before the dialog's close event, lands on a button whose description already says where the flow is (#2778).",
+      "tests": [
+        "ui::the_standin_setup_rows_note_says_where_the_flow_is_as_the_browser_gives_the_focus_back"
+      ]
+    }
+  ]
+}

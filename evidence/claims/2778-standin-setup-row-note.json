@@ -3,7 +3,7 @@
     {
       "id": "SETUP-NOTE-1",
       "area": "stand-in",
-      "claim": "In the web UI, the note under a place's row in Where it listens that says where its Set up answering here flow is has an ID derived from the place, not from where its row is in the list, and is drawn with the row. When the flow closes, Done included, the row is drawn again with where the flow last said it is before the focus goes back to it, so the row that takes the focus is already described by a note in the page; the row drawn again at another index, after the stand-in is read again, keeps the same note ID (#2778).",
+      "claim": "In the web UI, the note under a place's row in Where it listens that says where its Set up answering here flow is has an ID derived from the place, not from where its row is in the list, and is drawn with the row. When the flow closes, Done included, the row already says where the flow last said it is before the focus goes back to it, so the row that takes the focus is already described by a note in the page; the row drawn again at another index, after the stand-in is read again, keeps the same note ID (#2778).",
       "tests": [
         "ui::the_standin_setup_rows_note_is_there_as_done_gives_the_focus_back_and_keeps_its_id"
       ]

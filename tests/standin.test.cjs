@@ -1529,6 +1529,8 @@ async function pollHistoryCase(info) {
       { where: listed.id.toUpperCase(), decision: "answer", at_ms: ago(6) },
       { where: listed.id, decision: "answer", practice: { answer: "Friday" }, at_ms: ago(7) },
       { where: listed.id, decision: "skip", at_ms: ago(8) },
+      { where: listed.id, decision: "answer", posting: { result: "dry-run" }, at_ms: ago(10) },
+      { where: listed.id, decision: "answer", posting: { result: "failed", at: ago(11) / 1000, error: "403" }, at_ms: ago(11) },
       { where: listed.id, decision: "take-message", at_ms: ago(25 * 60) },
       { where: unnamed[0].id, decision: "take-message", at_ms: ago(31) },
       { where: "bob", decision: "answer", at_ms: ago(9) },
@@ -1571,7 +1573,8 @@ async function pollHistoryCase(info) {
   assert.deepEqual(table.querySelectorAll("thead th").map(words), ["Place", "Kind", "Last read", "Found"]);
   const rows = table.querySelectorAll("tbody tr").map(words);
   assert.equal(rows.length, 29, "a row for each place read in the last 24 h, none for the one before");
-  assert.equal(rows[0], `Design review Group chat ${stamp(listed.at_ms)} 3 questions: 1 answered, 1 would have answered, 1 skipped`);
+  assert.equal(rows[0], `Design review Group chat ${stamp(listed.at_ms)} 5 questions: 1 answered, 1 would have answered, `
+    + "1 not posted (dry run), 1 not posted (posting failed), 1 skipped", "a reply that wasn't posted doesn't count as answered");
   assert.equal(rows[1], `a group chat Group chat ${stamp(unnamed[0].at_ms)} 1 question: 1 message taken`);
   assert.equal(rows[28], `a 1:1 chat 1:1 chat ${stamp(unnamed[27].at_ms)} No question`);
   assert.equal(history.querySelector(".standin-read-table").getAttribute("aria-label"), "Chats and channels read in the last 24 h");
@@ -1598,6 +1601,16 @@ async function pollHistoryCase(info) {
   S.standinState.info = { ...info, polls: { ...polls, read: fifty, gaps: [] } };
   S.renderStandinRead();
   assert.equal(textOf("#standin-read-summary"), "Last 24 h: 50 chats (50 meeting) read, no gaps.");
+  // An outage still going on, which joins the gaps only once polls resume, isn't "no gaps".
+  S.standinState.info = { ...info, polls: { ...polls, read: fifty, gaps: [], overdue_ms: ago(20) } };
+  S.renderStandinRead();
+  assert.equal(textOf("#standin-read-summary"), `Last 24 h: 50 chats (50 meeting) read, no poll since one was due ${stamp(ago(20))}.`);
+  S.standinState.info = { ...info, polls: { ...polls, overdue_ms: ago(20) } };
+  S.renderStandinRead();
+  assert.equal(textOf("#standin-read-summary"), `Last 24 h: 29 chats (18 group, 8 meeting, 3 1:1) read, no poll since one was due ${stamp(ago(20))}; `
+    + `not running when polls were due ${stamp(gap.from_ms)} to ${stamp(gap.to_ms)}. 1 more read before then.`);
+  S.standinState.info = { ...info, polls: { ...polls, read: fifty, gaps: [] } };
+  S.renderStandinRead();
   assert.deepEqual(document.querySelectorAll("#standin-read-list li").map(words), [`50 meeting chats last read ${stamp(fifty[0].at_ms)}`]);
   await fire(toggle, "click");
   assert.equal(history.querySelectorAll("tbody tr").length, 30);

@@ -161,6 +161,7 @@ function standinSetupWhere() {
 async function standinSetupShow(flow) {
   const before = standinSetup.shown;
   standinSetup.flow = flow;
+  standinSetupDrawProgress();
   const at = flow.finished ? "finished" : flow.step;
   renderStandinSetupSteps();
   if (at === before) {
@@ -913,6 +914,7 @@ async function standinSetupSubmit() {
   if (!answer) return;
   if (at === "try-it") {
     standinSetup.flow = answer;
+    standinSetupDrawProgress();
     renderStandinSetupSteps();
     standinSetup.tried = answer.tried;
     const counts = renderStandinSetupTried(answer.tried, answer.judged);
@@ -954,14 +956,37 @@ function standinSetupKeepProgress() {
   return false;
 }
 
-/// Once the flow closes: its place's row is drawn again with where the flow is, focus goes back
-/// to it, and the Stand-in dialog reads the stand-in again, for what the flow saved (the place's
-/// brief, topics and progress, a topic it made, the escalation contact). Who and limits keeps
-/// what it had typed and not saved.
+/// Each time the flow moves, its place's row says where the flow is, in place: the browser gives
+/// the focus back to the row's button as the flow closes, by any way (Done, Cancel, Escape),
+/// before the flow's close event, so the button must already be the one that opened the flow
+/// and say where it is then (#2778).
+function standinSetupDrawProgress() {
+  if (!standinSetupKeepProgress()) return;
+  const button = standinSetupButton(standinSetup.key);
+  if (!button) return;
+  for (const kind of STANDIN_LISTED_KINDS) {
+    const place = standinState.listening[kind].find((listed) => {
+      const asked = standinLearnPlace(kind, listed);
+      return asked && standinPlaceKey(asked) === standinSetup.key;
+    });
+    if (!place) continue;
+    const fresh = standinSetupRow(kind, place, standinPlaceName(kind, place));
+    for (const name of ["data-icon", "aria-label", "aria-describedby"]) button.setAttribute(name, fresh.control.getAttribute(name));
+    button.textContent = fresh.control.textContent;
+    const note = button.closest("li.standin-entry")?.querySelector(".standin-setup-progress");
+    if (note) note.replaceWith(fresh.note);
+    else button.closest(".standin-place-row")?.after(fresh.note);
+    return;
+  }
+}
+
+/// Once the flow closes: focus goes back to its place's row, which says where the flow is
+/// (standinSetupDrawProgress), and the Stand-in dialog reads the stand-in again, for what the
+/// flow saved (the place's brief, topics and progress, a topic it made, the escalation
+/// contact). Who and limits keeps what it had typed and not saved.
 async function standinSetupClosed() {
   standinSetup.opening += 1;
   const key = standinSetup.key;
-  if ($("#standin-dialog").open && standinSetupKeepProgress()) renderStandinListened();
   standinSetupButton(key)?.focus();
   if (!$("#standin-dialog").open || !standinState.info) return;
   const rulesKept = Object.keys(standinRulesChanges()).length > 0;

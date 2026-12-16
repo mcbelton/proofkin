@@ -2503,9 +2503,11 @@ function standinReadLines(reads) {
     })));
 }
 
-// What became of a question in the stand-in's log, as Show reads… counts it in a place.
+// What became of a question in the stand-in's log, as Show reads… counts it in a place: a reply
+// that wasn't posted (a dry run, or its posting failed) counts as that, whatever it decided.
 const STANDIN_READ_FOUND = [
-  ["answer", "answered"], ["practice", "would have answered"], ["clarify", "asked to clarify"],
+  ["answer", "answered"], ["practice", "would have answered"], ["dry-run", "not posted (dry run)"],
+  ["failed", "not posted (posting failed)"], ["clarify", "asked to clarify"],
   ["take-message", "message taken"], ["answer-candidate", "left to the model"], ["skip", "skipped"],
 ];
 
@@ -2522,7 +2524,9 @@ function standinReadFound(place, since) {
   if (!asked.length) return "No question";
   const counts = new Map();
   for (const entry of asked) {
-    const decision = entry.practice ? "practice" : entry.decision;
+    const posted = entry.posting?.result;
+    const decision = entry.practice || posted === "practice" ? "practice"
+      : posted === "dry-run" || posted === "failed" ? posted : entry.decision;
     counts.set(decision, (counts.get(decision) ?? 0) + 1);
   }
   const parts = STANDIN_READ_FOUND.filter(([decision]) => counts.has(decision))
@@ -2555,8 +2559,8 @@ function standinReadTable(reads, since) {
 
 /// Polls, in the tab (#2784): when the agent last polled and what that poll read; what the polls
 /// read in the last 24 h, the chats by kind, and when the agent wasn't running when polls were
-/// due; a line per kind of unnamed chat and per named place read; and, folded under Show
-/// reads…, a table of them.
+/// due, an outage still going on included; a line per kind of unnamed chat and per named place
+/// read; and, folded under Show reads…, a table of them.
 function renderStandinRead() {
   const polls = standinState.info.polls;
   const read = polls.read ?? [];
@@ -2572,9 +2576,12 @@ function renderStandinRead() {
     const gaps = (polls.gaps ?? []).filter((gap) => gap.to_ms >= since);
     const shown = gaps.slice(0, 3).map((gap) => `${stamp(gap.from_ms)} to ${stamp(gap.to_ms)}`).join("; ");
     const more = gaps.length > 3 ? ` and ${gaps.length - 3} earlier` : "";
-    const gapsText = gaps.length ? `not running when polls were due ${shown}${more}` : "no gaps";
+    const gapsText = gaps.length ? `not running when polls were due ${shown}${more}` : "";
+    // An outage still going on is in overdue_ms only: it joins gaps once polls resume or stop.
+    const overdue = polls.overdue_ms ? `no poll since one was due ${stamp(polls.overdue_ms)}` : "";
+    const missed = [overdue, gapsText].filter(Boolean).join("; ") || "no gaps";
     const older = earlier ? ` ${earlier} more read before then.` : "";
-    standinWords(summary, `Last 24 h: ${standinReadTally(recent, true)}, ${gapsText}.${older}`);
+    standinWords(summary, `Last 24 h: ${standinReadTally(recent, true)}, ${missed}.${older}`);
   } else {
     summary.replaceChildren();
   }
