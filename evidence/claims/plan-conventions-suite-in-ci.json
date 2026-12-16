@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CONVENTIONS-SUITE-IN-CI-1",
+      "area": "plans",
+      "claim": "Where a repository's plan conventions leave the whole suite to the pull request's CI (checks: ci, and a verify: that names neither test nor claims), the drafter tells the model to give each model step only the conventions' checks, with changed for the tests it adds or changes, and takes test and claims out of the verify= of the model steps it drafts there, unless a // decision: line says why the plan runs the whole suite or the step would be left with no check. The plan check warns, naming the step, of a model step there that runs test or claims, with a Remove verify=... fix, and names the plan's // decision: line that says why when it has one. Conventions whose verify: names test, or that don't say checks: ci, keep today's drafting and get no such warning (#2835).",
+      "tests": [
+        "lib::plan_draft::a_draft_gives_no_step_the_whole_suite_where_the_plan_conventions_leave_it_to_ci",
+        "lib::plan::conventions::drafts_take_the_whole_suite_out_of_steps_only_where_the_conventions_leave_it_to_ci",
+        "lib::plan::conventions::the_plan_check_warns_of_a_step_that_runs_the_whole_suite_its_conventions_leave_to_ci"
+      ]
+    }
+  ]
+}

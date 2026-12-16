@@ -12,6 +12,12 @@
 //! step started from too: one that fails there as well (a test that fails on this worker
 //! without the change, a Windows-only failure say) doesn't fail the check, which names it. A
 //! test the change adds isn't on that commit, so its failure always counts.
+//!
+//! Where the step's work goes to a pull request whose CI runs the folder's tests, a selection
+//! too large for this worker is left to that CI, as CI-fix rounds leave the whole suite to it
+//! (#2246, #2790): one this worker's recorded time for the suite estimates at over
+//! [`LEAVE_OVER`], or, with no recorded time, more than [`LEAVE_SHARE`] of the suite's tests.
+//! None of its tests run then, and the check passes saying so (see [`choose`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,6 +41,15 @@ const RUN_KEPT: usize = 3_000;
 /// The longest command line one run may have: Windows' shell takes up to 8191 characters, so
 /// many tests are run a share at a time.
 const MAX_COMMAND: usize = 6_000;
+
+/// The estimated run time over which a selection is left to the pull request's CI.
+pub const LEAVE_OVER: Duration = Duration::from_secs(10 * 60);
+/// With no recorded time for the suite: the share of its tests (1 of 3) over which a
+/// selection is left to the pull request's CI.
+pub const LEAVE_SHARE: (usize, usize) = (1, 3);
+/// How the line that says a selection was left to the pull request's CI starts, in the check's
+/// output: `left to CI: changed selects N of M tests (…)`.
+pub const LEFT_TO_CI: &str = "left to CI: changed selects ";
 
 /// A Cargo target whose tests the check runs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,6 +107,129 @@ pub struct FileChange {
 pub struct Selection {
     pub tests: Vec<Selected>,
     pub unmapped: Vec<String>,
+}
+
+/// What a run of check changed selected and didn't run while it ran the rest: the tests it
+/// couldn't find by name in their targets, and the files with tests no Cargo target is known
+/// to hold. Empty when it ran all it selected, or left them all to the pull request's CI.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// How many tests it selected to run.
+    pub selected: usize,
+    pub tests: Vec<String>,
+    pub files: Vec<String>,
+}
+
+impl Skipped {
+    pub fn is_empty(&self) -> bool {
+        self.tests.is_empty() && self.files.is_empty()
+    }
+}
+
+/// The pull request a step's work goes to, whose CI runs the folder's tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PullRequestCi {
+    /// This worker's recorded time for the folder's whole test suite, in milliseconds.
+    pub suite_millis: Option<u64>,
+}
+
+/// What check changed does with a change: the tests it selects, and whether it leaves them
+/// all to the pull request's CI.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub selection: Selection,
+    /// Why none of the selected tests run on this worker: `left to CI: changed selects N of M
+    /// tests`, and what made it too many. None: they run.
+    pub left_to_ci: Option<String>,
+}
+
+/// The tests check changed selects for `changes` in the step's folder `dir` ([`select`]), and
+/// whether it leaves them to the pull request's CI. Only with `ci`, the pull request the step's
+/// work goes to whose CI runs the folder's tests: when the suite's recorded time (scaled by the
+/// share of the suite's tests selected) estimates them at over [`LEAVE_OVER`], or, with no
+/// recorded time, when they are more than [`LEAVE_SHARE`] of the suite's tests. The suite is
+/// every test function of the folder's Rust files a Cargo target holds.
+pub fn choose(dir: &Path, changes: &[FileChange], ci: Option<&PullRequestCi>) -> Choice {
+    let selection = select(dir, changes);
+    let left_to_ci = ci
+        .filter(|_| !selection.tests.is_empty())
+        .and_then(|ci| too_many(selection.tests.len(), suite_size(dir), ci.suite_millis));
+    Choice {
+        selection,
+        left_to_ci,
+    }
+}
+
+/// Why `selected` of a suite of `suite` tests that takes `suite_millis` on this worker, if
+/// known, are too many to run here (see [`choose`]); none if they aren't.
+fn too_many(selected: usize, suite: usize, suite_millis: Option<u64>) -> Option<String> {
+    let suite = suite.max(selected);
+    let why = match suite_millis {
+        Some(millis) => {
+            let estimate = u128::from(millis) * selected as u128 / suite as u128;
+            if estimate <= LEAVE_OVER.as_millis() {
+                return None;
+            }
+            let estimate = u64::try_from(estimate).unwrap_or(u64::MAX);
+            format!(
+                "an estimated {} on this worker from its recorded {} for the suite, over {} min",
+                crate::check_history::span(estimate),
+                crate::check_history::span(millis),
+                LEAVE_OVER.as_secs() / 60
+            )
+        }
+        None => {
+            let (part, of) = LEAVE_SHARE;
+            if selected * of <= suite * part {
+                return None;
+            }
+            format!(
+                "more than {part} in {of} of the suite, with no recorded time for it on this \
+                 worker"
+            )
+        }
+    };
+    Some(format!(
+        "{LEFT_TO_CI}{selected} of {suite} tests ({why}); the pull request's CI runs the tests, \
+         so none ran on this worker."
+    ))
+}
+
+/// How many test functions the Rust files of the step's folder `dir` that a Cargo target
+/// holds have, besides those in hidden folders, `target` and `node_modules`.
+fn suite_size(dir: &Path) -> usize {
+    let mut count = 0;
+    let mut folders = vec![String::new()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(dir.join(&folder)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let (Ok(kind), Some(name)) = (entry.file_type(), file_name.to_str()) else {
+                continue;
+            };
+            let path = if folder.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{folder}/{name}")
+            };
+            if kind.is_dir() {
+                if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                    folders.push(path);
+                }
+            } else if kind.is_file()
+                && name.ends_with(".rs")
+                && package_of(dir, &path)
+                    .and_then(|(package, rel)| target_of(&dir.join(package), &rel))
+                    .is_some()
+                && let Ok(text) = std::fs::read_to_string(entry.path())
+            {
+                count += test_functions(&text.replace('\r', "")).len();
+            }
+        }
+    }
+    count
 }
 
 /// The test functions in Rust source `text`: each one's path in its file (`tests::adds` for
@@ -635,14 +773,31 @@ async fn run_tests(
 /// since the commit it started from (`start`), and the unit tests of the source files it
 /// changes (see [`select`]), for at most `timeout`, with the environment variables `env`. A
 /// test that fails and was on that commit is run there too; one that fails there as well
-/// doesn't fail the check, which names it. Passes, saying so, when there is nothing to run.
+/// doesn't fail the check, which names it. Passes, saying so, when there is nothing to run, and
+/// when it leaves the tests to `ci`, the pull request's CI (see [`choose`]).
 pub(crate) async fn run(
     dir: &Path,
     start: Option<Start<'_>>,
+    ci: Option<PullRequestCi>,
+    timeout: Duration,
+    env: &[(String, String)],
+    progress: impl FnMut(CheckProgress),
+) -> CheckResult {
+    run_reporting(dir, start, ci, timeout, env, progress)
+        .await
+        .0
+}
+
+/// Runs the `changed` check as [`run`] does, and says what of its selection it didn't run
+/// while it ran the rest, which the model's checks tool names (#2790).
+pub(crate) async fn run_reporting(
+    dir: &Path,
+    start: Option<Start<'_>>,
+    ci: Option<PullRequestCi>,
     timeout: Duration,
     env: &[(String, String)],
     mut progress: impl FnMut(CheckProgress),
-) -> CheckResult {
+) -> (CheckResult, Skipped) {
     let started = Instant::now();
     let deadline = started + timeout;
     let done = |passed: bool, output: String| CheckResult {
@@ -651,29 +806,39 @@ pub(crate) async fn run(
         exit_code: Some(i32::from(!passed)),
         passed,
         fails_without_change: false,
+        timed_out_to_ci: false,
         millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         output: crate::evidence::tail(&crate::redact::redact(&output).0, OUTPUT_KEPT),
         cost: None,
     };
     let Some(start) = start else {
-        return done(
-            false,
-            "check changed needs the Git commit the step started from, to tell which tests its \
-             change adds or edits; this folder has none"
-                .to_owned(),
-        );
+        let output = "check changed needs the Git commit the step started from, to tell which \
+                      tests its change adds or edits; this folder has none";
+        return (done(false, output.to_owned()), Skipped::default());
     };
     progress(CheckProgress::Starting);
     let changes = match changes(dir, start.commit).await {
         Ok(changes) => changes,
         Err(error) => {
-            return done(
-                false,
-                format!("could not tell what the change changed: {error:#}"),
-            );
+            let output = format!("could not tell what the change changed: {error:#}");
+            return (done(false, output), Skipped::default());
         }
     };
-    let selection = select(dir, &changes);
+    // It reads the folder's Rust files to count its suite.
+    let choice = {
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || choose(&dir, &changes, ci.as_ref())).await
+    };
+    let Choice {
+        selection,
+        left_to_ci,
+    } = match choice {
+        Ok(choice) => choice,
+        Err(error) => {
+            let output = format!("could not choose the tests to run: {error}");
+            return (done(false, output), Skipped::default());
+        }
+    };
     let mut notes = Vec::new();
     if !selection.unmapped.is_empty() {
         notes.push(format!(
@@ -681,7 +846,16 @@ pub(crate) async fn run(
             named(&selection.unmapped)
         ));
     }
+    if let Some(left) = left_to_ci {
+        notes.insert(0, left);
+        return (done(true, notes.join("\n")), Skipped::default());
+    }
     let tests: Vec<&Selected> = selection.tests.iter().collect();
+    let mut skipped = Skipped {
+        selected: tests.len(),
+        tests: Vec::new(),
+        files: selection.unmapped.clone(),
+    };
     if tests.is_empty() {
         notes.insert(
             0,
@@ -689,12 +863,11 @@ pub(crate) async fn run(
              with unit tests."
                 .to_owned(),
         );
-        return done(true, notes.join("\n"));
+        return (done(true, notes.join("\n")), skipped);
     }
-    let ran = run_tests(dir, &tests, env, deadline, &mut progress).await;
-    if let Some(mut stopped) = ran.stopped {
-        stopped.name = CHANGED.to_owned();
-        return stopped;
+    let mut ran = run_tests(dir, &tests, env, deadline, &mut progress).await;
+    if let Some(stopped) = ran.stopped.take() {
+        return (stopped_after(stopped, &ran, &tests, notes), skipped);
     }
     let names: Vec<String> = tests.iter().map(|t| t.name.clone()).collect();
     let mut summary = vec![format!(
@@ -707,7 +880,7 @@ pub(crate) async fn run(
         summary.push("A run failed before it said which tests failed (see above).".to_owned());
         summary.extend(notes);
         let output = [ran.failed_runs.join("\n\n"), summary.join("\n")].join("\n\n");
-        return done(false, output);
+        return (done(false, output), skipped);
     }
     let failed: Vec<&Selected> = tests
         .iter()
@@ -725,6 +898,7 @@ pub(crate) async fn run(
             named(&missing)
         ));
     }
+    skipped.tests = missing;
     // A failed test the commit the step started from has may fail there too.
     let (added, existing): (Vec<&Selected>, Vec<&Selected>) =
         failed.iter().copied().partition(|t| t.added);
@@ -766,7 +940,52 @@ pub(crate) async fn run(
     } else {
         [ran.failed_runs.join("\n\n"), summary.join("\n")].join("\n\n")
     };
-    done(passed, output)
+    (done(passed, output), skipped)
+}
+
+/// The result of check changed whose runs of `tests` stopped (`stopped`) before they all ran
+/// (`ran`), with the check's `notes`. A run that timed out after earlier runs found failures
+/// (a failed test, or a failure that named none, such as a build error) fails the check on
+/// those failures, so it is no timeout that can be left to the pull request's CI (#2790):
+/// with no time left, a failed test the commit the step started from has isn't run there,
+/// and counts. Any other stop is the check's result as it was.
+fn stopped_after(
+    mut stopped: CheckResult,
+    ran: &Ran,
+    tests: &[&Selected],
+    notes: Vec<String>,
+) -> CheckResult {
+    stopped.name = CHANGED.to_owned();
+    let failed: Vec<String> = tests
+        .iter()
+        .filter(|t| ran.outcomes.get(&t.name) == Some(&Outcome::Failed))
+        .map(|t| t.name.clone())
+        .collect();
+    let timed_out = format!("check {CHANGED} timed out after ");
+    let Some(why) = stopped
+        .stop_reason()
+        .filter(|why| why.starts_with(&timed_out))
+    else {
+        return stopped;
+    };
+    if failed.is_empty() && !ran.unexplained {
+        return stopped;
+    }
+    let mut summary = vec![format!("Stopped before it ran every test: {why}.")];
+    if ran.unexplained {
+        summary.push("A run failed before it said which tests failed (see above).".to_owned());
+    }
+    if !failed.is_empty() {
+        summary.push(format!("Failed: {}.", named(&failed)));
+    }
+    summary.extend(notes);
+    stopped.passed = false;
+    stopped.exit_code = Some(1);
+    stopped.output = crate::evidence::tail(
+        &crate::redact::redact(&[ran.failed_runs.join("\n\n"), summary.join("\n")].join("\n\n")).0,
+        OUTPUT_KEPT,
+    );
+    stopped
 }
 
 /// The outcomes of `tests` on the commit the step started from, in a clean checkout of it.
@@ -815,6 +1034,66 @@ fn named(names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2790: when a later target's run of check changed times out after an earlier
+    /// one found a failed test or a build error, the check fails on that failure, and isn't
+    /// left to the pull request's CI as a timeout. A timeout with no failure before it is.
+    #[test]
+    fn a_timeout_after_a_known_failure_fails_check_changed_rather_than_go_to_ci() {
+        let test = |name: &str| Selected {
+            unit: Unit {
+                package: String::new(),
+                target: Target::Lib,
+            },
+            name: name.to_owned(),
+            added: true,
+        };
+        let (added, slow) = (test("tests::added"), test("tests::slow"));
+        let tests = [&added, &slow];
+        let timed_out = CheckResult {
+            name: CHANGED.to_owned(),
+            command: "cargo test --lib".into(),
+            exit_code: None,
+            passed: false,
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            millis: 1_800_000,
+            output: "timed out after 1800s".into(),
+            cost: None,
+        };
+        let ran = |outcomes: &[(&str, Outcome)], unexplained: bool| Ran {
+            outcomes: outcomes
+                .iter()
+                .map(|(n, o)| ((*n).to_owned(), *o))
+                .collect(),
+            failed_runs: vec!["$ cargo test --lib\nerror".into()],
+            unexplained,
+            stopped: None,
+        };
+        let notes = || vec!["a note".to_owned()];
+
+        for (earlier, says) in [
+            (
+                ran(&[("tests::added", Outcome::Failed)], false),
+                "Failed: `tests::added`.",
+            ),
+            (ran(&[], true), "A run failed before it said"),
+        ] {
+            let mut result = stopped_after(timed_out.clone(), &earlier, &tests, notes());
+            result.leave_timeout_to_ci();
+            assert_eq!(result.stop_reason(), None, "{}", result.output);
+            assert!(result.blocks(true), "{}", result.output);
+            for part in [says, "timed out after 1800s", "a note"] {
+                assert!(result.output.contains(part), "{}", result.output);
+            }
+        }
+
+        let passed = ran(&[("tests::added", Outcome::Passed)], false);
+        let mut result = stopped_after(timed_out.clone(), &passed, &tests, notes());
+        assert_eq!(result, timed_out);
+        result.leave_timeout_to_ci();
+        assert!(!result.blocks(true));
+    }
 
     #[test]
     fn test_functions_are_found_by_their_attribute_with_their_module_path_and_text() {
@@ -979,6 +1258,106 @@ mod more;
         assert_eq!(found.len(), 4);
     }
 
+    /// A package at `dir` whose suite is 9 tests: the unit tests of `src/a.rs` and `src/b.rs`,
+    /// 3 each, of `src/c.rs`, 1, and of `src/d.rs`, 2. Returns the change that edits the files
+    /// `edited` of them, each without changing its tests.
+    fn suite_of_nine(dir: &Path, edited: &[&str]) -> Vec<FileChange> {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "mod a;\nmod b;\nmod c;\nmod d;\n").unwrap();
+        // Not the suite's: a file in the build folder.
+        std::fs::write(dir.join("target/debug/x.rs"), "#[test]\nfn built() {}\n").unwrap();
+        let units = |n: usize| {
+            let tests: String = (0..n)
+                .map(|i| format!("#[test]\nfn t{i}() {{}}\n"))
+                .collect();
+            format!("pub fn x() {{}}\n#[cfg(test)]\nmod tests {{\n{tests}}}\n")
+        };
+        for (file, n) in [("a", 3), ("b", 3), ("c", 1), ("d", 2)] {
+            std::fs::write(dir.join(format!("src/{file}.rs")), units(n)).unwrap();
+        }
+        edited
+            .iter()
+            .map(|file| {
+                let path = format!("src/{file}.rs");
+                let text = std::fs::read_to_string(dir.join(&path)).unwrap();
+                FileChange {
+                    path,
+                    before: Some(text.replace("pub fn x() {}", "pub fn x() { }")),
+                    after: Some(text),
+                }
+            })
+            .collect()
+    }
+
+    /// Issue #2790: where the step's work goes to a pull request whose CI runs the tests, a
+    /// selection this worker's recorded time for the suite estimates at over 10 minutes is left
+    /// to that CI, even when it is a third of the suite or less; one estimated at 10 minutes or
+    /// less runs, even when it is more than a third.
+    #[test]
+    fn a_changed_selection_estimated_over_ten_minutes_is_left_to_the_pull_requests_ci() {
+        let dir = tempfile::tempdir().unwrap();
+        // 3 of the 9 tests: a third.
+        let change = suite_of_nine(dir.path(), &["a"]);
+        let minutes = |m: u64| PullRequestCi {
+            suite_millis: Some(m * 60_000),
+        };
+        // 3 of 9 tests of a 31-minute suite: an estimated 10 min 20 s.
+        let left = choose(dir.path(), &change, Some(&minutes(31)));
+        assert_eq!(left.selection.tests.len(), 3);
+        let why = left.left_to_ci.expect("left to CI");
+        assert!(
+            why.starts_with("left to CI: changed selects 3 of 9 tests (an estimated "),
+            "{why}"
+        );
+        assert!(why.contains("over 10 min"), "{why}");
+        // A 30-minute suite: an estimated 10 minutes, which runs.
+        let runs = choose(dir.path(), &change, Some(&minutes(30)));
+        assert_eq!(runs.left_to_ci, None);
+        assert_eq!(runs.selection, left.selection);
+        // 6 of 9 tests of a 15-minute suite: more than a third, but an estimated 10 minutes.
+        let change = suite_of_nine(dir.path(), &["a", "b"]);
+        let runs = choose(dir.path(), &change, Some(&minutes(15)));
+        assert_eq!((runs.selection.tests.len(), runs.left_to_ci), (6, None));
+    }
+
+    /// Issue #2790: with no recorded time for the suite, a selection of more than a third of
+    /// the suite's tests is left to the pull request's CI; one of a third or less runs as
+    /// before.
+    #[test]
+    fn with_no_timings_a_changed_selection_over_a_third_of_the_suite_is_left_to_ci() {
+        let dir = tempfile::tempdir().unwrap();
+        let unknown = PullRequestCi::default();
+        let over = suite_of_nine(dir.path(), &["a", "c"]);
+        let left = choose(dir.path(), &over, Some(&unknown));
+        assert_eq!(
+            left.left_to_ci.as_deref(),
+            Some(
+                "left to CI: changed selects 4 of 9 tests (more than 1 in 3 of the suite, with \
+                 no recorded time for it on this worker); the pull request's CI runs the \
+                 tests, so none ran on this worker."
+            )
+        );
+        let third = suite_of_nine(dir.path(), &["a"]);
+        let runs = choose(dir.path(), &third, Some(&unknown));
+        assert_eq!(runs.left_to_ci, None);
+        assert_eq!(runs.selection, select(dir.path(), &third));
+        assert_eq!(runs.selection.tests.len(), 3);
+    }
+
+    /// Issue #2790: where the step's pull request CI doesn't run the folder's tests (or its
+    /// work goes to none), check changed runs its selection however large or slow it is.
+    #[test]
+    fn a_folder_without_ci_tests_still_runs_its_whole_changed_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let everything = suite_of_nine(dir.path(), &["a", "b", "c", "d"]);
+        let runs = choose(dir.path(), &everything, None);
+        assert_eq!(runs.left_to_ci, None);
+        assert_eq!(runs.selection.tests.len(), 9);
+        assert_eq!(runs.selection, select(dir.path(), &everything));
+    }
+
     /// A Git repository at `dir` whose package has a library with unit tests and an
     /// integration test file whose test always fails; its first commit.
     fn package_at(dir: &Path) -> String {
@@ -1043,6 +1422,7 @@ mod more;
         run(
             dir,
             Some(start),
+            None,
             crate::evidence::CHECK_TIMEOUT,
             &env,
             |_| {},

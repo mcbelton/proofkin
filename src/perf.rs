@@ -2043,6 +2043,7 @@ mod tests {
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 1,
             output: check_analysis(dir).text(),
             cost: None,

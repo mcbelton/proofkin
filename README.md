@@ -6984,6 +6984,34 @@ the change adds or edits no Rust test, and changes no source file with unit test
 needs full access in the folder and a worker on v0.56.0 or later, which the plan check
 says; it isn't run on demand, nor by a merge round. Its output names the tests it ran.
 
+A change to core files can select most of the suite, more than a worker runs in the checks'
+time limit (issue #2790). Where the step's work goes to a pull request whose CI runs the
+folder's tests (its plan conventions say `checks: ci`, the plan left checks to that CI, or
+the folder's CI checks, `proofkin share checks --ci`, include its whole suite), the check
+leaves a selection too large for the worker to that CI: one the worker's recorded time for
+the folder's suite (its `test` check), scaled by the share of the suite's tests selected,
+estimates at over 10 minutes, or, with no recorded time, more than a third of the suite's
+tests. It runs none of them then and passes, saying "left to CI: changed selects N of M
+tests" and why; the step passes on its other checks, and the pull request's CI runs the
+tests. The step's record lists `changed` as left to the pull request's CI (⏭️), not as a
+pass, so the pull request step signs its merged head's CI, which decides the step's claims.
+Smaller selections, and folders whose pull request CI doesn't run the tests, run as
+above. The model's `run_check` tool runs check `changed` the same way: it selects the same
+tests and leaves the same selections to CI, reading this worker's recorded suite time when it
+runs. When it can't find a selected test by name in its target, or a file's tests have no
+Cargo target it knows, its answer says it "ran a subset" and names every test and file it
+didn't run, so a pass there covers only the tests it ran.
+
+A selection the worker runs can still go past the checks' 30-minute limit. On such a step,
+a `changed` that times out after the model finished doesn't fail the step either: the step
+ends done, and the check shows as a warning (⚠️ "it timed out on this worker after the model
+finished, and the pull request's CI runs the folder's tests, so that CI decides") in the
+step's result, the run report and the Proof in the pull request's description. The pull
+request step then signs its merged head's CI, which decides the step's claims. A `changed`
+timeout on a folder whose pull request CI doesn't run the tests, and other checks' timeouts,
+still stop the step as before. Workers do this, and record a `changed` left to CI as such,
+only for requesters on the same release or later, which verify these in the signed record.
+
 <a id="the-hooks-check"></a>
 
 **The `hooks` check: the repository's own commit hooks** (issue #2523). Proofkin's own git
@@ -7176,7 +7204,10 @@ review @alice:app verify=test Check the change:
   `changed` on the workspace as it is now and up to 20 tests the model names, for tests that
   need the loopback the sandbox blocks (see [the shell sandbox](#the-shell-sandbox-full)); a
   CI fix gets the tool too, with its round's checks and named tests (a CI fix of the claims,
-  with checks `changed` and `claims gate`). The tool shares the
+  with checks `changed` and `claims gate`). The tool's `changed` selects the same tests as the
+  runtime's, and its result names any test it couldn't run, saying it ran a subset, so a pass
+  never tells the model more than it proved. Where the runtime's `changed` would leave the
+  tests to CI, the tool's says *left to CI* too. The tool shares the
   workers' check slots. The 30 minutes
   start when the check runs, not when it starts waiting for a slot. The tool reports the
   wait separately from the time the command ran. It sends progress to clients that ask for

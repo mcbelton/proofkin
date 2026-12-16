@@ -42,7 +42,7 @@ models: docs claude-sonnet-5.5 high, design max
 | Key | What it does | Plan text it gives |
 |---|---|---|
 | `squad: name` | Steps in the folder run on this squad (`#name` also works). A step pinned to a peer whose peer stays away moves to it, when the plan's other steps in the folder use no squad ([Steps that need their machine](#steps-that-need-their-machine)) | `#name:folder` as who runs the step |
-| `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change, and a CI fix runs the failing tests CI named, by name, leaving the whole suite to CI ([details](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)) | A `checks:` line |
+| `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change, and a CI fix runs the failing tests CI named, by name, leaving the whole suite to CI ([details](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)). With `ci` and a `verify:` that names neither `test` nor `claims`, the whole suite is left to CI: drafts give no model step `verify=test` or `verify=claims` ([The whole suite in CI](#the-whole-suite-in-ci)) | A `checks:` line |
 | `verify: a, b` | The checks each model step in the folder runs. `hooks` runs the repository's own pre-commit and commit-msg hooks from the base branch ([the `hooks` check](../README.md#the-hooks-check)) | `verify=a,b` on each model step |
 | `wait: overlapping` (or `off`) | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one, added to the draft and again when the plan starts (**Run without waiting** starts it without them); for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
 | `shared: a, b` | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
@@ -58,6 +58,22 @@ own limit.
 
 The text after the front matter covers everything else, in the repository's own words. The
 model follows it. Proofkin doesn't enforce it.
+
+### The whole suite in CI
+
+Issue [#2835](https://github.com/mcbelton/proofkin/issues/2835). Conventions with
+`checks: ci` and a `verify:` that names neither `test` nor `claims` (the checks that run the
+whole suite) leave the whole suite to the pull request's CI. The drafter tells the model that
+each model step runs only the conventions' checks, with `changed` for the tests it adds or
+changes, and takes `test` and `claims` out of the `verify=` of each model step it drafts in
+the folder. It keeps them on a step that would be left with no check, and where a
+`// decision:` line of the plan says why it runs the whole suite (a line that names
+`verify=test` or `verify=claims`, or says the suite runs on the worker or locally; one that
+leaves it to CI, such as "the pull request's CI runs the whole suite", doesn't count). The
+plan check warns of a model step that still runs them, names the step
+and offers **Remove verify=test**; with such a `// decision:` line, the warning names it.
+Conventions whose `verify:` names `test`, or that don't say `checks: ci`, keep each step's
+checks as they are.
 
 A key the drafter doesn't know, or a value it can't use, leaves the whole file out. The
 draft's problems then show a warning that says why. The file is at most 16 KB, and a link
@@ -460,6 +476,7 @@ editor), and in the console's `/plan`.
 |---|---|---|
 | A step in the folder runs on another peer or squad (not a sign-off, team or availability step, or one that falls back to the squad). Only when the profile has the squad. | `(squad: devboxes)` | None |
 | A model step lacks some of the `verify:` checks | `(verify: fmt, clippy)` | **Add verify=...** |
+| With `checks: ci` and a `verify:` without `test` or `claims`, a model step runs the whole suite (`verify=test` or `verify=claims`). The warning names the step, and the plan's `// decision:` line that says why, if it has one ([The whole suite in CI](#the-whole-suite-in-ci)) | `(checks: ci)` | **Remove verify=...**, when the step keeps other checks |
 | The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
 | A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
 | A model step names neither a model nor an effort (`model=`, `effort=`), nor does its plan (`model:`, `effort:`), nor does its agent set a model (`agent=`), where `models:` gives kinds of work their own | `(models: docs claude-sonnet-5.5 high, design max)` | **Add model=... effort=... (docs work)**, one for each kind of work |

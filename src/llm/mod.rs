@@ -167,6 +167,14 @@ pub struct LlmTask {
     /// folder names such checks are sent them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_to_ci: Vec<String>,
+    /// The requester knows a check its worker leaves to the pull request's CI when it times
+    /// out after the model finished ([`crate::evidence::CheckResult::timed_out_to_ci`], #2790),
+    /// and a check changed that leaves its selection to that CI, which the worker records in
+    /// [`crate::evidence::Evidence::left_to_ci`]; it verifies records that say so. Older
+    /// requesters don't send it, so their workers fail such a step as before; older workers
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timeouts_to_ci: bool,
     /// A patch (e.g. from another peer's step) applied in the task's own worktree
     /// before the model starts, so the work can be checked independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,6 +390,7 @@ impl LlmTask {
             changes: Vec::new(),
             patch_changes: None,
             left_to_ci: Vec::new(),
+            timeouts_to_ci: false,
             patch: None,
             kept_work: false,
             fan_in: None,

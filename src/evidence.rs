@@ -57,6 +57,11 @@ pub struct CheckResult {
     /// The same check failed on the clean starting commit; this is not a local pass.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fails_without_change: bool,
+    /// It timed out on this worker after the model finished, on a step whose pull request's
+    /// CI runs the folder's tests (#2790): a warning, and that CI decides (see
+    /// [`CheckResult::leave_timeout_to_ci`]). Absent otherwise, so other records sign as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out_to_ci: bool,
     pub millis: u64,
     /// The end of its combined stdout and stderr.
     pub output: String,
@@ -84,10 +89,13 @@ pub struct CheckCost {
 const FAILS_WITHOUT_CHANGE: &str = "it fails on this worker without the change too";
 /// Who decides instead, when the check didn't block its step.
 const CI_DECIDES: &str = ", so the pull request's CI decides";
+/// Why a check that timed out doesn't count against the change (#2790).
+const TIMED_OUT_TO_CI: &str = "it timed out on this worker after the model finished, and the \
+                               pull request's CI runs the folder's tests, so that CI decides";
 
 impl CheckResult {
     pub(crate) fn blocks(&self, defer_to_ci: bool) -> bool {
-        !(self.passed || defer_to_ci && self.fails_without_change)
+        !(self.passed || defer_to_ci && (self.fails_without_change || self.timed_out_to_ci))
     }
 
     /// A failed check that fails without the change too: a warning, not a failure the change
@@ -96,11 +104,39 @@ impl CheckResult {
         !self.passed && self.fails_without_change
     }
 
-    /// ✅ passed, ⚠️ failed without the change too, ❌ failed because of the change.
+    /// A check that timed out and was left to the pull request's CI (#2790): a warning, not a
+    /// failure the change caused.
+    pub fn timed_out_for_ci(&self) -> bool {
+        !self.passed && self.timed_out_to_ci
+    }
+
+    /// A failed check that leaves the decision to the pull request's CI: it fails without the
+    /// change too ([`CheckResult::fails_anyway`]), or it timed out
+    /// ([`CheckResult::timed_out_for_ci`]).
+    pub fn deferred(&self) -> bool {
+        self.fails_anyway() || self.timed_out_for_ci()
+    }
+
+    /// Leaves check changed to the pull request's CI when it timed out (#2790), on a step whose
+    /// pull request's CI runs the folder's tests: it no longer blocks its step, and shows as a
+    /// warning. Other checks, and other ways it fails, stay as they are.
+    pub(crate) fn leave_timeout_to_ci(&mut self) {
+        let timed_out = format!("check {} timed out after ", self.name);
+        if self.name == crate::spec::CHANGED
+            && self
+                .stop_reason()
+                .is_some_and(|why| why.starts_with(&timed_out))
+        {
+            self.timed_out_to_ci = true;
+        }
+    }
+
+    /// ✅ passed, ⚠️ failed without the change too or left to CI after a timeout, ❌ failed
+    /// because of the change.
     pub fn mark(&self) -> &'static str {
         if self.passed {
             "✅"
-        } else if self.fails_without_change {
+        } else if self.fails_without_change || self.timed_out_to_ci {
             "⚠️"
         } else {
             "❌"
@@ -111,7 +147,7 @@ impl CheckResult {
     pub fn short_mark(&self) -> &'static str {
         if self.passed {
             "✓"
-        } else if self.fails_without_change {
+        } else if self.fails_without_change || self.timed_out_to_ci {
             "⚠"
         } else {
             "✗"
@@ -130,8 +166,12 @@ impl CheckResult {
     }
 
     /// Why a check shows as a warning: it fails without the change too, and when it didn't
-    /// block its step (`deferred`), the pull request's CI decides. None for other checks.
+    /// block its step (`deferred`), the pull request's CI decides; or it timed out and was left
+    /// to that CI. None for other checks.
     pub fn warning(&self, deferred: bool) -> Option<String> {
+        if self.timed_out_for_ci() {
+            return Some(TIMED_OUT_TO_CI.to_owned());
+        }
         let ci = if deferred { CI_DECIDES } else { "" };
         self.fails_anyway()
             .then(|| format!("{FAILS_WITHOUT_CHANGE}{ci}"))
@@ -576,6 +616,8 @@ impl Evidence {
                     c.name,
                     if c.passed {
                         "passed"
+                    } else if c.timed_out_to_ci {
+                        "timed out"
                     } else if c.fails_without_change {
                         "failed"
                     } else {
@@ -700,7 +742,7 @@ pub(crate) async fn run_built_in_reporting(
     }
     if name == crate::spec::CHANGED {
         // It needs the commit its step started from, which only the step's runtime has.
-        return crate::changed_tests::run(dir, None, timeout, &[], progress).await;
+        return crate::changed_tests::run(dir, None, None, timeout, &[], progress).await;
     }
     if name == crate::spec::HOOKS {
         // So does hooks, which takes the hooks from that commit.
@@ -728,6 +770,7 @@ pub(crate) async fn run_built_in_reporting(
         exit_code: Some(if passed { 0 } else { 1 }),
         passed,
         fails_without_change: false,
+        timed_out_to_ci: false,
         millis: started.elapsed().as_millis() as u64,
         output: tail(&crate::redact::redact(&report.text()).0, keep),
         cost: None,
@@ -1170,6 +1213,7 @@ fn check_result(
         exit_code,
         passed: exit_code == Some(0),
         fails_without_change: false,
+        timed_out_to_ci: false,
         millis,
         output: keep(&crate::redact::redact(output).0),
         cost: None,
@@ -2032,6 +2076,7 @@ mod tests {
             exit_code: Some(0),
             passed: true,
             fails_without_change: false,
+            timed_out_to_ci: false,
             millis: 10,
             output: "ok".into(),
             cost: None,
