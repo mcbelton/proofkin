@@ -595,6 +595,7 @@ async function openTrackerItems() {
   trackerTreeOpen.clear();
   trackerTrees.clear();
   trackerDoneOpen = false;
+  clearTrackerSuggestions();
   $("#tracker-items-dialog").showModal();
   $("#tracker-items-close").focus();
   await loadTrackerItems();
@@ -698,10 +699,13 @@ function wireTrackerItems() {
     renderTrackerItems();
     return loadTrackerItems();
   });
+  $("#tracker-suggest").addEventListener("click", suggestTrackerNext);
   $("#tracker-items-dialog").addEventListener("close", () => {
     trackerLoad += 1;
+    trackerSuggestState().ask += 1;
     clearTimeout(trackerPoll);
     $("#tracker-items").removeAttribute("aria-busy");
+    $("#tracker-suggestions").removeAttribute("aria-busy");
   });
 }
 
@@ -781,7 +785,8 @@ async function trackerWholeTree(ctx, key, item, at, act) {
 }
 
 /** Board items' list: the open items the filter keeps, by status (or all as Open without a
- * board), then those with every sub-issue done in a last group, closed at first. An item that
+ * board), then those with every sub-issue done in a last group, closed at first; each group
+ * in the order trackerCompare sets. An item that
  * shows in another's sub-issue tree shows only there (trackerNested). Each says what plan has
  * it and its sub-issues (planTree.claims of the plans in Tasks). What had focus in the list
  * keeps it. */
@@ -800,19 +805,20 @@ function renderTrackerItems() {
   for (const i of items.filter((item) => item.open && !nested.has(item))) {
     const row = trackerItemNode(i, items, res.repo, shows, claimed);
     if (!row) continue;
-    if (i.sub_issues && i.sub_issues[1] > 0 && i.sub_issues[0] >= i.sub_issues[1]) {
-      done.push(row);
+    if (trackerAllDone(i)) {
+      done.push({ i, row });
       continue;
     }
     const key = res.board ? i.status || "No status" : "Open";
     if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(row);
+    groups.get(key).push({ i, row });
   }
+  const ordered = (entries) => [...entries].sort((a, b) => trackerCompare(a.i, b.i)).map((e) => e.row);
   const shown = [...groups].map(([status, rows]) => el("li", { class: "tracker-group" },
     el("h3", { text: `${status} (${rows.length})` }),
-    el("ul", { class: "list" }, ...rows)));
+    el("ul", { class: "list" }, ...ordered(rows))));
   if (done.length) {
-    const rows = el("ul", { class: "list", id: "tracker-items-done", hidden: !trackerDoneOpen }, ...done);
+    const rows = el("ul", { class: "list", id: "tracker-items-done", hidden: !trackerDoneOpen }, ...ordered(done));
     const toggle = el("button", {
       type: "button", class: "btn link small tracker-toggle", "aria-expanded": String(trackerDoneOpen),
       "aria-controls": "tracker-items-done",
@@ -831,6 +837,87 @@ function renderTrackerItems() {
   const kept = [...groups.values()].reduce((n, rows) => n + rows.length, done.length);
   $("#tracker-items-status").textContent = shows.query.trim()
     ? `${nOf(kept, "item")} ${kept === 1 ? "matches" : "match"} the filter.` : "";
+}
+
+/** Whether item `i` is still open with every sub-issue done: nothing is left to plan, and it
+ * can be closed. */
+function trackerAllDone(i) {
+  return Boolean(i.sub_issues && i.sub_issues[1] > 0 && i.sub_issues[0] >= i.sub_issues[1]);
+}
+
+/** What label `name` says on Board items: { kind, rank } with `kind` "priority" (P0 to P4,
+ * ranked 0 to 4), "severity" (Sev1 to Sev4, ranked 1 to 4), "kind" (bug, enhancement,
+ * documentation, ranked in that order) or "label" for any other. */
+function trackerLabel(name) {
+  const priority = /^p([0-4])$/i.exec(name);
+  if (priority) return { kind: "priority", rank: Number(priority[1]) };
+  const severity = /^sev[ -]?([1-4])$/i.exec(name);
+  if (severity) return { kind: "severity", rank: Number(severity[1]) };
+  const kind = ["bug", "enhancement", "documentation"].indexOf(name.toLowerCase());
+  return kind >= 0 ? { kind: "kind", rank: kind } : { kind: "label", rank: 0 };
+}
+
+/** Where `labels` put an issue among others: [priority, severity, kind], each its best label's
+ * rank, and past every rank without one. */
+function trackerRank(labels = []) {
+  const said = labels.map(trackerLabel);
+  const best = (kind, none) => Math.min(none, ...said.filter((l) => l.kind === kind).map((l) => l.rank));
+  return [best("priority", 5), best("severity", 5), best("kind", 3)];
+}
+
+/** The order of Board items `a` and `b` (items, or tree nodes of planTree.shown): by priority
+ * (P0 first, none last), then severity (Sev1 first, none last), then kind (bugs, then
+ * enhancements, then documentation), then the oldest first: the first opened (numbers say
+ * which is older only within one repository), then, where GitHub didn't say when, the lowest
+ * number. */
+function trackerCompare(a, b) {
+  const [x, y] = [trackerRank(a.labels), trackerRank(b.labels)];
+  const far = Number.MAX_SAFE_INTEGER;
+  const opened = (i) => {
+    const at = Date.parse(i.created ?? "");
+    return Number.isNaN(at) ? far : at;
+  };
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || opened(a) - opened(b) || (a.number ?? far) - (b.number ?? far);
+}
+
+/** Issue labels `labels` as chips, or null for none: priority, then severity, then kind, then
+ * the rest as GitHub lists them. Each shows the label's name, and says what it is to screen
+ * readers ("priority P1", "severity Sev2", "kind bug", "label dogfood"), never by color. */
+function trackerLabelChips(labels = []) {
+  if (!labels.length) return null;
+  const order = ["priority", "severity", "kind", "label"];
+  const chips = labels.map((name) => ({ name, ...trackerLabel(name) }))
+    .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.rank - b.rank);
+  return el("span", { class: "tracker-labels" }, ...chips.map((c) => el("span", { class: `tracker-label ${c.kind}` },
+    el("span", { class: "visually-hidden", text: `${c.kind} ` }), c.name)));
+}
+
+/** Closes item `i` on GitHub (POST /api/tracker/close) once the owner confirms, with `button`
+ * busy while it asks, then reads the list again. A refusal, such as a sub-issue still open,
+ * shows in its row `row` (an item's, or a sub-issue's in a tree) in the agent's words. */
+async function trackerCloseItem(i, row, button) {
+  const ok = await confirmDialog({
+    title: `Close #${i.number}?`,
+    body: `Every sub-issue of #${i.number} is done, so nothing is left to plan. It is closed on GitHub, where you can reopen it.`,
+    confirm: "Close the issue",
+    irreversible: true,
+  });
+  if (!ok) return;
+  // Its own refusal only, not one a sub-issue's row in its tree shows.
+  [...row.querySelectorAll(".tracker-close-error")].find((n) => n.parentNode === row)?.remove();
+  try {
+    const closed = await busyButton(button, "Closing…", () => api("/api/tracker/close", {
+      method: "POST", body: JSON.stringify({ number: i.number }),
+    }));
+    if (closed === undefined) return;
+  } catch (err) {
+    const said = el("p", { class: "form-error tracker-close-error", role: "alert" });
+    showRequestError(said, err);
+    row.append(said);
+    return;
+  }
+  toast(`Closed #${i.number}`);
+  await loadTrackerItems();
 }
 
 /** The open items of `items` (on the tracker `repo`) that show in the sub-issue tree of an
@@ -903,8 +990,9 @@ function trackerPartOf(i) {
  * its tooltip) with its facts, set apart with " · ", beside it or, when they don't fit, on a
  * line of their own under it: how many of its sub-issues are closed, how far the plan whose
  * run works on it is, its kind, repository, agent, assignees, what it is part of, the pull
- * requests that close it and its open needs; and Plan it and Draft with a model… for an
- * issue of the tracker's repository that can be planned as one piece of work. Under its
+ * requests that close it and its open needs; then its labels (trackerLabelChips); and Plan
+ * it and Draft with a model… for an issue of the tracker's repository that can be planned as
+ * one piece of work, or Close… for one whose sub-issues are all done. Under its
  * title: what plan has it or why it can't be planned, then its tree, as `shows` says (its
  * `closed` switch and filter `query`). A tree read only to its first level reads the rest as
  * it opens (readTrackerTree). Null when the filter keeps neither it nor a sub-issue. */
@@ -912,7 +1000,7 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
   const name = `${i.number ? `#${i.number} ` : ""}${i.title}`;
   const tree = i.kind === "issue" && i.number ? planTree.shown(i, all, repo, claimed) : null;
   const seen = tree ? planTree.visible(tree, shows) : null;
-  if (!(seen ? seen.matches : planTree.matches(name, shows.query))) return null;
+  if (!(seen ? seen.matches : planTree.keeps(i, name, shows.query))) return null;
   const sub = i.sub_issues;
   const facts = trackerFacts([
     sub ? el("span", { class: "tracker-item-done", title: "How many of its sub-issues are closed on GitHub: a step's closes when its pull request merges" },
@@ -927,7 +1015,10 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
     i.pull_requests.length ? `closed by ${i.pull_requests.map((n) => `#${n}`).join(", ")} when merged` : "",
     tree ? planTree.needsWords(tree.needs) : "",
   ]);
-  const plannable = i.kind === "issue" && !i.repo && Boolean(tree?.plan?.can);
+  const allDone = trackerAllDone(i);
+  const own = i.kind === "issue" && !i.repo && Boolean(i.number);
+  const plannable = own && !allDone && Boolean(tree?.plan?.can);
+  const closable = own && allDone && !tree?.claim?.held;
   const key = `${i.repo ?? ""}#${i.number}`;
   const id = `tracker-tree-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
   const more = trackerNeedsTree(i, Boolean(shows.closed)) ? () => readTrackerTree(i) : null;
@@ -951,13 +1042,20 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
       },
     });
   }
+  const close = closable ? el("button", {
+    type: "button", class: "btn small", "aria-label": `Close: #${i.number}`,
+    title: "Every sub-issue of it is done: close it on GitHub, once you confirm",
+    onclick: () => trackerCloseItem(i, row, close),
+  }, "Close…") : null;
   row.append(
     el("div", { class: "tracker-item-line" },
       toggle,
       el("div", { class: "tracker-item-main" },
         i.url ? externalLink(i.url, wholeWords(name), name, { class: "task-title tracker-item-title", title: name })
           : el("span", { class: "task-title tracker-item-title", title: name }, ...wholeWords(name)),
-        facts.length ? el("span", { class: "tracker-item-facts muted small" }, ...facts) : null),
+        facts.length ? el("span", { class: "tracker-item-facts muted small" }, ...facts) : null,
+        trackerLabelChips(i.labels)),
+      close ? el("span", { class: "tracker-item-actions" }, close) : null,
       plannable ? el("span", { class: "tracker-item-actions" },
         el("button", {
           type: "button", class: "btn small", "aria-label": `Plan it: #${i.number}`,
@@ -1026,8 +1124,9 @@ function trackerTreeNode(node, ctx, label = null, hidden = 0) {
 
 /** Sub-issues `nodes` (planTree.visible's) in the order their needs set: one that another
  * needs (it or an issue under it, the other or an issue under that) comes first; otherwise,
- * and among those whose needs make a cycle, by number. Where GitHub lists them, such as a
- * sub-issue added before a run's steps, doesn't count. */
+ * and among those whose needs make a cycle, as trackerCompare orders items (priority,
+ * severity, kind, then number). Where GitHub lists them, such as a sub-issue added before a
+ * run's steps, doesn't count. */
 function trackerOrder(nodes) {
   const all = (n, of, out = new Set()) => {
     of(n).forEach((r) => out.add(r));
@@ -1039,7 +1138,7 @@ function trackerOrder(nodes) {
     const needs = all(n, (x) => x.needs.map((need) => need.ref));
     return [n, nodes.filter((o) => o !== n && [...refs.get(o)].some((r) => needs.has(r)))];
   }));
-  const left = [...nodes].sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || a.ref.localeCompare(b.ref));
+  const left = [...nodes].sort((a, b) => trackerCompare(a, b) || a.ref.localeCompare(b.ref));
   const out = [];
   while (left.length) {
     const next = left.find((n) => after.get(n).every((o) => out.includes(o))) ?? left[0];
@@ -1051,16 +1150,26 @@ function trackerOrder(nodes) {
 
 /** Sub-issue `c`'s item in its tree: its link (its title whole, wrapping between its words,
  * the same in its tooltip), then its facts set apart with " · ": its status, open needs and
- * what plan has it or why it can't be planned; its Plan… menu when it can be
- * (trackerPlanMenu), then its sub-issues. A cycle in what its issues need is said in it. */
+ * what plan has it or why it can't be planned; its labels (trackerLabelChips); its Plan… menu
+ * when it can be (trackerPlanMenu), or Close… when every sub-issue of it is done
+ * (trackerCloseItem), then its sub-issues. A cycle in what its issues need is
+ * said in it. */
 function trackerSubNode(c, ctx) {
   const name = `${c.ref} ${c.title}`;
   const facts = trackerFacts([c.open ? c.status ?? "open" : "closed", planTree.needsWords(c.needs), trackerPlanNote(c)]);
   const li = el("li", { class: c.open ? "tracker-node" : "tracker-node closed" });
+  // As on an item's own row: an open issue of the tracker's that no plan holds (c.plan).
+  const closable = Boolean(c.plan) && trackerAllDone(c);
+  const close = closable ? el("button", {
+    type: "button", class: "btn small", "aria-label": `Close: ${c.ref}`,
+    title: "Every sub-issue of it is done: close it on GitHub, once you confirm",
+    onclick: () => trackerCloseItem(c, li, close),
+  }, "Close…") : null;
   li.append(el("span", { class: "tracker-node-line" },
     c.url ? externalLink(c.url, wholeWords(name), name, { title: name }) : el("span", { title: name }, ...wholeWords(name)),
     el("span", { class: "tracker-node-facts muted small" }, ...facts),
-    c.plan?.can ? trackerPlanMenu(c, ctx, li) : null));
+    trackerLabelChips(c.labels),
+    close ?? (c.plan?.can ? trackerPlanMenu(c, ctx, li) : null)));
   const subs = trackerTreeNode(c, ctx);
   if (subs) li.append(subs);
   return li;
@@ -1188,6 +1297,164 @@ function draftFromItem(item, all, repo, claimed = null) {
 function draftTreeFor(issue) {
   const reference = planText.namedIssue(issue);
   return draftTree && reference && planText.issueRef(reference) === draftTree.issue ? draftTree.text : null;
+}
+
+// ---------- Board items › Suggest next (#2812) ----------
+/** Suggest next's state: `ask`, the ask whose answer it shows (opening or closing the dialog
+ * leaves an earlier one's unshown). On the function, not a top-level `let`, so the node tests
+ * that open Board items without it don't need it. */
+function trackerSuggestState() {
+  trackerSuggestState.s ??= { ask: 0 };
+  return trackerSuggestState.s;
+}
+
+/** Forgets the suggestions shown, and any ask still running, as Board items opens or closes. */
+function clearTrackerSuggestions() {
+  trackerSuggestState().ask += 1;
+  $("#tracker-suggest-status").textContent = "";
+  $("#tracker-suggest-error").textContent = "";
+  const list = $("#tracker-suggestions");
+  list.replaceChildren();
+  list.hidden = true;
+}
+
+/** Suggest next: asks the profile's model which Ready items to plan next, and where
+ * (POST /api/tracker/suggest), the button busy meanwhile, and shows its answer. The status
+ * says it is asking and then how many it suggested, an error shows in the agent's words, and
+ * nothing is drafted or submitted. */
+async function suggestTrackerNext() {
+  const button = $("#tracker-suggest");
+  if (buttonBusy(button)) return;
+  const suggest = trackerSuggestState();
+  const ask = ++suggest.ask;
+  const status = $("#tracker-suggest-status");
+  const error = $("#tracker-suggest-error");
+  const list = $("#tracker-suggestions");
+  error.textContent = "";
+  status.textContent = "Asking your profile's model what to plan next…";
+  list.setAttribute("aria-busy", "true");
+  let res;
+  try {
+    res = await busyButton(button, "Suggesting…",
+      () => api("/api/tracker/suggest", { method: "POST", body: JSON.stringify({}) }));
+  } catch (err) {
+    if (ask !== suggest.ask) return;
+    list.removeAttribute("aria-busy");
+    status.textContent = "";
+    showRequestError(error, err);
+    return;
+  }
+  if (ask !== suggest.ask) return;
+  list.removeAttribute("aria-busy");
+  const shown = (Array.isArray(res?.suggestions) ? res.suggestions : []).filter(trackerSuggestRef);
+  list.replaceChildren(...shown.map((s, n) => trackerSuggestionNode(s, n)));
+  list.hidden = !shown.length;
+  status.textContent = shown.length
+    ? `The model suggests ${nOf(shown.length, "item")} to plan next, the first one first.`
+    : "The model suggested nothing to plan next.";
+}
+
+/** The model's `text` as inert text (never HTML, Markdown or a link), with each hidden
+ * character shown as a marker (ui/markdown.js), where the page has it. */
+function trackerSuggestText(text) {
+  const words = String(text ?? "");
+  return typeof mdShow === "function" ? mdShow(words, { untrusted: true }) : [words];
+}
+
+/** How Board items names suggested item `s` ({ item, repo }, as POST /api/tracker/suggest
+ * answers it): "#N" in the tracker's repository, "owner/name#N" in another; null for any other
+ * shape. */
+function trackerSuggestRef(s) {
+  if (!Number.isInteger(s?.item) || s.item <= 0) return null;
+  if (s.repo == null) return `#${s.item}`;
+  return typeof s.repo === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s.repo) ? `${s.repo}#${s.item}` : null;
+}
+
+/** A suggestion's target, as only the shapes Proofkin knows take it: where (a #squad, a
+ * #any:folder or an @peer), its effort (low, medium or high) and the other items to plan with
+ * it (their references, trackerSuggestRef). Any other target the model writes goes into no
+ * draft. */
+function trackerSuggestTarget(s) {
+  const t = s.target && typeof s.target === "object" ? s.target : {};
+  const typed = typeof t.where === "string" ? t.where.trim() : "";
+  // As the agent checks it (PLACE in src/tracker/suggest.rs): a name, and a folder after it.
+  const where = /^[#@][A-Za-z0-9_.-]{1,64}(:[A-Za-z0-9_.-]{1,64})?$/.test(typed) ? typed : null;
+  const effort = ["low", "medium", "high"].includes(t.effort) ? t.effort : null;
+  const own = trackerSuggestRef(s);
+  const together = [...new Set((Array.isArray(t.together) ? t.together : [])
+    .map(trackerSuggestRef).filter((ref) => ref && ref !== own))];
+  return { where, effort, together };
+}
+
+/** "#1, #2 and #3", of references `refs`. */
+function trackerRefs(refs) {
+  return refs.length > 1 ? `${refs.slice(0, -1).join(", ")} and ${refs.at(-1)}` : refs.join("");
+}
+
+/** Suggestion `s` (the `n`th, from 0) as Board items shows it: marked as the model's, its item
+ * (number and title), then short bullets: why now, and its target (where, effort, the items
+ * to plan with it). All the model wrote is text, shown as it wrote it, even where it isn't a
+ * target Proofkin knows; only its Draft with a model… comes from Proofkin. */
+function trackerSuggestionNode(s, n) {
+  const t = s.target && typeof s.target === "object" ? s.target : {};
+  const known = trackerSuggestTarget(s);
+  const why = (Array.isArray(s.why) ? s.why : [s.why]).filter((w) => typeof w === "string" && w.trim());
+  const name = trackerSuggestRef(s);
+  const target = [
+    typeof t.where === "string" && t.where.trim() ? el("span", {}, "where: ", el("code", {}, ...trackerSuggestText(t.where.trim()))) : null,
+    typeof t.effort === "string" && t.effort.trim() ? el("span", {}, "effort: ", ...trackerSuggestText(t.effort.trim())) : null,
+    known.together.length ? el("span", { text: `plan together with ${trackerRefs(known.together)}` }) : null,
+  ].filter(Boolean);
+  return el("li", { class: "tracker-suggestion", "data-item": String(s.item) },
+    el("div", { class: "tracker-suggestion-head" },
+      el("span", { class: "badge tracker-suggestion-origin", text: `Model's suggestion ${n + 1}` }),
+      el("span", { class: "tracker-suggestion-title" },
+        el("span", { class: "tracker-suggestion-ref", text: name }),
+        typeof s.title === "string" && s.title.trim() ? [" ", ...trackerSuggestText(s.title.trim())] : null),
+      el("button", {
+        type: "button", class: "btn small", "data-icon": "sparkle", "aria-label": `Draft with a model: the suggested plan for ${name}`,
+        title: "Opens Draft with a model… on this item and its target, for you to check and send: nothing is drafted yet",
+        onclick: () => draftFromSuggestion(s),
+      }, "Draft with a model…")),
+    el("ul", { class: "tracker-suggestion-points" },
+      why.length ? el("li", {}, el("span", { class: "tracker-suggestion-key", text: "Why now: " }),
+        why.length === 1 ? trackerSuggestText(why[0].trim())
+          : el("ul", {}, ...why.map((w) => el("li", {}, ...trackerSuggestText(w.trim()))))) : null,
+      target.length ? el("li", {}, el("span", { class: "tracker-suggestion-key", text: "Target: " }),
+        ...target.flatMap((part, k) => [k ? " · " : "", part])) : null));
+}
+
+/** What Draft with a model… says the plan should do for suggestion `s`: built only from its
+ * item's number and the target's shapes Proofkin knows (trackerSuggestTarget), never from the
+ * model's own words, which go to no prompt as the owner's. */
+function trackerSuggestGoal(s) {
+  const { where, effort, together } = trackerSuggestTarget(s);
+  const parts = [`Plan ${trackerSuggestRef(s)}`];
+  if (together.length) parts.push(` together with ${trackerRefs(together)}`);
+  if (where) parts.push(`, on ${where}`);
+  if (effort) parts.push(`, as ${effort} effort`);
+  return `${parts.join("")}.`;
+}
+
+/** Draft with a model… on suggestion `s`: Describe opens with its item named (with its tree
+ * and needs, as a row's Draft with a model… sends them, when Board items lists it) and what
+ * the plan should do filled in from its target. It drafts and submits nothing: Draft plan
+ * stays the owner's click. */
+function draftFromSuggestion(s) {
+  const all = trackerBoard ? trackerItemsWithTrees(trackerBoard) : [];
+  const item = s.repo == null && all.find((i) => i.kind === "issue" && !i.repo && i.number === s.item);
+  if (item) draftFromItem(item, all, trackerBoard.repo, planTree.claims(state.tasks ?? []));
+  else {
+    draftTree = null;
+    $("#tracker-items-dialog").close();
+    document.querySelector('[data-mode="plan"]')?.click();
+    openPlanDraft();
+    const issue = $("#plan-draft-issue");
+    issue.value = trackerSuggestRef(s);
+    issue.removeAttribute("aria-invalid");
+    showPlanDraftIssueHint();
+  }
+  $("#plan-draft-goal").value = trackerSuggestGoal(s);
 }
 
 // ---------- audit log ----------

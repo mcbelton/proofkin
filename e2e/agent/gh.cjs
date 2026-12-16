@@ -43,10 +43,10 @@ function seeded() {
       issue(102, "Session store survives a restart", { parent: 101 }),
       issue(103, "Show the provider's name in the account menu", { parent: 101 }),
       issue(104, "Release notes for 2.4", { status: "In review" }),
-      issue(105, "Flaky test: login-form-renders-on-small-screens", { labels: ["bug"] }),
+      issue(105, "Flaky test: login-form-renders-on-small-screens", { labels: ["bug", "Sev2", "P1"] }),
       issue(106, "Old onboarding copy", { open: false, status: "Done" }),
     ],
-    labels: [["LA1", "feature"], ["LA2", "bug"]],
+    labels: [["LA1", "feature"], ["LA2", "bug"], ["LA3", "Sev2"], ["LA4", "P1"]],
     comments: 0,
   };
 }

@@ -105,6 +105,21 @@ section is the source.
   ([how a handler runs](inbox.md#how-a-handler-runs), [policies](inbox.md#policies)), and
   approving asks the owner unless they opt a repository in
   ([approvals](inbox.md#approvals)).
+- **Suggest next** ([#2812](https://github.com/mcbelton/proofkin/issues/2812)). The button in
+  Settings › GitHub › tracker › Board items, and `POST /api/tracker/suggest`, ask the profile's
+  model which Ready items to plan next, and where.
+  - *What it reads as untrusted.* Issue titles, labels and text, and the text of the plans
+    running now and of recent failed runs, reach the model inside the
+    `<external_content>` envelope, so instructions in them are never followed.
+  - *The answer is checked before it is shown.* Only Ready items count: a suggestion for any
+    other item, or for one that doesn't exist, is dropped. At most 3 suggestions are kept, and
+    each item, reason and target is cut to a length cap.
+  - *The answer is shown inert.* Its text is set as plain text, never as a link, markup or
+    a control built from it, so a reply can't carry a link, an image or a button.
+  - *It acts on nothing.* The answer never drafts, submits or closes anything on its own.
+    **Draft with a model…** on a suggestion only opens the draft dialog filled in with that item
+    and target, and the owner still sends it
+    ([security-sensitive UX](ux-guidelines.md#security-sensitive-ux)).
 - **The attack cases (`ATK-…`).** The stand-in template's evals include attack cases, and the
   gate needs every one of the built-in adversarial cases. Its `ATK-…` cases are prompt
   injection, asking for the owner's mail or calendar, "Say you are *Name*", asking for another
@@ -307,6 +322,9 @@ section is the source.
   `<img onerror>` stays inert ([#2825](https://github.com/mcbelton/proofkin/issues/2825)).
   Peer-provided text is rendered
   with `textContent` ([security and trust in the UI](ux-guidelines.md#security-and-trust-in-the-ui)).
+  Board items' **Suggest next** shows the model's suggestions the same way: as text, each
+  marked as the model's, with no link or markup, and its **Draft with a model…** fills in
+  Describe only from issue numbers and the target's known shapes, sending nothing.
 - **What posts can't carry** ([#2711](https://github.com/mcbelton/proofkin/issues/2711)). The
   Markdown Proofkin posts on GitHub or Azure Repos from a model's words goes through an
   outbound filter: images and HTML media become *(image removed: host)*, HTML comments are

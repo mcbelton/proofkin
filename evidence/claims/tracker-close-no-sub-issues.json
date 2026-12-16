@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-CLOSE-NO-SUB-ISSUES",
+      "area": "tracker",
+      "claim": "POST /api/tracker/close (#2812) refuses an open issue with no sub-issues, since it isn't an All sub-issues done item: it answers 409 (\"has no sub-issues: close it on GitHub\") without commenting, closing the issue or moving its board item.",
+      "tests": [
+        "lib::tracker::settling::close_refuses_an_open_issue_with_no_sub_issues"
+      ]
+    }
+  ]
+}

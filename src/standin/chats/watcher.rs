@@ -1623,6 +1623,8 @@ mod tests {
     async fn it_records_each_poll_and_when_the_agent_was_not_running() {
         let mut alice = Alice::new();
         let read = |alice: &Alice<FixedOffset>| Polls::load(&polls::path(&alice.profile)).unwrap();
+        // Not as the sign-in service, even when the tests run under it.
+        alice.watcher.service = false;
         alice.at("2026-12-15 09:00").await;
         alice.at("2026-12-15 09:02").await;
         // Four minutes late: no gap.

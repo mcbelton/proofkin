@@ -8930,13 +8930,26 @@ sub-issues*, and **Plan it** reads the whole tree before it plans. Each item is 
 number and title (whole: a long title wraps between its words, never inside a name with a
 hyphen), its facts set apart with *·* (*16 of 26 closed* with a small progress bar, its
 agent, assignees and what it still needs; for an issue a plan's run works on, how far that
-run is: *0 of 8 closed · plan 1396: 6 of 8 steps done*), and its actions. Facts that don't
-fit beside the title wrap onto a line of their own under it, where the title starts, and
+run is: *0 of 8 closed · plan 1396: 6 of 8 steps done*), its labels, and its actions.
+Labels show as chips after the facts: priority (`P0` to `P4`), then severity (`Sev1` to
+`Sev4`), then kind (`bug`, `enhancement`, `documentation`), then the rest as GitHub lists
+them; a screen reader hears what each is (*priority P1*, *label dogfood*). Each group lists
+its items by priority (`P0` first, none last), then severity, then kind, then the oldest
+first (by when each was opened, then by number). **Suggest next** asks the profile's model which *Ready* items to plan next and where:
+up to 3, each with why now and a target (the squad or peer from the plan conventions, the
+effort and items to plan together), read from the items' labels, needs, age and title, the
+plans running and the files they change, recent failed runs and the plan conventions. It
+never drafts or submits: each suggestion's **Draft with a model…** opens filled in with the
+item and target, and the answer is untrusted text, shown inert. Scripts use
+`POST /api/tracker/suggest` and `POST /api/tracker/close`; see
+[docs/board-items.md](docs/board-items.md). Facts and labels that don't fit beside the title
+wrap onto lines of their own under it, where the title starts, and
 none is cut. An item in another item's tree shows only there; one whose parent isn't listed
 says *part of #N*, with a link. Its tree opens
 and closes under it with the arrow before it, and starts closed when it has more than 5
 open sub-issues. The tree holds its open sub-issues and theirs, three levels down, as
-indented lists, in the order their needs set (what is needed first, else by number); a
+indented lists, in the order their needs set (what is needed first, else in the order of
+items above, by priority, severity, kind and age), each with its labels; a
 closed one shows only where an open one sits under it, dimmed, and the
 tree says how many closed sub-issues it hides (*3 closed sub-issues hidden*). **Show closed
 sub-issues** shows them all, and the page remembers it. Each sub-issue links to GitHub (in
@@ -8944,9 +8957,14 @@ a new tab) with its status on the board (else *open* or *closed*), what it still
 needs, when it is on the board too (*needs #836*; needs already met are left out), and the
 plan that works on it, set apart with *·* (*Ready · needs #1849 · plan 1166 works on it*). Items
 still open with every sub-issue done go in a last group, **All sub-issues done (N)**,
-closed at first, so you can see what to close. **Filter** keeps the items and open
-sub-issues whose number or title has what you type, at once, from the items shown, and the
-groups' counts follow it. The
+closed at first, so you can see what to close: each has **Close…** in place of **Plan it**,
+which asks first, then closes the issue on GitHub and reads the list again; a refusal, such
+as a sub-issue still open, shows in its row; a sub-issue in a tree whose own sub-issues are
+all done has **Close…** in place of its **Plan…** menu too. An item whose open sub-issues plans already
+cover says which (*Plan 1166 covers all its open sub-issues: nothing is left to plan.*).
+**Filter** keeps the items and open
+sub-issues whose number, title or label has what you type (*P1*, *bug*), at once, from the
+items shown, and the groups' counts follow it. The
 tracker reads every open sub-issue of an issue, past the first 50, up to GitHub's 100.
 The tree says how many open sub-issues it doesn't show, and the item's
 own line what it still needs. Tab walks the tree in order, and screen readers hear each list's
@@ -8992,6 +9010,18 @@ a running or waiting plan works on (a step has `issue=#N`) and a step issue a ru
 (*plan 443 works on it*), with a link to that plan's card in Tasks, and a parent's plan
 leaves it out and says so in its comment. An issue whose plan failed or was cancelled can
 be planned again, and says so (*plan 408 failed on it*).
+**Suggest next**, above the list, asks your profile's model which Ready items to plan next,
+and where (`POST /api/tracker/suggest`). While it waits the button says *Suggesting…* and
+can't be pressed again, and a status says what it is doing. It shows up to 3 suggestions,
+best first, each marked *Model's suggestion N*, with its item and short bullets: why now,
+and its target (where it should run, its effort and the items to plan with it). An error
+or an empty answer says so. The model's words are shown as text, never as links, markup or
+images, with hidden characters shown as markers
+([docs/trust.md](docs/trust.md#showing-and-posting)). Each suggestion's **Draft with a
+model…** opens Describe on its item, with *What should the plan do?* filled in from its
+target (*Plan #2780 together with #2781, on #web, as medium effort.*), built only from
+issue numbers, a `#squad`, `#any:folder` or `@peer`, and `low`, `medium` or `high`. It
+drafts and sends nothing: you check it and press **Draft plan**.
 **Add existing issues** (`tracker add`) puts the
 repository's issues and pull requests on the board, with a status from their state (open
 issues to do, open pull requests in review, closed and merged ones done; statuses already
@@ -9015,6 +9045,29 @@ The web UI's list asks for less: open items first, a page at a time, only those 
 since its last read when it refreshes, one level of sub-issues, and closed ones only while
 **Show closed sub-issues** is on. It reads an item's deeper tree when you open it
 (`GET /api/tracker/items/tree`).
+
+**What to plan next, and closing done items** (#2812). `POST /api/tracker/suggest` asks your
+profile's model which of the board's Ready items to plan next and where. A Ready item is an
+open issue whose board status is *Ready*; without a board, every open issue counts. Items
+whose sub-issues are all done are left out, and so are issues a plan running here works on.
+The model gets the Ready items, in Board items' order (by priority, severity and kind, then
+number), with their labels, needs and age, the plans running here with
+the files they change, the runs that failed in the last 14 days, your squads, and the linked
+repositories' plan conventions. All of it goes to the model as external content. Its answer
+is checked before you see it. At most 3 suggestions are kept, best first, and each names a
+Ready item, which is never repeated, with its title taken from the board. Each keeps at most
+4 one-line plain-text reasons, with markup, links and @mentions removed and secrets
+redacted. The `where` field is a `#squad`, `#squad:folder` or `@peer`, or null. The `effort`
+field is `low`, `medium` or `high`, or null. `together` lists at most 3 other Ready items to
+plan with it, each `{item, title}`, with `repo` (as a suggestion has) for an issue outside
+the tracker's repository. The answer says `"untrusted": true`, and the endpoint drafts, starts and
+changes nothing. With no Ready items, it answers an empty list without calling the model.
+An answer that isn't JSON is asked for again, and after the last try the endpoint answers
+502. `POST /api/tracker/close` with `{"number": N}` (and `"repo"` for another tracker
+repository) closes an item from **All sub-issues done**: it comments, closes the issue as
+completed and sets its board item to Done. It answers 409 while one of the item's sub-issues
+is still open (*still has 1 of its 2 sub-issues open*), when the issue has no sub-issues, or
+when it is closed already.
 
 GitHub sometimes answers a batch of board adds with an error after carrying out some or
 all of them (an HTTP 502), and a board whose **Auto-add sub-issues** workflow is on puts
@@ -10437,7 +10490,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the board's statuses or why it isn't updated (a missing scope with **Grant access**, and
   the commands to run in a terminal instead; anything else with the command that fixes
   it, to copy),
-  **Board items** (what is open, by status, with **Plan it** and **Draft with a model…**) and
+  **Board items** (what is open, by status, with labels, **Plan it**, **Draft with a model…**
+  and **Suggest next**; see [docs/board-items.md](docs/board-items.md)) and
   **Add existing issues**
   (the repository's issues and pull requests onto the board). A tracked plan's card
   links its issue, and each step its sub-issue (see

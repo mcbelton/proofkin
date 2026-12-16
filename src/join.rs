@@ -718,7 +718,7 @@ async fn check_work_repos(
         if !folder.work && work.reason_of(&repo).is_none() {
             continue;
         }
-        if !found && profile.machine_settings()?.device.is_none() {
+        if !found && profile.reload()?.machine_settings()?.device.is_none() {
             let management = crate::device::detect().await.unwrap_or_else(|error| {
                 eprintln!(
                     "could not tell whether this machine is company-managed, so a work \

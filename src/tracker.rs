@@ -131,6 +131,7 @@ mod record;
 mod run;
 mod settings;
 mod settling;
+mod suggest;
 #[cfg(test)]
 mod testing;
 mod texts;
@@ -171,8 +172,13 @@ pub(crate) use settings::github_host;
 pub use settings::{ProjectRef, Slot, TrackerConfig, closing_lines, parse_project, valid_ref};
 use settling::settle_tracker;
 pub use settling::{
-    RepositoryRuns, SyncResult, Synced, WaitingRun, WaitingSub, settle, settle_other, sync,
-    waiting_other,
+    Closing, RepositoryRuns, SyncResult, Synced, WaitingRun, WaitingSub, settle, settle_other,
+    sync, waiting_other,
+};
+pub(crate) use suggest::suggest_next;
+pub use suggest::{
+    Context as SuggestContext, FailedRun, ReadyItem, Suggested, Suggestion, failed_runs,
+    ready_items,
 };
 pub use texts::IssueTexts;
 pub use tracking::{IssueRefs, PauseNotice, Tracking, resume, start, take_up};

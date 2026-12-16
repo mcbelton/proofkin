@@ -70,14 +70,45 @@ impl Tracker {
     /// Comments `body` on issue `number` and closes it as completed, its board item Done, as a
     /// run closes its issues; refused when it is closed already. Returns its address.
     pub async fn close_completed(&self, number: u64, body: &str) -> Result<String> {
-        let issue = self
-            .issues(&[number])
-            .await?
-            .remove(&number)
-            .with_context(|| format!("there is no issue #{number} in {}", self.config.repo))?;
+        let issue = self.issue_to_close(number).await?;
         if !issue.open {
             bail!("issue {}#{number} is closed already", self.config.repo);
         }
+        self.close_issue(issue, body).await
+    }
+
+    /// Closes issue `number` as [`Tracker::close_completed`] does, but only once every one of
+    /// its sub-issues is closed: the board's "All sub-issues done" items (#2812). Refused for
+    /// an issue with no sub-issues, which isn't one of them. Says why it refused otherwise.
+    pub async fn close_done(&self, number: u64, body: &str) -> Result<Closing> {
+        let issue = self.issue_to_close(number).await?;
+        if !issue.open {
+            return Ok(Closing::ClosedAlready);
+        }
+        let (completed, total) = issue.summary;
+        if total == 0 {
+            return Ok(Closing::NoSubIssues);
+        }
+        if completed < total {
+            return Ok(Closing::SubIssuesOpen {
+                open: total - completed,
+                total,
+            });
+        }
+        let url = self.close_issue(issue, body).await?;
+        Ok(Closing::Closed { url })
+    }
+
+    async fn issue_to_close(&self, number: u64) -> Result<Issue> {
+        self.issues(&[number])
+            .await?
+            .remove(&number)
+            .with_context(|| format!("there is no issue #{number} in {}", self.config.repo))
+    }
+
+    /// Comments `body` on open `issue`, closes it as completed and moves its board item to
+    /// Done; returns its address.
+    async fn close_issue(&self, issue: Issue, body: &str) -> Result<String> {
         let mut ops = vec![
             op(
                 "addComment",
@@ -200,6 +231,19 @@ pub(super) async fn settle_tracker(store: &OpenRuns, tracker: &mut Tracker) -> R
         })?;
     }
     Ok(closed)
+}
+
+/// What [`Tracker::close_done`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Closing {
+    /// Closed as completed; its address.
+    Closed { url: String },
+    /// Refused: `open` of its `total` sub-issues are still open.
+    SubIssuesOpen { open: u64, total: u64 },
+    /// Refused: it has no sub-issues.
+    NoSubIssues,
+    /// Refused: it was closed already.
+    ClosedAlready,
 }
 
 /// A run issue left open (see [`TrackerConfig::open_runs`]) and its sub-issues.
@@ -445,6 +489,86 @@ mod tests {
         }
         assert_eq!(tracker.settle().await.unwrap(), [10]);
         assert!(tracker.waiting().await.unwrap().is_empty());
+    }
+
+    /// Closing an item from the board's "All sub-issues done" group (#2812) is refused while
+    /// one of its sub-issues is open, closes it with its board item Done once they are all
+    /// closed, and is refused again once it is closed.
+    #[tokio::test]
+    async fn close_refuses_an_item_with_an_open_sub_issue_and_closes_it_once_they_are_closed() {
+        let fake = Fake::with(&[
+            FakeIssue {
+                number: 20,
+                open: true,
+                body: "Epic".into(),
+                status: Some("Todo".into()),
+                item: Some("PVTI20".into()),
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 21,
+                body: "Done part".into(),
+                parent: Some(20),
+                ..FakeIssue::default()
+            },
+            FakeIssue {
+                number: 22,
+                open: true,
+                body: "Open part".into(),
+                parent: Some(20),
+                ..FakeIssue::default()
+            },
+        ]);
+        let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        let body = "Closed from the board: all its sub-issues are closed.";
+        assert_eq!(
+            tracker.close_done(20, body).await.unwrap(),
+            Closing::SubIssuesOpen { open: 1, total: 2 }
+        );
+        assert!(fake.open(20));
+        assert!(fake.issues.lock().unwrap()[&20].comments.is_empty());
+
+        fake.issues.lock().unwrap().get_mut(&22).unwrap().open = false;
+        assert_eq!(
+            tracker.close_done(20, body).await.unwrap(),
+            Closing::Closed {
+                url: "https://github.com/acme/app/issues/20".into()
+            }
+        );
+        assert!(!fake.open(20) && fake.status(20).as_deref() == Some("Done"));
+        assert_eq!(
+            fake.issues.lock().unwrap()[&20].comments,
+            [(body.to_owned(), true)]
+        );
+        assert_eq!(
+            tracker.close_done(20, body).await.unwrap(),
+            Closing::ClosedAlready
+        );
+        assert!(tracker.close_done(99, body).await.is_err());
+    }
+
+    /// An open issue with no sub-issues isn't an "All sub-issues done" item: closing it from
+    /// the board is refused, without commenting or closing it.
+    #[tokio::test]
+    async fn close_refuses_an_open_issue_with_no_sub_issues() {
+        let fake = Fake::with(&[FakeIssue {
+            number: 30,
+            open: true,
+            body: "Backlog work".into(),
+            status: Some("Todo".into()),
+            item: Some("PVTI30".into()),
+            ..FakeIssue::default()
+        }]);
+        let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        assert_eq!(
+            tracker
+                .close_done(30, "Closed from the board.")
+                .await
+                .unwrap(),
+            Closing::NoSubIssues
+        );
+        assert!(fake.open(30) && fake.status(30).as_deref() == Some("Todo"));
+        assert!(fake.issues.lock().unwrap()[&30].comments.is_empty());
     }
 
     #[test]

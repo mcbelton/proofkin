@@ -18717,11 +18717,64 @@ fn board_items_ask_for_closed_sub_issues_only_when_the_switch_is_on() {
 /// apart with " · " (status, needs, the plan that works on it, and progress that says what
 /// it counts: "0 of 8 closed · plan 1396: 6 of 8 steps done"); facts sit with the title, so
 /// they wrap under it where it starts, and no rule cuts a title or a fact; sub-issues show in
-/// the order their needs set, else by number; and an item in a listed item's tree shows only
-/// there, while one whose parent isn't listed says what it is part of, with a link.
+/// the order their needs set, else by labels and number; and an item in a listed item's tree
+/// shows only there, while one whose parent isn't listed says what it is part of, with a link.
 #[test]
 fn board_items_set_facts_apart_wrap_them_whole_order_sub_issues_by_needs_and_list_each_once() {
     board_items_cases("flow");
+}
+
+/// Board items shows each issue's labels as chips after its facts (#2812), priority, severity
+/// and kind first, each saying what it is in words; orders items and sub-issues by priority,
+/// severity, kind, then the oldest; its filter matches labels; an item whose sub-issues are
+/// all done has Close… (confirmed, refusals shown in its row) in place of Plan it; and one
+/// whose sub-issues plans cover names the plan.
+#[test]
+fn board_items_show_labels_order_by_priority_filter_by_label_and_close_done_items() {
+    board_items_cases("labels");
+}
+
+/// Runs one section of Board items' Suggest next cases (tests/board_suggest.test.cjs) in node,
+/// on a fake board and a fake POST /api/tracker/suggest.
+fn board_suggest_cases(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_suggest.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the Suggest next tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2812: Board items' Suggest next asks POST /api/tracker/suggest once, busy and saying
+/// so in its live status, and shows the model's suggestions ranked, each marked as the model's,
+/// with why now and its target (where, effort, items to plan together) as bullets; an empty
+/// answer and an error each say so, and a reopened dialog or a late answer shows none.
+#[test]
+fn board_items_suggest_next_shows_ranked_suggestions_with_reasons_and_targets() {
+    board_suggest_cases("shown");
+}
+
+/// Issue #2812: all the model wrote in a suggestion stays text: markup, links and images show
+/// as written and make no element, hidden characters show as markers, and a target Proofkin
+/// doesn't know goes into no draft.
+#[test]
+fn board_items_suggest_next_keeps_the_models_markup_inert() {
+    board_suggest_cases("inert");
+}
+
+/// Issue #2812: a suggestion's Draft with a model… opens Describe filled in with its item and
+/// target (where, effort, items to plan together), with the item's tree when the board lists
+/// it, names one in another repository as owner/name#N, and sends nothing.
+#[test]
+fn board_items_suggestions_draft_with_a_model_opens_filled_in_and_submits_nothing() {
+    board_suggest_cases("draft");
 }
 
 /// Runs one section of the plan colors' cases (tests/plan_colors.test.cjs) in node, which
