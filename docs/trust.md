@@ -96,13 +96,32 @@ section is the source.
   ([redaction, limits and the audit](skills.md#redaction-limits-and-the-audit)).
 - **What a task may change in `.proofkin/`**
   ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
-  [#2795](https://github.com/mcbelton/proofkin/issues/2795)). A task may change a
+  [#2795](https://github.com/mcbelton/proofkin/issues/2795),
+  [#2899](https://github.com/mcbelton/proofkin/issues/2899)). A task may change a
   repository's `.proofkin/` plan conventions and skills only when its step names each file as
   one it changes. A step that starts from earlier work (`apply=`, `base=`) takes that work's
-  changes to those files only when a step whose work it holds, along its own chain, named
-  them: each step a fan-in merges is checked by its own chain's names, `base=RUN:STEP` by the
-  earlier run's steps, and never by the names of the plan's other steps. The step may commit
-  such a file only as that work left it, or as git merges it onto a newer commit when its
+  changes to those files only when a step whose work it holds, along its own chain, both
+  named the file and changed it in the commit the boss recorded for it: each step a fan-in
+  merges is checked by its own chain's makers, `base=RUN:STEP` by the earlier run's steps,
+  and never by the names of the plan's other steps. A step that only names a file, and
+  doesn't change it, allows nothing: its name doesn't cover another step's change to that
+  file, and a file several steps changed is taken only when every one of them named it. What
+  each step changed is read from the boss's own records, the patch it kept of that step's
+  commit (and, for an earlier run, whose hash the step's signed record checks), never from
+  what a worker says or from the work being applied. Each file's part of a step's patch counts
+  under every name git may read from it (its `diff --git`, `---`, `+++`, `rename` and `copy`
+  lines), and a part that isn't, byte for byte, a part of the earlier work the step started
+  from is its own change, each such part once: putting a file back as a step further up the
+  chain left it, removing it again, or making a change again, is a change of its own. A file
+  is taken only by a name every step that changed it gave alike, read as the worker reads a
+  step's names (`..` and all). When the boss can't read back a step's patch along the chain
+  (it isn't done, or an earlier run's kept patch is gone or no longer matches its signed
+  record), the work may change nothing in `.proofkin/`. A fan-in's merge of a file
+  two or more of the steps it joins changed, not all alike (as the headers of their parts
+  name it, never a hunk's line), counts as theirs, as the boss
+  can't redo the merge; its change to a file they all carry alike is its own. Older requesters
+  and workers keep working as they do now. The step may commit such a file only as that work
+  left it, or as git merges it onto a newer commit when its
   worktree is brought up to date: its own edit or deletion there, or putting it back as it
   was, is refused unless its own words name the file, earlier work that conflicts in it fails
   the step before its model starts, and a worker from before #2795 checks the work against

@@ -152,12 +152,13 @@ pub struct LlmTask {
     /// send them, and older workers change nothing there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<String>,
-    /// The files the steps whose work [`LlmTask::patch`] is name as files they change, along
-    /// the chain of earlier work it holds (the step it applies and those that one applied, or
-    /// this step's own and those it applied, for its own earlier work): of `.proofkin/`, the
-    /// patch may change these files and no other, as the plan allowed those steps to (#2795).
-    /// What the model changes itself is still checked against [`LlmTask::changes`]. Older
-    /// requesters don't send them (None): then the patch is checked against
+    /// The files of `.proofkin/` the patch [`LlmTask::patch`] may change: those the steps whose
+    /// work it is, along the chain of earlier work it holds (the step it applies and those that
+    /// one applied, or this step's own and those it applied, for its own earlier work), changed
+    /// in their own commits and named as files they change, each file by every step that
+    /// changed it, as the requester recorded their work and the plan allowed them to (#2795,
+    /// #2899). What the model changes itself is still checked against [`LlmTask::changes`].
+    /// Older requesters don't send them (None): then the patch is checked against
     /// [`LlmTask::changes`], as older workers do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_changes: Option<Vec<String>>,
@@ -326,10 +327,10 @@ pub struct StepWork {
     /// adds to it is merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<String>,
-    /// The files this step and the chain of earlier work in `patch` name as files they change:
-    /// of `.proofkin/`, `patch` may change these and no other (as
-    /// [`LlmTask::patch_changes`] for the first's). None from older requesters: then it is
-    /// checked against [`LlmTask::changes`].
+    /// The files of `.proofkin/` `patch` may change: those this step and the chain of earlier
+    /// work in `patch` changed in their own commits and named, each file by every step that
+    /// changed it (as [`LlmTask::patch_changes`] for the first's). None from older requesters:
+    /// then it is checked against [`LlmTask::changes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<Vec<String>>,
 }

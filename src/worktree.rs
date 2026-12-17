@@ -3510,7 +3510,7 @@ pub(crate) mod tests {
     }
 
     /// Commits everything in `dir` with `message`.
-    async fn commit_all(dir: &Path, hooks: &Path, message: &str) {
+    pub(crate) async fn commit_all(dir: &Path, hooks: &Path, message: &str) {
         git(dir, hooks, &["add", "-A"]).await.unwrap();
         git(
             dir,

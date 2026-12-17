@@ -15172,8 +15172,10 @@ Always enforced, at every level and for local tasks too:
   *as .proofkin/plan-conventions.md asks*, nor one it says not to change, such as *don't
   change X* or *leave X as it is*, #2443). Earlier
   work a step applies (`apply=`, `base=`) may change there the files the steps that made it
-  name, along its own chain (each step a fan-in merges by its own, and `base=RUN:STEP` by the
-  earlier run's steps), not the files of the plan's other steps; the step's own further
+  both name and changed in the commit the boss recorded for them, along its own chain (each
+  step a fan-in merges by its own, and `base=RUN:STEP` by the earlier run's steps), not the
+  files of the plan's other steps; a file several of them changed needs every one of them to
+  name it (issue #2899), and the step's own further
   changes to such a file still need its own words to name it (issue #2795). In a
   `--worktrees` folder, so does all
   of a task's work before it is committed, however its model made it (its file tools, a shell

@@ -2643,7 +2643,7 @@ pub(crate) async fn run_plan_reporting(
                     let earlier_run =
                         |base: &str| runs_dir.and_then(|dir| base_patch(dir, base).ok());
                     let mut started_from = None;
-                    // Whose work its patch is, by the id [`fan_in::named_in`] takes: the step it
+                    // Whose work its patch is, by the id [`fan_in::may_change`] takes: the step it
                     // applies, the earlier run's it starts from, or its own earlier work.
                     let mut patch_from = None;
                     match fan_in::applied_work(plan, step, &states, earlier_run) {
@@ -2728,14 +2728,45 @@ pub(crate) async fn run_plan_reporting(
                         task.patch = kept.patch.clone().or(task.patch.take());
                     }
                     // Of `.proofkin/`, the earlier work it starts from may change the files the
-                    // steps that made it name, as the plan allowed them to (#2795): never those
-                    // of the plan's other steps.
-                    let earlier_named = |base: &str| match runs_dir {
-                        Some(dir) => super::finished_runs::base_changes(dir, base),
-                        None => Ok(BTreeSet::new()),
+                    // steps that made it changed and named, as the plan allowed them to (#2795,
+                    // #2899): never those of the plan's other steps, nor names their own work
+                    // didn't use. What each changed is what the boss kept of its work: its own
+                    // earlier work, which it is done again from, or the others' done states; one
+                    // whose work it can't read back that way lets it change none.
+                    let own_earlier = (patch_from.as_deref() == Some(step.id.as_str()))
+                        .then(|| task.patch.clone())
+                        .flatten();
+                    let kept_patch = |id: &str| -> anyhow::Result<Option<String>> {
+                        if id == step.id {
+                            return Ok(own_earlier.clone());
+                        }
+                        match states.get(id) {
+                            Some(StepState::Done {
+                                patch: Some(patch), ..
+                            }) => Ok(Some(patch.clone())),
+                            Some(StepState::Done { evidence, .. })
+                                if !evidence.as_ref().is_some_and(|e| {
+                                    e.git.as_ref().is_some_and(|g| g.commit.is_some())
+                                }) =>
+                            {
+                                Ok(None)
+                            }
+                            Some(StepState::Done { .. }) => {
+                                Err(anyhow!("step {id} made a commit the boss kept no patch of"))
+                            }
+                            _ => Err(anyhow!("step {id} isn't done")),
+                        }
+                    };
+                    let earlier_work = |base: &str| match runs_dir {
+                        Some(dir) => super::finished_runs::base_work(dir, base),
+                        None => Err(anyhow!("this run has no evidence runs to start from")),
+                    };
+                    let recorded = fan_in::Recorded {
+                        patch: &kept_patch,
+                        base: &earlier_work,
                     };
                     let named =
-                        fan_in::name_makers(plan, &mut task, patch_from.as_deref(), &earlier_named);
+                        fan_in::name_makers(plan, &mut task, patch_from.as_deref(), &recorded);
                     if let Err(e) = named {
                         let why = format!("the files the work it starts from may change: {e:#}");
                         let state = fail(why);

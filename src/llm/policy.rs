@@ -1003,7 +1003,7 @@ fn quoted(names: &[&str], form: impl Fn(&str) -> String) -> String {
 /// `path`, a path from the top of a repository with `/` or `\` between its names, with `/`
 /// between them and without `.` and `..`; `None` if it is absolute, leaves the repository or
 /// names nothing in it.
-fn repository_path(path: &str) -> Option<String> {
+pub(crate) fn repository_path(path: &str) -> Option<String> {
     let path = path.trim();
     if path.starts_with(['/', '\\', '~']) || path.as_bytes().get(1) == Some(&b':') {
         return None;
