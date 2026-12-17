@@ -489,11 +489,11 @@ function inboxTriageOrder(a, b) {
 }
 
 /** How many of the handlers' proposals wait for the owner: changes to sign off, and practice
- * drafts not graded yet. Those of a request done elsewhere don't count. */
+ * drafts not graded yet. Those of a request done elsewhere or snoozed (#2621) don't count. */
 function inboxWaitingAnswers() {
   let signOffs = 0;
   let drafts = 0;
-  const done = new Set((inboxState.info?.requests ?? []).filter((r) => r.state === "done_elsewhere").map((r) => r.id));
+  const done = new Set((inboxState.info?.requests ?? []).filter((r) => r.state === "done_elsewhere" || inboxSnoozed(r)).map((r) => r.id));
   for (const run of inboxState.runs) {
     if (done.has(run.request)) continue;
     for (const p of run.proposals ?? []) {
@@ -631,17 +631,21 @@ function inboxAnd(names) {
 }
 
 /** What the Inbox says with nothing to wait for (#2621): "Nothing waits for you · checked 09:42
- * · Teams, GitHub OK", by `sources` (see inboxSources), the time the newest look. With no report
- * of them, what fills it. */
+ * · Teams, GitHub OK", by `sources` (see inboxSources), the time the newest look, once every
+ * one of them was read. Before then, which weren't read yet: "Nothing here yet: GitHub hasn't
+ * been read yet · checked 09:42 · Teams OK". With no report of them, what fills it. */
 function inboxEmptyWords(sources) {
   if (!sources.length) {
     return "Nothing waits for you. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.";
   }
-  const checked = sources.map((s) => s.checked).filter((ms) => ms !== null);
+  const read = sources.filter((s) => s.checked !== null);
+  const unread = sources.filter((s) => s.checked === null);
   return [
-    "Nothing waits for you",
-    checked.length ? `checked ${stamp(Math.max(...checked))}` : null,
-    `${sources.map((s) => s.name).join(", ")} OK`,
+    unread.length
+      ? `Nothing here yet: ${inboxAnd(unread.map((s) => s.name))} ${unread.length === 1 ? "hasn't" : "haven't"} been read yet`
+      : "Nothing waits for you",
+    read.length ? `checked ${stamp(Math.max(...read.map((s) => s.checked)))}` : null,
+    read.length ? `${read.map((s) => s.name).join(", ")} OK` : null,
   ].filter(Boolean).join(" · ");
 }
 
@@ -704,14 +708,23 @@ function inboxClearFilters() {
   else $("#inbox-h").focus();
 }
 
+/** Whether the find's test `hides` (see inboxFindTest) hides list item `li`: a request's row it
+ * doesn't match, or a group none of whose rows it matches. */
+function inboxFindHides(li, hides) {
+  if (!li.hasAttribute("data-find-group")) return hides(li);
+  return [...li.querySelectorAll("li[data-request]")].every(hides);
+}
+
 /** The rows and groups of `items` the list draws (#2893): the first inboxState.page of those the
  * find bar keeps, with those it hides among them, and further as far as the last that holds the
  * selected, focused (`kept`), checked or keyboard's row, so paging never takes one of those away.
- * Keeps which it counted in inboxState.pageRows, and draws Show more for the rest. */
+ * A group the find hides every row of is hidden too, as the find hides a row; its rows still
+ * count in the find's counts. Keeps which it counted in inboxState.pageRows, and draws Show more
+ * for the rest. */
 function inboxPage(items, kept) {
   const hides = inboxFindTest();
   const nested = (li) => [...li.querySelectorAll("li[data-request]")];
-  const keeps = (li) => !hides || (li.hasAttribute("data-find-group") ? nested(li).some((row) => !hides(row)) : !hides(li));
+  const keeps = (li) => !hides || !inboxFindHides(li, hides);
   const rowOf = (li) => (li.hasAttribute("data-group") ? `group:${li.dataset.group}` : li.dataset.request);
   const held = new Set([inboxState.selected, inboxState.cursor, ...inboxState.checked].filter(Boolean));
   if (kept?.attr === "data-request") held.add(kept.id);
@@ -725,6 +738,7 @@ function inboxPage(items, kept) {
   let total = 0;
   items.forEach((li, i) => {
     const counted = keeps(li);
+    if (li.hasAttribute("data-find-group")) li.classList.toggle("pane-find-miss", !counted);
     if (counted) total += 1;
     if (rows.length >= inboxState.page && i > last) return;
     drawn.push(li);
@@ -1217,6 +1231,21 @@ async function submitInboxSnooze(e) {
     field.focus();
     return;
   }
+  if (target.bulk) {
+    // Only those still checked and shown: a live update may have hidden or unchecked some while
+    // the dialog was open, as inboxBulkAct rechecks after its confirmation.
+    inboxSyncSelection();
+    const still = new Set(inboxListIds().shown.filter((id) => inboxState.checked.has(id)));
+    const ids = target.ids.filter((id) => still.has(id));
+    if (!ids.length) {
+      $("#inbox-snooze-error").textContent = "None of these requests is selected and shown any more: nothing was snoozed.";
+      return;
+    }
+    if (ids.length < target.ids.length) {
+      target.ids = ids;
+      target.what = `${ids.length} ${ids.length === 1 ? "request" : "requests"}`;
+    }
+  }
   let results;
   try {
     results = await busyButton(save, "Snoozing…", () => inboxBulk("snooze", target.ids, { until: when.until }));
@@ -1679,9 +1708,11 @@ function inboxFolds() {
 }
 
 /** The buttons of list `list`'s rows and groups that show (#2893): not those of a folded
- * group's rows. */
+ * group's rows, nor, in the list the find searches, those of the rows and groups it hides. */
 function inboxListButtons(list) {
-  return [...list.querySelectorAll(".inbox-row-open, .inbox-group-toggle")].filter(inboxRowShows);
+  const hides = list.id === "inbox-list" ? inboxFindTest() : null;
+  const found = (b) => !hides || !inboxFindHides(b.closest(b.matches(".inbox-group-toggle") ? "li[data-group]" : "li[data-request]"), hides);
+  return [...list.querySelectorAll(".inbox-row-open, .inbox-group-toggle")].filter((b) => inboxRowShows(b) && found(b));
 }
 
 /** Whether `node`, in a list, shows: it isn't in a folded group's rows. */

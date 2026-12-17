@@ -1845,7 +1845,10 @@ shows in the dialog, which keeps what you chose. Then the requests fold under **
 where their rows were, **Undo** shows inline for 10 minutes, saying until when, with the focus
 on it. It brings them back (`action` `unsnooze`). A request the agent refused to snooze stays
 listed, named there with why. Under **Snoozed**, each says until when and offers **Stop
-snoozing**. Snoozed requests count in no waiting count.
+snoozing**. Snoozed requests count in no waiting count, nor do their handlers' changes to sign
+off and drafts to grade in the panel's head. **Snooze N requests…** snoozes only those still
+selected and shown when you press **Snooze**: one a refresh took from the list meanwhile is
+left as it is.
 
 ### What the panel says when it lists nothing
 
@@ -1856,10 +1859,13 @@ so a failed read never looks like an empty Inbox:
   "Reading the Inbox again…" while **Retry** reads it;
 - **Empty**: "Nothing waits for you · checked 09:42 · Teams, GitHub OK", only when the Inbox
   was read and every source that is on answered: when it last looked, and the sources it read.
-  Requests that are snoozed or ignored don't count;
+  Requests that are snoozed or ignored don't count. While a source that is on hasn't been read
+  yet, it says so instead ("Nothing here yet: GitHub hasn't been read yet · checked 09:42 ·
+  Teams OK"), never calling it OK;
 - **No match**: "No request matches the filters or the find.", when the toolbar's filters or
   the find hide every request the list would show, with **Clear filters**, which turns them
-  off and clears the find;
+  off and clears the find. The find, folding a panel it finds nothing in to its heading, keeps
+  this, the errors below and **Retry** showing;
 - **A source failed**: an alert naming each source whose last read failed, or read only part
   of it, with why ("GitHub couldn't be read at its last look, so the Inbox may miss what it
   holds: …"), and **Retry**. When the agent can't read how its sources stand

@@ -1410,6 +1410,30 @@ async function selection() {
   assert.ok(document.activeElement.matches(".inbox-row-open, .inbox-group-toggle"));
   assert.equal(document.activeElement.getAttribute("tabindex"), "0");
   find(null);
+
+  // The find finds a request by why triage said what it did, and by what its sender wrote, though
+  // its reading pane is closed. A group none of whose rows it finds is hidden as a row is, its
+  // rows still in the find's counts; the list's tab stop and keys skip what it hides.
+  listed = listed.map((r) => (r.id === fresh.id ? { ...r, text: "Could we ship by the ninth?" } : r));
+  await S.loadInbox();
+  const group = () => panel.querySelector("li.inbox-group");
+  const missed = (node) => node.getAttribute("class").split(" ").includes("pane-find-miss");
+  const keyed = () => [...vm.runInContext('inboxListButtons($("#inbox-list"))', sandbox)].map((b) => b.dataset.row);
+  find("asks you to review");
+  assert.equal(S.inboxState.noMatch, false);
+  assert.equal(missed(group()), true);
+  assert.ok(group().querySelectorAll("li[data-request]").length > 0, "its rows stay, for the find's counts");
+  assert.deepEqual(keyed(), [review.id]);
+  assert.equal(rowButton(review.id).getAttribute("tabindex"), "0");
+  rowButton(review.id).focus();
+  await fire(rowButton(review.id), "keydown", { key: "End" });
+  assert.equal(document.activeElement, rowButton(review.id));
+  find("ship by the ninth");
+  assert.deepEqual(keyed(), [fresh.id]);
+  find("widgets");
+  assert.equal(missed(group()), false);
+  assert.deepEqual(keyed(), [`group:${group().dataset.group}`]);
+  find(null);
   assert.deepEqual(toasts, []);
 
   console.log("ok: each Inbox row and group has a checkbox; the bar says how many of those shown are selected and how many the filters hide, a filter or the find that hides a selected request deselects it, and Ignore N requests and Triage N again send only the selected requests shown, in one bulk call, saying what became of each; ignoring more than one asks first, and the bar's inline Undo brings them back");
@@ -1542,13 +1566,16 @@ async function snoozing() {
   // What the agent keeps of a snooze the page sent, `until` as the bulk route takes it.
   const snoozedAs = (until) => ({ until_ms: until === "activity" ? null : until, at_ms: 1000 });
   let listed = [review, question, ...like, napping, dozing, newsletter];
+  // A change of a snoozed request's handler to sign off, and a draft of its to grade: neither
+  // counts in the panel's head while it is snoozed.
+  const runs = [{ id: "r-nap", handler: "review", request: napping.id, proposals: [{ acted: { status: "asking" } }, { acted: { status: "practice" } }] }];
   let bulk = () => assert.fail("no bulk call was expected");
   const sent = [];
   answer = (call, body) => {
     if (call === "GET /api/inbox") {
       return { body: inbox({ requests: listed.filter((r) => !r.snoozed), snoozed: listed.filter((r) => r.snoozed), counts: {} }) };
     }
-    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/runs") return { body: { runs } };
     if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
     if (call === "POST /api/inbox/bulk") {
       sent.push(body);
@@ -1739,6 +1766,46 @@ async function snoozing() {
   assert.deepEqual(sent.at(-1), { action: "unsnooze", ids: [review.id] });
   assert.ok(inList(review.id));
 
+  // A request a refresh took from the list while the dialog was open isn't snoozed: only those
+  // still checked and shown are, as Ignore N requests rechecks after its confirmation.
+  bulk = (body) => {
+    listed = listed.map((r) => (body.ids.includes(r.id) ? { ...r, snoozed: snoozedAs(body.until) } : r));
+    return ok(body);
+  };
+  await check(review.id);
+  assert.deepEqual([...S.inboxState.checked].sort(), [review.id, question.id].sort());
+  await fire($("#inbox-bulk-snooze"), "click");
+  assert.equal(words($("#inbox-snooze-dialog-h")), "Snooze 2 requests");
+  listed = listed.map((r) => (r.id === question.id ? { ...r, state: "ignored" } : r));
+  await S.loadInbox();
+  assert.deepEqual([...S.inboxState.checked], [review.id]);
+  const sentBefore = sent.length;
+  await submit();
+  assert.equal(sent.length, sentBefore + 1);
+  assert.deepEqual(sent.at(-1).ids, [review.id]);
+  assert.equal(dialog.open, false);
+  const leftUndo = panel.querySelector(".inbox-snooze-undo");
+  assert.match(words(leftUndo.querySelector(".undo-inline span")), /^Snoozed 1 request until at \d+: Undo brings it back for 10 minutes\.$/);
+  bulk = (body) => {
+    listed = listed.map((r) => (r.id === review.id ? review : r));
+    return ok(body);
+  };
+  await fire(leftUndo.querySelector("[data-undo]"), "click");
+  assert.deepEqual(sent.at(-1), { action: "unsnooze", ids: [review.id] });
+  // None of them left: it says so in the dialog and sends nothing.
+  await check(review.id);
+  await fire($("#inbox-bulk-snooze"), "click");
+  listed = listed.map((r) => (r.id === review.id ? { ...r, state: "ignored" } : r));
+  await S.loadInbox();
+  await submit();
+  assert.equal(sent.length, sentBefore + 2);
+  assert.equal(dialog.open, true);
+  assert.equal(words($("#inbox-snooze-error")), "None of these requests is selected and shown any more: nothing was snoozed.");
+  await fire($("#inbox-snooze-cancel"), "click");
+  listed = listed.map((r) => (r.id === review.id ? review : r.id === question.id ? question : r));
+  await S.loadInbox();
+  assert.ok(inList(review.id) && inList(question.id));
+
   // ---------- Stop snoozing ----------
   bulk = (body) => {
     listed = listed.map((r) => (r.id === dozing.id ? { ...r, snoozed: null } : r));
@@ -1819,6 +1886,14 @@ async function states() {
   listed = [{ ...notice, snoozed: { until_ms: null, at_ms: 1000 } }, newsletter];
   await S.loadInbox();
   assert.equal(shown("#inbox-empty"), true);
+  // A source on that was never read (checked_ms null) isn't called OK, nor is anything said to
+  // wait for no one until every one was read.
+  sources = [source("Teams", 41000), source("GitHub", null)];
+  await S.loadInbox();
+  assert.equal(words($("#inbox-empty")), "Nothing here yet: GitHub hasn't been read yet · checked at 41000 · Teams OK");
+  sources = [source("Teams", null), source("GitHub", null)];
+  await S.loadInbox();
+  assert.equal(words($("#inbox-empty")), "Nothing here yet: Teams and GitHub haven't been read yet");
   // Without a report of its sources, what fills it.
   listed = [];
   sources = undefined;
@@ -1920,6 +1995,11 @@ async function states() {
   assert.equal(vm.runInContext("paneFindOnPage.query", sandbox), "");
   assert.equal(shown("#inbox-no-match"), false);
   assert.equal(shown("#inbox-empty"), false);
+  // The find folds a panel it finds nothing in to its heading and what it keeps (ui/pane-find.js,
+  // .pane-find-folded): it keeps why the Inbox failed, Retry, and how to clear the find.
+  for (const id of ["#inbox-error", "#inbox-sources-error", "#inbox-retry-row", "#inbox-no-match"]) {
+    assert.ok($(id).getAttribute("class").split(" ").includes("pane-find-keep"), id);
+  }
   assert.deepEqual(toasts, []);
 
   console.log("ok: the Inbox's loading, empty, no-match and source-error states each look their own: it says it is reading after a second, says nothing waits with when it checked and which sources answered only when every source answered, names a source it couldn't read in an alert with Retry, and offers Clear filters when the filters or the find hide every request");
