@@ -503,8 +503,8 @@ function lessonsRepairNodes(p) {
 }
 
 /** Lessons pull request `p` in the Merging card: the pull request (linked) and its repository,
- * who merges it and why it waits, Approve merge… when the boss asks, and Hold or Release…
- * unless its owner merges it. */
+ * who merges it and why it waits, Address now… while it needs a repair and none runs, Approve
+ * merge… when the boss asks, and Hold or Release… unless its owner merges it. */
 function lessonsPullRow(p) {
   const pull = p.pull_request;
   const name = `#${pull.number} of ${p.repository}`;
@@ -524,6 +524,12 @@ function lessonsPullRow(p) {
     el("p", { class: "muted small", text: why.join(" · ") }),
     ...lessonsRepairNodes(p),
     el("div", { class: "row-actions" },
+      lessonsRepairWanted(p) ? el("button", {
+        type: "button", class: "btn small", "data-repair-lessons": p.name,
+        "aria-label": `Address now… lessons pull request ${name}`,
+        ...drawnBusy(acting),
+        onclick: (e) => openLessonsRepair(p, e.currentTarget),
+      }, "Address now…") : null,
       pull.asking || approving ? el("button", {
         type: "button", class: "btn small", "data-approve-lessons": p.name,
         "aria-label": approving ? `Approving the merge of ${name}` : `Approve merge of ${name}`,
@@ -542,9 +548,9 @@ function renderLessonsPulls() {
   const list = $("#lessons-pulls");
   if (!list) return;
   // The button that has focus keeps it when the list is drawn again.
-  const focused = document.activeElement?.closest?.("[data-approve-lessons], [data-hold-lessons]");
-  const mark = focused && list.contains(focused)
-    ? (focused.hasAttribute("data-approve-lessons") ? "data-approve-lessons" : "data-hold-lessons") : null;
+  const marks = ["data-approve-lessons", "data-hold-lessons", "data-repair-lessons"];
+  const focused = document.activeElement?.closest?.(marks.map((m) => `[${m}]`).join(", "));
+  const mark = focused && list.contains(focused) ? marks.find((m) => focused.hasAttribute(m)) : null;
   const key = mark ? focused.getAttribute(mark) : null;
   list.replaceChildren(...(lessonsPulls === undefined ? [el("li", { class: "muted small", text: "Loading…" })]
     : lessonsPulls.length ? lessonsPulls.map(lessonsPullRow)
@@ -625,6 +631,169 @@ function holdLessonsPull(p, held) {
     request: [`/api/repos/${encodeURIComponent(p.name)}/lessons/hold`, { method: "PUT", body: JSON.stringify({ held }) }],
     done: held ? `Held lessons pull request ${name}: the boss doesn't merge it until you release it`
       : `Released lessons pull request ${name}`,
+  });
+}
+
+// Address now (#2854, #2889): the lessons pull request whose repair round the worker picker
+// starts, the row's button that opened it, the peer that isn't its owner's own that the
+// confirmation asks about, and how many times the picker opened: an answer to a picker since
+// closed or opened again leaves the dialogs alone.
+const lessonsRepair = { pull: null, opener: null, worker: null, opened: 0 };
+
+/** Whether its owner may ask for a repair round of lessons pull request `p` now: the boss
+ * found it needs a repair when it last looked, nothing holds it, no round is sent or running,
+ * and it hasn't had its most rounds yet, whatever state its last one is in. The agent refuses
+ * in its own words otherwise. */
+function lessonsRepairWanted(p) {
+  const pull = p.pull_request;
+  const r = pull.repair;
+  if (!pull.repair_needed || pull.held) return false;
+  if (r && (r.state === "assigned" || r.state === "running")) return false;
+  const rounds = lessonsRepairLimits?.rounds;
+  return !(r && rounds && r.round >= rounds);
+}
+
+/** Peer `w` in the worker picker, as a choice: one that may repair it, one that isn't its
+ * owner's own but misses nothing else (they confirm it for this round), or, disabled, one that
+ * misses something else, with what in the agent's words. */
+function lessonsRepairChoice(w, checked) {
+  const folder = w.folder ?? "a folder linked to it";
+  const said = w.confirm ? `shares ${folder} but isn't yours: you confirm it for this round first` : w.said;
+  return el("label", { class: "check" },
+    el("input", {
+      type: "radio", name: "lessons-repair-worker", value: w.name,
+      checked: checked || undefined, disabled: !(w.eligible || w.confirm),
+    }),
+    el("span", {}, el("strong", { text: peerShown(w.name) }), ` ${said}`));
+}
+
+/** Opens the worker picker of lessons pull request `p` from `opener`, its row's Address now…:
+ * the workers that may repair it first, the first of them picked, then each other connected
+ * peer with the condition it misses. */
+function openLessonsRepair(p, opener) {
+  const pull = p.pull_request;
+  Object.assign(lessonsRepair, { pull: p, opener, worker: null, opened: lessonsRepair.opened + 1 });
+  $("#lessons-repair-h").textContent = `Address lessons pull request #${pull.number} of ${p.repository} now`;
+  $("#lessons-repair-why").textContent = pull.waiting ? `It waits: ${pull.waiting}` : "Its checks failed or a review asked for changes.";
+  const workers = p.workers ?? [];
+  const first = workers.find((w) => w.eligible);
+  $("#lessons-repair-workers").replaceChildren(...(workers.length
+    ? workers.map((w) => lessonsRepairChoice(w, w === first))
+    : [el("p", { class: "muted small", text: "None of your peers that could repair it is connected." })]));
+  $("#lessons-repair-error").textContent = "";
+  $("#lessons-repair-dialog").showModal();
+  ($("#lessons-repair-workers").querySelector("input:checked") ?? $("#lessons-repair-submit")).focus();
+}
+
+/** Starts a repair round on the picked worker: a peer that isn't its owner's own asks them
+ * first. */
+async function submitLessonsRepair(e) {
+  e.preventDefault();
+  const p = lessonsRepair.pull;
+  const button = $("#lessons-repair-submit");
+  if (!p || buttonBusy(button)) return;
+  const picked = $("#lessons-repair-workers").querySelector("input:checked");
+  const worker = picked ? (p.workers ?? []).find((w) => w.name === picked.value) : null;
+  if (worker && !worker.eligible && worker.confirm) {
+    openLessonsRepairConfirm(worker);
+    return;
+  }
+  await startLessonsRepair(worker?.name ?? null, false, button);
+}
+
+/** Asks its owner to confirm peer `w`, which isn't theirs, for this round: what it does with
+ * it, or Mark yours… on its allowlist entry. */
+function openLessonsRepairConfirm(w) {
+  const p = lessonsRepair.pull;
+  const peer = peerShown(w.name);
+  lessonsRepair.worker = w;
+  $("#lessons-repair-confirm-h").textContent = `Let ${peer} repair #${p.pull_request.number} of ${p.repository} though it isn't yours?`;
+  $("#lessons-repair-confirm-body").textContent = `${peer} isn't yours. For this round only, it pushes to the lessons pull request's branch with its own GitHub account, under the lessons-only scope checks and the merge gate. It gets no other round by itself.`;
+  $("#lessons-repair-confirm-ok").textContent = `Run this round on ${peer}`;
+  $("#lessons-repair-confirm-dialog").showModal();
+  $("#lessons-repair-confirm-cancel").focus();
+}
+
+/** Starts a repair round of the picker's lessons pull request on `worker` (null: the first
+ * that may), `confirm` once its owner confirmed a peer that isn't theirs, `button` busy
+ * meanwhile. Started, the dialogs close and its row follows the round as an automatic one; a
+ * refusal shows in the picker in the agent's words, and one that asks to confirm the peer opens
+ * the confirmation. Once the picker it was sent from closed, or opened again, its row still
+ * follows the round, and a refusal shows as a toast. */
+async function startLessonsRepair(worker, confirm, button) {
+  const p = lessonsRepair.pull;
+  const pull = p.pull_request;
+  const opened = lessonsRepair.opened;
+  const stale = () => opened !== lessonsRepair.opened || !$("#lessons-repair-dialog").open;
+  $("#lessons-repair-error").textContent = "";
+  let answer;
+  try {
+    answer = await busyButton(button, "Starting…", () => api(`/api/lessons/pulls/${pull.number}/repair`, {
+      method: "POST",
+      body: JSON.stringify({ repository: p.name, ...(worker ? { worker } : {}), ...(confirm ? { confirm: true } : {}) }),
+    }));
+  } catch (err) {
+    if (stale()) {
+      toast(err.message, "error");
+      return;
+    }
+    if (err.status === 409 && err.body?.confirm === true && worker && !confirm) {
+      openLessonsRepairConfirm((p.workers ?? []).find((w) => w.name === worker) ?? { name: worker });
+      return;
+    }
+    if ($("#lessons-repair-confirm-dialog").open) $("#lessons-repair-confirm-dialog").close();
+    $("#lessons-repair-error").textContent = err.message;
+    $("#lessons-repair-submit").focus();
+    return;
+  }
+  if (answer === undefined) return;
+  const started = answer.started;
+  const current = !stale();
+  if (current) {
+    if ($("#lessons-repair-confirm-dialog").open) $("#lessons-repair-confirm-dialog").close();
+    $("#lessons-repair-dialog").close();
+  }
+  toast(started
+    ? `Repair round ${started.round} of lessons pull request #${pull.number} of ${p.repository} started on ${peerShown(started.worker)}`
+    : `A repair round of lessons pull request #${pull.number} of ${p.repository} started`);
+  await loadLessonsPulls();
+  // Its row follows the round now, without Address now….
+  if (current && !$("#lessons-pulls").contains(document.activeElement)) $("#lessons-pulls-h").focus();
+}
+
+/** Mark yours…: opens the allowlist entry of the peer the confirmation asks about, on its "This
+ * is one of my own machines or agents" box, instead of running the round; the boss never marks
+ * it by itself. */
+function markLessonsRepairPeerYours() {
+  const w = lessonsRepair.worker;
+  const entry = (state.trusted ?? []).find((t) => t.id === w?.id) ?? (state.trusted ?? []).find((t) => t.name === w?.name);
+  const opener = lessonsRepair.opener;
+  $("#lessons-repair-confirm-dialog").close();
+  $("#lessons-repair-dialog").close();
+  if (!entry) {
+    location.hash = "#settings/peers";
+    return;
+  }
+  openGrantDialog(entry, opener?.isConnected ? opener : $("#lessons-pulls-h"));
+  $("#add-own").focus();
+}
+
+function initLessonsRepair() {
+  $("#lessons-repair-form").addEventListener("submit", submitLessonsRepair);
+  $("#lessons-repair-cancel").addEventListener("click", () => $("#lessons-repair-dialog").close());
+  $("#lessons-repair-confirm-cancel").addEventListener("click", () => $("#lessons-repair-confirm-dialog").close());
+  $("#lessons-repair-confirm-ok").addEventListener("click", (e) => startLessonsRepair(lessonsRepair.worker?.name, true, e.currentTarget));
+  $("#lessons-repair-confirm-mark").addEventListener("click", markLessonsRepairPeerYours);
+  // Back to the picker's button, or to the row's Address now… (drawn again by then, found by
+  // its folder), else the list's heading.
+  $("#lessons-repair-confirm-dialog").addEventListener("close", () => {
+    if ($("#lessons-repair-dialog").open) $("#lessons-repair-submit").focus();
+  });
+  $("#lessons-repair-dialog").addEventListener("close", () => {
+    const name = lessonsRepair.pull?.name ?? "";
+    const back = lessonsRepair.opener?.isConnected ? lessonsRepair.opener
+      : document.querySelector(`[data-repair-lessons="${CSS.escape(name)}"]`) ?? $("#lessons-pulls-h");
+    back?.focus();
   });
 }
 

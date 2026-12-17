@@ -3932,14 +3932,30 @@ do under them, and the pull requests held one by one.
   **Release…** it. It is separate from the plan switches above: a lessons pull request needs
   neither **Merge pull requests automatically** nor a plan. When its checks fail or a review
   thread asks for changes, the boss has one of your own peers
-  [repair it](docs/skills.md#the-boss-has-lessons-pull-requests-repaired) (#2816). Under its
+  [repair it](docs/skills.md#the-boss-has-lessons-pull-requests-repaired) (#2816), as the
+  repository's **Repairs** setting says: **Automatic**, **Ask me** or **Off** (#2889). When no
+  worker can, the row names the condition each connected peer misses (#2854), and **Address
+  now** runs one round with a worker you pick
+  ([details](docs/skills.md#the-repair-mode-and-address-now)). Under its
   row, the card shows the worker, the round, what the worker last said, the head the boss
   verified, the rounds in a row that left it as it was and when the next starts, and a warning
   with why the boss stopped. The worker changes only the pull request's lesson lines: a round
   that would change code, tests or checks is never pushed, and stops the repair. Under `ask`,
   it says the repaired head still waits for your approval. A round survives the boss's restart
   (#2848): the card says the worker keeps it running, waiting for the boss to come back, and
-  once the boss rejoins it, that it rejoined after the boss restarted.
+  once the boss rejoins it, that it rejoined after the boss restarted. When no peer can repair
+  it, the boss
+  says why for each connected peer that shares a folder linked to the repository, such as one
+  that isn't yours, with how to make it yours (#2854). Each repository's repair setting
+  (#2889), next to its merge setting, says whether the boss starts repairs by itself:
+  `automatic` (the default), `ask` (the row says what needs a repair, and **Address now** runs
+  one round) or `off` (the row says only why it waits); set it with the repository's **Lessons**
+  button. **Address now…**, on a row that needs a repair with none running, runs one counted
+  round in every mode: it lists the workers that may repair it first, then each other peer with
+  what it misses, and you pick one. A peer that isn't yours runs it only once you confirm it:
+  the confirmation says that for this round it pushes with its own GitHub account, under the
+  lessons-only scope checks and the merge gate, and **Mark yours…** opens its allowlist entry
+  instead.
 - **Dependabot and Renovate pull requests** (#2529): a switch for each linked GitHub
   repository that lets the boss [take over](#dependency-bots-pull-requests) its dependency
   bots' pull requests whose CI fails, and merge those whose CI passes once their diff passes
@@ -4500,8 +4516,9 @@ behind, names the commit in the draft's first lines
 ([where it finds them](docs/plan-conventions.md#where-the-drafter-finds-them)), and applies
 them to every plan for their folders, so a goal needs no conventions note. The plan check
 warns, without refusing it, where a plan you write by hand departs from them, naming the
-convention
-([docs/plan-conventions.md](docs/plan-conventions.md)). Their `pr_labels:` go on the pull
+convention, or opens no pull request where they ship work through them, and offers **Apply
+the conventions**, which fixes it all at once
+([docs/plan-conventions.md](docs/plan-conventions.md#how-the-plan-check-warns)). Their `pr_labels:` go on the pull
 request steps of their folders in plans you write by hand too: the boss adds them when it
 sends the step ([labels](#pull-request-labels)). What to write in them comes from the runs:
 each run's [bottleneck flags](docs/plan-conventions.md#what-a-runs-bottleneck-flags-suggest)
@@ -9083,8 +9100,8 @@ just that issue's open tree and what it needs. **Plan it** starts a plan on an
 item, of the kind its labels say (`bug`, `feature`, `enhancement`, `documentation` or
 `task`). With open sub-issues, the run is tracked on the item. It gets a step for each open
 issue at the bottom of the item's open sub-issue tree, each with `issue=` on `#any:<folder>`
-(the first folder a worker shares with you, else `#any`). An issue with open sub-issues is
-worked through them, and closed issues are left out with everything under them.
+(the first folder a worker shares with you, else `#any`), then applies that folder's plan
+conventions (below). An issue with open sub-issues is worked through them, and closed issues are left out with everything under them.
 Otherwise the step names the item with `issue=#N`, and `track:` names its parent if it has
 one. A step runs `after` the steps for the issues it needs, or that an issue above it
 needs (see *What an item holds and needs* below). Needing an issue with open sub-issues
@@ -9101,6 +9118,15 @@ What its issues need must not go round in a cycle. **Plan it** refuses one, nami
 issues (*#836 needs #837 and #837 needs #836*), in the item's row. It reads three levels of
 sub-issues and makes at most 20 steps, the ones that run first. The comment says what it
 left out. **Plan it** keeps the plan in the item's repository even for a task plan.
+Then **Plan it** applies the [plan conventions](docs/plan-conventions.md) of each step's
+folder, as the drafter does (#2890): the steps move to the conventions' squad
+(`#devboxes:app`), model steps get their `verify=` checks, the plan gets their `checks:` line,
+and where they ship work through pull requests (`checks: ci` or `pr_labels:`) it ends with one
+`ship after … pr #devboxes:app labels=… <title>` step. A folder without conventions keeps
+the plan above ([docs/board-items.md](docs/board-items.md#plan-it-and-the-plan-conventions)).
+Its button stays busy (it ignores another click) while the agent applies them, and the toast
+still asks you to check who does each step and how it is checked, with any notes after it,
+such as a squad the conventions name that the profile doesn't have.
 **Draft with a model…** has your profile's model draft the plan from the issue's text. It
 also gets the item's tree and needs as **Plan it** reads them, with what **Plan it** would
 make of them, as external content of at most 12,000 characters (**Plan › From an

@@ -180,11 +180,19 @@ const menuItem = (button, text) => {
 async function open(make = board, tasks = []) {
   sandbox.state.tasks = tasks;
   answer = (r) => {
+    if (r.path === "/api/plans/conventions") return conventionsAnswer(r);
     assert.match(r.path, /^\/api\/tracker\/items\?state=open&closed=(true|false)&depth=1$/);
     return { body: make() };
   };
   await page.openTrackerItems();
   assert.ok(dialog.open);
+}
+
+/// POST /api/plans/conventions as an agent whose folders keep no plan conventions answers
+/// it: the plan Plan it sent, as it is.
+function conventionsAnswer(r) {
+  assert.equal(r.method, "POST");
+  return { body: { text: JSON.parse(r.body).text, notes: [] } };
 }
 
 async function setFilter(text) {
@@ -417,7 +425,19 @@ async function actionCases() {
     "i838 after i836 #any:app issue=#838 Run",
     "i851 after i838 #any:app issue=#851 Deeper",
   ]);
+  assert.equal(asked.at(-1), "/api/plans/conventions");
   assert.match(toasts.at(-1), /^A plan for #830/);
+
+  // A failed request to apply the folder's plan conventions shows in the row in the agent's
+  // words, and Board items stays open.
+  await open();
+  answer = () => ({ status: 500, body: { error: "the agent can't read its linked repositories" } });
+  await fire(row("#830").querySelector('button[aria-label="Plan it: #830"]'), "click");
+  assert.ok(dialog.open);
+  const failed = row("#830").querySelector(".form-error");
+  assert.equal(failed.getAttribute("role"), "alert");
+  assert.equal(failed.textContent, "the agent can't read its linked repositories");
+  dialog.close();
 
   // Draft with a model… opens Describe on the issue, with the same tree as context.
   await open();
@@ -874,6 +894,7 @@ const treeAnswer = (id, closed) => {
 function shallowBoard() {
   answer = (r) => {
     const at = new URL(r.path, "http://agent");
+    if (at.pathname === "/api/plans/conventions") return conventionsAnswer(r);
     if (at.pathname === "/api/tracker/items/tree") {
       return { body: treeAnswer(at.searchParams.get("id"), at.searchParams.get("closed") === "true") };
     }
@@ -1230,6 +1251,34 @@ async function labelCases() {
   sandbox.state.tasks = [];
 }
 
+// ---------- Plan it with the folder's plan conventions (#2890) ----------
+/// Plan it on an issue, with the request that applies the folder's plan conventions sent to
+/// a live agent (`node tests/board_items.test.cjs conventions <base URL> <token>`, run by
+/// tests/ui.rs): it sends the plan as Plan it writes it today, and puts the agent's in the
+/// composer, which it prints as JSON for the Rust test to check.
+async function conventionCases() {
+  const [base, token] = process.argv.slice(3);
+  assert.ok(base && token, "give the agent's base URL and token");
+  await open(() => ({ board: { title: "Roadmap" }, repo: "acme/app", notes: [],
+    items: [item(2890, "Plan it ignores the conventions", { labels: ["bug"] })] }));
+  const sent = [];
+  answer = async (r) => {
+    sent.push(r);
+    const res = await fetch(`${base}${r.path}`, {
+      method: r.method, body: r.body,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  await fire(row("#2890").querySelector('button[aria-label="Plan it: #2890"]'), "click");
+  assert.deepEqual(sent.map((r) => [r.method, r.path, JSON.parse(r.body).text]), [["POST", "/api/plans/conventions",
+    "// 1 wave: #2890\nkind: bug\ndo #any:app issue=#2890 Plan it ignores the conventions"]]);
+  assert.ok(!dialog.open, row("#2890")?.querySelector("p.form-error")?.textContent);
+  assert.equal(document.activeElement, composer);
+  assert.equal(toasts.at(-1), "A plan for #2890: check who does each step and how it is checked, then run it");
+  console.log(JSON.stringify({ plan: composer.value }));
+}
+
 const sections = {
   shown: async () => {
     await treeCases();
@@ -1248,8 +1297,10 @@ const sections = {
   trees: treeReadCases,
   closed: closedAskCases,
   labels: labelCases,
+  conventions: conventionCases,
 };
-const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
+// The conventions section needs a live agent: it runs only when named.
+const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections).filter((s) => s !== "conventions");
 (async () => {
   for (const name of chosen) {
     if (!sections[name]) throw new Error(`no section ${name}`);
