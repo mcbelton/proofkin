@@ -362,8 +362,11 @@ section is the source.
   main first* incident. Each close has a comment naming the plan. When a plan ends and its
   issue stays open, it comments what merged and what is left, and sets the board status back
   to what it was (*Ready* when unknown) and clears the agent, unless another plan still works
-  on it. It puts the tracked repository's new open issues on the board as *Ready*, and **Add
-  existing issues** adds only what you chose
+  on it. It puts the tracked repository's new open issues on the board as *Ready*, but only
+  those filed by the tracker's account or by someone who can push to the repository (owner,
+  member or collaborator): on a public repository anyone can file an issue, and the board's
+  *Ready* items are what **Plan it** and **Suggest next** work from, so other people's stay off
+  the board until you add them by number. **Add existing issues** adds only what you chose
   ([Leftover step issues, board status and new issues](troubleshooting.md#leftover-step-issues-board-status-and-new-issues)).
 - **What the stand-in posts and shows is sanitized Teams HTML**
   ([#2825](https://github.com/mcbelton/proofkin/issues/2825)). A reply the stand-in posts, a

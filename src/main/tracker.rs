@@ -79,7 +79,8 @@ A repository on another host than the profile's tracker, with no mapping, isn't 
         #[arg(long, value_enum)]
         plan_details: Option<Switch>,
         /// Which issues filed in the repository go on the board as to do each time the
-        /// tracker looks (tracker sync, and the agent every 10 minutes): all (the default),
+        /// tracker looks (tracker sync, and the agent every 10 minutes), of those filed by
+        /// its account or someone who can push to the repository: all (the default),
         /// label:<name> for those with that label, or off. Kept when not given.
         #[arg(long, value_name = "all|label:NAME|off", value_parser = parse_new_issues)]
         new_issues: Option<proofkin::tracker::NewIssueFilter>,

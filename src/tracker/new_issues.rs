@@ -3,8 +3,10 @@
 //! last look go on its board as Ready (its to-do status), so the board's items list them and
 //! planning from them doesn't leave them out: those filed outside Proofkin too, with
 //! `gh issue create` or on GitHub. An issue on the board already is left as it is, with its
-//! status. The owner narrows them to those with a label, or turns it off (see
-//! [`NewIssueFilter`]).
+//! status. Only issues filed by the tracker's account or by someone who can push to the
+//! repository go on it: on a public repository anyone can file one, and the board's Ready
+//! items are planned and suggested from. The owner narrows them to those
+//! with a label, or turns it off (see [`NewIssueFilter`]).
 //!
 //! What is new is what was filed after the last look: the tracker keeps the newest issue
 //! number it looked at ([`NewIssues::after`]). Its first look only notes that number, so the
@@ -23,7 +25,7 @@ const PAGE: usize = 50;
 /// The most pages one look reads.
 const MAX_PAGES: usize = 10;
 
-const NEW_ISSUES_QUERY: &str = "query NewIssues($owner: String!, $name: String!, $first: Int!, $after: String) { repository(owner: $owner, name: $name) { issues(first: $first, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage endCursor } nodes { id number title state createdAt labels(first: 20) { nodes { name } } projectItems(first: 20) { nodes { id project { id } } } } } } }";
+const NEW_ISSUES_QUERY: &str = "query NewIssues($owner: String!, $name: String!, $first: Int!, $after: String) { repository(owner: $owner, name: $name) { issues(first: $first, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage endCursor } nodes { id number title state createdAt author { login } authorAssociation labels(first: 20) { nodes { name } } projectItems(first: 20) { nodes { id project { id } } } } } } }";
 
 /// Which of its repository's new issues a tracker puts on its board, and up to which issue it
 /// has looked (see the [module](self)).
@@ -47,10 +49,10 @@ impl NewIssues {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NewIssueFilter {
-    /// Every one (the default).
+    /// Every one filed by someone who can push to the repository (the default).
     #[default]
     Every,
-    /// Those with this label, whatever its case.
+    /// Those of them with this label, whatever its case.
     Label(String),
     /// None.
     Off,
@@ -83,10 +85,15 @@ impl NewIssueFilter {
     /// What it puts on the board, in words.
     pub fn describe(&self) -> String {
         match self {
-            Self::Every => "every new open issue goes on the board as to do".to_owned(),
-            Self::Label(label) => {
-                format!("new open issues labeled {label:?} go on the board as to do")
+            Self::Every => {
+                "every new open issue filed by someone who can push to the repository goes on \
+                 the board as to do"
+                    .to_owned()
             }
+            Self::Label(label) => format!(
+                "new open issues labeled {label:?}, filed by someone who can push to the \
+                 repository, go on the board as to do"
+            ),
             Self::Off => "new issues aren't put on the board".to_owned(),
         }
     }
@@ -120,6 +127,16 @@ struct Filed {
     created: Option<DateTime<Utc>>,
     labels: Vec<String>,
     on_board: bool,
+    /// Filed by the tracker's account or by someone who can push to the repository.
+    trusted: bool,
+}
+
+/// Whether an issue filed by `author`, with `association` to the repository, may go on the
+/// board unasked: the tracker's account (`login`) filed it, or someone who can push to the
+/// repository did. Anyone else's waits for the owner to add it (Add existing issues).
+fn trusted_author(author: Option<&str>, association: Option<&str>, login: &str) -> bool {
+    matches!(association, Some("OWNER" | "MEMBER" | "COLLABORATOR"))
+        || author.is_some_and(|a| !login.is_empty() && a.eq_ignore_ascii_case(login))
 }
 
 impl Tracker {
@@ -171,7 +188,7 @@ impl Tracker {
         let mut adding: Vec<&Filed> = Vec::new();
         for f in &filed {
             let labels: Vec<&str> = f.labels.iter().map(String::as_str).collect();
-            if !f.open || f.on_board || !setting.add.takes(&labels) {
+            if !f.open || f.on_board || !f.trusted || !setting.add.takes(&labels) {
                 continue;
             }
             if f.created
@@ -280,6 +297,11 @@ impl Tracker {
                     on_board: names("/projectItems/nodes").iter().any(|i| {
                         i.pointer("/project/id").and_then(Value::as_str) == Some(&board.id)
                     }),
+                    trusted: trusted_author(
+                        v.pointer("/author/login").and_then(Value::as_str),
+                        v.get("authorAssociation").and_then(Value::as_str),
+                        &self.login,
+                    ),
                 })
             })
             .collect();
@@ -389,6 +411,38 @@ mod tests {
         let added = tracker.add_new_issues(now).await.unwrap();
         assert!(added.problems.is_empty(), "{:?}", added.problems);
         added
+    }
+
+    #[tokio::test]
+    async fn a_new_issue_from_someone_who_cant_push_stays_off_the_board() {
+        let by = |number: u64, author: Option<(&'static str, &'static str)>| FakeIssue {
+            author,
+            ..issue(number, true)
+        };
+        let fake = Fake::with(&[
+            issue(1, true),
+            by(2, Some(("mallory", "NONE"))),
+            by(3, Some(("eve", "CONTRIBUTOR"))),
+            by(4, Some(("carol", "COLLABORATOR"))),
+            by(5, Some(("dave", "MEMBER"))),
+            // The tracker's own account, whatever GitHub calls it.
+            by(6, Some(("Alice", "CONTRIBUTOR"))),
+            by(7, None),
+        ]);
+        let seen = NewIssues {
+            after: Some(1),
+            ..NewIssues::default()
+        };
+        let added = look(&fake, &seen, later()).await;
+        let todo = || Some("Todo".to_owned());
+        assert_eq!(
+            numbers(&added),
+            [(4, todo()), (5, todo()), (6, todo()), (7, todo())]
+        );
+        assert_eq!(fake.status(2), None);
+        assert_eq!(fake.status(3), None);
+        // They aren't looked at again: the owner adds them by number.
+        assert_eq!(added.after, Some(7));
     }
 
     #[tokio::test]

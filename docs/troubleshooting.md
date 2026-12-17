@@ -1325,7 +1325,10 @@ first. Nothing changes in what the runs did or keep.
 
 **Issues filed outside Proofkin reach the board.** Each time the tracker looks, the tracked
 repository's open issues filed since its last look, such as ones made with `gh issue create`,
-go on the board as *Ready*, so **Board items** lists them. The first look after linking only
+go on the board as *Ready*, so **Board items** lists them. Only issues filed by the tracker's
+account or by someone who can push to the repository (its owner, members and collaborators)
+go on it: an issue anyone else files, as anyone can on a public repository, stays off the
+board, and **Add existing issues** with its number adds it. The first look after linking only
 notes where it is. `proofkin tracker link <owner/repo> --new-issues label:<name>` narrows this
 to issues with that label, and `--new-issues off` turns it off.
 

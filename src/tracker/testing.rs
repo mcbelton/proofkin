@@ -84,6 +84,9 @@ pub(super) struct FakeIssue {
     /// (neither is in `comments`).
     pub(super) records: Vec<String>,
     pub(super) starts: Vec<String>,
+    /// Who filed it, and their association with the repository; none: the account, its
+    /// owner.
+    pub(super) author: Option<(&'static str, &'static str)>,
 }
 
 /// GitHub as far as tracking uses it: issues, sub-issues and a board, with every
@@ -789,6 +792,7 @@ impl Api for Fake {
                     .as_str()
                     .map_or(0, |cursor| cursor.parse().unwrap());
                 let labels = self.labels.lock().unwrap().clone();
+                let (_, login) = self.viewer.unwrap_or(("U1", "alice"));
                 let issues = self.issues.lock().unwrap();
                 let newest: Vec<&FakeIssue> = issues.values().rev().filter(|i| !i.pr).collect();
                 let nodes: Vec<Value> = newest
@@ -804,8 +808,10 @@ impl Api for Fake {
                                 json!({ "name": name })
                             })
                             .collect();
+                        let (author, association) = i.author.unwrap_or((login, "OWNER"));
                         json!({ "id": format!("I{}", i.number), "number": i.number, "title": i.title,
                                 "state": if i.open { "OPEN" } else { "CLOSED" },
+                                "author": { "login": author }, "authorAssociation": association,
                                 "createdAt": Fake::created(i.number).to_rfc3339(),
                                 "labels": { "nodes": names },
                                 "projectItems": { "nodes": i.item.iter().map(|item| json!({ "id": item, "project": { "id": "P1" } })).collect::<Vec<_>>() } })
