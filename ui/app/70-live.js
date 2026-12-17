@@ -673,6 +673,11 @@ function init() {
   $("#plan-draft-open").addEventListener("click", (e) => openPlanDraft(e.currentTarget));
   $("#plan-from-issue").addEventListener("click", openTrackerItems);
   $("#plan-describe").addEventListener("submit", submitPlanDraft);
+  // A clear break starts a new drafting session (#2894): another issue, the goal emptied, or
+  // Start over.
+  $("#plan-draft-issue").addEventListener("change", planDraftIssueChanged);
+  $("#plan-draft-goal").addEventListener("input", planDraftGoalTyped);
+  $("#plan-draft-restart").addEventListener("click", planDraftRestartClicked);
   $("#plan-draft-cancel").addEventListener("click", () => planBuilder.setView(planBuilder.view()));
   $("#plan-draft-provider").addEventListener("change", renderPlanDraftModels);
   $("#plan-draft-issue").addEventListener("input", (e) => {

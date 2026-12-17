@@ -8666,6 +8666,26 @@ fn plan_draft_with_no_questions_works_as_before() {
     plan_draft_questions_case("none");
 }
 
+/// Issue #2894: in Plan › Draft with a model…, a clear break starts a new drafting session:
+/// another issue named, or the issue field cleared, the goal emptied before a new one is
+/// typed, or Start over. The next Draft plan sends no `earlier_answers` and none of the answers
+/// on show, and Describe says so ("Your answers to the draft for #1 aren't sent with this
+/// one", or "… the earlier draft …" with no issue) until that draft finishes. Changing the
+/// goal's words, or an issue field naming no issue, keeps the earlier answers; a break while a
+/// draft runs leaves the answers to the questions it comes back with unsent.
+#[test]
+fn plan_draft_starts_a_new_session_when_the_issue_changes_the_goal_is_emptied_or_on_start_over() {
+    plan_draft_questions_case("restart");
+}
+
+/// Issue #2894: drafted from Board items for #3, with an older draft kept in the browser naming
+/// #2812, Discard changes puts Describe and the kept draft back to the editor as it opened, #3
+/// named, and the editor opens again on #3, never on #2812.
+#[test]
+fn plan_draft_discard_after_a_board_item_draft_keeps_its_issue_not_an_older_kept_one() {
+    plan_draft_questions_case("discard");
+}
+
 /// Issue #2459: the plan editor's Run plan starts the plan with the message box in Chat (new),
 /// as it is after a page reload, or in Run task: it puts the box in Plan, then sends the plan.
 /// A plan it can't run now (none, or the box still sending) keeps the editor open, saying why,
