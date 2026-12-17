@@ -40,6 +40,12 @@ pub const BACKOFF: u64 = 30 * 60;
 /// How long, in seconds, the boss waits for a round's worker to connect again, as after the
 /// boss restarts, before it counts the round as ended: no other worker gets it meanwhile.
 pub const AWAY: u64 = 2 * 60 * 60;
+/// What a round's status says once the boss, back from a restart, rejoined it on its worker
+/// (#2848).
+const REJOINED: &str = ", rejoined after the boss restarted";
+/// What a round's status says of its worker while the boss, back from a restart, waits for it
+/// to connect again (#2848).
+const WORKER_WAITS: &str = "it keeps the round running, waiting for the boss to come back";
 
 /// What a lessons pull request needs repaired, as GitHub says (see
 /// [`super::Readiness::Repair`]).
@@ -99,6 +105,10 @@ pub struct Repair {
     /// Since when (Unix seconds) its running round's worker isn't connected; 0 while it is.
     #[serde(default)]
     pub away_unix: u64,
+    /// When (Unix seconds) the boss, back from a restart, rejoined its running round on its
+    /// worker (#2848); 0 if it hasn't.
+    #[serde(default)]
+    pub rejoined_unix: u64,
     /// When its state last changed (Unix seconds).
     pub at_unix: u64,
 }
@@ -116,6 +126,12 @@ pub trait Workers: Send + Sync {
     /// a folder linked to it with pull request steps on, and runs [`crate::pulls::LESSONS_REPAIR_SINCE`]
     /// or later.
     fn eligible(&self, repo: &Repo) -> Vec<Worker>;
+    /// Its owner's own connected peers that may go on with a round of `repo`'s repairs they
+    /// already run, sent before this process restarted (#2848): one paused for new work, say,
+    /// still answers for the round it runs. Those [`Self::eligible`] unless said otherwise.
+    fn rejoinable(&self, repo: &Repo) -> Vec<Worker> {
+        self.eligible(repo)
+    }
     /// Whether repair task `task` runs, as this process sent or rejoined it.
     fn live(&self, task: u64) -> bool;
     /// A new task id, kept across restarts as task ids are, for a round it sends next: the
@@ -137,6 +153,10 @@ pub trait Workers: Send + Sync {
         task: u64,
         rejoin: bool,
     ) -> Result<()>;
+    /// Lets go of repair task `task`, which this process named to its worker after a restart
+    /// for it to keep running (#2848), now that no round waits for it: its worker, if
+    /// connected, stops it.
+    fn release(&self, _task: u64) {}
 }
 
 /// What following a pull request that needs repairs does next.
@@ -153,12 +173,47 @@ enum Next {
     },
 }
 
+/// What a round sent before this process restarted, `r`, does at `now` with the workers that
+/// may go on with it, `rejoinable` (#2816): the same worker goes on with it, once it is
+/// connected again, and no other worker gets it meanwhile, up to [`AWAY`]; then it ends.
+enum Kept {
+    /// Its worker is connected: the boss rejoins it there.
+    Rejoin(Worker),
+    /// Its worker isn't connected yet, and keeps the round running meanwhile (#2848).
+    Away,
+    /// It ended: its worker didn't connect again in time.
+    Gone,
+}
+
+fn kept(r: &mut Repair, rejoinable: &[Worker], now: u64) -> Kept {
+    if r.task != 0 {
+        if let Some(worker) = rejoinable.iter().find(|w| w.id == r.worker_id) {
+            r.away_unix = 0;
+            r.rejoined_unix = now;
+            return Kept::Rejoin(worker.clone());
+        }
+        if r.away_unix == 0 {
+            r.away_unix = now;
+        }
+        if now < r.away_unix + AWAY {
+            return Kept::Away;
+        }
+    }
+    r.state = RepairState::Ended;
+    r.progress = Some(format!("{} isn't connected to go on with it", r.worker));
+    r.away_unix = 0;
+    r.at_unix = now;
+    Kept::Gone
+}
+
 /// What lessons pull request `pull` of `repo`, which `needs` repairs, does next, at `now`,
-/// with its repair assignment `repair`, which this edits, and the workers `eligible` now.
+/// with its repair assignment `repair`, which this edits, the workers `eligible` now, and those
+/// that may go on with a round they run, `rejoinable`.
 fn decide(
     repair: &mut Option<Repair>,
     needs: &Needs,
     eligible: &[Worker],
+    rejoinable: &[Worker],
     live: impl Fn(u64) -> bool,
     now: u64,
 ) -> Next {
@@ -182,47 +237,40 @@ fn decide(
             }
             RepairState::Assigned | RepairState::Running if live(r.task) => {
                 let doing = r.progress.as_deref().unwrap_or(&needs.why);
+                let rejoined = if r.rejoined_unix == 0 { "" } else { REJOINED };
                 return Next::Wait(
                     format!(
-                        "{}: {} repairs it (round {} of {MAX_ROUNDS}): {doing}",
+                        "{}: {} repairs it (round {} of {MAX_ROUNDS}){rejoined}: {doing}",
                         needs.why, r.worker, r.round
                     ),
                     None,
                 );
             }
             RepairState::Assigned | RepairState::Running => {
-                // Sent before this process restarted: the same worker goes on with it, once it
-                // is connected again (#2816), and no other worker gets it meanwhile.
-                if r.task != 0 {
-                    if let Some(worker) = eligible.iter().find(|w| w.id == r.worker_id) {
-                        r.away_unix = 0;
+                // Sent before this process restarted (see `kept`).
+                match kept(r, rejoinable, now) {
+                    Kept::Rejoin(worker) => {
                         // The same request as it was sent, from the head it was sent from:
                         // its worker answers a different one as a new task.
                         return Next::Send {
-                            worker: worker.clone(),
+                            worker,
                             round: r.round,
                             head: r.head.clone(),
                             task: Some(r.task),
                         };
                     }
-                    if r.away_unix == 0 {
-                        r.away_unix = now;
-                    }
-                    if now < r.away_unix + AWAY {
+                    Kept::Away => {
                         return Next::Wait(
                             format!(
-                                "{}: {} repairs it (round {} of {MAX_ROUNDS}): waiting for it to \
-                                 connect again",
+                                "{}: {} repairs it (round {} of {MAX_ROUNDS}): {WORKER_WAITS}; \
+                                 waiting for it to connect again",
                                 needs.why, r.worker, r.round
                             ),
                             None,
                         );
                     }
+                    Kept::Gone => {}
                 }
-                r.state = RepairState::Ended;
-                r.progress = Some(format!("{} isn't connected to go on with it", r.worker));
-                r.away_unix = 0;
-                r.at_unix = now;
             }
             RepairState::Waiting if r.head != needs.head => {
                 // Someone else pushed while it waited: its tries start over, not its rounds.
@@ -303,6 +351,7 @@ fn decide(
         blocker: None,
         retry_unix: 0,
         away_unix: 0,
+        rejoined_unix: 0,
         at_unix: now,
     });
     Next::Send {
@@ -363,8 +412,31 @@ pub(super) fn needed(
         return Ok(Followed::default());
     };
     let eligible = workers.eligible(repo);
+    let rejoinable = workers.rejoinable(repo);
     let next = edit(profile, repo, pull.number, |open| {
-        let next = decide(&mut open.repair, needs, &eligible, |t| workers.live(t), now);
+        // A round sent before a restart that its worker may still keep running (#2848).
+        let waited = |repair: &Option<Repair>| {
+            repair
+                .as_ref()
+                .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
+                .map(|r| r.task)
+                .filter(|&task| task != 0 && !workers.live(task))
+        };
+        let before = waited(&open.repair);
+        let next = decide(
+            &mut open.repair,
+            needs,
+            &eligible,
+            &rejoinable,
+            |t| workers.live(t),
+            now,
+        );
+        let after = open
+            .repair
+            .as_ref()
+            .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
+            .map(|r| r.task);
+        let released = before.filter(|&task| after != Some(task));
         let (send, told) = match next {
             Next::Wait(why, say) => {
                 wait(open, why);
@@ -384,8 +456,10 @@ pub(super) fn needed(
                 wait(
                     open,
                     format!(
-                        "{}: {} repairs it (round {round} of {MAX_ROUNDS})",
-                        needs.why, worker.name
+                        "{}: {} repairs it (round {round} of {MAX_ROUNDS}){}",
+                        needs.why,
+                        worker.name,
+                        if task.is_some() { REJOINED } else { "" }
                     ),
                 );
                 let told = task.is_none().then(|| {
@@ -408,11 +482,14 @@ pub(super) fn needed(
                 (Some((worker, round, head, task, rejoin)), told)
             }
         };
-        (send, told, open.clone())
+        (send, told, released, open.clone())
     })?;
-    let Some((send, told, open)) = next else {
+    let Some((send, told, released, open)) = next else {
         return Ok(Followed::default());
     };
+    if let Some(task) = released {
+        workers.release(task);
+    }
     let mut followed = Followed::default();
     followed.said.extend(told);
     if let Some((worker, round, head, task, rejoin)) = send
@@ -423,6 +500,60 @@ pub(super) fn needed(
         ended(profile, repo, pull.number, round, Err(why), now)?;
     }
     Ok(followed)
+}
+
+/// Goes on with lessons pull request `pull` of `repo`'s round sent before this process
+/// restarted, at `now`, with `workers` (#2848), whatever GitHub says of the pull request
+/// meanwhile: its worker may have ended it while the boss was away, leaving the pull request
+/// ready or waiting for its checks, with no repair needed for [`needed`] to rejoin it. Its
+/// worker, once connected, is waited for again; one that doesn't connect within [`AWAY`] ends
+/// it (see [`Kept`]).
+pub(super) fn recover(
+    profile: &Profile,
+    repo: &Repo,
+    pull: &LessonsPull,
+    workers: Option<&dyn Workers>,
+    now: u64,
+) -> Result<()> {
+    let Some(workers) = workers else {
+        return Ok(());
+    };
+    let kept_round = |repair: &Option<Repair>| {
+        repair
+            .as_ref()
+            .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
+            .filter(|r| !workers.live(r.task))
+            .map(|r| (r.task, r.round))
+    };
+    let Some((task, round)) = kept_round(&pull.repair) else {
+        return Ok(());
+    };
+    let rejoinable = workers.rejoinable(repo);
+    let next = edit(profile, repo, pull.number, |open| {
+        // Another look may have gone on with it meanwhile.
+        if kept_round(&open.repair) != Some((task, round)) {
+            return None;
+        }
+        let r = open.repair.as_mut()?;
+        let kept = kept(r, &rejoinable, now);
+        let head = r.head.clone();
+        Some((kept, head, open.clone()))
+    })?
+    .flatten();
+    match next {
+        Some((Kept::Rejoin(worker), head, open)) => {
+            if let Err(error) =
+                workers.assign(profile, repo, &open, &worker, &head, round, task, true)
+            {
+                let why = super::line(&format!("{error:#}"));
+                ended(profile, repo, pull.number, round, Err(why), now)?;
+            }
+        }
+        // Its worker, if it connects, is told to stop the round the boss no longer waits for.
+        Some((Kept::Gone, ..)) if task != 0 => workers.release(task),
+        Some(_) | None => {}
+    }
+    Ok(())
 }
 
 /// It isn't ready to merge, because of `why`, as [`super::merge`] waits.
@@ -495,22 +626,68 @@ pub fn ended(
 }
 
 /// Stops lessons pull request `number`'s repair because of `why`, if it has one: the boss
-/// leaves it to its owner.
+/// leaves it to its owner. A round of it sent before this process restarted, which `workers`
+/// named to its worker to keep (#2848), is let go of.
 pub(super) fn block(
     profile: &Profile,
     repo: &Repo,
     number: u64,
     why: &str,
     now: u64,
+    workers: Option<&dyn Workers>,
 ) -> Result<()> {
-    edit(profile, repo, number, |pull| {
-        if let Some(r) = pull.repair.as_mut() {
-            r.state = RepairState::Blocked;
-            r.blocker = Some(why.to_owned());
-            r.at_unix = now;
-        }
-    })?;
+    let round = edit(profile, repo, number, |pull| {
+        let r = pull.repair.as_mut()?;
+        let task =
+            matches!(r.state, RepairState::Assigned | RepairState::Running).then_some(r.task);
+        r.state = RepairState::Blocked;
+        r.blocker = Some(why.to_owned());
+        r.at_unix = now;
+        task
+    })?
+    .flatten();
+    if let (Some(workers), Some(task)) = (workers, round)
+        && task != 0
+        && !workers.live(task)
+    {
+        workers.release(task);
+    }
     Ok(())
+}
+
+/// Lets go of the round of lessons pull request `pull`'s repair sent before this process
+/// restarted, which `workers` named to its worker to keep (#2848), now that `pull` merged or
+/// closed: its worker, if connected, stops it.
+pub(super) fn closed(pull: &LessonsPull, workers: Option<&dyn Workers>) {
+    let Some(workers) = workers else { return };
+    if let Some(r) = &pull.repair
+        && matches!(r.state, RepairState::Assigned | RepairState::Running)
+        && r.task != 0
+        && !workers.live(r.task)
+    {
+        workers.release(r.task);
+    }
+}
+
+/// The repair rounds the lessons pull requests of the repositories linked to `profile` still
+/// wait for at `now` (#2848), by their worker's endpoint id: each sent before this process
+/// started, and not yet past [`AWAY`] without its worker. The boss names them to their worker
+/// as it connects, so it keeps each running until the boss rejoins it.
+pub fn waited(profile: &Profile, now: u64) -> Vec<(String, u64)> {
+    let Ok(repos) = crate::github::RepoStore::load(&profile.repos_path()) else {
+        return Vec::new();
+    };
+    repos
+        .repos
+        .iter()
+        .filter_map(|repo| Store::read(&profile.dir, repo).ok()?.pull?.repair)
+        .filter(|r| {
+            matches!(r.state, RepairState::Assigned | RepairState::Running)
+                && r.task != 0
+                && (r.away_unix == 0 || now < r.away_unix + AWAY)
+        })
+        .map(|r| (r.worker_id, r.task))
+        .collect()
 }
 
 #[cfg(test)]
@@ -571,10 +748,13 @@ mod tests {
     #[derive(Default)]
     struct FakeWorkers {
         eligible: Mutex<Vec<Worker>>,
+        /// Those that may go on with a round they run, if not those eligible.
+        rejoinable: Mutex<Option<Vec<Worker>>>,
         live: Mutex<HashSet<u64>>,
         sent: Mutex<Vec<Sent>>,
         saved: Mutex<Vec<Option<u64>>>,
         reserved: std::sync::atomic::AtomicU64,
+        released: Mutex<Vec<u64>>,
     }
 
     impl FakeWorkers {
@@ -592,6 +772,11 @@ mod tests {
     impl Workers for FakeWorkers {
         fn eligible(&self, _repo: &Repo) -> Vec<Worker> {
             self.eligible.lock().unwrap().clone()
+        }
+
+        fn rejoinable(&self, repo: &Repo) -> Vec<Worker> {
+            let rejoinable = self.rejoinable.lock().unwrap().clone();
+            rejoinable.unwrap_or_else(|| self.eligible(repo))
         }
 
         fn live(&self, task: u64) -> bool {
@@ -629,6 +814,10 @@ mod tests {
             ));
             self.live.lock().unwrap().insert(task);
             Ok(())
+        }
+
+        fn release(&self, task: u64) {
+            self.released.lock().unwrap().push(task);
         }
     }
 
@@ -825,10 +1014,13 @@ mod tests {
         assert_eq!(
             open_pull(&g).following.waiting.as_deref(),
             Some(
-                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5): \
-                 waiting for it to connect again"
+                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5): it \
+                 keeps the round running, waiting for the boss to come back; waiting for it to \
+                 connect again"
             )
         );
+        // #2848: the boss names it to its worker as it connects, for the worker to keep it.
+        assert_eq!(waited(&g.profile, now + 150), [("laptop-id".into(), 100)]);
 
         // Once it is, the same task on the same worker is waited for again, even with another
         // worker listed first, and no round is used.
@@ -840,13 +1032,32 @@ mod tests {
         );
         assert_eq!(restarted.sent(), [("laptop".into(), 1, Some(100), head)]);
         let rejoined = repair(&g);
-        assert_eq!((rejoined.round, rejoined.away_unix), (1, 0));
+        assert_eq!(
+            (rejoined.round, rejoined.away_unix, rejoined.rejoined_unix),
+            (1, 0, now + 180)
+        );
+        // Rejoined as the boss first looks (#2848), it says what its worker last said.
+        assert_eq!(
+            open_pull(&g).following.waiting.as_deref(),
+            Some(
+                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5), \
+                 rejoined after the boss restarted: fixing the failed check docs-lint"
+            )
+        );
         assert!(
             tend(&g, &github, &restarted, MergeMode::Ask, now + 240)
                 .await
                 .is_empty()
         );
         assert_eq!(restarted.sent().len(), 1);
+        assert_eq!(
+            open_pull(&g).following.waiting.as_deref(),
+            Some(
+                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5), \
+                 rejoined after the boss restarted: fixing the failed check docs-lint"
+            )
+        );
+        assert!(restarted.released.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1493,13 +1704,21 @@ mod tests {
         }
         assert!(restarted.sent().is_empty());
         assert_eq!(repair(&g).state, RepairState::Running);
+        assert_eq!(
+            waited(&g.profile, now + 30 + AWAY),
+            [("laptop-id".into(), 100)]
+        );
         let gone = now + 60 + AWAY;
+        // #2848: past AWAY it is no longer named to its worker for a restart.
+        assert!(waited(&g.profile, gone).is_empty());
         assert!(
             tend(&g, &github, &restarted, MergeMode::Ask, gone)
                 .await
                 .is_empty()
         );
         assert!(restarted.sent().is_empty());
+        // Its worker, if it connects, is told to stop the round the boss no longer waits for.
+        assert_eq!(*restarted.released.lock().unwrap(), [100]);
         let waiting = repair(&g);
         assert_eq!(
             (
@@ -1647,5 +1866,89 @@ mod tests {
             (again.state, again.round, again.tries),
             (RepairState::Waiting, 2, 1)
         );
+    }
+
+    /// #2848: a round its worker ended while the boss restarted may leave the pull request
+    /// waiting for its checks, or ready: the boss still rejoins it, to collect its end, on its
+    /// worker even once that worker is paused for new work.
+    #[tokio::test]
+    async fn a_round_sent_before_a_restart_is_rejoined_whatever_github_says_even_on_a_paused_worker()
+     {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let head = github.branch(&branch).unwrap();
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert_eq!(repair(&g).task, 100);
+
+        // Its checks run again; its worker, paused meanwhile, takes no new round.
+        github.ready(31, "checking");
+        let restarted = FakeWorkers::with(&[]);
+        *restarted.rejoinable.lock().unwrap() = Some(vec![worker("laptop")]);
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 60).await;
+        assert_eq!(
+            restarted.sent(),
+            [("laptop".into(), 1, Some(100), head.clone())]
+        );
+        assert_eq!(repair(&g).rejoined_unix, now + 60);
+
+        // Restarted again, with the pull request ready to merge.
+        github.ready(31, "ready");
+        let again = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &again, MergeMode::Ask, now + 120).await;
+        assert_eq!(again.sent(), [("laptop".into(), 1, Some(100), head)]);
+    }
+
+    /// #2848: a round the boss named to its worker to keep while it restarted is let go of once
+    /// its pull request closes, or the boss leaves the repair to its owner: its worker stops it.
+    #[tokio::test]
+    async fn a_round_kept_for_the_boss_is_let_go_of_once_its_pull_request_closes_or_is_blocked() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        tend(
+            &g,
+            &github,
+            &FakeWorkers::with(&["laptop"]),
+            MergeMode::Ask,
+            now,
+        )
+        .await;
+        let restarted = FakeWorkers::with(&[]);
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 60).await;
+        assert!(restarted.released.lock().unwrap().is_empty());
+        github.set(31, "CLOSED", "");
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 120).await;
+        assert_eq!(*restarted.released.lock().unwrap(), [100]);
+
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let branch = opened_with(&g, &github, now, LINKED).await;
+        github.ready(31, "failing");
+        tend(
+            &g,
+            &github,
+            &FakeWorkers::with(&["laptop"]),
+            MergeMode::Ask,
+            now,
+        )
+        .await;
+        push_skill(
+            &g,
+            &github,
+            &branch,
+            |skill| skill.replace(BROKEN_LINK, ":"),
+            &[("src/lib.rs", "pub fn totals() -> u32 {\n    0\n}\n")],
+        )
+        .await;
+        let restarted = FakeWorkers::with(&[]);
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 60).await;
+        assert_eq!(repair(&g).state, RepairState::Blocked);
+        assert_eq!(*restarted.released.lock().unwrap(), [100]);
     }
 }

@@ -1483,6 +1483,7 @@ mod tests {
         let step = super::super::ServedTask {
             cancel: None,
             plan_step: true,
+            repair: false,
             label: Some("Follow its pull request".into()),
             awaiting_replay: None,
             named: None,

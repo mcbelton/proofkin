@@ -2355,6 +2355,7 @@ async fn a_plan_steps_task_and_a_task_with_the_profiles_changes_off_get_no_chang
         plan: None,
         step: Some("draft".into()),
         task: Some(3),
+        repair: None,
     };
     let done = team
         .task(Some(step), vec![("create_entity", booking())])
