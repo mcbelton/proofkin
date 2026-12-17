@@ -36,7 +36,9 @@ pub async fn prepare_link(profile: &Profile, repo: &str, project: Option<&str>) 
                 .await?
         }
     };
-    Tracker::connect(Arc::new(GhApi::new(creds)), config).await
+    let mut tracker = Tracker::connect(Arc::new(GhApi::new(creds)), config).await?;
+    tracker.note_newest_issue().await;
+    Ok(tracker)
 }
 
 impl Tracker {
@@ -53,6 +55,10 @@ impl Tracker {
         let path = slot.path(profile);
         let _lock = FileLock::acquire(&path)?;
         let boards = slot.boards_path(profile);
+        // Where looks for new issues start, as the link was prepared (see
+        // [`Tracker::note_newest_issue`]): how far an earlier link to the repository looked
+        // goes first.
+        let noted = self.config.new_issues.after.take();
         if let Some(old) = TrackerConfig::load(&path)? {
             self.config.hide_plan_details = old.hide_plan_details;
             self.config.new_issues.add = old.new_issues.add.clone();
@@ -65,6 +71,10 @@ impl Tracker {
         }
         if let Some(shown) = plan_details {
             self.config.hide_plan_details = !shown;
+        }
+        // Turned off, its first look once turned on notes where to start.
+        if self.config.new_issues.add != NewIssueFilter::Off {
+            self.config.new_issues.after = self.config.new_issues.after.or(noted);
         }
         self.config.save(&path)?;
         remove_link(&boards)?;

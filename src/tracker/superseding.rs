@@ -14,14 +14,16 @@ use std::collections::BTreeSet;
 
 use super::*;
 
-/// The plan that did an issue's work: its run, its plan's ID, the run it resumes, and the pull
-/// requests its pull request steps merged, by number and URL.
+/// The plan that did an issue's work: its run, its plan's ID, the run it resumes, the pull
+/// requests its pull request steps merged, by number and URL, and when it ended, if it did:
+/// only runs that ended by then are superseded by it, not those that came after it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DoneBy {
     pub run: String,
     pub plan: Option<u64>,
     pub resumes: Option<String>,
     pub pulls: Vec<(u64, String)>,
+    pub finished: Option<u64>,
 }
 
 impl DoneBy {
@@ -37,6 +39,7 @@ impl DoneBy {
             plan: run.plan,
             resumes: run.resumes.clone(),
             pulls: pulls.into_iter().map(|p| (p.number, p.url)).collect(),
+            finished: (run.finished_unix > 0).then_some(run.finished_unix),
         })
     }
 
@@ -143,9 +146,9 @@ pub(super) fn succeeded(run: &RunRecord) -> bool {
 }
 
 /// The ended runs that `by` superseded on the issues `on`: the saved runs in `runs_dir` tracked
-/// on one of them (as their issue, or a step's) that didn't pass, other than `by` itself and
-/// the runs it resumes, one after another. Their steps' issues leave out those at `on`, the
-/// issues of the work itself.
+/// on one of them (as their issue, or a step's) that didn't pass and ended by the time `by` did
+/// (see [`DoneBy::finished`]), other than `by` itself and the runs it resumes, one after
+/// another. Their steps' issues leave out those at `on`, the issues of the work itself.
 pub fn superseded_runs(runs_dir: &Path, on: &[IssueRef], by: &DoneBy) -> Vec<Superseded> {
     superseded_among(&ended_on(runs_dir, on), on, by)
 }
@@ -171,6 +174,7 @@ fn superseded_among(saved: &[RunRecord], on: &[IssueRef], by: &DoneBy) -> Vec<Su
     let mut superseded: Vec<Superseded> = runs
         .iter()
         .filter(|run| !chain.contains(&run.id) && !succeeded(run))
+        .filter(|run| by.finished.is_none_or(|ended| run.finished_unix <= ended))
         .filter_map(|run| {
             let tracked = run.tracked.as_ref()?;
             Some(Superseded {
@@ -204,7 +208,8 @@ pub struct SupersededBy {
 /// run's ID (#2785): each run that did its issues' work (see [`DoneBy::of`]) supersedes the
 /// runs [`superseded_runs`] finds on its own issue and those its steps name (`issue=#N`), as it
 /// does when it closes their step issues, so a plan's card says what its tracker does. A run
-/// several plans superseded is named with the newest of them. The runs are read once.
+/// several plans superseded is named with the first of them that ended after it, the one that
+/// closed its step issues. The runs are read once.
 pub fn superseded_by(runs_dir: &Path) -> BTreeMap<String, SupersededBy> {
     let mut saved = tracked_runs(runs_dir, |t| !t.in_boards());
     saved.sort_by(|a, b| a.finished_unix.cmp(&b.finished_unix).then(a.id.cmp(&b.id)));
@@ -232,7 +237,9 @@ pub fn superseded_by(runs_dir: &Path) -> BTreeMap<String, SupersededBy> {
                 .cloned()
                 .collect();
             let by = by.clone();
-            found.insert(earlier.run, SupersededBy { by, issues });
+            found
+                .entry(earlier.run)
+                .or_insert(SupersededBy { by, issues });
         }
     }
     found
@@ -280,8 +287,9 @@ fn superseded_comment(run: &Superseded, step: &str, by: &DoneBy) -> String {
 /// requests, its board item Done: those its saved state names and those among its issue's
 /// sub-issues, each with the marker of one of its steps that names it (see [`made_for_step`]).
 /// Issues on another host than the tracker's are left as they are, and so are those a run in
-/// this process works on (see [`IN_USE`]). Fails, closing nothing, when the issues can't be
-/// read; a close GitHub refused is in [`ClosedSteps::problems`].
+/// this process works on (see [`IN_USE`]). Each closes only once its comment is made, so one
+/// whose comment GitHub refused stays open, for the next try. Fails, closing nothing, when the
+/// issues can't be read; a comment or a close GitHub refused is in [`ClosedSteps::problems`].
 pub async fn close_superseded(
     tracker: &Tracker,
     run: &Superseded,
@@ -330,7 +338,7 @@ pub async fn close_superseded(
             }
         }
     }
-    let (mut ops, mut closing) = (Vec::new(), Vec::new());
+    let (mut comments, mut closing) = (Vec::new(), Vec::new());
     let mut seen = HashSet::new();
     for (step, issue) in &found {
         let step = match step {
@@ -348,11 +356,35 @@ pub async fn close_superseded(
         if !issue.open || in_use(&host, issue) || !seen.insert(issue.id.clone()) {
             continue;
         }
-        ops.push(tracking_comment(
+        comments.push(tracking_comment(
             &issue.id,
             &superseded_comment(run, step, by),
         ));
-        closing.push((issue, ops.len()));
+        closing.push(issue);
+    }
+    let mut closed = ClosedSteps {
+        run_issue: run_issue
+            .as_ref()
+            .filter(|i| i.open && made_by_a_run(i))
+            .map(|i| i.number),
+        ..ClosedSteps::default()
+    };
+    if comments.is_empty() {
+        return Ok(closed);
+    }
+    let failed = |result: &Result<Value>| {
+        let message = format!("{:#}", result.as_ref().err()?);
+        (!message.to_lowercase().contains("already")).then_some(message)
+    };
+    // Each issue closes only once it says why: one whose comment GitHub refused stays open,
+    // for the next try.
+    let said = tracker.run_ops("StepsSupersededSaid", comments).await;
+    let (mut ops, mut closes) = (Vec::new(), Vec::new());
+    for (issue, result) in closing.into_iter().zip(&said) {
+        if result.is_err() {
+            continue;
+        }
+        closes.push((issue, ops.len()));
         ops.push(op(
             "closeIssue",
             "CloseIssueInput",
@@ -362,22 +394,12 @@ pub async fn close_superseded(
             ops.extend(tracker.status_op(item, Status::Done));
         }
     }
-    let mut closed = ClosedSteps {
-        run_issue: run_issue
-            .as_ref()
-            .filter(|i| i.open && made_by_a_run(i))
-            .map(|i| i.number),
-        ..ClosedSteps::default()
+    let results = if ops.is_empty() {
+        Vec::new()
+    } else {
+        tracker.run_ops("StepsSuperseded", ops).await
     };
-    if ops.is_empty() {
-        return Ok(closed);
-    }
-    let results = tracker.run_ops("StepsSuperseded", ops).await;
-    let failed = |result: &Result<Value>| {
-        let message = format!("{:#}", result.as_ref().err()?);
-        (!message.to_lowercase().contains("already")).then_some(message)
-    };
-    for (issue, at) in closing {
+    for (issue, at) in closes {
         if results.get(at).is_some_and(|r| failed(r).is_none()) {
             closed.ids.push(issue.id.clone());
             closed.issues.push(IssueRef {
@@ -386,9 +408,10 @@ pub async fn close_superseded(
             });
         }
     }
-    closed.problems = results
+    closed.problems = said
         .iter()
-        .filter_map(failed)
+        .filter_map(|r| r.as_ref().err().map(|err| format!("{err:#}")))
+        .chain(results.iter().filter_map(failed))
         .map(|message| {
             format!(
                 "closing the step issues of {} left open: {message}",
@@ -587,6 +610,86 @@ mod tests {
         assert!(!config.open_runs.contains(&11), "{:?}", config.open_runs);
     }
 
+    /// A superseded run's issue in another repository than the passing plan's tracker isn't
+    /// kept among that repository's run issues to settle, where its number names another
+    /// issue: the plan says it is left for a person to close once its sub-issues are.
+    #[tokio::test]
+    async fn an_earlier_runs_issue_in_another_repository_isnt_settled_in_this_one() {
+        let fake = Fake::with(&[FakeIssue {
+            number: 10,
+            title: "CI is failing on main".into(),
+            open: true,
+            body: "The tests fail.".into(),
+            ..FakeIssue::default()
+        }]);
+        // Repositories of their own: claims are per process, and tests run at once.
+        let elsewhere = TrackerConfig {
+            repo: "acme/elsewhere".into(),
+            project: None,
+            ..config()
+        };
+        let here = TrackerConfig {
+            repo: "acme/across".into(),
+            project: None,
+            ..config()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, path) = (dir.path().join("runs"), dir.path().join("tracker.json"));
+        here.save(&path).unwrap();
+
+        // Run r1, tracked in acme/elsewhere, makes its issue (#11) and its check step's (#12),
+        // and fails.
+        let first = "check @worker:app Find the merge that broke main\n\
+                     fix after check @worker:app issue=#10 Fix it";
+        let plan = Plan::parse(first).unwrap();
+        let tracking = start_with(fake.clone(), elsewhere, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        tracking.update("check", &failed());
+        let states = BTreeMap::from([("check".to_owned(), failed())]);
+        let mut record = RunRecord::new("boss", "id", first, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert_eq!(tracked.issue.as_ref().unwrap().number, 11);
+        record.tracked = Some(tracked);
+        record.save(&runs).unwrap();
+
+        // Run r2, tracked in acme/across, fixes it: its pull request merged.
+        let second = "fix @worker:app issue=#10 Fix it\nship after fix pr @worker:app";
+        let plan = Plan::parse(second).unwrap();
+        let info = PlanInfo {
+            runs: Some(runs.clone()),
+            ..PlanInfo::default()
+        };
+        let store = Some(OpenRuns::Linked(path.clone()));
+        let tracking = start_planned(fake.clone(), here, &plan, "r2", "boss", store, &info)
+            .await
+            .unwrap();
+        let states = BTreeMap::from([
+            ("fix".to_owned(), done("worker", None)),
+            ("ship".to_owned(), merged()),
+        ]);
+        for (step, state) in &states {
+            tracking.update(step, state);
+        }
+        let mut record = RunRecord::new("boss", "id", second, &plan, &states, 0);
+        record.id = "r2".into();
+        let ended = tracking.finish(&record).await;
+
+        assert!(!fake.open(12));
+        assert!(fake.open(11));
+        let closed = fake.calls("closeIssue");
+        assert!(closed.iter().all(|c| c["issueId"] != "I11"), "{closed:?}");
+        let left = "acme/elsewhere#11, the issue of run `r1`, is in another repository";
+        assert!(
+            ended.problems.iter().any(|p| p.starts_with(left)),
+            "{:?}",
+            ended.problems
+        );
+        let config = TrackerConfig::load(&path).unwrap().unwrap();
+        assert!(!config.open_runs.contains(&11), "{:?}", config.open_runs);
+    }
+
     /// Issue #2813: the step issues of a plan still running stay open when another plan on the
     /// same issue passes. Run r3 resumes failed run r1 on r1's issues and still runs, and run r4,
     /// a new plan on the issue, still runs on its own: run r2 passes, and none of their issues
@@ -746,9 +849,10 @@ mod tests {
     }
 
     /// Issue #2813: the runs a plan superseded are the ended runs on its issues that didn't
-    /// pass. Not the plan's own run nor the runs it resumes, one after another, not another run
-    /// that passed, and not a run on other issues. The plan that did the work is the newest run
-    /// on the issue that passed with its pull requests merged.
+    /// pass, ended by the time it did. Not the plan's own run nor the runs it resumes, one after
+    /// another, not another run that passed, not one that ended after it, and not a run on other
+    /// issues. The plan that did the work is the newest run on the issue that passed with its
+    /// pull requests merged.
     #[test]
     fn only_ended_runs_on_the_issue_that_didnt_pass_are_superseded() {
         let dir = tempfile::tempdir().unwrap();
@@ -771,6 +875,7 @@ mod tests {
         save(runs, "r4", text, &fixed, on(10, 12), Some("r3"), 6);
         save(runs, "r5", text, &fixed, on(10, 13), None, 5);
         save(runs, "r6", text, &broke, on(20, 14), None, 4);
+        save(runs, "r7", text, &broke, on(10, 15), None, 7);
 
         let by = DoneBy::find(runs, &[issue(10)]).unwrap();
         let pulls = vec![(9, PULL.to_owned())];
@@ -781,6 +886,7 @@ mod tests {
                 plan: None,
                 resumes: Some("r3".into()),
                 pulls,
+                finished: Some(6),
             }
         );
         let superseded = superseded_runs(runs, &[issue(10)], &by);
@@ -791,6 +897,15 @@ mod tests {
         assert!(superseded[0].steps.is_empty());
         assert_eq!(superseded[0].step_ids, ["fix", "ship"]);
         assert!(DoneBy::find(runs, &[issue(30)]).is_none());
+
+        // Each is named with the first plan that did the work after it ended: r5, which
+        // ended before r4. r7 ended after both, so neither superseded it.
+        let named = superseded_by(runs);
+        let by: Vec<(&str, &str)> = named
+            .iter()
+            .map(|(run, s)| (run.as_str(), s.by.run.as_str()))
+            .collect();
+        assert_eq!(by, [("r1", "r5"), ("r2", "r5"), ("r3", "r5")]);
     }
 
     /// Issue #2813: closing a superseded run's step issues closes only the open ones its
@@ -842,6 +957,7 @@ mod tests {
             plan: Some(5),
             resumes: None,
             pulls: vec![(9, PULL.to_owned())],
+            finished: None,
         };
         let key = ("github.com".to_owned(), "acme/app".to_owned(), busy);
         IN_USE.lock().unwrap().insert(key.clone());
@@ -870,5 +986,54 @@ mod tests {
         for open in [28_130, 28_133, 28_134, busy] {
             assert!(fake.open(open), "#{open}");
         }
+    }
+
+    /// A superseded run's step issue closes only once it says why: one whose comment GitHub
+    /// refuses stays open, the refusal among the problems, for the next try; the others close.
+    #[tokio::test]
+    async fn a_step_issue_whose_comment_github_refuses_stays_open() {
+        let made = |step: &str| format!("{}\nStep of run `r1`", step_marker(step));
+        let sub = |number: u64, step: &str| FakeIssue {
+            number,
+            open: true,
+            body: made(step),
+            ..FakeIssue::default()
+        };
+        // Numbers no other test's run uses: claims are per process, and tests run at once.
+        let fake = Arc::new(Fake {
+            issues: std::sync::Mutex::new(
+                [sub(28_161, "a"), sub(28_162, "b")]
+                    .into_iter()
+                    .map(|i| (i.number, i))
+                    .collect(),
+            ),
+            refuse_comments: vec![28_162],
+            ..Fake::default()
+        });
+        let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        let run = Superseded {
+            run: "r1".into(),
+            plan: None,
+            repo: Some("acme/app".into()),
+            issue: None,
+            steps: BTreeMap::from([
+                ("a".to_owned(), issue(28_161)),
+                ("b".to_owned(), issue(28_162)),
+            ]),
+            step_ids: ["a", "b"].map(str::to_owned).to_vec(),
+        };
+        let by = DoneBy {
+            run: "r2".into(),
+            pulls: vec![(9, PULL.to_owned())],
+            ..DoneBy::default()
+        };
+        let closed = close_superseded(&tracker, &run, &by).await.unwrap();
+
+        assert_eq!(closed.issues, [issue(28_161)]);
+        assert_eq!(closed.problems.len(), 1, "{:?}", closed.problems);
+        assert!(!fake.open(28_161));
+        assert!(fake.open(28_162));
+        let calls = fake.calls("closeIssue");
+        assert!(calls.iter().all(|c| c["issueId"] != "I28162"), "{calls:?}");
     }
 }

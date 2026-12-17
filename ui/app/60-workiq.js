@@ -395,9 +395,9 @@ function waitingRuns(runs) {
 }
 
 // ---------- Add existing issues (#2814) ----------
-// Which count of the dialog is the latest, its answer, the wait before counting typed numbers,
-// and the wait before looking again at a running add.
-const boardAdd = { seq: 0, preview: null, typing: null, watch: null };
+// Which count of the dialog is the latest, its answer and the choice it counted, the wait
+// before counting typed numbers, and the wait before looking again at a running add.
+const boardAdd = { seq: 0, preview: null, counted: null, typing: null, watch: null };
 
 /** Opens Add existing issues for tracker link `t`, with what was chosen last time, and counts
  * what that adds. */
@@ -480,6 +480,7 @@ async function countBoardAdd() {
     const preview = await api("/api/tracker/add/preview", { method: "POST", body: JSON.stringify(choice.body) });
     if (seq !== boardAdd.seq) return;
     boardAdd.preview = preview;
+    boardAdd.counted = JSON.stringify(choice.body);
     count.textContent = preview.text;
     if (preview.adding) submit.textContent = `Add ${nOf(preview.adding, "item")}`;
   } catch (err) {
@@ -489,13 +490,16 @@ async function countBoardAdd() {
   }
 }
 
-/** Counts again a moment after the numbers are typed. */
+/** Counts again a moment after the numbers are typed; until then, what was counted is gone. */
 function boardAddTyped() {
   clearTimeout(boardAdd.typing);
+  boardAdd.preview = null;
+  $("#board-add-submit").textContent = "Add";
   boardAdd.typing = setTimeout(countBoardAdd, 400);
 }
 
-/** Starts the add the dialog chose. It runs on in the agent: the card shows how far it is. */
+/** Starts the add the dialog chose, once it is counted: Add before then counts it first, adding
+ * nothing. It runs on in the agent: the card shows how far it is. */
 async function submitBoardAdd(e) {
   e.preventDefault();
   const button = $("#board-add-submit");
@@ -508,6 +512,10 @@ async function submitBoardAdd(e) {
     return;
   }
   boardAddProblem("");
+  if (!boardAdd.preview || boardAdd.counted !== JSON.stringify(choice.body)) {
+    await countBoardAdd();
+    return;
+  }
   try {
     const res = await busyButton(button, "Adding…", () =>
       api("/api/tracker/add", { method: "POST", body: JSON.stringify(choice.body) }));

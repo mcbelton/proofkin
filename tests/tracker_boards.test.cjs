@@ -841,6 +841,13 @@ async function addCases() {
   assert.deepEqual(requests.at(-1), { at: "POST /api/tracker/add/preview", body: { numbers: [2804, 2805] } });
   assert.deepEqual([field("board-add-numbers-error").textContent, numbers.hasAttribute("aria-invalid")], ["", false]);
   assert.equal(submit.textContent, "Add 2 items");
+  // Add before typed numbers are counted counts them first, adding nothing.
+  await typeNumbers("2804");
+  assert.equal(submit.textContent, "Add");
+  await fire(field("board-add-form"), "submit");
+  assert.deepEqual(requests.at(-1), { at: "POST /api/tracker/add/preview", body: { numbers: [2804] } });
+  assert.ok(dialog.open);
+  assert.deepEqual(waits(), [], "counted once");
   // A count the agent refuses says why in its words, keeping what was typed.
   answer = () => ({ status: 400, body: { error: "issue #9999 isn't in acme/app" } });
   await typeNumbers("2804, 9999");

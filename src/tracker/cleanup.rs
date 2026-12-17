@@ -9,9 +9,12 @@
 //!   open issue that is In Progress but that no plan works on back to the status it had before
 //!   its last plan, or Ready when that isn't known, and clears its Agent field (see
 //!   [`Tracker::return_to_earlier_status`]). When the last plan that worked on it is known, it
-//!   says what that plan merged and what is left, as a plan that ends does now. One that none
-//!   of this agent's runs worked on but whose Agent field names someone is left as it is: on a
-//!   board several agents share, it may be another agent's plan, running now.
+//!   says what that plan merged and what is left, as a plan that ends does now. One whose Agent
+//!   field names someone other than the last of this agent's runs on it left there (its agent
+//!   on its own issue, a step's agent on that step's), or that none of this agent's runs worked
+//!   on but whose Agent field names someone, is left as it is: on a board several agents share,
+//!   it may be another agent's plan, running now. It says what is left before it lets go of
+//!   the issue, so one whose comment GitHub refused stays In Progress for the next try.
 //!
 //! Closed issues stay as they are, and so does everything a plan still running works on: the
 //! issues of the runs kept for a restart (see [`Profile::runs_in_progress_dir`]), of the runs
@@ -19,6 +22,8 @@
 //! The boss records the cleanup in its state ([`Profile::tracker_cleanups_path`]) once it ran
 //! with no problem, so it runs only once; after a problem, the next sync tries again, and what
 //! it did already isn't done twice: it acts only on open step issues and on In Progress items.
+//! One process cleans up at a time, holding a lock beside the state while it does: a sync from
+//! the web UI and one from the command line don't do it twice.
 
 use std::collections::BTreeSet;
 
@@ -32,8 +37,8 @@ const CLEANUP: &str = "2813";
 const BOARD_PAGES: usize = 50;
 const BOARD_PAGE: usize = 100;
 
-/// One cleanup at a time in this process: a sync from the web UI and one from the command line
-/// don't do it twice.
+/// One cleanup at a time in this process; other processes wait for the lock beside the state
+/// (see [`clean_up_with`]).
 static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What the cleanup did: the step issues it closed as not planned, the issues it moved back
@@ -200,6 +205,41 @@ fn work_issues(run: &RunRecord, tracked: &TrackedRun) -> Vec<IssueRef> {
     tracked.issue.iter().chain(named).cloned().collect()
 }
 
+/// Whether `agent`, the Agent field on the issue `at`, is what `run`, the last of this agent's
+/// runs on it, left there: its agent's name on its own issue, or a step's agent on that step's
+/// issue (a person named `you` or `me` as `login`). Another name there is another agent's.
+fn left_by(
+    run: &RunRecord,
+    tracked: &TrackedRun,
+    at: &(String, String, u64),
+    agent: &str,
+    login: &str,
+) -> bool {
+    let is = |name: &str| {
+        name.eq_ignore_ascii_case(agent)
+            || (matches!(name, "you" | "me") && login.eq_ignore_ascii_case(agent))
+    };
+    if tracked.issue.as_ref().and_then(place).as_ref() == Some(at) && is(&run.boss) {
+        return true;
+    }
+    run.steps
+        .iter()
+        .filter(|s| tracked.steps.get(&s.step.id).and_then(place).as_ref() == Some(at))
+        .any(|s| {
+            let planned = match &s.step.target {
+                Target::Peer(name) => name.clone(),
+                Target::Squad(name) => format!("#{name}"),
+                Target::Workiq => s.step.workiq_name(),
+            };
+            let peer = match &s.state {
+                StepState::Running { peer, .. } | StepState::Done { peer, .. } => Some(peer),
+                StepState::Failed { peer, .. } | StepState::Cancelled { peer, .. } => peer.as_ref(),
+                _ => None,
+            };
+            is(&planned) || peer.is_some_and(|peer| is(peer))
+        })
+}
+
 /// An open issue In Progress on a board: its board item, its id, repository, number and URL,
 /// and the agent its Agent field names, if any.
 #[derive(Debug, Clone)]
@@ -355,7 +395,9 @@ pub async fn clean_up(profile: &Profile) -> Option<Cleaned> {
 /// [`clean_up`] with the boss's state at `state`, its saved runs `saved` (from `runs_dir`), the
 /// runs going on kept in `going` and its `trackers`, after `cleaned`, what went wrong opening
 /// the trackers. The run issues of superseded runs are settled in `profile` (see
-/// [`settle_superseded`]) when one is given. None when it ran already.
+/// [`settle_superseded`]) when one is given. None when it ran already. It holds the lock beside
+/// `state` throughout, kept fresh as it goes: another process's cleanup waits for it, then
+/// finds it done.
 async fn clean_up_with(
     state: &Path,
     runs_dir: &Path,
@@ -365,6 +407,18 @@ async fn clean_up_with(
     profile: Option<&Profile>,
     mut cleaned: Cleaned,
 ) -> Option<Cleaned> {
+    let cleaning = state.with_extension("cleaning");
+    let lock = match tokio::task::spawn_blocking(move || FileLock::acquire(&cleaning)).await {
+        Ok(Ok(lock)) => lock,
+        Ok(Err(err)) => {
+            cleaned.problems.push(format!("{err:#}"));
+            return Some(cleaned);
+        }
+        Err(err) => {
+            cleaned.problems.push(format!("locking the cleanup: {err}"));
+            return Some(cleaned);
+        }
+    };
     match Done::load(state) {
         Ok(done) if done.done.contains(CLEANUP) => return None,
         Ok(_) => {}
@@ -437,6 +491,7 @@ async fn clean_up_with(
             continue;
         }
         for earlier in superseded_runs(runs_dir, &on, by) {
+            lock.refresh();
             let later = finished
                 .get(earlier.run.as_str())
                 .is_none_or(|ended| *ended > run.finished_unix);
@@ -513,6 +568,7 @@ async fn clean_up_with(
             }
         };
         for item in items {
+            lock.refresh();
             let at = IssueRef {
                 number: item.number,
                 url: item.url.clone(),
@@ -521,17 +577,35 @@ async fn clean_up_with(
                 continue;
             }
             let run = place(&at).and_then(|p| last.get(&p).copied());
-            // One none of this agent's runs worked on, with an agent on it, may be another
-            // agent's plan working on it now (a board can be shared): that agent settles it.
-            if run.is_none() && item.agent.is_some() {
-                continue;
-            }
             let tracked = run.and_then(|r| r.tracked.as_ref());
+            // An agent named on it other than the one the last of this agent's runs on it left
+            // there, or on one none of them worked on, may be another agent's plan working on
+            // it now (a board can be shared): that agent settles it.
+            if let Some(agent) = item.agent.as_deref() {
+                let ours = match (run, tracked, place(&at)) {
+                    (Some(run), Some(tracked), Some(at)) => {
+                        left_by(run, tracked, &at, agent, &tracker.login)
+                    }
+                    _ => false,
+                };
+                if !ours {
+                    continue;
+                }
+            }
             // Only the run's own issue had its status kept before the run.
             let earlier = tracked
                 .filter(|t| t.issue.as_ref().and_then(place) == place(&at))
                 .and_then(|t| t.status_before.clone())
                 .filter(|name| !name.is_empty());
+            let to = tracker.earlier_status(earlier.as_deref(), true);
+            let body = run.zip(tracked).map(|(run, tracked)| {
+                left_comment(
+                    run,
+                    &|step| tracked.steps.get(step).map(|i| i.number),
+                    &pulls_merged(run),
+                    to.as_deref(),
+                )
+            });
             let moved = tracker
                 .return_to_earlier_status(
                     &item.repo,
@@ -539,34 +613,13 @@ async fn clean_up_with(
                     &item.item,
                     earlier.as_deref(),
                     true,
+                    body.as_deref().map(|body| (item.id.as_str(), body)),
                 )
                 .await;
             match moved {
-                Ok(false) => continue,
+                Ok(false) => {}
                 Ok(true) => cleaned.moved.push(at),
-                Err(err) => {
-                    cleaned.problems.push(format!("{err:#}"));
-                    continue;
-                }
-            }
-            let (Some(run), Some(tracked)) = (run, tracked) else {
-                continue;
-            };
-            let to = tracker.earlier_status(earlier.as_deref(), true);
-            let body = left_comment(
-                run,
-                &|step| tracked.steps.get(step).map(|i| i.number),
-                &pulls_merged(run),
-                to.as_deref(),
-            );
-            let ops = vec![tracking_comment(&item.id, &body)];
-            for result in tracker.run_ops("LeftComment", ops).await {
-                if let Err(err) = result {
-                    cleaned.problems.push(format!(
-                        "saying what is left on {}#{}: {err:#}",
-                        item.repo, item.number
-                    ));
-                }
+                Err(err) => cleaned.problems.push(format!("{err:#}")),
             }
         }
     }
@@ -733,7 +786,10 @@ mod tests {
     {
         let fake = Fake::ready(&[
             on_board(28201, "Ready", "Fix it.".into()),
-            on_board(28202, "In Progress", run_body("r1")),
+            FakeIssue {
+                agent: Some("boss".into()),
+                ..on_board(28202, "In Progress", run_body("r1"))
+            },
             FakeIssue {
                 parent: Some(28202),
                 ..on_board(28203, "In Progress", step_body("r1", "check"))
@@ -934,5 +990,110 @@ mod tests {
             assert!(comments_on(&fake, number).is_empty(), "#{number}");
         }
         assert_eq!(fake.status(28225).as_deref(), Some("Ready"));
+    }
+
+    /// #2813: an issue this agent's last run on it left In Progress whose Agent field now names
+    /// another agent, on its run's issue or a step's, may be that agent's plan running now on
+    /// a shared board: the cleanup leaves it. Those still naming whom the run left there move.
+    #[tokio::test]
+    async fn the_cleanup_leaves_an_issue_another_agent_took_up_since_alone() {
+        let named = |number: u64, body: String, agent: &str| FakeIssue {
+            agent: Some(agent.into()),
+            ..on_board(number, "In Progress", body)
+        };
+        let fake = Fake::ready(&[
+            named(28230, run_body("r7"), "office"),
+            named(28231, step_body("r7", "check"), "worker"),
+            named(28232, run_body("r8"), "boss"),
+            named(28233, step_body("r8", "check"), "office"),
+        ]);
+        let boss = Boss::new();
+        let text = "check @worker:app Find the merge that broke main";
+        boss.save(
+            "r7",
+            text,
+            &[("check", failed())],
+            tracked(28230, &[("check", 28231)], None),
+            100,
+        );
+        boss.save(
+            "r8",
+            text,
+            &[("check", failed())],
+            tracked(28232, &[("check", 28233)], None),
+            110,
+        );
+
+        let cleaned = boss.clean(&fake).await.unwrap();
+        assert!(cleaned.problems.is_empty(), "{:?}", cleaned.problems);
+        assert_eq!(cleaned.moved, [at(28231), at(28232)]);
+        for (number, agent) in [(28230, "office"), (28233, "office")] {
+            assert_eq!(fake.status(number).as_deref(), Some("In Progress"));
+            assert_eq!(fake.agent(number).as_deref(), Some(agent));
+            assert!(comments_on(&fake, number).is_empty(), "#{number}");
+        }
+        for number in [28231, 28232] {
+            assert_eq!(fake.status(number).as_deref(), Some("Ready"), "#{number}");
+            assert_eq!(fake.agent(number), None, "#{number}");
+        }
+    }
+
+    /// #2813: the cleanup says what is left on an issue before it takes it back from In
+    /// Progress: one whose comment GitHub refuses stays In Progress with its Agent field, so
+    /// the next sync, which the problem makes run the cleanup again, finds it again.
+    #[tokio::test]
+    async fn an_issue_whose_comment_github_refuses_stays_in_progress() {
+        let issue = FakeIssue {
+            agent: Some("boss".into()),
+            ..on_board(28240, "In Progress", run_body("r9"))
+        };
+        let fake = Arc::new(Fake {
+            issues: std::sync::Mutex::new([(28240, issue)].into()),
+            ready_board: true,
+            review_column: true,
+            refuse_comments: vec![28240],
+            ..Fake::default()
+        });
+        let boss = Boss::new();
+        boss.save(
+            "r9",
+            "check @worker:app Find the merge that broke main",
+            &[("check", failed())],
+            tracked(28240, &[], Some("Backlog")),
+            100,
+        );
+
+        let cleaned = boss.clean(&fake).await.unwrap();
+        assert!(cleaned.moved.is_empty(), "{:?}", cleaned.moved);
+        assert_eq!(cleaned.problems.len(), 1, "{:?}", cleaned.problems);
+        assert!(
+            cleaned.problems[0].starts_with("saying what is left on acme/app#28240"),
+            "{:?}",
+            cleaned.problems
+        );
+        assert_eq!(fake.status(28240).as_deref(), Some("In Progress"));
+        assert_eq!(fake.agent(28240).as_deref(), Some("boss"));
+    }
+
+    /// #2813: a cleanup another process runs holds the lock beside the state: this one waits
+    /// for it, then finds the cleanup done and does nothing.
+    #[tokio::test]
+    async fn a_cleanup_waits_for_another_process_running_it_then_finds_it_done() {
+        let fake = Fake::ready(&[FakeIssue {
+            agent: None,
+            ..on_board(28250, "In Progress", "Stale work.".into())
+        }]);
+        let boss = Boss::new();
+        let state = boss.dir.path().join("tracker-cleanups.json");
+        let other = FileLock::acquire(&state.with_extension("cleaning")).unwrap();
+        let finishing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            Done::record(&state, CLEANUP).unwrap();
+            drop(other);
+        });
+
+        assert_eq!(boss.clean(&fake).await, None);
+        finishing.join().unwrap();
+        assert_eq!(fake.status(28250).as_deref(), Some("In Progress"));
     }
 }

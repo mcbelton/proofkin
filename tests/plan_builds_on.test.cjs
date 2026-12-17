@@ -43,7 +43,7 @@ for (const file of ["resume.js", "plan-family.js", "task-clear.js", "task-groups
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
 sandbox.taskGroupsDraw = undefined;
-const F = vm.runInContext("({ planFamilies, planFamilyContinued, planFamilyBuildsOn, planContinuedBy })", sandbox);
+const F = vm.runInContext("({ planFamilies, planFamilyContinued, planFamilyBuildsOn, planContinuedBy, planGoesOn })", sandbox);
 mount(index, "section", 'aria-labelledby="tasks-h"');
 mount(index, "dialog", 'id="confirm-dialog"');
 mount(index, "dialog", 'id="run-dialog"');
@@ -138,6 +138,10 @@ async function baseCases() {
   assert.deepEqual(JSON.parse(JSON.stringify(F.planFamilyBuildsOn(plans.get(40)))),
     [{ plan: 20, run: null, text: "Builds on plan 20's run" }]);
   assert.deepEqual([...F.planFamilyBuildsOn(plans.get(50))], [], "its resume goes on from plan 40");
+  // Plans 40 and 60 both build on stopped run r10, and 40 ended: its work goes on in plan 60,
+  // which runs.
+  const two = F.planFamilies([...stopped(), ...building(40, "r10:b", "failed"), ...building(60, "r10:b")], []);
+  assert.equal(F.planGoesOn(two.get(10), two, {}).text, "Its work goes on in plan 60");
   assert.equal(F.planContinuedBy(tasks, "r20"), 50);
   assert.equal(F.planContinuedBy(tasks, "r10"), null);
   show(tasks, [{ id: "r10", resumed_by: ["r20"] }, { id: "r20", resumes: "r10" }, { id: "r40", resumed_by: ["r50"] }]);

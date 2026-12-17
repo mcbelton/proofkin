@@ -6,7 +6,8 @@ use super::*;
 impl Tracker {
     /// Closes the run issues left open whose sub-issues are all closed now (see
     /// [`TrackerConfig::open_runs`]); returns those it closed. Keeps the rest in
-    /// `config.open_runs` (the caller saves it), but not those closed already, nor an issue
+    /// `config.open_runs` (the caller saves it), with those a run in this process still works
+    /// on (see [`WorkingIssues`] and [`IN_USE`]), but not those closed already, nor an issue
     /// a person named (see [`made_by_a_run`]) that an earlier version kept there: a run
     /// never closes one.
     pub async fn settle(&mut self) -> Result<Vec<u64>> {
@@ -35,6 +36,13 @@ impl Tracker {
                 continue;
             };
             if !issue.open || !made_by_a_run(issue) {
+                continue;
+            }
+            // A run still works on it: it closes when that run ends.
+            if self.api.working().runs(&self.config.host, &issue.repo, n) > 0
+                || step_in_use(&self.config.host, &issue.repo, n)
+            {
+                open.push(n);
                 continue;
             }
             let (completed, total) = issue.summary;

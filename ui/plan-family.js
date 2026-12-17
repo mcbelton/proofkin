@@ -204,7 +204,8 @@ function planFamilyPendingText(pending) {
  * stopped: { plan, run, text, more, pulls, issues, unneeded }, else null. In the run that
  * resumed it ("Its work goes on in plan 71", see planFamilyResume, with `offer` what
  * resumeOffer says of it, and `more` the step running there and where: "ship runs there on
- * worker"), else in a plan that builds on its work (base=, see planFamilyBuilds), else in the
+ * worker"), else in a plan that builds on its work (base=, see planFamilyBuilds; one running
+ * now, else the newest), else in the
  * plan that did its issues' work and superseded its run, as the tracker finds it
  * (`superseded`, GET /api/state's `run_superseded`): "Its work was done in plan 74", with the
  * pull requests it merged, or, for a run with a failed step, `unneeded` with the issues of
@@ -222,7 +223,9 @@ function planGoesOn(p, plans, offer, superseded = []) {
     const more = running ? `${running.step} runs there${peer ? ` on ${peer}` : ""}` : null;
     return { plan: resumed.plan, run: resumed.run, text: `Its work goes on in ${where}`, more, pulls: [] };
   }
-  const continued = p.continuedIn?.[0];
+  const later = p.continuedIn ?? [];
+  const continued = later.find((id) => plans?.get(id) && planFamilyNewest(plans, plans.get(id).root).steps.some(planFamilyGoing))
+    ?? later.at(-1);
   if (continued != null) return { plan: continued, run: null, text: `Its work goes on in plan ${continued}`, pulls: [] };
   const runId = p.run ?? offer.runId;
   const found = runId ? superseded.find((x) => x.id === runId) : null;

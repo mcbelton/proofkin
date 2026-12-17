@@ -121,6 +121,10 @@ pub(super) struct Fake {
     pub(super) label_fails: bool,
     /// Creating an issue with a label or an issue type fails.
     pub(super) refuse_marks: bool,
+    /// Issues GitHub refuses comments on, by number.
+    pub(super) refuse_comments: Vec<u64>,
+    /// Issues whose board status GitHub refuses to set, by number.
+    pub(super) refuse_statuses: Mutex<Vec<u64>>,
     /// Issues GitHub refuses to make, by title: why, and it answers `issue: null`.
     pub(super) refuse_titles: Vec<(&'static str, &'static str)>,
     /// Issues GitHub makes, by title, but answers with an error of their own saying it failed
@@ -436,6 +440,9 @@ impl Fake {
             }
             "addComment" => {
                 let n: u64 = s("subjectId").trim_start_matches('I').parse().unwrap_or(0);
+                if self.refuse_comments.contains(&n) {
+                    return json!({ "__error": "Something went wrong while executing your query" });
+                }
                 if let Some(issue) = issues.get_mut(&n) {
                     issue.comments.push((s("body"), true));
                 }
@@ -497,6 +504,9 @@ impl Fake {
                     .pointer("/value/singleSelectOptionId")
                     .and_then(Value::as_str)
                 {
+                    if self.refuse_statuses.lock().unwrap().contains(&n) {
+                        return json!({ "__error": "Something went wrong while executing your query" });
+                    }
                     let name = self.statuses().iter().find(|(id, _)| *id == option);
                     let issue = issues.get_mut(&n).unwrap();
                     issue.status = Some(name.unwrap().1.to_owned());
@@ -814,7 +824,8 @@ impl Api for Fake {
                                 "author": { "login": author }, "authorAssociation": association,
                                 "createdAt": Fake::created(i.number).to_rfc3339(),
                                 "labels": { "nodes": names },
-                                "projectItems": { "nodes": i.item.iter().map(|item| json!({ "id": item, "project": { "id": "P1" } })).collect::<Vec<_>>() } })
+                                "projectItems": { "nodes": i.item.iter().map(|item| json!({ "id": item, "project": { "id": "P1" },
+                                    "status": i.status.as_ref().map(|name| json!({ "name": name })) })).collect::<Vec<_>>() } })
                     })
                     .collect();
                 let end = start + nodes.len();

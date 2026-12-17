@@ -1208,7 +1208,8 @@ fn save_run(
 /// Issue #2813: a real break's issue is resolved by a later plan, and closes with the step
 /// issues an earlier plan on it left open. Plan 41 failed in its find step, leaving its find
 /// and ship step issues open under its run issue #20; plan 42 fixed it, and its pull request #43
-/// merged. While main still fails, nothing closes. Once a newer run on main passed, the boss
+/// merged. While main still fails, nothing closes, nor while another plan on #7 runs. Once a
+/// newer run on main passed and no plan on it runs, the boss
 /// closes those step issues as not planned, each with a comment naming plan 42 and #43, then
 /// closes #7 saying what resolved it, and #20, with nothing open under it, closes too. A step
 /// issue closed already is left as it is. The feed and the audit log say so, once.
@@ -1315,6 +1316,18 @@ fn a_resolved_issue_closes_with_the_step_issues_earlier_runs_left_open() {
                 state["compare"][format!("{BAD}...{FIXED}")] =
                     json!({ "status": "ahead", "commits": ["Keep empty lines again (#43)"] });
             });
+            // Another plan on #7 still runs: nothing closes until it ends.
+            fake.live.lock().unwrap().push(LivePlan {
+                plan: 43,
+                run: "run-43".into(),
+                priority: Priority::Urgent,
+                issue: Some(("acme/app".into(), 7)),
+            });
+            fix_main::look(&profile, &fake).await.unwrap();
+            for number in [7, 21, 22] {
+                assert_eq!(closed_as(gh, number).0, "open", "#{number}");
+            }
+            fake.live.lock().unwrap().clear();
             let looked = fix_main::look(&profile, &fake).await.unwrap();
             assert!(looked.problems.is_empty(), "{:?}", looked.problems);
 

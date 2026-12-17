@@ -8,7 +8,7 @@
 //! workflow once main passed) has its leftover step issues closed the same way, once no plan on
 //! it runs.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use super::{FixMainEvent, Intake, Source, Taken, short};
 use crate::tracker::{self, DoneBy, IssueRef, Slot};
@@ -37,13 +37,19 @@ fn pulls(pulls: &[(u64, String)]) -> String {
 impl Intake<'_> {
     /// Whether real issue `number` of `repo` (`taken`) is resolved now (see the module's docs):
     /// then the step issues that ended runs on it left open are closed as not planned, it is
-    /// closed if it is open, and the feed and the audit log say so. Not while a plan of it runs,
-    /// nor while main still fails. A closed issue no plan on it passed for has nothing left to
-    /// close: it counts as resolved, though nothing is said. Fails, leaving the issue open, when
-    /// a tracker can't be read: the next look tries again.
+    /// closed if it is open, and the feed and the audit log say so. Not while a plan works on
+    /// it (its own, or any other whose issue it is), nor while main still fails. A closed issue
+    /// no plan on it passed for has nothing left to close: it counts as resolved, though nothing
+    /// is said. Fails, leaving the issue open, when a tracker can't be read or a step issue
+    /// can't be closed: the next look tries again.
     pub(super) async fn resolve(&mut self, repo: &str, number: u64, taken: &Taken) -> Result<bool> {
-        // A plan of it that still runs may still do its work.
-        if taken.plan.as_ref().is_some_and(|plan| self.live(&plan.run)) {
+        // A plan of it, or another on it, that still runs may still do its work.
+        let working = self.live.iter().any(|plan| {
+            plan.issue
+                .as_ref()
+                .is_some_and(|(on, n)| *n == number && on.eq_ignore_ascii_case(repo))
+        });
+        if working || taken.plan.as_ref().is_some_and(|plan| self.live(&plan.run)) {
             return Ok(false);
         }
         let on = vec![IssueRef {
@@ -85,21 +91,26 @@ impl Intake<'_> {
         let (dir, doer) = (runs_dir, by.clone());
         let superseded =
             tokio::task::spawn_blocking(move || tracker::superseded_runs(&dir, &on, &doer)).await?;
-        let (mut closed, mut settle) = (0, Vec::new());
+        let (mut closed, mut settle, mut problems) = (0, Vec::new(), Vec::new());
         for run in &superseded {
             let Some(tracked) = run.repo.as_deref() else {
                 continue;
             };
             let tracker = tracker::open_repo(self.profile, tracked, Slot::Main).await?;
             let steps = tracker::close_superseded(&tracker, run, &by).await?;
-            for problem in &steps.problems {
-                self.boss
-                    .tell("warn", &format!("Fix main first: {problem}"));
-            }
+            problems.extend(steps.problems);
             closed += steps.issues.len();
             if let Some(issue) = steps.run_issue {
                 settle.push((tracker, issue));
             }
+        }
+        // A step issue left open keeps its run issue open: the next look tries again before
+        // the issue counts as resolved.
+        if !problems.is_empty() {
+            bail!(
+                "closing the step issues earlier runs on it left open: {}",
+                problems.join("; ")
+            );
         }
         let doer = format!(
             "{} passed and {} merged",

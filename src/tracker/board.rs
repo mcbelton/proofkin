@@ -89,7 +89,10 @@ impl Tracker {
     /// In progress as a plan that ended leaves it (#2813): to `earlier`, the status it had
     /// before a plan set it In progress (see [`Tracker::earlier_status`]), with its Agent field
     /// cleared. Nothing changes while a run works on the issue: "In progress" means a plan
-    /// works on it now. Whether it changed it; an error if GitHub refused a change.
+    /// works on it now. `said`, the issue's node id and a comment, is posted first, then the
+    /// Agent field is cleared and the status changed last: a change GitHub refuses stops there,
+    /// leaving the issue In progress for the next try to find again, not moved without its
+    /// comment. Whether it changed it; an error if GitHub refused a change.
     pub async fn return_to_earlier_status(
         &self,
         repo: &str,
@@ -97,13 +100,26 @@ impl Tracker {
         item: &str,
         earlier: Option<&str>,
         open: bool,
+        said: Option<(&str, &str)>,
     ) -> Result<bool> {
-        if self.api.working().runs(&self.config.host, repo, number) > 0 {
+        if self.api.working().runs(&self.config.host, repo, number) > 0
+            || step_in_use(&self.config.host, repo, number)
+        {
             return Ok(false);
         }
-        let ops = self.back_from_in_progress_ops(item, earlier, open);
-        for result in self.run_ops("BackFromInProgress", ops).await {
-            result.with_context(|| format!("taking #{number} back from In progress"))?;
+        if let Some((id, body)) = said {
+            let ops = vec![tracking_comment(id, body)];
+            for result in self.run_ops("LeftComment", ops).await {
+                result.with_context(|| format!("saying what is left on {repo}#{number}"))?;
+            }
+        }
+        let status = self
+            .earlier_status(earlier, open)
+            .and_then(|name| self.status_named_op(item, &name));
+        for op in [self.clear_agent_op(item), status].into_iter().flatten() {
+            for result in self.run_ops("BackFromInProgress", vec![op]).await {
+                result.with_context(|| format!("taking #{number} back from In progress"))?;
+            }
         }
         Ok(true)
     }
@@ -491,7 +507,8 @@ impl Tracker {
     /// Puts issues and pull requests of the repository on the board (see
     /// [`AddItems`]). Those not on it are added, and those without a status get one
     /// from their state: open issues to do, open pull requests in review, closed and
-    /// merged ones done. Statuses already set stay.
+    /// merged ones done. Statuses already set stay, and so do those on the board when only
+    /// the open issues not on it are chosen.
     pub async fn add_to_board(&self, which: &AddItems) -> Result<AddResult> {
         self.add_to_board_with(which, &|_, _| true).await
     }
@@ -509,8 +526,11 @@ impl Tracker {
         let already: Vec<bool> = found.iter().map(|c| c.item.is_some()).collect();
         let mut status: Vec<Option<String>> = found.iter().map(|c| c.status.clone()).collect();
         let mut result = AddResult::default();
+        // The open issues not on the board leave those on it as they are, as counted.
+        let only_new =
+            which.open_issues && !which.open && !which.closed && which.numbers.is_empty();
         let unset: Vec<usize> = (0..found.len())
-            .filter(|i| already[*i] && status[*i].is_none())
+            .filter(|i| !only_new && already[*i] && status[*i].is_none())
             .collect();
         self.give_statuses(&found, &unset, &mut status, &mut result.problems)
             .await;
@@ -535,7 +555,7 @@ impl Tracker {
             }
             self.give_statuses(&found, &put, &mut status, &mut result.problems)
                 .await;
-            done += batch.len();
+            done += put.len();
         }
         if !result.stopped {
             progress(done, total);
@@ -574,20 +594,20 @@ impl Tracker {
             };
             let wanted = Self::status_for(c);
             if let Some(op) = self.status_op(item, wanted) {
-                ops.push((c.number, op));
-                status[i] = field.and_then(|f| f.option_name(wanted));
+                ops.push(((i, wanted), op));
             }
         }
         if ops.is_empty() {
             return;
         }
-        let (numbers, ops): (Vec<u64>, Vec<Op>) = ops.into_iter().unzip();
-        for (n, r) in numbers
+        let (given, ops): (Vec<(usize, Status)>, Vec<Op>) = ops.into_iter().unzip();
+        for ((i, wanted), r) in given
             .into_iter()
             .zip(self.run_ops("BoardStatuses", ops).await)
         {
-            if let Err(e) = r {
-                problems.push(format!("#{n}'s status: {e:#}"));
+            match r {
+                Ok(_) => status[i] = field.and_then(|f| f.option_name(wanted)),
+                Err(e) => problems.push(format!("#{}'s status: {e:#}", found[i].number)),
             }
         }
     }
@@ -965,14 +985,22 @@ mod tests {
         assert_eq!(statuses(&fake, 1..=7), ["Todo"; 7]);
         assert_eq!(*fake.add_requests.lock().unwrap(), [7, 5, 2]);
 
-        // Adds that keep failing are each a problem, once.
+        // Adds that keep failing are each a problem, once, and none counts as added.
         let fake = Fake::with(&[issue(1, true, None), issue(2, false, None)]);
         fake.add_failures
             .lock()
             .unwrap()
             .extend([false, false, false]);
         let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
-        let added = tracker.add_to_board(&every).await.unwrap();
+        let seen = Mutex::new(Vec::new());
+        let added = tracker
+            .add_to_board_with(&every, &|done, total| {
+                seen.lock().unwrap().push((done, total));
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(0, 2), (0, 2)]);
         assert_eq!(added.problems.len(), 2, "{:?}", added.problems);
         assert!(added.problems[0].starts_with("#1: ") && added.problems[0].contains("HTTP 502"));
         assert!(added.added.is_empty());
@@ -1001,6 +1029,10 @@ mod tests {
             },
             issue(2804, true),
             issue(2805, false),
+            FakeIssue {
+                item: Some("PVTI6".into()),
+                ..issue(6, true)
+            },
         ]);
         let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
         let adds = || fake.calls("addProjectV2ItemById").len();
@@ -1016,21 +1048,23 @@ mod tests {
             preview,
             AddPreview {
                 adding: 2,
-                on_board: 1,
-                text: "Adds 2 items: 2 open issues to Todo. 1 is on the board already.".into(),
+                on_board: 2,
+                text: "Adds 2 items: 2 open issues to Todo. 2 are on the board already.".into(),
             }
         );
         assert_eq!(adds(), 0, "counting adds nothing");
         let added = tracker.add_to_board(&open_issues).await.unwrap();
         let numbers = |r: &AddResult| r.added.iter().map(|a| a.number).collect::<Vec<_>>();
-        assert_eq!(numbers(&added), [1, 2, 2804]);
+        assert_eq!(numbers(&added), [1, 2, 6, 2804]);
         assert_eq!(
             added.summary(),
-            "Added 2 items: 2 open issues to Todo. 1 is on the board already."
+            "Added 2 items: 2 open issues to Todo. 2 are on the board already."
         );
         assert_eq!(adds(), 2);
-        // No closed issue and no pull request.
+        // No closed issue and no pull request, and one on the board without a status keeps
+        // none, as counted.
         assert_eq!((fake.status(3), fake.status(4)), (None, None));
+        assert_eq!(fake.status(6), None);
 
         // Typed numbers: those only, each once.
         let typed = AddItems {

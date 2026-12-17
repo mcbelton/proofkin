@@ -329,18 +329,20 @@ struct SelectField {
 impl SelectField {
     /// The option for `status` (In review falls back to In progress).
     fn option(&self, status: Status) -> Option<&str> {
-        let find = |s: Status| {
-            s.names().iter().find_map(|wanted| {
-                self.options
-                    .iter()
-                    .find(|(_, name)| norm(name) == *wanted)
-                    .map(|(id, _)| id.as_str())
-            })
-        };
-        find(status).or_else(|| {
+        self.exact(status).or_else(|| {
             (status == Status::InReview)
-                .then(|| find(Status::InProgress))
+                .then(|| self.exact(Status::InProgress))
                 .flatten()
+        })
+    }
+
+    /// The option for `status` itself, with no fallback.
+    fn exact(&self, status: Status) -> Option<&str> {
+        status.names().iter().find_map(|wanted| {
+            self.options
+                .iter()
+                .find(|(_, name)| norm(name) == *wanted)
+                .map(|(id, _)| id.as_str())
         })
     }
 
@@ -1154,6 +1156,16 @@ fn made_by_a_run(issue: &Issue) -> bool {
 static IN_USE: std::sync::Mutex<std::collections::BTreeSet<(String, String, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Whether a run in this process works on issue `repo#number` on `host` now as one of its
+/// steps' issues (see [`IN_USE`]).
+fn step_in_use(host: &str, repo: &str, number: u64) -> bool {
+    let key = (host.to_owned(), repo.to_ascii_lowercase(), number);
+    IN_USE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .contains(&key)
+}
+
 /// A run's claim on its step issues (see [`IN_USE`]), given up when the run is dropped:
 /// when it has ended, or was cancelled.
 #[derive(Debug)]
@@ -1185,6 +1197,13 @@ impl Claim {
         }
         self.issues.insert(key);
         true
+    }
+
+    /// Whether another run in this process works on issue `repo#number` as one of its steps'
+    /// issues.
+    fn others_use(&self, repo: &str, number: u64) -> bool {
+        let key = (self.host.clone(), repo.to_ascii_lowercase(), number);
+        !self.issues.contains(&key) && step_in_use(&key.0, &key.1, key.2)
     }
 }
 
@@ -1229,6 +1248,8 @@ impl WorkingIssues {
 struct Working {
     api: Arc<dyn Api>,
     key: (String, String, u64),
+    /// Given up already, as its run ended (see [`Working::release`]).
+    released: bool,
 }
 
 impl Working {
@@ -1248,25 +1269,35 @@ impl Working {
             *runs += 1;
             earlier.clone()
         };
-        (Self { api, key }, earlier)
+        (
+            Self {
+                api,
+                key,
+                released: false,
+            },
+            earlier,
+        )
     }
 
-    /// Whether another run works on its issue now.
-    fn shared(&self) -> bool {
-        let working = self.api.working().lock();
-        working.get(&self.key).is_some_and(|(runs, _)| *runs > 1)
-    }
-}
-
-impl Drop for Working {
-    fn drop(&mut self) {
+    /// Gives up the hold as its run ends: whether another run still works on its issue. In
+    /// one step, so of runs on the issue that end at once, only the last finds none.
+    fn release(&mut self) -> bool {
         let mut working = self.api.working().lock();
-        if let Some((runs, _)) = working.get_mut(&self.key) {
+        if !std::mem::replace(&mut self.released, true)
+            && let Some((runs, _)) = working.get_mut(&self.key)
+        {
             *runs -= 1;
             if *runs == 0 {
                 working.remove(&self.key);
             }
         }
+        working.get(&self.key).is_some_and(|(runs, _)| *runs > 0)
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

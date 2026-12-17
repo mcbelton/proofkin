@@ -9,8 +9,10 @@
 //! with a label, or turns it off (see [`NewIssueFilter`]).
 //!
 //! What is new is what was filed after the last look: the tracker keeps the newest issue
-//! number it looked at ([`NewIssues::after`]). Its first look only notes that number, so the
-//! issues filed before it stay where they are (Add existing issues puts them on the board).
+//! number it looked at ([`NewIssues::after`]). Linking it notes the newest issue there then
+//! (or its first look, when that couldn't be read, notes it and adds none), so the issues filed
+//! before stay where they are (Add existing issues puts them on the board), and those filed
+//! after go on it, even those filed before its first look.
 //! An issue filed in the last [`GRACE_MINUTES`] waits for the next look: Proofkin puts the issues it
 //! files on the board itself, with their own status, moments after it makes them. One that
 //! couldn't be put on the board is tried again at the next look.
@@ -25,7 +27,7 @@ const PAGE: usize = 50;
 /// The most pages one look reads.
 const MAX_PAGES: usize = 10;
 
-const NEW_ISSUES_QUERY: &str = "query NewIssues($owner: String!, $name: String!, $first: Int!, $after: String) { repository(owner: $owner, name: $name) { issues(first: $first, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage endCursor } nodes { id number title state createdAt author { login } authorAssociation labels(first: 20) { nodes { name } } projectItems(first: 20) { nodes { id project { id } } } } } } }";
+const NEW_ISSUES_QUERY: &str = "query NewIssues($owner: String!, $name: String!, $first: Int!, $after: String, $status: String!) { repository(owner: $owner, name: $name) { issues(first: $first, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage endCursor } nodes { id number title state createdAt author { login } authorAssociation labels(first: 20) { nodes { name } } projectItems(first: 20) { nodes { id project { id } status: fieldValueByName(name: $status) { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } } }";
 
 /// Which of its repository's new issues a tracker puts on its board, and up to which issue it
 /// has looked (see the [module](self)).
@@ -127,6 +129,9 @@ struct Filed {
     created: Option<DateTime<Utc>>,
     labels: Vec<String>,
     on_board: bool,
+    /// Its item on the board when it is on it without a status, as a look whose status
+    /// GitHub refused leaves it.
+    unset_item: Option<String>,
     /// Filed by the tracker's account or by someone who can push to the repository.
     trusted: bool,
 }
@@ -186,9 +191,14 @@ impl Tracker {
         let newest = filed.iter().map(|f| f.number).max().unwrap_or(after);
         let mut waiting: Vec<u64> = Vec::new();
         let mut adding: Vec<&Filed> = Vec::new();
+        // Each one on the board now, its item, and whether it was on it already.
+        let mut put: Vec<(&Filed, String, bool)> = Vec::new();
         for f in &filed {
             let labels: Vec<&str> = f.labels.iter().map(String::as_str).collect();
-            if !f.open || f.on_board || !f.trusted || !setting.add.takes(&labels) {
+            // One on the board keeps its status; one there without a status, as a look whose
+            // status GitHub refused leaves it, gets one.
+            let placed = f.on_board && f.unset_item.is_none();
+            if !f.open || placed || !f.trusted || !setting.add.takes(&labels) {
                 continue;
             }
             if f.created
@@ -197,35 +207,37 @@ impl Tracker {
                 waiting.push(f.number);
                 continue;
             }
-            adding.push(f);
+            match &f.unset_item {
+                Some(item) => put.push((f, item.clone(), true)),
+                None => adding.push(f),
+            }
         }
         adding.sort_by_key(|f| f.number);
         let ids: Vec<String> = adding.iter().map(|f| f.id.clone()).collect();
-        let mut ops = Vec::new();
-        let mut put = Vec::new();
         for (f, item) in adding.into_iter().zip(self.board_add(&ids).await) {
             match item {
-                Ok(item) => {
-                    if let Some(op) = self.status_op(&item, Status::Todo) {
-                        ops.push((f.number, op));
-                    }
-                    put.push(f);
-                }
+                Ok(item) => put.push((f, item, false)),
                 Err(e) => {
                     result.problems.push(format!("#{}: {e:#}", f.number));
                     waiting.push(f.number);
                 }
             }
         }
-        let (numbers, ops): (Vec<u64>, Vec<Op>) = ops.into_iter().unzip();
+        put.sort_by_key(|(f, _, _)| f.number);
+        let (numbers, ops): (Vec<u64>, Vec<Op>) = put
+            .iter()
+            .filter_map(|(f, item, _)| Some((f.number, self.status_op(item, Status::Todo)?)))
+            .unzip();
         let mut unset = HashSet::new();
         for (n, r) in numbers
             .into_iter()
             .zip(self.run_ops("NewIssueStatuses", ops).await)
         {
+            // One whose status GitHub refused is looked at again next time.
             if let Err(e) = r {
                 result.problems.push(format!("#{n}'s status: {e:#}"));
                 unset.insert(n);
+                waiting.push(n);
             }
         }
         let todo = board
@@ -234,18 +246,34 @@ impl Tracker {
             .and_then(|f| f.option_name(Status::Todo));
         result.added = put
             .into_iter()
-            .map(|f| Added {
+            .map(|(f, _, already)| Added {
                 number: f.number,
                 kind: "issue",
                 title: f.title.clone(),
                 open: true,
                 status: todo.clone().filter(|_| !unset.contains(&f.number)),
-                already: false,
+                already,
             })
             .collect();
         // What waits is looked at again next time, and what was filed after it with it.
         result.after = Some(waiting.iter().min().map_or(newest, |n| n - 1));
         Ok(result)
+    }
+
+    /// Notes the newest issue of the repository as where looks for new issues start, as the
+    /// tracker is linked (see [`prepare_link`]): those filed after it go on the board at the
+    /// first look. Nothing without a board, or when the issues can't be read: the first look
+    /// notes it then.
+    pub(super) async fn note_newest_issue(&mut self) {
+        if self.config.new_issues.after.is_some() {
+            return;
+        }
+        let Some(board) = &self.board else {
+            return;
+        };
+        if let Ok((newest, _)) = self.filed_page(board, 1, Value::Null).await {
+            self.config.new_issues.after = Some(newest.first().map_or(0, |f| f.number));
+        }
     }
 
     /// A page of the repository's issues, newest first, and the cursor of the next.
@@ -256,11 +284,16 @@ impl Tracker {
         cursor: Value,
     ) -> Result<(Vec<Filed>, Option<Value>)> {
         let (owner, name) = self.config.repo.split_once('/').unwrap_or_default();
+        let status = board
+            .status
+            .as_ref()
+            .map_or("Status", |field| field.name.as_str());
         let data = self
             .api
             .graphql(
                 NEW_ISSUES_QUERY,
-                json!({ "owner": owner, "name": name, "first": first, "after": cursor }),
+                json!({ "owner": owner, "name": name, "first": first, "after": cursor,
+                        "status": status }),
             )
             .await?
             .ok()
@@ -282,6 +315,10 @@ impl Tracker {
                         .cloned()
                         .unwrap_or_default()
                 };
+                let items = names("/projectItems/nodes");
+                let item = items
+                    .iter()
+                    .find(|i| i.pointer("/project/id").and_then(Value::as_str) == Some(&board.id));
                 Some(Filed {
                     id: text("id").to_owned(),
                     number: v.get("number")?.as_u64()?,
@@ -294,9 +331,10 @@ impl Tracker {
                         .iter()
                         .filter_map(|l| l.get("name")?.as_str().map(str::to_owned))
                         .collect(),
-                    on_board: names("/projectItems/nodes").iter().any(|i| {
-                        i.pointer("/project/id").and_then(Value::as_str) == Some(&board.id)
-                    }),
+                    on_board: item.is_some(),
+                    unset_item: item
+                        .filter(|i| board.status.is_some() && i.pointer("/status/name").is_none())
+                        .and_then(|i| i.get("id")?.as_str().map(str::to_owned)),
                     trusted: trusted_author(
                         v.pointer("/author/login").and_then(Value::as_str),
                         v.get("authorAssociation").and_then(Value::as_str),
@@ -580,6 +618,63 @@ mod tests {
             numbers(&retried),
             [(2, Some("Todo".into())), (3, Some("Todo".into()))]
         );
+    }
+
+    #[tokio::test]
+    async fn an_issue_filed_between_linking_and_the_first_look_goes_on_the_board() {
+        let fake = Fake::with(&[issue(1, true), issue(2, true)]);
+        let mut tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        tracker.note_newest_issue().await;
+        assert_eq!(tracker.config.new_issues.after, Some(2));
+        fake.issues.lock().unwrap().insert(3, issue(3, true));
+        let first = look(&fake, &tracker.config.new_issues, later()).await;
+        assert_eq!(numbers(&first), [(3, Some("Todo".into()))]);
+        assert_eq!(fake.status(2), None, "filed before the link");
+        assert_eq!(first.after, Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_new_issue_whose_status_github_refused_gets_it_at_the_next_look() {
+        let fake = Fake::with(&[
+            issue(1, true),
+            issue(2, true),
+            FakeIssue {
+                item: Some("PVTI3".into()),
+                status: Some("👀 In review".into()),
+                ..issue(3, true)
+            },
+            issue(4, true),
+        ]);
+        fake.refuse_statuses.lock().unwrap().push(2);
+        let seen = NewIssues {
+            after: Some(1),
+            ..NewIssues::default()
+        };
+        let config = TrackerConfig {
+            new_issues: seen,
+            ..config()
+        };
+        let tracker = Tracker::connect(fake.clone(), config).await.unwrap();
+        let first = tracker.add_new_issues(later()).await.unwrap();
+        assert_eq!(first.problems.len(), 1, "{:?}", first.problems);
+        assert!(first.problems[0].starts_with("#2's status: "));
+        assert_eq!(numbers(&first), [(2, None), (4, Some("Todo".into()))]);
+        assert_eq!(fake.status(2), None);
+        // #2 is looked at again, and what was filed after it with it.
+        assert_eq!(first.after, Some(1));
+
+        fake.refuse_statuses.lock().unwrap().clear();
+        let seen = NewIssues {
+            after: first.after,
+            ..NewIssues::default()
+        };
+        let next = look(&fake, &seen, later()).await;
+        assert_eq!(numbers(&next), [(2, Some("Todo".into()))]);
+        assert!(next.added[0].already);
+        assert_eq!(fake.status(2).as_deref(), Some("Todo"));
+        assert_eq!(fake.status(3).as_deref(), Some("👀 In review"));
+        assert_eq!(fake.calls("addProjectV2ItemById").len(), 2);
+        assert_eq!(next.after, Some(4));
     }
 
     #[tokio::test]
