@@ -146,6 +146,21 @@ pub(crate) struct KeptRound {
     /// The development fact of `commit`, for the boss once the round pushed it (#1550): the
     /// failed check a CI fix fixed, or the threads a review round fixed. None without a commit.
     pub(crate) fact: Option<crate::repo_lessons::Observed>,
+    /// What merging the latest base into `commit` right before its push did (#2804), once a
+    /// try did it: a later try pushes the same.
+    pub(crate) late: Option<LateMerge>,
+}
+
+/// What merging the latest commit of a pull request's base into the commit a round, or the
+/// step opening the pull request, is about to push did (#2804).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LateMerge {
+    /// The merge commit, on the commit, that the push publishes as the branch's head: none
+    /// when the commit had the base already, or when the push leaves the base out.
+    pub(crate) commit: Option<String>,
+    /// What the round's report says of it: the base it took and what its checks found, or why
+    /// it left it out.
+    pub(crate) note: Option<String>,
 }
 
 /// A review round's reply to one of its threads, kept with its work ([`KeptRound`]).
@@ -195,14 +210,23 @@ impl KeptRound {
         self.replies.iter().any(|reply| reply.replied)
     }
 
+    /// The commit its push publishes as the branch's head: the merge of the latest base made
+    /// right before it (#2804), else the work's commit.
+    pub(crate) fn tip(&self) -> Option<&String> {
+        self.late
+            .as_ref()
+            .and_then(|late| late.commit.as_ref())
+            .or(self.commit.as_ref())
+    }
+
     /// What a try on the pull request's head `head` does with the work. A head that is the
-    /// work's commit shows that GitHub has it, though the push's answer was lost.
+    /// commit its push publishes shows that GitHub has it, though the push's answer was lost.
     pub(crate) fn on_head(&mut self, head: &str) -> KeptOn {
-        if self.commit.as_deref() == Some(head) {
+        if self.tip().is_some_and(|tip| tip == head) {
             self.pushed = true;
             return KeptOn::GoesOn;
         }
-        let on = match &self.commit {
+        let on = match self.tip() {
             Some(commit) if self.pushed => commit,
             _ => &self.head,
         };
@@ -570,6 +594,7 @@ mod tests {
             report: String::new(),
             replies: Vec::new(),
             fact: None,
+            late: None,
         };
         assert_eq!(kept.on_head(&head), KeptOn::GoesOn);
         assert_eq!(kept.on_head(&moved), KeptOn::Redo);
@@ -608,6 +633,7 @@ mod tests {
             report: String::new(),
             replies: Vec::new(),
             fact: None,
+            late: None,
         };
         assert!(kept().fixes("test", &head));
         assert!(!kept().fixes("lint", &head));

@@ -681,6 +681,7 @@ fn suite_in_round(ledger: &RunLedger) -> Vec<Flag> {
                         Some(RoundKind::Ci) => "CI-fix round",
                         Some(RoundKind::Review) => "review round",
                         Some(RoundKind::Conflict) => "conflict round",
+                        Some(RoundKind::Update) => "update round",
                         Some(RoundKind::Other) | None => "round",
                     };
                     let says = format!(

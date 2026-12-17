@@ -152,6 +152,39 @@ enum Case {
     /// run its owner's Resume starts holds the merge the audit log says it held, until
     /// released.
     HeldAudited,
+    /// The boss's merge queue asks for main merged in, which merges cleanly: the round runs
+    /// the step's own check, and leaves the suite and the folder's pull request check to CI
+    /// (#2849).
+    UpdateOwnChecks,
+    /// As `UpdateOwnChecks`, but the step's own check fails on the worker at main too.
+    UpdateWorkerFailure,
+    /// As `UpdateOwnChecks`, but the merge breaks the step's own check: a fix commit follows.
+    UpdateMergeBreaks,
+    /// The pull request merges while its update round runs, which then pushes nothing; the
+    /// worker's next look at it is an hour away (#2805).
+    UpdateMergedMeanwhile,
+    /// Main moved on after the step's work was committed: the step opens its pull request
+    /// with main merged in, checked with the step's own check (#2804).
+    OpenMerged,
+    /// As `OpenMerged`, but CI failed on main's new commit: the step opens its pull request
+    /// without it, and says why (#2804).
+    OpenBaseFailed,
+    /// As `UpdateOwnChecks`, but main moves on again while the round checks its merge: the
+    /// round merges that too right before its push (#2804).
+    UpdateMainMovesAgain,
+    /// A review round's model runs while main moves on: the round merges it right before
+    /// its push (#2804).
+    ReviewMainMoves,
+    /// A CI fix's model runs while main moves on: the round merges it right before its push
+    /// (#2804).
+    CiMainMoves,
+}
+
+/// Main moves on, with a file no pull request changes: its new commit.
+fn move_main(seed: &Path, file: &str) -> String {
+    commit(seed, file, "main\n", "Main moves");
+    git(seed, &["push", "-q", "origin", "main"]);
+    git(seed, &["rev-parse", "HEAD"])
 }
 
 /// The prompt of a task that only holds one of the worker's task slots until it is cancelled.
@@ -176,11 +209,14 @@ impl Case {
     }
 
     fn reviews(self) -> bool {
-        matches!(self, Self::ReviewBaseline | Self::ReviewRegression)
+        matches!(
+            self,
+            Self::ReviewBaseline | Self::ReviewRegression | Self::ReviewMainMoves
+        )
     }
 
     fn fixes_ci(self) -> bool {
-        matches!(self, Self::WaitLoad | Self::CiBaseline)
+        matches!(self, Self::WaitLoad | Self::CiBaseline | Self::CiMainMoves)
     }
 
     /// The repository's plan conventions say `checks: ci`: its pull requests' CI runs the
@@ -247,6 +283,8 @@ struct Resolver {
     gh: PathBuf,
     calls: AtomicUsize,
     finish_ci: Notify,
+    /// The clone the model pushes main from while it runs (#2804).
+    main: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -300,6 +338,9 @@ impl Executor for Resolver {
                 ctx.workspace.join("README.md"),
                 readme_with("review fixed", "last"),
             )?;
+            if self.case == Case::ReviewMainMoves {
+                move_main(self.main.as_ref().unwrap(), "from-main.txt");
+            }
             return Ok(Ran::new(
                 r#"[{"thread_id":"review-1","answer":"fixed","reply":"Updated the README."}]"#,
                 None,
@@ -320,6 +361,9 @@ impl Executor for Resolver {
                 ctx.workspace.join("README.md"),
                 readme_with("both intents", "last"),
             )?;
+            if self.case == Case::CiMainMoves {
+                move_main(self.main.as_ref().unwrap(), "from-main.txt");
+            }
             return Ok(Ran::new("Reason: fixed the failed check", None));
         }
         if task
@@ -340,6 +384,7 @@ impl Executor for Resolver {
             let helper = ctx.workspace.join("helper.txt");
             match self.case {
                 Case::FixCommit => fs::write(helper, "name\nci_checks\n")?,
+                Case::UpdateMergeBreaks => fs::write(ctx.workspace.join("fixed.txt"), "fixed\n")?,
                 Case::FixFails | Case::OutsideFails => fs::write(helper, "name\nwrong\n")?,
                 Case::CheckFailure => fs::write(readme, readme_with("still not fixed", "last"))?,
                 Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => fs::write(
@@ -454,6 +499,30 @@ impl PullRequests for FastPulls {
         self.inner.open(share, ask, issues, asked).await
     }
 
+    fn opens_on_merge(&self, share: &str) -> bool {
+        matches!(self.case, Case::OpenMerged | Case::OpenBaseFailed)
+            && self.inner.opens_on_merge(share)
+    }
+
+    async fn open_at(
+        &self,
+        share: &str,
+        ask: &PullRequestAsk,
+        issues: &[String],
+        asked: &Asked,
+        head: Option<&str>,
+    ) -> Result<(Opened, bool)> {
+        let opened = self.inner.open_at(share, ask, issues, asked, head).await?;
+        // GitHub reports the pull request it opened at the merge the step pushed (#2804).
+        if self.case == Case::OpenMerged
+            && let Some(head) = head.filter(|_| opened.1)
+        {
+            let gh = PathBuf::from(std::env::var_os(GH_DIR).unwrap());
+            reply(&gh, "OPEN", "UNKNOWN", head, head);
+        }
+        Ok(opened)
+    }
+
     async fn find(&self, share: &str, ask: &PullRequestAsk) -> Result<Option<Opened>> {
         self.inner.find(share, ask).await
     }
@@ -530,7 +599,11 @@ impl PullRequests for FastPulls {
     }
 
     fn poll(&self) -> Duration {
-        Duration::from_millis(50)
+        if self.case == Case::UpdateMergedMeanwhile {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_millis(50)
+        }
     }
 
     fn maintenance_retry_delays(&self) -> [Duration; 2] {
@@ -724,9 +797,11 @@ fn with_fake_gh(test: &str, cases: &[Case]) {
     });
 }
 
+/// The fake GitHub CLI's folder, in the process [`with_fake_gh_run`] runs a test in.
+const GH_DIR: &str = "PROOFKIN_TEST_UPDATE_GH_DIR";
+
 fn with_fake_gh_run(test: &str, run: impl AsyncFnOnce(&Path)) {
-    const DIR: &str = "PROOFKIN_TEST_UPDATE_GH_DIR";
-    if let Some(gh) = std::env::var_os(DIR) {
+    if let Some(gh) = std::env::var_os(GH_DIR) {
         // Boxed, as in pull_reviews.rs: `block_on` keeps its future on this test thread's
         // stack, and the futures of these tests are large in debug builds.
         tokio::runtime::Builder::new_current_thread()
@@ -814,9 +889,21 @@ if "%~2"=="--method" (
   echo {}
   exit /b 0
 )
+if exist "%~dp0base-checks.json" goto base_checks
 findstr "^" >> "%~dp0calls.jsonl"
 echo. >> "%~dp0calls.jsonl"
 type "%~dp0answer.json"
+goto :eof
+:base_checks
+rem CI on a base commit the step merges right before a push (#2804): base-checks.json.
+set "CALL=%~dp0call-%RANDOM%-%TIME::=%.txt"
+findstr "^" > "%CALL%"
+type "%CALL%" >> "%~dp0calls.jsonl"
+echo. >> "%~dp0calls.jsonl"
+set "ANSWER=%~dp0answer.json"
+findstr /c:"BatchChecks" "%CALL%" > nul && set "ANSWER=%~dp0base-checks.json"
+del "%CALL%"
+type "%ANSWER%"
 goto :eof
 :refused_status
 echo gh: Resource not accessible by integration (HTTP 403) 1>&2
@@ -886,6 +973,16 @@ if [ "$2" = --method ]; then
   echo '{}'
   exit 0
 fi
+if [ -f base-checks.json ]; then
+  # CI on a base commit the step merges right before a push (#2804): base-checks.json.
+  body=$(tee -a calls.jsonl)
+  echo >> calls.jsonl
+  case "$body" in
+    *BatchChecks*) cat base-checks.json; exit $? ;;
+  esac
+  cat answer.json
+  exit $?
+fi
 cat >> calls.jsonl
 echo >> calls.jsonl
 cat answer.json
@@ -907,7 +1004,7 @@ cat answer.json
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", test, "--nocapture"]);
-    let out = Command::envs(&mut child, [(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
+    let out = Command::envs(&mut child, [(GH_DIR, gh), ("PROOFKIN_GH", fake.as_path())])
         .output()
         .unwrap();
     assert!(
@@ -1603,6 +1700,7 @@ impl StoppedPull<'_> {
             gh: self.gh.to_owned(),
             calls: AtomicUsize::new(0),
             finish_ci: Notify::new(),
+            main: None,
         }));
         // A takeover doesn't need this folder owner's permission to open a PR.
         config.shares.set_pull_requests(folder, true, true).unwrap();
@@ -3062,6 +3160,22 @@ fn a_ci_fix_needs_a_person_when_its_check_also_fails_without_the_fix() {
 }
 
 #[test]
+fn a_review_round_merges_the_base_it_moved_to_right_before_its_push() {
+    with_fake_gh(
+        "a_review_round_merges_the_base_it_moved_to_right_before_its_push",
+        &[Case::ReviewMainMoves],
+    );
+}
+
+#[test]
+fn a_ci_fix_merges_the_base_it_moved_to_right_before_its_push() {
+    with_fake_gh(
+        "a_ci_fix_merges_the_base_it_moved_to_right_before_its_push",
+        &[Case::CiMainMoves],
+    );
+}
+
+#[test]
 fn a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it() {
     with_fake_gh_run(
         "a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it",
@@ -3634,6 +3748,8 @@ async fn run_case(gh: &Path, case: Case) {
         ),
         Case::ReviewRegression if cfg!(windows) => r#"findstr /c:"ours" README.md"#,
         Case::ReviewRegression => "grep -F 'ours' README.md",
+        Case::ReviewMainMoves if cfg!(windows) => r#"findstr /c:"review fixed" README.md"#,
+        Case::ReviewMainMoves => "grep -F 'review fixed' README.md",
         Case::CheckTimeout | Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
             concat!(
                 r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
@@ -3742,6 +3858,7 @@ async fn run_case(gh: &Path, case: Case) {
         gh: gh.to_owned(),
         calls: AtomicUsize::new(0),
         finish_ci: Notify::new(),
+        main: matches!(case, Case::ReviewMainMoves | Case::CiMainMoves).then(|| seed.clone()),
     });
     let mut worker = AgentConfig::new("worker", worker_key);
     worker.network = Network::Local;
@@ -3946,7 +4063,29 @@ async fn run_case(gh: &Path, case: Case) {
         let head = bare_git(&origin, &["rev-parse", BRANCH]);
         let summary = comments(gh).join(" ");
         let calls = fs::read_to_string(gh.join("calls.jsonl")).unwrap();
-        if case == Case::ReviewBaseline {
+        if case == Case::ReviewMainMoves {
+            // The fix, with main as it was once the model was done merged in right before the
+            // push (#2804).
+            let main = git(&seed, &["rev-parse", "HEAD"]);
+            let parents = bare_git(&origin, &["show", "-s", "--format=%P", &head]);
+            let fix = parents.split(' ').next().unwrap().to_owned();
+            assert_eq!(parents, format!("{fix} {main}"), "{summary}");
+            assert_eq!(
+                bare_git(&origin, &["show", "-s", "--format=%P", &fix]),
+                signed
+            );
+            assert!(
+                bare_git(&origin, &["show", &format!("{head}:README.md")])
+                    .starts_with("review fixed")
+            );
+            let short: String = main.chars().take(7).collect();
+            assert!(
+                summary.contains(&format!("Merged main at `{short}` right before the push.")),
+                "{summary}"
+            );
+            assert!(summary.contains("1 fixed, 0 declined"), "{summary}");
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+        } else if case == Case::ReviewBaseline {
             assert_ne!(head, signed, "the review fix was not pushed");
             assert_eq!(
                 bare_git(&origin, &["show", "-s", "--format=%P", &head]),
@@ -3980,10 +4119,12 @@ async fn run_case(gh: &Path, case: Case) {
         reply(gh, "MERGED", "MERGEABLE", &initial, &head);
         let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
         assert!(done.ok, "{}", done.output);
-        assert!(progress.iter().any(|p| {
-            p.text
-                .contains("checking whether both-intents fails without the change")
-        }));
+        let checked = if case == Case::ReviewMainMoves {
+            "before the push: checking the merge"
+        } else {
+            "checking whether both-intents fails without the change"
+        };
+        assert!(progress.iter().any(|p| p.text.contains(checked)));
         assert_eq!(git(&clone, &["worktree", "list"]).lines().count(), 1);
         boss.shutdown().await;
         worker.shutdown().await;
@@ -4053,6 +4194,23 @@ async fn run_case(gh: &Path, case: Case) {
             );
         } else {
             assert_ne!(head, signed, "the CI fix was not pushed");
+        }
+        if case == Case::CiMainMoves {
+            // As for a review round (#2804).
+            let main = git(&seed, &["rev-parse", "HEAD"]);
+            let parents = bare_git(&origin, &["show", "-s", "--format=%P", &head]);
+            let fix = parents.split(' ').next().unwrap().to_owned();
+            let summary = comments(gh).join(" ");
+            assert_eq!(parents, format!("{fix} {main}"), "{summary}");
+            assert_eq!(
+                bare_git(&origin, &["show", "-s", "--format=%P", &fix]),
+                signed
+            );
+            let short: String = main.chars().take(7).collect();
+            assert!(
+                summary.contains(&format!("Merged main at `{short}` right before the push.")),
+                "{summary}"
+            );
         }
 
         reply(gh, "MERGED", "MERGEABLE", &initial, &head);
@@ -4926,6 +5084,529 @@ async fn run_case(gh: &Path, case: Case) {
         );
         assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), head);
     }
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+#[test]
+fn a_requested_update_runs_only_the_steps_own_checks_and_leaves_the_suite_to_ci() {
+    with_fake_gh_run(
+        "a_requested_update_runs_only_the_steps_own_checks_and_leaves_the_suite_to_ci",
+        async |gh| run_update(gh, Case::UpdateOwnChecks).await,
+    );
+}
+
+#[test]
+fn a_requested_update_reports_a_check_that_fails_at_the_base_too_as_the_workers() {
+    with_fake_gh_run(
+        "a_requested_update_reports_a_check_that_fails_at_the_base_too_as_the_workers",
+        async |gh| run_update(gh, Case::UpdateWorkerFailure).await,
+    );
+}
+
+#[test]
+fn a_requested_update_whose_merge_breaks_its_own_check_pushes_a_fix_commit_checked_alike() {
+    with_fake_gh_run(
+        "a_requested_update_whose_merge_breaks_its_own_check_pushes_a_fix_commit_checked_alike",
+        async |gh| run_update(gh, Case::UpdateMergeBreaks).await,
+    );
+}
+
+#[test]
+fn a_pull_request_merged_during_an_update_round_ends_its_step_at_once() {
+    with_fake_gh_run(
+        "a_pull_request_merged_during_an_update_round_ends_its_step_at_once",
+        async |gh| run_update(gh, Case::UpdateMergedMeanwhile).await,
+    );
+}
+
+#[test]
+fn a_step_opens_its_pull_request_with_the_latest_base_merged_and_checked() {
+    with_fake_gh_run(
+        "a_step_opens_its_pull_request_with_the_latest_base_merged_and_checked",
+        async |gh| run_update(gh, Case::OpenMerged).await,
+    );
+}
+
+#[test]
+fn a_base_commit_whose_ci_failed_is_not_merged_in_before_the_push() {
+    with_fake_gh_run(
+        "a_base_commit_whose_ci_failed_is_not_merged_in_before_the_push",
+        async |gh| run_update(gh, Case::OpenBaseFailed).await,
+    );
+}
+
+#[test]
+fn an_update_round_merges_the_base_again_when_it_moved_on_during_the_round() {
+    with_fake_gh_run(
+        "an_update_round_merges_the_base_again_when_it_moved_on_during_the_round",
+        async |gh| run_update(gh, Case::UpdateMainMovesAgain).await,
+    );
+}
+
+/// A check that runs `script` with node, in a file of its own in `dir`.
+fn script_check(dir: &Path, script: &str) -> String {
+    let path = dir.join("check.cjs");
+    fs::write(&path, script).unwrap();
+    format!(r#"node "{}""#, path.display())
+}
+
+/// The lines of the log a [`logged_check`] in `dir` wrote: one for each time it ran.
+fn check_runs(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("check-runs.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The boss's merge queue asks the worker to merge main into the step's pull request, which
+/// doesn't conflict with it (#2849, #2805).
+async fn run_update(gh: &Path, case: Case) {
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, seed, clone) = local_clones(temp.path());
+    let initial = git(&clone, &["rev-parse", "HEAD"]);
+    let dir = |name: &str| {
+        let dir = temp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let (own_dir, suite_dir, lint_dir) = (dir("own"), dir("suite"), dir("lint"));
+    let own = match case {
+        Case::UpdateOwnChecks | Case::OpenMerged | Case::OpenBaseFailed => {
+            logged_check(&own_dir, "false", false)
+        }
+        Case::UpdateWorkerFailure => logged_check(&own_dir, "false", true),
+        // Main moves on again the first time it runs: while the round checks its merge.
+        Case::UpdateMainMovesAgain => script_check(
+            &own_dir,
+            &format!(
+                "const fs = require('node:fs');
+const marker = {marker};
+if (!fs.existsSync(marker)) {{
+    fs.writeFileSync(marker, '');
+    const seed = {seed};
+    const git = (...args) => require('node:child_process').execFileSync('git', ['-C', seed, ...args]);
+    fs.writeFileSync(require('node:path').join(seed, 'again.txt'), 'main' + String.fromCharCode(10));
+    git('add', '--', 'again.txt');
+    git('-c', 'user.name=test', '-c', 'user.email=test@test', 'commit', '-qm', 'Main moves again');
+    git('push', '-q', 'origin', 'main');
+}}",
+                marker = serde_json::to_string(&own_dir.join("moved")).unwrap(),
+                seed = serde_json::to_string(&seed).unwrap(),
+            ),
+        ),
+        // The pull request merges while the round checks the merge.
+        Case::UpdateMergedMeanwhile => script_check(
+            &own_dir,
+            &format!(
+                "require('node:fs').copyFileSync({}, {});",
+                serde_json::to_string(&gh.join("merged.json")).unwrap(),
+                serde_json::to_string(&gh.join("answer.json")).unwrap(),
+            ),
+        ),
+        // It fails only with both the change and main's file, until a fix adds `fixed.txt`.
+        Case::UpdateMergeBreaks => script_check(
+            &own_dir,
+            "const fs = require('node:fs');
+if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
+    && fs.existsSync('from-main.txt') && !fs.existsSync('fixed.txt')) {
+    console.error('error: the merge breaks the change');
+    process.exitCode = 1;
+}",
+        ),
+        case => panic!("{case:?} isn't an update"),
+    };
+    // The suite and the folder's pull request check fail, and log that they ran, if they run.
+    let suite = logged_check(&suite_dir, "true", true);
+    let lint = logged_check(&lint_dir, "true", true);
+    let wt = Worktree::create(&clone, &temp.path().join("worktrees"), BRANCH)
+        .await
+        .unwrap();
+    fs::write(wt.path.join("README.md"), readme_with("ours", "last")).unwrap();
+    let (worked, _) = wt.commit("Signed work").await.unwrap();
+    git(&clone, &["push", "-q", "origin", BRANCH]);
+    let signed = worked.commit.as_ref().unwrap().clone();
+    let home = temp.path().join("home");
+    let boss_profile = Profile::open_in(&home.join("profiles"), "boss").unwrap();
+    let boss_key = boss_profile.identity().unwrap();
+    let worker_key = SecretKey::generate();
+    let mut record = Evidence::new(
+        EvidenceKind::Task,
+        "worker",
+        worker_key.public(),
+        boss_key.public(),
+        1,
+    );
+    record.git = Some(worked);
+    record.provider = Some(Provider::Copilot);
+    for (name, command) in [(CHECK, &own), ("test", &suite)] {
+        record.checks.push(CheckResult {
+            name: name.into(),
+            command: command.clone(),
+            exit_code: Some(0),
+            passed: true,
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            millis: 1,
+            output: String::new(),
+            cost: None,
+        });
+    }
+    let record = record.sign("Signed work", &worker_key);
+    wt.note(&signed, &serde_json::to_string(&record).unwrap())
+        .await
+        .unwrap();
+    drop(wt);
+
+    let resolver = Arc::new(Resolver {
+        case,
+        gh: gh.to_owned(),
+        calls: AtomicUsize::new(0),
+        finish_ci: Notify::new(),
+        main: None,
+    });
+    let mut worker = AgentConfig::new("worker", worker_key);
+    worker.network = Network::Local;
+    worker.worktrees_dir = temp.path().join("maintenance");
+    if case == Case::UpdateMergeBreaks {
+        worker.executor = Some(resolver.clone());
+    }
+    let checks: std::collections::BTreeMap<String, String> = [
+        (CHECK.to_owned(), own.clone()),
+        ("test".to_owned(), suite),
+        ("lint".to_owned(), lint),
+    ]
+    .into();
+    let share = worker
+        .shares
+        .add_with("app", &clone, Access::Full, checks, true)
+        .unwrap();
+    let (pulls, _) = test_pulls(&home, share, case);
+    worker.pulls = Some(pulls.clone());
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker
+        .shares
+        .set_pull_request_checks("app", &["lint".into()])
+        .unwrap();
+    worker.trust.allow(TrustedPeer {
+        name: "requester-alias".into(),
+        id: boss_key.public(),
+        addrs: Default::default(),
+        can_delegate: true,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::Full,
+        shares: vec!["app".into()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    let mut boss = AgentConfig::new("boss", boss_key);
+    boss.network = Network::Local;
+    boss.pull_retries = Some(boss_profile.clone());
+    boss.task_ids = Some(boss_profile.task_ids_path());
+    boss.trust.allow(TrustedPeer {
+        name: "worker".into(),
+        id: worker.secret_key.public(),
+        addrs: Default::default(),
+        can_delegate: false,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    fs::write(gh.join("calls.jsonl"), "").unwrap();
+    fs::write(gh.join("statuses.jsonl"), "").unwrap();
+    if matches!(case, Case::OpenMerged | Case::OpenBaseFailed) {
+        // Main moved on after the step's work was committed.
+        move_main(&seed, "from-main.txt");
+        if case == Case::OpenBaseFailed {
+            let failed = json!({"data": {"repository": {"object": {"statusCheckRollup": {
+                "state": "FAILURE",
+                "contexts": {"nodes": [{"name": "ci", "conclusion": "FAILURE"}]}
+            }}}}});
+            fs::write(gh.join("base-checks.json"), failed.to_string()).unwrap();
+        }
+        // No pull request yet: the step opens it.
+        let mut unopened = pull_reply("OPEN", "UNKNOWN", &initial, &signed);
+        let url = unopened["data"]["repository"]["pullRequests"]["nodes"][0]["url"].clone();
+        fs::write(gh.join("create-url.txt"), url.as_str().unwrap()).unwrap();
+        unopened["data"]["repository"]["pullRequests"]["nodes"] = json!([]);
+        fs::write(gh.join("answer.json"), unopened.to_string()).unwrap();
+    } else {
+        reply(gh, "OPEN", "MERGEABLE", &initial, &signed);
+    }
+    let (worker, _worker_events) = Box::pin(Agent::bind(worker)).await.unwrap();
+    let (boss, _boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for(case, "the peer handshake", || {
+        !boss.peers().is_empty() && !worker.peers().is_empty()
+    })
+    .await;
+    let mut task = LlmTask::new(Provider::Copilot, "Open the pull request").in_share("app");
+    task.pull_request = Some(Box::new(PullRequestAsk {
+        branch: BRANCH.into(),
+        commit: signed.clone(),
+        title: "Signed work".into(),
+        signoffs: Vec::new(),
+        reviewers: Vec::new(),
+        update_off: false,
+        comments_off: true,
+        ci_off: false,
+        ci_cancel_off: false,
+        draft: false,
+        labels: Vec::new(),
+        retry_profile: None,
+        takeover: None,
+        boss_merges: false,
+        people: Default::default(),
+        requester_github: None,
+        copilot_review: false,
+        work_item: None,
+        supersedes: Vec::new(),
+        lessons: None,
+    }));
+    let pending = boss
+        .send_task(
+            worker.id(),
+            task,
+            Some(Origin {
+                run: None,
+                plan: None,
+                step: Some("ship".into()),
+                task: None,
+                repair: None,
+            }),
+        )
+        .unwrap();
+    let task_id = pending.task_id();
+    // Each progress's text, and the report of each round that ended.
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rounds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let task = tokio::spawn({
+        let (seen, rounds) = (seen.clone(), rounds.clone());
+        async move {
+            pending
+                .finish(|p| {
+                    seen.lock().unwrap().push(p.text.clone());
+                    rounds.lock().unwrap().extend(p.last_round.clone());
+                })
+                .await
+                .unwrap()
+        }
+    });
+    let polled = || pulls.polled.load(Ordering::SeqCst);
+    let commented = || pulls.commented.load(Ordering::SeqCst);
+    if matches!(case, Case::OpenMerged | Case::OpenBaseFailed) {
+        timeout(wait(), async {
+            while commented() == 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let seen = seen.lock().unwrap();
+            panic!("no comment on the opened pull request; progress: {seen:?}")
+        });
+        let head = bare_git(&origin, &["rev-parse", BRANCH]);
+        let base = git(&seed, &["rev-parse", "HEAD"]);
+        let short: String = base.chars().take(7).collect();
+        let posted = comments(gh).join("\n");
+        if case == Case::OpenBaseFailed {
+            // It opened at the signed work, without main's commit whose CI failed, unchecked.
+            assert_eq!(head, signed, "{posted}");
+            assert!(
+                posted.contains(&format!(
+                    "main moved on to `{short}`, but CI's `ci` failed there, so the push leaves \
+                     it out and keeps the base it has."
+                )),
+                "{posted}"
+            );
+            let calls = fs::read_to_string(gh.join("calls.jsonl")).unwrap();
+            assert!(
+                calls
+                    .lines()
+                    .any(|call| call.contains("BatchChecks") && call.contains(&base)),
+                "{calls}"
+            );
+            assert!(check_runs(&own_dir).is_empty());
+        } else {
+            // It opened at main merged into the signed work, checked with the step's own check.
+            assert_eq!(
+                bare_git(&origin, &["show", "-s", "--format=%P", &head]),
+                format!("{signed} {base}"),
+                "{posted}"
+            );
+            assert!(
+                posted.contains(&format!("Merged main at `{short}` right before the push.")),
+                "{posted}"
+            );
+            assert!(
+                posted.contains(&format!("Checked the merge on this worker with `{CHECK}`.")),
+                "{posted}"
+            );
+            assert_eq!(check_runs(&own_dir), ["baseline"]);
+        }
+        assert!(check_runs(&suite_dir).is_empty());
+        assert!(check_runs(&lint_dir).is_empty());
+        reply(gh, "MERGED", "UNKNOWN", &base, &head);
+        let done = timeout(wait(), task).await.unwrap().unwrap();
+        assert!(done.ok, "{}", done.output);
+        boss.shutdown().await;
+        worker.shutdown().await;
+        return;
+    }
+    if case == Case::UpdateMergedMeanwhile {
+        // Its looks are an hour apart: the step registered its asks once it says it's open,
+        // and only the ask below wakes it.
+        let open = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|text| text.contains("is open: waiting for it to be merged"))
+        };
+        wait_for(case, "the open PR's step to wait", open).await;
+    } else {
+        wait_for(case, "the open PR to be polled", || polled() >= 1).await;
+    }
+    assert!(!task.is_finished());
+
+    // Main moves on, without touching the pull request's files.
+    commit(&seed, "from-main.txt", "main\n", "Main moves");
+    git(&seed, &["push", "-q", "origin", "main"]);
+    let base = git(&seed, &["rev-parse", "HEAD"]);
+    let merged = pull_reply("MERGED", "UNKNOWN", &initial, &signed);
+    fs::write(gh.join("merged.json"), merged.to_string()).unwrap();
+    // As the boss's merge queue does, once: another ask, or one taken during a look, would
+    // wake it again after the round.
+    assert!(boss.ask_pull_update(&worker.id().to_string(), task_id));
+    let started = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("update: merging"))
+    };
+    wait_for(case, "the update round to start", started).await;
+
+    // What the step said, for a failure's message.
+    let said = || {
+        let seen = seen.lock().unwrap();
+        let rounds = rounds.lock().unwrap();
+        let last: Vec<&String> = seen.iter().rev().take(6).collect();
+        format!("progress (last first): {last:?}; rounds: {rounds:?}")
+    };
+    if case == Case::UpdateMergedMeanwhile {
+        // The round pushes nothing, and the step looks again at once: not an hour later.
+        let done = timeout(Duration::from_secs(60), task)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the step waited for its next look; head {}, {} comments; {}",
+                    bare_git(&origin, &["rev-parse", BRANCH]),
+                    commented(),
+                    said()
+                )
+            })
+            .unwrap();
+        assert!(done.ok, "{}", done.output);
+        assert_eq!(bare_git(&origin, &["rev-parse", BRANCH]), signed);
+        assert_eq!(commented(), 0);
+        boss.shutdown().await;
+        worker.shutdown().await;
+        return;
+    }
+    timeout(wait(), async {
+        while commented() == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case:?}: no comment from the update round; {}", said()));
+    let head = bare_git(&origin, &["rev-parse", BRANCH]);
+    let posted = comments(gh).join("\n");
+    let merge = if case == Case::UpdateMergeBreaks {
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            bare_git(&origin, &["show", &format!("{head}:fixed.txt")]).starts_with("fixed"),
+            "{posted}"
+        );
+        assert!(posted.contains("The merge alone didn't pass"), "{posted}");
+        bare_git(&origin, &["show", "-s", "--format=%P", &head])
+    } else if case == Case::UpdateMainMovesAgain {
+        // Main as it was once the round's checks were done, merged right before the push.
+        let again = git(&seed, &["rev-parse", "HEAD"]);
+        assert_ne!(again, base);
+        let parents = bare_git(&origin, &["show", "-s", "--format=%P", &head]);
+        let merge = parents.split(' ').next().unwrap().to_owned();
+        assert_eq!(parents, format!("{merge} {again}"), "{posted}");
+        let short: String = again.chars().take(7).collect();
+        assert!(
+            posted.contains(&format!("Merged main at `{short}` right before the push.")),
+            "{posted}"
+        );
+        merge
+    } else {
+        head.clone()
+    };
+    assert_eq!(
+        bare_git(&origin, &["show", "-s", "--format=%P", &merge]),
+        format!("{signed} {base}"),
+        "{posted}"
+    );
+    // Neither the suite nor the folder's pull request check ran: CI runs them on the merge.
+    assert!(check_runs(&suite_dir).is_empty());
+    assert!(check_runs(&lint_dir).is_empty());
+    assert!(
+        posted.contains(&format!("Checked the merge on this worker with `{CHECK}`.")),
+        "{posted}"
+    );
+    let short: String = base.chars().take(7).collect();
+    let workers = format!(
+        "`{CHECK}` fails on this worker at `{short}` too, without the pull request's change, \
+         so its failure is this worker's, not the merge's"
+    );
+    match case {
+        Case::UpdateOwnChecks => {
+            assert_eq!(check_runs(&own_dir), ["baseline"]);
+            assert!(
+                posted.contains("this round left `test`, `lint` to the pull request's CI"),
+                "{posted}"
+            );
+        }
+        Case::UpdateWorkerFailure => {
+            // Once on the merge, and once at main, without the change.
+            assert_eq!(check_runs(&own_dir), ["baseline", "baseline"]);
+            assert!(posted.contains(&workers), "{posted}");
+            assert!(
+                posted.contains(&format!(
+                    "this round left `test`, `lint`, `{CHECK}` to the pull request's CI"
+                )),
+                "{posted}"
+            );
+            // The round's report goes to the boss after its comment.
+            wait_for(case, "the round's report", || {
+                !rounds.lock().unwrap().is_empty()
+            })
+            .await;
+            let reported = rounds.lock().unwrap().join("\n");
+            assert!(reported.contains(&workers), "{reported}");
+        }
+        _ => assert!(!posted.contains(&workers), "{posted}"),
+    }
+
+    reply(gh, "MERGED", "UNKNOWN", &base, &head);
+    let done = timeout(wait(), task).await.unwrap().unwrap();
+    assert!(done.ok, "{}", done.output);
     boss.shutdown().await;
     worker.shutdown().await;
 }

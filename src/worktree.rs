@@ -161,6 +161,18 @@ pub(crate) struct PendingMerge {
     tree: String,
 }
 
+/// What merging a pull request's latest base into the commit its push is about to publish did
+/// ([`Worktree::merge_base_into`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BaseMerge {
+    /// The commit has the base already.
+    Has,
+    /// The merge commit.
+    Merged(String),
+    /// The merge conflicts in these files, and was left out.
+    Conflicts(Vec<String>),
+}
+
 /// A file with conflict markers in what a task changed, and their lines (see
 /// [`Worktree::conflict_markers`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1361,6 +1373,74 @@ impl Worktree {
         self.base = commit.to_owned();
         *self.head.get_mut().unwrap() = commit.to_owned();
         Ok(())
+    }
+
+    /// Puts the worktree's workspace and work at `commit`, as it is there.
+    pub(crate) async fn reset_to(&mut self, commit: &str) -> Result<()> {
+        git(&self.path, &self.hooks, &["reset", "-q", "--hard", commit]).await?;
+        self.base = commit.to_owned();
+        *self.head.get_mut().unwrap() = commit.to_owned();
+        Ok(())
+    }
+
+    /// Merges the fetched base commit `base` into `on`, a commit a pull request's push is
+    /// about to publish, right before the push (#2804): the worktree's work starts from the
+    /// merge commit, with `message`, unless `on` has the base already or the merge conflicts
+    /// (the worktree is at `on` then).
+    pub(crate) async fn merge_base_into(
+        &mut self,
+        on: &str,
+        base: &str,
+        message: &str,
+    ) -> Result<BaseMerge> {
+        self.reset_to(on).await?;
+        let Some(merge) = self.merge_base(base).await? else {
+            return Ok(BaseMerge::Has);
+        };
+        if !merge.conflicts.is_empty() {
+            git(&self.path, &self.hooks, &["merge", "--abort"]).await?;
+            return Ok(BaseMerge::Conflicts(merge.conflicts));
+        }
+        let commit = self.commit_merge(&merge.tree, base, message).await?;
+        self.continue_from(&commit).await?;
+        Ok(BaseMerge::Merged(commit))
+    }
+
+    /// Whether `commit` is a plain merge of a commit of `base`, the fetched base commit, into
+    /// `first` ([`Self::merge_base_into`]): its first parent is `first`, its second is `base`
+    /// or one of its ancestors, and it holds just what Git's merge of the two does. The
+    /// worktree is at `first` after.
+    pub(crate) async fn is_plain_merge_on(
+        &mut self,
+        commit: &str,
+        first: &str,
+        base: &str,
+    ) -> Result<bool> {
+        let line = git(
+            &self.path,
+            &self.hooks,
+            &["rev-list", "--parents", "-n", "1", commit],
+        )
+        .await?;
+        let parents: Vec<&str> = line.split_whitespace().skip(1).collect();
+        let [parent, merged] = parents[..] else {
+            return Ok(false);
+        };
+        if parent != first || !self.is_ancestor(merged, base).await? {
+            return Ok(false);
+        }
+        self.reset_to(first).await?;
+        let Some(merge) = self.merge_base(merged).await? else {
+            return Ok(false);
+        };
+        let tree = git(
+            &self.path,
+            &self.hooks,
+            &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+        )
+        .await?;
+        git(&self.path, &self.hooks, &["merge", "--abort"]).await?;
+        Ok(merge.conflicts.is_empty() && merge.tree == tree.trim())
     }
 
     /// Whether `commit` declares a Rust function `name` (`fn name`) in one of its `.rs` files.

@@ -722,24 +722,28 @@ impl GithubCredentials {
         Ok(id.to_owned())
     }
 
-    /// Whether the pull request `ready` names was merged (#1132): `Some(true)` by this
-    /// account at the ready head (a merge whose answer was lost), `Some(false)` otherwise,
-    /// and `None` while it isn't merged.
-    pub(crate) async fn plan_pull_merged(
+    /// Whether the pull request `ready` names is open, merged (by this account at the ready
+    /// head, a merge whose answer was lost, #1132, or otherwise) or closed without a merge
+    /// (#2805).
+    pub(crate) async fn plan_pull_state(
         &self,
         slug: &str,
         ready: &ReadyPullRequest,
-    ) -> Result<Option<bool>> {
+    ) -> Result<PullState> {
         let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
         let pr = &data["repository"]["pullRequest"];
-        if pr["state"].as_str() != Some("MERGED") {
-            return Ok(None);
+        match pr["state"].as_str() {
+            Some("OPEN") => Ok(PullState::Open),
+            Some("CLOSED") => Ok(PullState::Closed),
+            Some("MERGED") => {
+                let by_boss = pr["headRefOid"].as_str() == Some(ready.head.as_str())
+                    && pr["mergedBy"]["login"]
+                        .as_str()
+                        .is_some_and(|login| login.eq_ignore_ascii_case(&self.user));
+                Ok(PullState::Merged { by_boss })
+            }
+            _ => bail!("GitHub didn't report whether the pull request is open"),
         }
-        let by_boss = pr["headRefOid"].as_str() == Some(ready.head.as_str())
-            && pr["mergedBy"]["login"]
-                .as_str()
-                .is_some_and(|login| login.eq_ignore_ascii_case(&self.user));
-        Ok(Some(by_boss))
     }
 
     /// The paths pull request `ready` changes at its ready head, as GitHub lists its files,
@@ -827,6 +831,8 @@ impl GithubCredentials {
                     Ok(BranchUpdate::Conflict)
                 } else if said.contains("expected head sha") {
                     Ok(BranchUpdate::HeadMoved)
+                } else if said.contains("head ref does not exist") {
+                    Ok(BranchUpdate::HeadGone)
                 } else {
                     Err(error)
                 }
@@ -1261,6 +1267,22 @@ pub(crate) enum BranchUpdate {
     Conflict,
     /// The branch's head isn't the ready head any more: someone else changed it.
     HeadMoved,
+    /// GitHub said the branch doesn't exist ("Head ref does not exist", #2805): as when the
+    /// pull request was merged or closed, and its branch deleted, meanwhile.
+    HeadGone,
+}
+
+/// Whether a pull request is open, merged or closed without a merge (#2805).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PullState {
+    Open,
+    /// Merged: `by_boss` by the boss's account at the ready head (a merge whose answer was
+    /// lost), or by someone else.
+    Merged {
+        by_boss: bool,
+    },
+    /// Closed without a merge.
+    Closed,
 }
 
 /// What [`GithubCredentials::merge_plan_pull`] did (#2496).

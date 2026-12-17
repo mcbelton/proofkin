@@ -4071,7 +4071,13 @@ requests that pass at the same time can conflict or break main.
   when CI ran: a pull request that merged meanwhile can break the combination without a
   conflict. If main moved since, the boss asks the step's folder agent to merge main into
   the branch, as for a conflict (with a `Fix the merge of main into <branch>` commit if the
-  merge fails the step's checks). If the agent can't (it runs a release older than v0.53.0,
+  merge fails the step's checks). When main merges in without a conflict, the agent runs
+  only the step's own checks on the merge (not ones that run the whole test suite, nor the
+  folder's pull request checks): the pull request's CI runs the rest on it. A check that
+  fails there runs again at main on the same agent; if it fails there too, the failure is
+  that machine's, not the merge's: the round says so in its comment and the step's feed,
+  makes no fix for it, and leaves it to the pull request's CI. If the agent can't merge main
+  in (it runs a release older than v0.53.0,
   isn't connected, or hasn't pushed within 5 minutes), the boss merges main in itself
   through GitHub's **Update branch** (a merge commit, only while the head is the one it
   checked; on Azure Repos, a merge commit Azure DevOps makes,
@@ -4082,6 +4088,10 @@ requests that pass at the same time can conflict or break main.
 - If merging main in hits a conflict, only that pull request steps aside: it leaves the
   queue for the step's conflict round, the next one goes on, and it joins again at the end
   once ready. If GitHub refuses the update for another reason, the merge is left to you.
+  The boss reads the pull request's state before and after the update, and when a merge
+  fails: one its owner merged meanwhile leaves the queue as merged, with no note, and one
+  that was closed says so (*the boss didn't merge it: the pull request was closed without
+  being merged*).
 - A pull request whose CI fails, or whose CI on the merge runs longer than an hour, leaves
   the queue (a CI-fix round runs for a failure), and one that waits for
   a person (an unresolved thread, a person-only update, a conflict nobody could resolve)
@@ -6400,6 +6410,18 @@ ship after ok pr @alice:shop
   Proofkin can't read ask a person at once, as does a model that failed, even in words
   like those of a failing connection
   ([more](docs/troubleshooting.md#when-github-fails-during-a-round)).
+- **Each push has the latest main in it** (#2804). Right before the step opens its pull
+  request on GitHub, and before each review round, CI fix or conflict or update round
+  pushes, the agent fetches the pull request's base branch again. If it moved on, the
+  agent merges it into what it is about to push (`Merge main into <branch>`), so CI builds
+  what the merge queue merges. That covers a base that moved while the round's model or
+  checks ran. It checks the merge with the step's own checks, as an update round does
+  (above): one that fails at main on the same agent too is reported as that machine's,
+  not fixed. The round's comment says so (`Merged main at 1a2b3c4 right before the
+  push.`). The push leaves main out, and says why, when the merge conflicts (the step's
+  conflict round merges it next), when a check fails because of it (an update round
+  merges it and fixes that), when CI failed on main's latest commit, or when main can't be
+  read or merged. Opening on Azure Repos pushes the signed work as it is.
 - While the step merges the base, fixes CI, or addresses review comments, GitHub shows
   a pending `proofkin` status on the pull request's head. It says what the step is
   doing, naming the conflicting files and planned checks when resolving conflicts.

@@ -20,7 +20,7 @@ use crate::protocol::{Phase, Progress, Waiting};
 use crate::pulls::ci::{CiRerun, ClaimsFix};
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
-    KeptRound, MachineStop, RetryRound, Stop, WorkFailed, failed_checks, why_failed,
+    KeptRound, LateMerge, MachineStop, RetryRound, Stop, WorkFailed, failed_checks, why_failed,
 };
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread};
 use crate::pulls::round_model::{About, RoundPick};
@@ -29,7 +29,7 @@ use crate::pulls::{
     Updated,
 };
 use crate::shares::{Share, effective_access};
-use crate::worktree::{PendingMerge, Worktree, conflicts_named, markers_named};
+use crate::worktree::{BaseMerge, PendingMerge, Worktree, conflicts_named, markers_named};
 
 #[derive(Clone, Copy)]
 pub(super) enum PullTask<'a> {
@@ -49,6 +49,33 @@ pub(super) enum PullTask<'a> {
 pub(super) struct UnverifiedMerge {
     checks: Vec<CheckResult>,
     outside: Vec<String>,
+    /// After a clean merge in an update round (#2849): the checks its fix commit runs and
+    /// leaves to the pull request's CI, which the round chose.
+    update: Option<UpdateChecks>,
+}
+
+/// The checks of an update round on a clean merge of the base (see [`update_round_checks`]),
+/// as a fix commit after that merge runs them too.
+struct UpdateChecks {
+    /// The step's own verify checks it runs, less those that fail on this worker at the base
+    /// too.
+    run: Vec<String>,
+    /// Those it leaves to the pull request's CI, with those that fail at the base too.
+    left: Vec<String>,
+    /// The base commit merged in: a check that fails is run there too, and check `changed`
+    /// selects the pull request's own tests since it.
+    base: String,
+}
+
+/// What an update round's checks on a clean merge found (its `check_clean_merge`).
+struct CleanMergeChecks {
+    /// The merge-caused failures a fix commit fixes.
+    unverified: Option<UnverifiedMerge>,
+    /// Which checks ran on this worker, and which of them failed at the base too: the
+    /// worker's, which the round doesn't fix.
+    ran: Option<String>,
+    /// What it left to the pull request's CI (see [`merge_verifies_note`]).
+    left: Option<String>,
 }
 
 /// What a CI-fix round did.
@@ -438,6 +465,49 @@ fn merge_round_note(run: &[String], left: &[String]) -> Option<String> {
         "{checked}, and the pull request's CI runs the tests. Don't build or run the tests \
          yourself, and don't try other toolchains or other ways to run them."
     ))
+}
+
+/// The checks an update round runs on a clean merge of the base (#2849), and those it leaves
+/// to the pull request's CI: it runs the step's own verify checks, as its signed work ran
+/// them, but the dependency update and the base's hooks, which no round runs; check `changed`
+/// runs the pull request's own tests since the base. It leaves to
+/// that CI each that runs the folder's whole test suite ([`whole_suite`]), each it can't run
+/// without full access or whose command the folder no longer has, and the folder's pull
+/// request checks the step didn't run: CI runs on the merge it pushes.
+fn update_round_checks(
+    signed: &Evidence,
+    share: &Share,
+    access: Access,
+) -> (Vec<String>, Vec<String>) {
+    let mut run: Vec<String> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    let skipped = |name: &str| name == crate::spec::HOOKS || name == crate::spec::DEPS;
+    for name in signed.checks.iter().map(|check| check.name.as_str()) {
+        if skipped(name) || run.iter().chain(&left).any(|n| n == name) {
+            continue;
+        }
+        let runs = if name == crate::spec::CHANGED {
+            crate::shares::changed_refusal(access).is_none()
+        } else {
+            crate::spec::is_built_in(name)
+                || access >= Access::Full
+                    && share
+                        .checks
+                        .get(name)
+                        .is_some_and(|command| !whole_suite(name, command))
+        };
+        if runs {
+            run.push(name.to_owned());
+        } else {
+            left.push(name.to_owned());
+        }
+    }
+    for name in &share.pull_request_checks {
+        if !skipped(name) && !run.iter().chain(&left).any(|n| n == name) {
+            left.push(name.clone());
+        }
+    }
+    (run, left)
 }
 
 /// The checks a round runs: the signed work's checks plus the folder's pull request
@@ -1704,6 +1774,7 @@ impl Inner {
                     report: summary,
                     replies: Vec::new(),
                     fact: Some(fact),
+                    late: None,
                 });
             }
             let kept = retry.kept.as_mut().expect("the fix's checked work is kept");
@@ -1723,19 +1794,42 @@ impl Inner {
                 let from = kept.merged.as_deref().unwrap_or(&tip.commit);
                 self.check_lessons_round(id, task_id, &wt, from, &commit)
                     .await?;
+                // The base's latest commit goes in right before the push (#2804), once.
+                if kept.late.is_none() {
+                    let late = Box::pin(self.merge_base_before_push(
+                        id,
+                        task_id,
+                        Some(opened),
+                        kept.access,
+                        &active,
+                        &mut wt,
+                        signed,
+                        (&repo, &creds),
+                        base,
+                        &commit,
+                        pulls.maintenance_check_timeout(),
+                    ))
+                    .await?;
+                    kept.late = Some(late);
+                }
                 let merged = kept.merged.as_deref();
+                let late = kept.late.as_ref().and_then(|late| late.commit.as_deref());
                 creds
-                    .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, &commit)
+                    .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, &commit, late)
                     .await?;
                 kept.pushed = true;
             }
+            let pushed = kept.tip().cloned().unwrap_or(commit);
             let mut summary = kept.report.clone();
+            if let Some(note) = kept.late.as_ref().and_then(|late| late.note.as_deref()) {
+                summary += &format!("\n\n{}", redact(note));
+            }
             if let Err(error) =
-                Self::record_pull_update(&wt, opened.number, original, &commit).await
+                Self::record_pull_update(&wt, opened.number, original, &pushed).await
             {
                 summary += &redact(&format!(" Couldn't advance the local branch: {error:#}"));
             }
-            Ok::<_, anyhow::Error>(CiWork::Fixed(commit, summary, kept.fact.clone()))
+            Ok::<_, anyhow::Error>(CiWork::Fixed(pushed, summary, kept.fact.clone()))
         }
         .await;
         let result = match result {
@@ -2125,33 +2219,58 @@ impl Inner {
                 }
                 let tree = wt.resolution_tree().await?;
                 // The merge queue merges what CI tests next: check that it still builds.
-                let unverified = if requested {
-                    self.check_clean_merge(
-                        id,
-                        task_id,
-                        access,
-                        &active,
-                        &wt,
-                        signed,
-                        retry,
-                        pulls.maintenance_check_timeout(),
+                // Boxed, as the round's other large futures are: they share one stack in tests.
+                let checked = if requested {
+                    Some(
+                        Box::pin(self.check_clean_merge(
+                            id,
+                            task_id,
+                            access,
+                            &active,
+                            &wt,
+                            signed,
+                            &fetched,
+                            retry,
+                            pulls.maintenance_check_timeout(),
+                        ))
+                        .await?,
                     )
-                    .await?
                 } else {
                     None
                 };
-                resolved = format!("Merged {target} into {branch} cleanly and pushed.");
+                let (unverified, ran, left) = match checked {
+                    Some(checked) => (checked.unverified, checked.ran, checked.left),
+                    None => (None, None, None),
+                };
+                // What it checked goes before the fix commit's words; what it left to CI,
+                // which a fix commit's round says itself, only with a clean merge's.
+                resolved = match &ran {
+                    Some(ran) => format!("Merged {target} into {branch} cleanly and pushed. {ran}"),
+                    None => format!("Merged {target} into {branch} cleanly and pushed."),
+                };
+                let words = |merged: &str| {
+                    let mut words = match &ran {
+                        Some(ran) => format!("{merged} {ran}"),
+                        None => merged.to_owned(),
+                    };
+                    if let Some(left) = &left {
+                        words += &format!(" {left}");
+                    }
+                    words
+                };
                 if moved.is_some() {
                     (
                         tree,
-                        format!("Merged {target} into {branch} and pushed."),
+                        words(&format!("Merged {target} into {branch} and pushed.")),
                         format!("Merged {base}; claims moved to a file of their own"),
                         unverified,
                     )
                 } else {
                     (
                         tree,
-                        resolved.clone(),
+                        words(&format!(
+                            "Merged {target} into {branch} cleanly and pushed."
+                        )),
                         format!("Merged {base} cleanly"),
                         unverified,
                     )
@@ -2165,21 +2284,20 @@ impl Inner {
                 statuses
                     .set(&conflict.head_commit, CommitStatus::Pending, &pending)
                     .await;
-                let resolution = self
-                    .run_pull_task(
-                        id,
-                        task_id,
-                        access,
-                        &active,
-                        &wt,
-                        PullTask::Conflicts(&merge),
-                        &round,
-                        signed,
-                        retry,
-                        pulls.maintenance_check_timeout(),
-                        None,
-                    )
-                    .await?;
+                let resolution = Box::pin(self.run_pull_task(
+                    id,
+                    task_id,
+                    access,
+                    &active,
+                    &wt,
+                    PullTask::Conflicts(&merge),
+                    &round,
+                    signed,
+                    retry,
+                    pulls.maintenance_check_timeout(),
+                    None,
+                ))
+                .await?;
                 merge_message = authorship::with_trailers(&subject, &resolution.ai);
                 resolved =
                     format!("Merged {target} into {branch} and pushed after resolving {files}.");
@@ -2202,21 +2320,20 @@ impl Inner {
                     let merge_commit = wt.commit_merge(&tree, &fetched, &merge_message).await?;
                     wt.continue_from(&merge_commit).await?;
                     merge_failures = std::mem::take(&mut retry.failures);
-                    let fix = self
-                        .run_pull_task(
-                            id,
-                            task_id,
-                            access,
-                            &active,
-                            &wt,
-                            PullTask::Fix(base, &unverified),
-                            &round,
-                            signed,
-                            retry,
-                            pulls.maintenance_check_timeout(),
-                            None,
-                        )
-                        .await;
+                    let fix = Box::pin(self.run_pull_task(
+                        id,
+                        task_id,
+                        access,
+                        &active,
+                        &wt,
+                        PullTask::Fix(base, &unverified),
+                        &round,
+                        signed,
+                        retry,
+                        pulls.maintenance_check_timeout(),
+                        None,
+                    ))
+                    .await;
                     let fixed = match fix {
                         Ok(fixed) => fixed,
                         Err(error) if error.is::<MachineStop>() => return Err(error),
@@ -2267,6 +2384,11 @@ impl Inner {
                     let reason = reason_words(fixed.ci_reason);
                     let short: String = commit.chars().take(7).collect();
                     fixed_merge = Some(merge_commit);
+                    // An update round's fix commit ran its own checks (#2849).
+                    let passed = match &unverified.update {
+                        Some(update) => update.run.join(", "),
+                        None => checks.clone(),
+                    };
                     (
                         commit,
                         format!(
@@ -2275,7 +2397,7 @@ impl Inner {
                              {reason}\n\n{}",
                             fixed.details
                         ),
-                        format!("Merged {base}; {checks} passed after a fix commit"),
+                        format!("Merged {base}; {passed} passed after a fix commit"),
                     )
                 }
             };
@@ -2312,6 +2434,22 @@ impl Inner {
                 wt.commit_merge(&tree, &fetched, &merge_message).await?
             };
             self.pull_update_access(id, share)?;
+            // The base may have moved on while the round ran: its latest commit goes in right
+            // before the push too (#2804).
+            let late = Box::pin(self.merge_base_before_push(
+                id,
+                task_id,
+                Some(opened),
+                access,
+                &active,
+                &mut wt,
+                signed,
+                (&repo, &creds),
+                Some(base.as_str()),
+                &commit,
+                pulls.maintenance_check_timeout(),
+            ))
+            .await?;
             creds
                 .push_pr_commit(
                     &repo,
@@ -2319,8 +2457,13 @@ impl Inner {
                     &conflict.head_commit,
                     fixed_merge.as_deref(),
                     &commit,
+                    late.commit.as_deref(),
                 )
                 .await?;
+            let commit = late.commit.unwrap_or(commit);
+            if let Some(late) = late.note {
+                note += &format!("\n\n{late}");
+            }
             let local = Self::record_pull_update(&wt, opened.number, original, &commit)
                 .await
                 .err();
@@ -2487,14 +2630,23 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 Waiting::Person,
             ),
         };
-        let round = crate::retro::PullRound::conflict(head.is_some());
+        // A merge the boss's merge queue asked for that didn't conflict is an update (#2805).
+        let round = if requested && files.is_empty() {
+            crate::retro::PullRound::update(head.is_some())
+        } else {
+            crate::retro::PullRound::conflict(head.is_some())
+        };
         self.pull_round_ended(id, task_id, opened, &wait, kind, &posted, round, None);
         head
     }
 
-    /// Runs a pull request round's checks on a merge of the base without conflicts, which the
-    /// boss's merge queue asked for: what CI tests next must still build. Returns the failed
-    /// checks for a fix commit, as a resolution whose checks failed does.
+    /// Runs the step's own verify checks on a merge of the base without conflicts, which the
+    /// boss's merge queue asked for (#2849, see [`update_round_checks`]): what CI tests next
+    /// must still build. A check that fails runs again at `base`, the base commit merged in, on
+    /// this worker: one that fails there too is this worker's failure, not the merge's, which
+    /// the round reports and leaves to the pull request's CI. Returns the merge's failures for
+    /// a fix commit, as a resolution whose checks failed does, and what the round says of its
+    /// checks.
     #[allow(clippy::too_many_arguments)]
     async fn check_clean_merge(
         &self,
@@ -2504,26 +2656,26 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         share: &Share,
         wt: &Worktree,
         signed: &Evidence,
+        base: &str,
         retry: &mut RetryRound,
         timeout: Duration,
-    ) -> Result<Option<UnverifiedMerge>> {
-        let names: Vec<String> = pull_round_checks(signed, share, access, &[], &[])
-            .0
-            .into_iter()
-            .filter(|name| name != crate::spec::DEPS && name != crate::spec::CHANGED)
+    ) -> Result<CleanMergeChecks> {
+        let (run, mut left) = update_round_checks(signed, share, access);
+        let checks: Vec<(&String, Option<&String>)> = run
+            .iter()
+            .map(|name| {
+                let command = Some(name)
+                    .filter(|name| !crate::spec::is_built_in(name))
+                    .and_then(|name| share.checks.get(name));
+                (name, command)
+            })
             .collect();
-        let mut checks = Vec::new();
-        for name in &names {
-            if crate::spec::is_built_in(name) {
-                checks.push((name, None));
-            } else if access >= Access::Full
-                && let Some(command) = share.checks.get(name)
-            {
-                checks.push((name, Some(command)));
-            }
-        }
         if checks.is_empty() {
-            return Ok(None);
+            return Ok(CleanMergeChecks {
+                unverified: None,
+                ran: None,
+                left: merge_verifies_note(&left),
+            });
         }
         let ctx = TaskContext::new(access, &wt.path);
         let (results, notes) = self
@@ -2535,22 +2687,209 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 (1, 1),
                 timeout,
                 None,
-                None,
+                Some(CheckBaseline {
+                    share,
+                    start: Some((base, Path::new(""))),
+                    defer_to_ci: true,
+                    pull_request_ci: true,
+                    timeouts_to_ci: false,
+                    comparisons: &mut retry.check_comparisons,
+                    caused: None,
+                    limit_from_history: false,
+                    message: None,
+                }),
             )
             .await;
         if let Some(why) = results.iter().find_map(CheckResult::stop_reason) {
             return Err(MachineStop(why).into());
         }
-        if !results.iter().any(|result| result.blocks(false)) {
-            return Ok(None);
+        let worker: Vec<String> = results
+            .iter()
+            .filter(|result| result.fails_anyway())
+            .map(|result| result.name.clone())
+            .collect();
+        let short: String = base.chars().take(7).collect();
+        let mut ran = format!(
+            "Checked the merge on this worker with {}.",
+            conflicts_named(&run)
+        );
+        if !worker.is_empty() {
+            let named = conflicts_named(&worker);
+            let (verb, whose, it) = if worker.len() == 1 {
+                ("fails", "its failure is", "it")
+            } else {
+                ("fail", "their failures are", "them")
+            };
+            ran += &format!(
+                " {named} {verb} on this worker at `{short}` too, without the pull request's \
+                 change, so {whose} this worker's, not the merge's: this round doesn't fix \
+                 {it}, and the pull request's CI decides."
+            );
+            for note in notes.iter().filter(|note| {
+                worker
+                    .iter()
+                    .any(|name| note.starts_with(&format!("{name} fails on this worker")))
+            }) {
+                ran += &format!(" {}", crate::runs::one_line(note));
+            }
+            for name in &worker {
+                if !left.contains(name) {
+                    left.push(name.clone());
+                }
+            }
         }
-        retry
-            .failures
-            .push(with_task_notes(failed_checks(&results, false), &notes));
-        Ok(Some(UnverifiedMerge {
-            checks: results,
-            outside: Vec::new(),
-        }))
+        let unverified = if results.iter().any(|result| result.blocks(true)) {
+            retry
+                .failures
+                .push(with_task_notes(failed_checks(&results, true), &notes));
+            Some(UnverifiedMerge {
+                checks: results
+                    .into_iter()
+                    .filter(|result| !result.fails_anyway())
+                    .collect(),
+                outside: Vec::new(),
+                update: Some(UpdateChecks {
+                    run: run
+                        .into_iter()
+                        .filter(|name| !worker.contains(name))
+                        .collect(),
+                    left: left.clone(),
+                    base: base.to_owned(),
+                }),
+            })
+        } else {
+            None
+        };
+        Ok(CleanMergeChecks {
+            unverified,
+            ran: Some(ran),
+            left: merge_verifies_note(&left),
+        })
+    }
+
+    /// Merges the latest commit of the pull request's `base` branch into `on`, the commit a
+    /// round, or the step opening the pull request, is about to push, in `wt` (#2804): CI
+    /// then builds what the merge queue merges. A clean merge runs the step's own verify
+    /// checks, as an update round's does (#2849): one that fails at the base on this worker
+    /// too is reported, not fixed. The push leaves the base out when the merge conflicts (the
+    /// step's conflict round merges it next), when a check fails because of it, when CI failed
+    /// on the base's latest commit, or when it can't be fetched or merged; the round's report
+    /// says so. A machine stop stops the try.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn merge_base_before_push(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        opened: Option<&Opened>,
+        access: Access,
+        share: &Share,
+        wt: &mut Worktree,
+        signed: &Evidence,
+        (repo, creds): (&Repo, &GithubCredentials),
+        base: Option<&str>,
+        on: &str,
+        timeout: Duration,
+    ) -> Result<LateMerge> {
+        let Some(base) = base else {
+            return Ok(LateMerge::default());
+        };
+        let left_out = |why: String| LateMerge {
+            commit: None,
+            note: Some(why),
+        };
+        let fetched = match creds.fetch_pr_branch(repo, base).await {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                return Ok(left_out(format!(
+                    "Couldn't read {base}'s latest commit right before the push, so the push \
+                     leaves out what {base} has since: {}",
+                    crate::runs::one_line(&format!("{error:#}"))
+                )));
+            }
+        };
+        let short: String = fetched.chars().take(7).collect();
+        let subject = format!("Merge {base} into {}", wt.branch);
+        let merged = match wt.merge_base_into(on, &fetched, &subject).await {
+            Ok(BaseMerge::Has) => return Ok(LateMerge::default()),
+            Ok(BaseMerge::Merged(merged)) => merged,
+            Ok(BaseMerge::Conflicts(files)) => {
+                return Ok(left_out(format!(
+                    "{base} moved on to `{short}`, and merging it conflicts in {}: the push \
+                     leaves it out, and the step's conflict round merges it next.",
+                    conflicts_named(&files)
+                )));
+            }
+            Err(error) => {
+                let _ = wt.reset_to(on).await;
+                return Ok(left_out(format!(
+                    "Couldn't merge {base} at `{short}` right before the push, so the push \
+                     leaves it out: {}",
+                    crate::runs::one_line(&format!("{error:#}"))
+                )));
+            }
+        };
+        // Never a base commit whose CI failed, such as a failing main that Fix main first
+        // holds: the push keeps the base it has. One whose CI can't be read, or hasn't
+        // finished, is taken.
+        if let Ok(crate::pulls::ChecksVerdict::Failed(check)) =
+            creds.commit_checks(&repo.slug, &fetched).await
+        {
+            wt.reset_to(on).await?;
+            let check = crate::runs::one_line(&check).replace('`', "'");
+            return Ok(left_out(format!(
+                "{base} moved on to `{short}`, but CI's `{check}` failed there, so the push \
+                 leaves it out and keeps the base it has."
+            )));
+        }
+        let checking = format!("merging {base} at `{short}` before the push: checking the merge");
+        match opened {
+            Some(opened) => self.pull_progress(id, task_id, opened, &checking),
+            None => self.send_progress(id, task_id, Progress::new(Phase::PullRequest, checking)),
+        }
+        // A round has its slot already; the step opening its pull request takes one.
+        let _slot = match opened {
+            Some(_) => None,
+            None => Some(
+                self.take_round_slot(id, task_id, &share.name, "merge before opening")
+                    .await,
+            ),
+        };
+        // Its failures aren't the round's own: a merge they stop is left out.
+        let mut scratch = RetryRound::default();
+        let checked = Box::pin(self.check_clean_merge(
+            id,
+            task_id,
+            access,
+            share,
+            wt,
+            signed,
+            &fetched,
+            &mut scratch,
+            timeout,
+        ))
+        .await?;
+        if let Some(unverified) = checked.unverified {
+            wt.reset_to(on).await?;
+            let failed: Vec<String> = unverified
+                .checks
+                .iter()
+                .filter(|check| !check.passed)
+                .map(|check| check.name.clone())
+                .collect();
+            return Ok(left_out(format!(
+                "{base} moved on to `{short}`, but {} failed on this worker with it merged, so \
+                 the push leaves it out: an update round merges it and fixes that.",
+                conflicts_named(&failed)
+            )));
+        }
+        let mut note = format!("Merged {base} at `{short}` right before the push.");
+        for words in [checked.ran, checked.left].into_iter().flatten() {
+            note += &format!(" {words}");
+        }
+        Ok(LateMerge {
+            commit: Some(merged),
+            note: Some(note),
+        })
     }
 
     /// Runs the folder's pull request checks on head `tip` merged with its `base` branch, in
@@ -2786,9 +3125,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             None => (names, left_to_ci, why_left),
         };
-        // A merge round pushes once the folder's lint checks accept the merge (#1319).
+        // A merge round pushes once the folder's lint checks accept the merge (#1319). A fix
+        // commit after an update round's clean merge runs that round's checks (#2849).
         let merging = matches!(work, PullTask::Conflicts(_) | PullTask::Fix(..));
-        let (names, left_to_ci) = if merging {
+        let update = match work {
+            PullTask::Fix(_, merge) => merge.update.as_ref(),
+            _ => None,
+        };
+        let (names, left_to_ci) = if let Some(update) = update {
+            (update.run.clone(), update.left.clone())
+        } else if merging {
             let (run, mut left) = merge_round_checks(names, share);
             left.extend(left_to_ci);
             (run, left)
@@ -3062,7 +3408,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             None
         };
         // A CI fix starts from a failing head, so the baseline only helps explain the failure.
-        let defer_to_ci = matches!(work, PullTask::Reviews(_));
+        // An update round's fix commit leaves a check that fails at the base too to CI, as the
+        // update round did (#2849).
+        let defer_to_ci = matches!(work, PullTask::Reviews(_)) || update.is_some();
         let first = (1 + u32::try_from(retry.failures.len()).unwrap_or(attempts)).min(attempts);
         if let Some(failure) = retry.failures.last() {
             task.prompt = crate::evidence::resume_prompt(&asked, failure, None, &[], &[]);
@@ -3279,6 +3627,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         unverified: Some(UnverifiedMerge {
                             checks: Vec::new(),
                             outside: staged.outside,
+                            update: None,
                         }),
                         ai,
                     });
@@ -3342,8 +3691,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     return Err(MachineStop(why).into());
                 }
                 let is_ci = matches!(work, PullTask::Ci(..));
-                let compares = is_ci || matches!(work, PullTask::Reviews(_));
-                let start = Some((wt.base.as_str(), Path::new("")));
+                let compares = is_ci || matches!(work, PullTask::Reviews(_)) || update.is_some();
+                // An update round's fix compares with the base it merged in, from which check
+                // changed selects the pull request's own tests.
+                let start = Some((
+                    update.map_or(wt.base.as_str(), |update| update.base.as_str()),
+                    Path::new(""),
+                ));
+                let pull_request_ci = update.is_some();
                 // The tests CI's log names run first: while they fail, the folder's check
                 // named like the failed CI check, which runs them too, doesn't run.
                 let failing_first = usize::from(
@@ -3365,7 +3720,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             share,
                             start,
                             defer_to_ci,
-                            pull_request_ci: false,
+                            pull_request_ci,
                             timeouts_to_ci: false,
                             comparisons: &mut retry.check_comparisons,
                             caused: caused.clone(),
@@ -3398,7 +3753,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                                 share,
                                 start,
                                 defer_to_ci,
-                                pull_request_ci: false,
+                                pull_request_ci,
                                 timeouts_to_ci: false,
                                 comparisons: &mut retry.check_comparisons,
                                 caused: caused.clone(),
@@ -3454,6 +3809,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             unverified: Some(UnverifiedMerge {
                                 checks: results,
                                 outside: Vec::new(),
+                                update: None,
                             }),
                             ai,
                         });

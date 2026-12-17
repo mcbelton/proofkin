@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-QUEUE-MERGED-MEANWHILE-2805",
+      "area": "pull-requests",
+      "claim": "Before the boss asks GitHub to merge main into a queued pull request's branch, and again when GitHub refuses (such as \"Head ref does not exist\"), it reads the pull request's state. One its owner merged meanwhile leaves the merge queue as merged, the next one goes on, and its card never says the boss left the merge to its owner; one closed without a merge leaves the queue with a note that says it was closed. A merge whose check fails because its owner merged the pull request meanwhile is not left to them either. A refusal for a missing branch while the pull request is still open is left to its owner, in plain words.",
+      "tests": [
+        "pull_reviews::an_update_github_refuses_because_its_owner_merged_the_pull_request_leaves_no_note",
+        "pull_reviews::an_update_github_refuses_because_the_pull_request_was_closed_says_it_was_closed",
+        "pull_reviews::an_update_github_refuses_for_a_missing_branch_of_an_open_pull_request_is_left_to_its_owner",
+        "pull_reviews::a_pull_request_its_owner_merged_while_the_boss_checks_it_leaves_no_note"
+      ]
+    },
+    {
+      "id": "PR-UPDATE-ROUND-KIND-2805",
+      "area": "pull-requests",
+      "claim": "A pull request step's round that merges the base in without a conflict because the boss's merge queue asked is reported as an update round, not a conflict round, and the feed of the session keeping watch says it merged the base branch in as the merge queue asked.",
+      "tests": [
+        "pull_reviews::a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_place",
+        "lib::ui::develop::follow::a_round_the_merge_queue_asked_for_is_told_as_an_update_not_a_conflict"
+      ]
+    }
+  ]
+}
