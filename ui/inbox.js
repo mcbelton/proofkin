@@ -273,8 +273,13 @@ function renderInbox() {
     drafts ? `${drafts} ${drafts === 1 ? "draft" : "drafts"} to grade` : null,
   ].filter(Boolean).join(" · ") : "";
   const list = $("#inbox-list");
-  // Each row carries what the pane's find bar (ui/pane-find.js) reads of it.
-  const found = (r) => (typeof paneFindTag === "function" ? paneFindTag(inboxRow(r), paneFindInboxRecord(r)) : inboxRow(r));
+  // Each row carries what the pane's find bar (ui/pane-find.js) reads of it; a done-elsewhere
+  // one counts in none of its counts (#2892).
+  const found = (r) => {
+    const row = typeof paneFindTag === "function" ? paneFindTag(inboxRow(r), paneFindInboxRecord(r)) : inboxRow(r);
+    if (r.state === "done_elsewhere") row.setAttribute("data-find-uncounted", "");
+    return row;
+  };
   list.replaceChildren(...open.map(found));
   if (requests.length && !sorted.length) list.append(paneSectionNone());
   $("#inbox-empty").hidden = !info || requests.length > 0;

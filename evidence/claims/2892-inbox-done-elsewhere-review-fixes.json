@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-DONE-ELSEWHERE-COMMENT-KEEPS-THE-ASK",
+      "area": "inbox",
+      "claim": "A GitHub notification that is a comment on a review request or an assignment doesn't ask the owner again, but done elsewhere (#2892) still counts the review or assignment it is about: once that is gone, its request moves to done_elsewhere (review_not_requested, unassigned).",
+      "tests": [
+        "lib::inbox::sources::a_comment_on_a_review_request_counts_the_review_done_elsewhere_reads"
+      ]
+    },
+    {
+      "id": "INBOX-DONE-ELSEWHERE-RENEWED-ASK",
+      "area": "inbox",
+      "claim": "A new GitHub review request that brings a request back from done_elsewhere (#2892) asks the owner again: once it is gone, the next read moves the request again, with no read finding it asking in between. A mention that brings it back doesn't.",
+      "tests": [
+        "lib::inbox::requests::a_review_request_that_brings_a_request_back_moves_it_again_once_it_is_gone"
+      ]
+    },
+    {
+      "id": "INBOX-DONE-ELSEWHERE-EACH-GETS-ITS-TURN",
+      "area": "inbox",
+      "claim": "Done elsewhere's reads (#2892) read a request an hour after its first item came, then an hour after each read, however often new items come; and with more requests due in a repository than one query reads, those never read, then those read longest ago, go first, so each is read in turn.",
+      "tests": [
+        "lib::inbox::sources::elsewhere::a_request_people_keep_commenting_on_is_read_hourly_all_the_same",
+        "lib::inbox::sources::elsewhere::requests_one_query_left_out_are_read_first_at_the_next_look"
+      ]
+    },
+    {
+      "id": "INBOX-DONE-ELSEWHERE-BOARDS-ACCOUNT",
+      "area": "inbox",
+      "claim": "An Azure Boards work item is read for done elsewhere (#2892) with the account of the repository that read it, not another repository sharing its project, and not at all while that repository is off for the Inbox.",
+      "tests": [
+        "lib::inbox::sources::elsewhere::a_work_item_is_read_with_the_account_of_the_repository_that_read_it"
+      ]
+    },
+    {
+      "id": "INBOX-DONE-ELSEWHERE-UNCOUNTED-IN-TOOLBAR-AND-FIND",
+      "area": "inbox",
+      "claim": "Requests done elsewhere (#2892) are listed and found in the Inbox panel, but count in neither the Inbox toolbar's count nor the pane find bar's count for the Inbox.",
+      "tests": [
+        "ui::tasks_pane_sections_filter_sort_and_show_find_matches"
+      ]
+    }
+  ]
+}

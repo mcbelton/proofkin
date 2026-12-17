@@ -5,14 +5,15 @@
 //! - a GitHub pull request that merged or closed, or that no longer requests the owner's review
 //!   nor a team of theirs, when a notification asked them for one; a GitHub issue that closed,
 //!   or is no longer assigned to them, when one assigned it to them: one GraphQL query for each
-//!   repository, with its account (`gh api graphql`), for up to [`MAX_PER_QUERY`] requests;
+//!   repository, with its account (`gh api graphql`), for up to [`MAX_PER_QUERY`] requests,
+//!   those never read first, then those read longest ago;
 //! - an Azure Boards work item that closed, or is no longer assigned to the owner (known only
 //!   for an az login account): one WIQL query (`az boards query`) for each project, with the
-//!   account of the first repository whose work items are there.
+//!   account of the repository that read its work item, still on for the Inbox.
 //!
 //! The reads only read. A request is read at most once every [`READ_EVERY_SECS`], counted
-//! from its last read and from when its newest item came, kept in the request (see
-//! [`crate::inbox::Watch::read`]); one a query answered without it, such as a pull request
+//! from its last read, or before its first from when its first item came, kept in the request
+//! (see [`crate::inbox::Watch::read`]); one a query answered without it, such as a pull request
 //! GitHub can't find, waits the hour too. A failed read changes nothing, isn't counted as one,
 //! and its query waits [`BACKOFF_SECS`] before it is tried again. Each query is taken from its
 //! source's daily share of calls (see [`super::Meter`]), and is in the agent's audit log (see
@@ -31,7 +32,7 @@ use crate::inbox::{Ask, Fact, Reason, Ref, Request, Requests, Source, State, Wor
 use crate::profile::Profile;
 use crate::repo_account::{AzureRepo, RepoAccount, RepoHost, RepoRef};
 
-/// The least time between two reads of a request, and between when its newest item came and
+/// The least time between two reads of a request, and between when its first item came and
 /// its first read: an hour.
 pub const READ_EVERY_SECS: u64 = 60 * 60;
 /// The most requests one query reads.
@@ -84,15 +85,24 @@ struct Batch<'a> {
 }
 
 /// Whether `request` is due a read at `now`: it waits for the owner or is new, and neither
-/// its last read nor its newest item is within [`READ_EVERY_SECS`].
+/// its last read nor, before its first, when its first item came is within
+/// [`READ_EVERY_SECS`]. Items that come later don't put it off: a request people keep
+/// commenting on is read too.
 fn due(request: &Request, now: u64) -> bool {
-    let since = request.elsewhere.read.unwrap_or(0).max(request.last_seen());
+    let first = request
+        .items
+        .iter()
+        .map(|item| item.seen)
+        .min()
+        .unwrap_or(0);
+    let since = request.elsewhere.read.unwrap_or(first);
     matches!(request.state, State::Waiting | State::New)
         && now >= since.saturating_add(READ_EVERY_SECS)
 }
 
 /// What `request` asked the owner about `about`, as items of `source`: a review, an
-/// assignment.
+/// assignment. An item counts what its source says it is about for them, a comment on a
+/// review request included (see [`crate::inbox::Item::standing_ask`]).
 fn asks(request: &Request, source: Source, about: &Ref) -> (bool, bool) {
     let mut review = false;
     let mut assigned = false;
@@ -101,8 +111,9 @@ fn asks(request: &Request, source: Source, about: &Ref) -> (bool, bool) {
         .iter()
         .filter(|item| item.source == source && item.refs.iter().any(|r| r.same(about)));
     for item in about_it {
-        review |= item.ask == Some(Ask::ReviewRequest);
-        assigned |= item.ask == Some(Ask::Assignment);
+        let ask = item.standing_ask.or(item.ask);
+        review |= ask == Some(Ask::ReviewRequest);
+        assigned |= ask == Some(Ask::Assignment);
     }
     (review, assigned)
 }
@@ -149,7 +160,8 @@ fn on_github<'a>(request: &Request, on: &'a [OnRepo]) -> Option<(&'a OnRepo, Wan
 }
 
 /// The Azure Boards work item `request`'s newest work item item is about, with its
-/// organization and project, and the repository on for the Inbox whose work items are there.
+/// organization and project, and the repository on for the Inbox whose account read that item,
+/// its work items there.
 fn on_boards<'a>(
     request: &Request,
     on: &'a [OnRepo],
@@ -165,12 +177,15 @@ fn on_boards<'a>(
             } => Some((organization, *id)),
             _ => None,
         });
-        let (Some((organization, id)), Some((_, project))) = (found, item.place.split_once('/'))
+        let (Some((organization, id)), Some((_, project)), Some(connected)) =
+            (found, item.place.split_once('/'), item.account.as_ref())
         else {
             continue;
         };
+        let repo = connected.repo.to_string();
         let repo_on = on.iter().find(|(settings, account)| {
             account.host() == RepoHost::AzureRepos
+                && settings.repo.to_string().eq_ignore_ascii_case(&repo)
                 && matches!(
                     settings.work_items(),
                     Ok(WorkItems::AzureBoards { organization: o, project: p, .. })
@@ -198,11 +213,14 @@ fn on_boards<'a>(
 }
 
 /// The queries of `source` that read the requests of `requests` due at `now`, of the
-/// repositories on for the Inbox `on`: one for each repository or project, of up to
-/// [`MAX_PER_QUERY`] requests.
+/// repositories on for the Inbox `on`: one for each repository, or each project and the
+/// repository whose account reads it, of up to [`MAX_PER_QUERY`] requests, those never read
+/// first, then those read longest ago, so each gets its turn.
 fn batches<'a>(requests: &Requests, on: &'a [OnRepo], source: Source, now: u64) -> Vec<Batch<'a>> {
     let mut batches: Vec<Batch> = Vec::new();
-    for request in requests.requests.iter().filter(|r| due(r, now)) {
+    let mut ready: Vec<&Request> = requests.requests.iter().filter(|r| due(r, now)).collect();
+    ready.sort_by_key(|request| request.elsewhere.read);
+    for request in ready {
         let found = match source {
             Source::Github => on_github(request, on).map(|(repo_on, wanted)| {
                 let key = repo_on.0.repo.to_string().to_ascii_lowercase();
@@ -210,7 +228,8 @@ fn batches<'a>(requests: &Requests, on: &'a [OnRepo], source: Source, now: u64) 
             }),
             Source::AzureBoards => {
                 on_boards(request, on).map(|(repo_on, organization, project, wanted)| {
-                    let key = format!("{organization}/{project}").to_ascii_lowercase();
+                    let key =
+                        format!("{organization}/{project} {}", repo_on.0.repo).to_ascii_lowercase();
                     let me = match &repo_on.1 {
                         RepoAccount::AzLogin { user } => Some(user.clone()),
                         _ => None,
@@ -633,4 +652,140 @@ async fn boards(
         facts.len(),
     );
     Ok(facts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox::repos::RepoSettings;
+    use crate::inbox::{Arrived, Item};
+    use crate::repo_account::Connected;
+
+    const NOW: u64 = 1_800_000_000;
+    const HOUR: u64 = READ_EVERY_SECS;
+
+    fn widgets() -> RepoRef {
+        RepoRef::parse("contoso-labs/widgets").unwrap()
+    }
+
+    fn octo() -> RepoAccount {
+        RepoAccount::GhAuth {
+            user: "octo".into(),
+        }
+    }
+
+    /// A GitHub review request for pull request `number` of widgets, kept at `seen`.
+    fn review_request(id: &str, number: u64, seen: u64) -> Item {
+        let arrived = Arrived {
+            id: id.into(),
+            at: seen,
+            place: widgets().to_string(),
+            refs: vec![Ref::PullRequest {
+                repo: widgets().to_string(),
+                number,
+            }],
+            account: Some(Connected {
+                repo: widgets(),
+                account: octo(),
+            }),
+            ask: Some(Ask::ReviewRequest),
+            ..Arrived::default()
+        };
+        Item::keep(Source::Github, arrived, seen)
+    }
+
+    /// The requests the GitHub queries due at `now` read.
+    fn read(requests: &Requests, on: &[OnRepo], now: u64) -> Vec<Vec<String>> {
+        batches(requests, on, Source::Github, now)
+            .into_iter()
+            .map(|batch| batch.wanted.into_iter().map(|w| w.request).collect())
+            .collect()
+    }
+
+    /// Comments that keep coming don't put a request's read off: it is read an hour after its
+    /// first item, then an hour after each read.
+    #[test]
+    fn a_request_people_keep_commenting_on_is_read_hourly_all_the_same() {
+        let on = [(RepoSettings::new(widgets()), octo())];
+        let mut requests = Requests::default();
+        let id = requests
+            .add(review_request("n12@0", 12, NOW))
+            .id()
+            .to_owned();
+        for half in 1..=4 {
+            let at = NOW + half * HOUR / 2 - 60;
+            requests.add(review_request(&format!("n12@{half}"), 12, at));
+        }
+        assert!(read(&requests, &on, NOW + HOUR - 1).is_empty());
+        assert_eq!(read(&requests, &on, NOW + HOUR), [[id.clone()]]);
+        requests.read_nothing(&id, NOW + HOUR);
+        assert!(read(&requests, &on, NOW + 2 * HOUR - 1).is_empty());
+        assert_eq!(read(&requests, &on, NOW + 2 * HOUR), [[id]]);
+    }
+
+    /// With more requests due in a repository than one query reads, those left out are read
+    /// first at the next look, before those read last time.
+    #[test]
+    fn requests_one_query_left_out_are_read_first_at_the_next_look() {
+        let on = [(RepoSettings::new(widgets()), octo())];
+        let mut requests = Requests::default();
+        let ids: Vec<String> = (1..=MAX_PER_QUERY as u64 + 1)
+            .map(|n| {
+                let item = review_request(&format!("n{n}"), n, NOW);
+                requests.add(item).id().to_owned()
+            })
+            .collect();
+        let first = read(&requests, &on, NOW + HOUR);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0], ids[..MAX_PER_QUERY]);
+        for id in &first[0] {
+            requests.read_nothing(id, NOW + HOUR);
+        }
+        let second = read(&requests, &on, NOW + 2 * HOUR);
+        assert_eq!(second[0][0], ids[MAX_PER_QUERY]);
+        assert_eq!(second[0].len(), MAX_PER_QUERY);
+    }
+
+    /// An Azure Boards work item is read with the account of the repository that read it, when
+    /// two repositories on for the Inbox share its project, and not at all once that one is off.
+    #[test]
+    fn a_work_item_is_read_with_the_account_of_the_repository_that_read_it() {
+        let repo = |name: &str| RepoRef {
+            host: "dev.azure.com".into(),
+            slug: format!("acme/app/{name}"),
+        };
+        let az = |user: &str| RepoAccount::AzLogin { user: user.into() };
+        let both = [
+            (RepoSettings::new(repo("app")), az("ada@example.com")),
+            (RepoSettings::new(repo("api")), az("bob@example.com")),
+        ];
+        let mut requests = Requests::default();
+        let arrived = Arrived {
+            id: "acme/app#7".into(),
+            at: NOW,
+            place: "acme/app".into(),
+            refs: vec![Ref::WorkItem {
+                organization: Some("acme".into()),
+                id: 7,
+            }],
+            account: Some(Connected {
+                repo: repo("api"),
+                account: az("bob@example.com"),
+            }),
+            ask: Some(Ask::Assignment),
+            ..Arrived::default()
+        };
+        requests.add(Item::keep(Source::AzureBoards, arrived, NOW));
+
+        let found = batches(&requests, &both, Source::AzureBoards, NOW + HOUR);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].repo, &repo("api"));
+        let me = match &found[0].place {
+            Place::Boards { me, .. } => me.clone(),
+            Place::Github => None,
+        };
+        assert_eq!(me.as_deref(), Some("bob@example.com"));
+        let only_app = &both[..1];
+        assert!(batches(&requests, only_app, Source::AzureBoards, NOW + HOUR).is_empty());
+    }
 }

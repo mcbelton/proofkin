@@ -127,7 +127,8 @@ pub struct Watch {
     /// Whether a read since then found it open.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub open: bool,
-    /// Whether a read since then found it asking the owner again.
+    /// Whether a read since then found it asking the owner again, or the new review request
+    /// or assignment that brought it back asks them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
 }
@@ -574,6 +575,13 @@ impl Requests {
             if request.state == State::DoneElsewhere {
                 request.done_elsewhere = None;
                 request.elsewhere.came_back(item.seen);
+                // A new review request or assignment that a read checks asks the owner again,
+                // as a read that found it would: once it is gone, the request moves again.
+                request.elsewhere.asked = matches!(
+                    (item.source, back.kind),
+                    (Source::Github, Ask::ReviewRequest | Ask::Assignment)
+                        | (Source::AzureBoards, Ask::Assignment)
+                );
             }
             request.state = State::Waiting;
             request.back = Some(back);
@@ -897,6 +905,7 @@ mod tests {
             cc_only: false,
             answered: false,
             ask: None,
+            standing_ask: None,
             conversation: None,
         };
         Item::keep(source, arrived, seen)
@@ -1263,6 +1272,45 @@ mod tests {
             format!("request {act} isn't ignored or done elsewhere")
         );
         assert!(requests.unignore("nope").is_err());
+    }
+
+    /// A new review request that brings a request back from done elsewhere (#2892) asks the
+    /// owner again: once it is gone, the first read after moves the request again, even when
+    /// no read saw it in between. A mention bringing it back doesn't: what the read finds gone
+    /// is the review request from before.
+    #[test]
+    fn a_review_request_that_brings_a_request_back_moves_it_again_once_it_is_gone() {
+        let fact = |dropped: Option<Reason>| Fact {
+            what: "github.com/contoso-labs/widgets#12".into(),
+            ended: None,
+            dropped,
+            asked: false,
+        };
+        for (source, ask, moves) in [
+            (Source::Github, Ask::ReviewRequest, true),
+            (Source::Teams, Ask::Mention, false),
+        ] {
+            let mut requests = Requests::default();
+            let mut first = item(Source::Github, "n1@1", "widgets", WIDGETS_PR, NOW);
+            first.ask = Some(Ask::ReviewRequest);
+            let id = requests.add(first).id().to_owned();
+            let gone = fact(Some(Reason::ReviewNotRequested));
+            assert!(requests.done_elsewhere(&id, &gone, NOW + 3600));
+
+            let mut again = item(source, "n1@2", "widgets", WIDGETS_PR, NOW + 4000);
+            again.ask = Some(ask);
+            requests.add(again);
+            assert_eq!(requests.get(&id).unwrap().state, State::Waiting);
+            let moved = requests.done_elsewhere(&id, &gone, NOW + 8000);
+            assert_eq!(moved, moves, "{ask:?}");
+            let state = requests.get(&id).unwrap().state;
+            let expected = if moves {
+                State::DoneElsewhere
+            } else {
+                State::Waiting
+            };
+            assert_eq!(state, expected, "{ask:?}");
+        }
     }
 
     /// Retention removes the items kept longer ago than the retention period and the grades

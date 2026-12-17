@@ -166,6 +166,10 @@ pub struct Arrived {
     pub answered: bool,
     /// How it asks the owner directly, if it does (see [`Ask`]).
     pub ask: Option<Ask>,
+    /// What its source says it is about for the owner, even when it doesn't ask again itself:
+    /// a GitHub notification's review request or assignment, a comment on it included. Done
+    /// elsewhere reads whether that still holds (#2892).
+    pub standing_ask: Option<Ask>,
     /// A mail's conversation (Microsoft Graph's `conversationId`): its reply drafts read it.
     pub conversation: Option<String>,
 }
@@ -210,6 +214,9 @@ pub struct Item {
     /// How it asks the owner directly, if it does (see [`Arrived::ask`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
+    /// What its source says it is about for the owner (see [`Arrived::standing_ask`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_ask: Option<Ask>,
     /// A mail's conversation (see [`Arrived::conversation`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
@@ -265,6 +272,7 @@ impl Item {
             cc_only: arrived.cc_only,
             answered: arrived.answered,
             ask: arrived.ask,
+            standing_ask: arrived.standing_ask,
             conversation: arrived
                 .conversation
                 .filter(|id| !id.trim().is_empty() && id.chars().count() <= MAX_LINK_CHARS),
@@ -396,6 +404,7 @@ mod tests {
             cc_only: false,
             answered: false,
             ask: None,
+            standing_ask: None,
             conversation: None,
         }
     }

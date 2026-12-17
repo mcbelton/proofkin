@@ -1622,6 +1622,42 @@ async fn bringing_a_request_back_from_done_elsewhere_holds_until_something_new_h
     assert_eq!(moved.elsewhere.back, None);
 }
 
+/// A request whose first GitHub notification is a comment on a review request (#2892) asks
+/// for the review all the same: the comment doesn't ask again, but once the review request is
+/// gone, the request moves with review_not_requested.
+#[tokio::test]
+async fn a_comment_on_a_review_request_counts_the_review_done_elsewhere_reads() {
+    use crate::inbox::State as RequestState;
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    let widgets = "contoso-labs/widgets";
+    let mut commented = thread(
+        "12",
+        "review_requested",
+        widgets,
+        "PullRequest",
+        12,
+        "2026-12-15 08:55",
+    );
+    commented["subject"]["latest_comment_url"] =
+        json!("https://api.github.com/repos/contoso-labs/widgets/issues/comments/7");
+    serve(&alice, "Tue, 15 Dec 2026 08:55:00 GMT", &[commented]);
+    alice.github_also(json!({ "things": {
+        "contoso-labs/widgets#12": { "type": "PullRequest", "reviewers": ["ben"] },
+    }}));
+    alice.at("2026-12-15 09:00").await;
+    let request = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(request.items[0].ask, None);
+    assert_eq!(request.items[0].standing_ask, Some(Ask::ReviewRequest));
+
+    alice.at("2026-12-15 10:00").await;
+    let moved = alice.about(&pull(WIDGETS, 12));
+    assert_eq!(moved.state, RequestState::DoneElsewhere);
+    let reason = moved.done_elsewhere.unwrap().reason;
+    assert_eq!(reason, crate::inbox::Reason::ReviewNotRequested);
+}
+
 /// A work item of the fake az's Azure Boards, assigned to `assigned`, changed at `changed` by
 /// `by`.
 fn work_item(id: u64, assigned: &str, changed: &str, by: &str) -> Value {

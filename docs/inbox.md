@@ -246,12 +246,14 @@ The panel shows it under a **Done elsewhere** chip, with a line that says why an
 local time: "Done elsewhere: github.com/acme/app#8 merged 14:02".
 
 - **The reads only read.** GitHub is read with one GraphQL query (`gh api graphql`) for each
-  repository, with that repository's own account, of up to 50 requests (the rest wait for the
-  next look); Azure Boards with one WIQL query (`az boards query`) for each project, with the
-  account of a repository whose work items are there. Each query counts toward its source's
-  **Calls a day**, and is in the agent's audit log, as its looks are.
-- **At most once an hour.** A request is read an hour after its newest item came, then at
-  most once an hour, as kept with it (`inbox/requests.json`). One the answer says nothing of,
+  repository, with that repository's own account, of up to 50 requests: those never read
+  first, then those read longest ago, so the rest get their turn at the next look. Azure
+  Boards is read with one WIQL query (`az boards query`) for each project, with the account of
+  the repository that read the work item, while it is still on. Each query counts toward its
+  source's **Calls a day**, and is in the agent's audit log, as its looks are.
+- **At most once an hour.** A request is read an hour after its first item came, then at
+  most once an hour, as kept with it (`inbox/requests.json`); comments that keep coming don't
+  put it off. One the answer says nothing of,
   such as a pull request GitHub can't find, waits the hour too. A failed query changes nothing
   and isn't counted as a read; it waits 10 minutes before it is tried again. A request is read
   only through a repository still on for the Inbox.
@@ -269,7 +271,8 @@ local time: "Done elsewhere: github.com/acme/app#8 merged 14:02".
   it, as stopping ignoring does. It keeps waiting at later reads: only what happens after then
   moves it again, such as its pull request merging or closing after you brought it back, or
   after a read found it open; or it no longer asking you after a read found it asking you
-  again. A new direct ask (see [Coming back](#an-ignored-request-coming-back)) made after the
+  again, or after the new review request or assignment that brought it back. A new direct ask
+  (see [Coming back](#an-ignored-request-coming-back)) made after the
   read that moved it brings it back the same way, and says who asked.
 
 ### An ignored request coming back
