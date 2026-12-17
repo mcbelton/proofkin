@@ -4129,6 +4129,15 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 f.calls("BossUpdateBranch").is_empty(),
                 "its agent merged main in"
             );
+            // Its round is told as an update the merge queue asked for, not a conflict (#2805).
+            wait_for("the update round's report", || {
+                run.updates.lock().unwrap().iter().any(|p| {
+                    p.pull_round.as_ref().is_some_and(|round| {
+                        round.kind == proofkin::retro::RoundKind::Update && round.pushed
+                    })
+                })
+            })
+            .await;
             boss_checks_again(&f, 3).await;
             assert!(
                 f.calls("MergeAttempt").is_empty(),
@@ -4283,6 +4292,148 @@ fn an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_rou
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": merged})]);
             assert_eq!(f.calls("BossUpdateBranch").len(), 1);
             assert!(queued(&profile).is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Whether the step's card ever said the boss left its merge to its owner.
+fn said_left_to_owner(run: &MergePlan) -> bool {
+    run.updates
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.text.contains("the boss left the merge to you"))
+}
+
+/// The boss's queue with this step's #7 behind main, its agent too old to merge main in (the
+/// boss asks GitHub to), and #9 waiting after it. `gone` is what GitHub says of the update
+/// (see `updateBranchGone` in the fake gh).
+async fn queued_behind(f: &mut Fixture, gone: Value) -> (Profile, MergePlan, String) {
+    f.state["updateBranchGone"] = gone;
+    let main = f.advance_main("from-main.txt", "New work on main");
+    let profile = f.queue_profile(PlanMergeQueue::Strict);
+    queue_other(&profile, 5, "first");
+    let run = f.queue_plan(&profile, "ci=off");
+    run.queue_says("2nd in the merge queue for acme/app, after #5")
+        .await;
+    queue_other(&profile, 9, "third");
+    unqueue_others(&profile, &["first"]);
+    (profile, run, main)
+}
+
+/// Issue #2805: its owner merged the pull request just before the boss asked GitHub to merge
+/// main in, and GitHub refused with "Head ref does not exist". The boss reads that the pull
+/// request merged: its turn in the queue is over, the next one goes on, and its card never
+/// says the boss left the merge to its owner.
+#[test]
+fn an_update_github_refuses_because_its_owner_merged_the_pull_request_leaves_no_note() {
+    with_fake_gh(
+        "an_update_github_refuses_because_its_owner_merged_the_pull_request_leaves_no_note",
+        async |gh| {
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
+            let (profile, run, main) = queued_behind(&mut f, json!("MERGED")).await;
+            wait_for("its turn in the queue to end", || queued(&profile) == [9]).await;
+            assert_eq!(
+                f.calls("BossUpdateBranch"),
+                [json!({"head": f.signed, "base": main, "gone": true})]
+            );
+            assert_eq!(
+                place_of(&profile, "third").as_deref(),
+                Some("1st in the merge queue for acme/app")
+            );
+            f.wait_polls(2).await;
+            assert!(
+                !said_left_to_owner(&run),
+                "the boss left a merged pull request's merge"
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert_eq!(f.calls("BossUpdateBranch").len(), 1, "it asked only once");
+            // The step's agent sees the merge too.
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2805: as above, but its owner closed the pull request without merging it: its card
+/// says so, not that the boss left the merge to its owner, and it leaves the queue.
+#[test]
+fn an_update_github_refuses_because_the_pull_request_was_closed_says_it_was_closed() {
+    with_fake_gh(
+        "an_update_github_refuses_because_the_pull_request_was_closed_says_it_was_closed",
+        async |gh| {
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
+            let (profile, run, _) = queued_behind(&mut f, json!("CLOSED")).await;
+            run.says("the boss didn't merge it: the pull request was closed without being merged")
+                .await;
+            assert_eq!(queued(&profile), [9]);
+            assert!(
+                !said_left_to_owner(&run),
+                "the boss left a closed pull request's merge"
+            );
+            assert_eq!(f.calls("BossUpdateBranch").len(), 1);
+            f.waits_for_owner(run, "closed without being merged").await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2805: GitHub refuses the update with "Head ref does not exist" while the pull request
+/// is still open: the boss leaves the merge to its owner, and says why in plain words.
+#[test]
+fn an_update_github_refuses_for_a_missing_branch_of_an_open_pull_request_is_left_to_its_owner() {
+    with_fake_gh(
+        "an_update_github_refuses_for_a_missing_branch_of_an_open_pull_request_is_left_to_its_owner",
+        async |gh| {
+            let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
+            let (profile, run, _) = queued_behind(&mut f, json!(true)).await;
+            let note = "the boss left the merge to you: main moved since its CI ran, and GitHub \
+                        didn't merge it in: its branch doesn't exist there";
+            run.says(note).await;
+            assert_eq!(queued(&profile), [9]);
+            f.waits_for_owner(run, note).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2805: its owner merged the pull request while the boss checked it for its merge: its
+/// merge finds it merged, so the next one goes on, and its card never says the boss left the
+/// merge to its owner.
+#[test]
+fn a_pull_request_its_owner_merged_while_the_boss_checks_it_leaves_no_note() {
+    with_fake_gh(
+        "a_pull_request_its_owner_merged_while_the_boss_checks_it_leaves_no_note",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            // Only the boss sees the merge yet.
+            f.state["bossState"] = json!("MERGED");
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            queue_other(&profile, 9, "third");
+            unqueue_others(&profile, &["first"]);
+            wait_for("its turn in the queue to end", || queued(&profile) == [9]).await;
+            f.wait_polls(2).await;
+            assert!(
+                !said_left_to_owner(&run),
+                "the boss left a merged pull request's merge"
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
             f.shutdown().await;
         },
     );

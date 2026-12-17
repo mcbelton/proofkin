@@ -18,8 +18,8 @@ use crate::audit::{AuditEntry, AuditLog, MergeHoldEvent, MergeHoldRecord};
 use crate::check_history::CheckHistory;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{
-    BatchBuild, BranchUpdate, LabeledChecks, MergeRefusal, MergeStart, PlanMergeCheck, QueueState,
-    Repeat, UnattendedPull, UnattendedSeen, rate_limit, retry_transient,
+    BatchBuild, BranchUpdate, LabeledChecks, MergeRefusal, MergeStart, PlanMergeCheck, PullState,
+    QueueState, Repeat, UnattendedPull, UnattendedSeen, rate_limit, retry_transient,
 };
 use crate::llm::{Access, LlmTask};
 use crate::profile::{PlanMerge, PlanMergeQueue, Profile};
@@ -47,6 +47,10 @@ const SEEN_EVERY: Duration = Duration::from_secs(30);
 /// The note a ready head keeps while the boss works on its merge: a restart finds it.
 const MERGE_INTERRUPTED: &str =
     "the boss's previous merge attempt was interrupted; the merge is left to you";
+/// The note of a ready head whose pull request was closed without a merge before the boss
+/// merged it (#2805): not a merge it left to its owner.
+const CLOSED_UNMERGED: &str =
+    "the boss didn't merge it: the pull request was closed without being merged";
 /// How long a batch's branch waits for CI to start before the boss finds that CI doesn't run
 /// on batch branches (#1174).
 const BATCH_CI_START_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -425,7 +429,7 @@ enum AttemptKind {
     /// refused.
     Updated {
         head: String,
-        outcome: std::result::Result<BranchUpdate, String>,
+        outcome: std::result::Result<HostUpdate, String>,
     },
     /// The pull request was told its merge is held or released.
     Told,
@@ -456,13 +460,32 @@ enum AttemptKind {
 
 /// What [`try_merge`] did: it merged, found the head behind its base, re-ran the job of
 /// check `check`, stuck in progress (#1623), stopped waiting for the checks the step's
-/// labels start (#1646), or found it held while main is failing (#1879).
+/// labels start (#1646), or found it held while main is failing (#1879). `Merged` too when
+/// its pull request was merged meanwhile, and `Closed` when it was closed without a merge
+/// (#2805).
 enum MergeOutcome {
     Merged,
     Behind { base: String },
     Reran { check: String },
     LabeledMissing { note: String },
     Held,
+    Closed,
+}
+
+/// What came of asking the host of a queued pull request to merge its base in (see
+/// [`update_through_host`]): what the host did, or that the pull request was merged or closed
+/// meanwhile (#2805), and the boss had nothing to update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostUpdate {
+    Branch(BranchUpdate),
+    Ended(PullEnd),
+}
+
+/// How a pull request ended before the boss merged it (#2805).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullEnd {
+    Merged,
+    Closed,
 }
 
 struct ReviewBatch {
@@ -968,9 +991,11 @@ impl Merges {
                 if let Some(updating) = &mut queued.updating
                     && updating.head == ready.head
                 {
-                    // Its base is merged in: CI runs on the merge, and the others wait.
+                    // Its base is merged in: CI runs on the merge, and the others wait. Not
+                    // through its host while its agent's round merges it in (#2805).
                     if matches!(updating.by, UpdateBy::Agent)
                         && updating.since.elapsed() >= AGENT_UPDATE_WAIT
+                        && !progress.merging
                     {
                         updating.by = UpdateBy::Host {
                             why: format!(
@@ -1102,6 +1127,9 @@ impl Merges {
                 .await;
                 let (kind, note) = match result {
                     Ok(MergeOutcome::Merged) => (AttemptKind::Merge(ready.head), String::new()),
+                    Ok(MergeOutcome::Closed) => {
+                        (AttemptKind::Merge(ready.head), CLOSED_UNMERGED.to_owned())
+                    }
                     Ok(MergeOutcome::Held) => (AttemptKind::Held(ready.head), String::new()),
                     Ok(MergeOutcome::Behind { base }) => (
                         AttemptKind::Behind {
@@ -1373,14 +1401,14 @@ impl Merges {
                 let base = updating.base.clone();
                 let host = host_words(updating.host);
                 match outcome {
-                    Ok(BranchUpdate::Updated | BranchUpdate::HeadMoved) => {
+                    Ok(HostUpdate::Branch(BranchUpdate::Updated | BranchUpdate::HeadMoved)) => {
                         // CI runs on the new head; it keeps its place meanwhile.
                         if let UpdateBy::Host { merged, .. } = &mut updating.by {
                             *merged = Some(Instant::now());
                         }
                         false
                     }
-                    Ok(BranchUpdate::Conflict) => {
+                    Ok(HostUpdate::Branch(BranchUpdate::Conflict)) => {
                         // Only it steps aside: the next one goes on while the step's conflict
                         // round merges the base in, and it joins again at the end once ready.
                         pull.conflicted = Some(head);
@@ -1388,7 +1416,31 @@ impl Merges {
                         self.queue.leave(&[step.as_str()]);
                         true
                     }
-                    Err(why) => {
+                    // Merged meanwhile (#2805): its turn is over, and it has no note; the step
+                    // ends once its agent sees the merge.
+                    Ok(HostUpdate::Ended(PullEnd::Merged)) => {
+                        pull.sent.merge_attempts.insert(head, String::new());
+                        keep(ctx, &step, &pull.sent);
+                        pull.queued = None;
+                        self.queue.merged(&step);
+                        false
+                    }
+                    Ok(HostUpdate::Ended(PullEnd::Closed)) => {
+                        let applies =
+                            ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
+                        pull.sent
+                            .merge_attempts
+                            .insert(head, CLOSED_UNMERGED.to_owned());
+                        keep(ctx, &step, &pull.sent);
+                        pull.queued = None;
+                        self.queue.leave(&[step.as_str()]);
+                        applies
+                    }
+                    Ok(HostUpdate::Branch(BranchUpdate::HeadGone)) | Err(_) => {
+                        let why = match outcome {
+                            Err(why) => why,
+                            _ => "its branch doesn't exist there".to_owned(),
+                        };
                         let applies =
                             ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
                         pull.sent.merge_attempts.insert(
@@ -1671,7 +1723,8 @@ fn agent_cannot_update(agent: &Agent, peer: Option<&str>) -> Option<String> {
 /// entry `entry`, to merge the base branch into its branch as the boss (#1164, #1894): GitHub
 /// through its update-branch API, Azure DevOps with a merge commit it makes, each with the
 /// account the boss merges with. It holds this agent busy until the run has taken in what the
-/// host did (#1800).
+/// host did (#1800). A pull request merged or closed meanwhile isn't updated: the boss reads
+/// its state before it asks, and again when the host refuses (#2805).
 fn update_through_host(
     jobs: &mut JoinSet<Attempt>,
     agent: &Agent,
@@ -1689,7 +1742,16 @@ fn update_through_host(
         let outcome = async {
             let profile = profile.context("the plan has no boss profile")?.reload()?;
             let creds = crate::pulls::merge_host(&profile, &host, &slug).await?;
-            creds.update_branch(&host, &slug, &ready).await
+            if let Some(end) = ended(creds.as_ref(), &slug, &ready).await {
+                return Ok(HostUpdate::Ended(end));
+            }
+            let updated = creds.update_branch(&host, &slug, &ready).await;
+            if matches!(updated, Err(_) | Ok(BranchUpdate::HeadGone))
+                && let Some(end) = ended(creds.as_ref(), &slug, &ready).await
+            {
+                return Ok(HostUpdate::Ended(end));
+            }
+            updated.map(HostUpdate::Branch)
         }
         .await
         .map_err(|error| crate::redact::redact(&format!("{error:#}")).0);
@@ -1709,6 +1771,17 @@ fn update_through_host(
 /// The host of the repository of merge queue entry `entry`.
 fn queue_host(entry: &Entry) -> &str {
     repo_host(&entry.repo)
+}
+
+/// How pull request `ready` of repository `slug` ended, read through `creds`, once it was
+/// merged or closed (#2805): none while it is open, or when its host doesn't say. A read that
+/// fails for a moment is made again (see [`retry_transient`]).
+async fn ended(creds: &dyn MergeHost, slug: &str, ready: &ReadyPullRequest) -> Option<PullEnd> {
+    match retry_transient(Repeat::Safe, || creds.pull_state(slug, ready)).await {
+        Ok(PullState::Merged { .. }) => Some(PullEnd::Merged),
+        Ok(PullState::Closed) => Some(PullEnd::Closed),
+        Ok(PullState::Open) | Err(_) => None,
+    }
 }
 
 /// The host of the repository of merge queue key `repo` (see [`merge_queue::repo_key`]).
@@ -2068,6 +2141,9 @@ async fn try_review(
     })
 }
 
+/// Checks the ready pull request and merges it (see [`merge_ready`]). When that fails, the
+/// boss reads whether the pull request was merged or closed meanwhile (#2805): an owner's merge
+/// isn't a merge the boss left to them.
 #[allow(clippy::too_many_arguments)]
 async fn try_merge(
     agent: &Agent,
@@ -2087,6 +2163,65 @@ async fn try_merge(
     github_queue: GithubQueue,
 ) -> Result<MergeOutcome> {
     let profile = profile?;
+    let error = match merge_ready(
+        agent,
+        &profile,
+        run,
+        step,
+        sent,
+        ready,
+        wait,
+        limits,
+        labeled_waited,
+        strict,
+        released,
+        stopped.clone(),
+        cancelled.clone(),
+        reserve,
+        github_queue,
+    )
+    .await
+    {
+        Ok(outcome) => return Ok(outcome),
+        Err(error) => error,
+    };
+    if stopped.requested() || cancelled.requested() {
+        return Err(error);
+    }
+    let SentWork::Task { task, .. } = &sent.work else {
+        return Err(error);
+    };
+    let Ok((host, slug)) = repository(agent, sent, task) else {
+        return Err(error);
+    };
+    let Ok(creds) = crate::pulls::merge_host(&profile, &host, &slug).await else {
+        return Err(error);
+    };
+    match ended(creds.as_ref(), &slug, ready).await {
+        Some(PullEnd::Merged) => Ok(MergeOutcome::Merged),
+        Some(PullEnd::Closed) => Ok(MergeOutcome::Closed),
+        None => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_ready(
+    agent: &Agent,
+    profile: &Profile,
+    run: Option<&str>,
+    step: &str,
+    sent: &SentStep,
+    ready: &ReadyPullRequest,
+    wait: ChecksWait,
+    limits: &CheckLimits,
+    labeled_waited: bool,
+    strict: bool,
+    released: Option<u64>,
+    stopped: RunCancellation,
+    cancelled: RunCancellation,
+    reserve: &mut Reserve,
+    github_queue: GithubQueue,
+) -> Result<MergeOutcome> {
     let started = SystemTime::now();
     let SentWork::Task { task, .. } = &sent.work else {
         bail!("the step didn't send a pull request task");
@@ -2101,7 +2236,7 @@ async fn try_merge(
         bail!("the folder's agent reported a different pull request from the one it took over");
     }
     let (host, slug) = repository(agent, sent, task)?;
-    let creds = crate::pulls::merge_host(&profile, &host, &slug).await?;
+    let creds = crate::pulls::merge_host(profile, &host, &slug).await?;
     if let Some(takeover) = &ask.takeover
         && !takeover.pull.in_repo(&host, &slug)
     {
@@ -2145,7 +2280,7 @@ async fn try_merge(
     reserve.merging(agent, &ready.head).await?;
     let merge = MergeFor {
         agent,
-        profile: &profile,
+        profile,
         creds: creds.as_ref(),
         run,
         step,
@@ -2264,7 +2399,11 @@ async fn files_left(
         Ok((host, slug, creds))
     };
     match host.await {
-        Ok((host, slug, creds)) => paths_left(creds.as_ref(), (&host, &slug), ready).await,
+        Ok((host, slug, creds)) => match paths_left(creds.as_ref(), (&host, &slug), ready).await {
+            Ok(note) => note,
+            // A merged one is cleared, and its merge then finds it merged.
+            Err(end) => (end == PullEnd::Closed).then(|| CLOSED_UNMERGED.to_owned()),
+        },
         Err(error) => Some(format!(
             "the boss left the merge to you: {}",
             waiting_reason(&error)
@@ -2274,29 +2413,37 @@ async fn files_left(
 
 /// [`files_left`] for the pull request `ready` of repository `slug` on `host`, which the boss
 /// watches without its peer (see [`watch_without_peer`]), through `creds`: none when its owner
-/// asked the boss to merge that head (`released`).
+/// asked the boss to merge that head (`released`), and how it ended when it was merged or
+/// closed meanwhile.
 async fn unattended_left(
     creds: &dyn crate::pulls::MergeHost,
     (host, slug): (&str, &str),
     ready: &ReadyPullRequest,
     released: &BTreeSet<String>,
-) -> Option<String> {
+) -> Option<Result<String, PullEnd>> {
     if released.contains(&ready.head) {
         return None;
     }
-    paths_left(creds, (host, slug), ready).await
+    paths_left(creds, (host, slug), ready).await.transpose()
 }
 
 /// [`proofkin_left`] for the files the ready pull request `ready` of repository `slug` on
 /// `host` changes, read through `creds`: a read that fails for a moment is made again (see
-/// [`retry_transient`]).
+/// [`retry_transient`]). A pull request merged or closed meanwhile has no files to read
+/// (#2805): how it ended then, not a note that leaves its merge to its owner.
 async fn paths_left(
     creds: &dyn crate::pulls::MergeHost,
     (host, slug): (&str, &str),
     ready: &ReadyPullRequest,
-) -> Option<String> {
+) -> Result<Option<String>, PullEnd> {
     let read = || creds.changed_paths(host, slug, ready);
-    proofkin_left(retry_transient(Repeat::Safe, read).await)
+    let paths = retry_transient(Repeat::Safe, read).await;
+    if paths.is_err()
+        && let Some(end) = ended(creds, slug, ready).await
+    {
+        return Err(end);
+    }
+    Ok(proofkin_left(paths))
 }
 
 /// How long the boss waits before it tries again a merge GitHub refused in a way that
@@ -3368,12 +3515,19 @@ pub(super) async fn watch_without_peer(
                     );
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
                     waiting(note.clone(), Waiting::Person, true, None);
-                } else if let Some(note) =
+                } else if let Some(left) =
                     unattended_left(creds.as_ref(), (host, slug), &ready, &released).await
                 {
-                    sent.merge_attempts.insert(ready.head, note.clone());
-                    keep(ctx, &step.id, &sent);
-                    waiting(note, Waiting::Person, true, None);
+                    match left {
+                        Ok(note) => {
+                            sent.merge_attempts.insert(ready.head, note.clone());
+                            keep(ctx, &step.id, &sent);
+                            waiting(note, Waiting::Person, true, None);
+                        }
+                        // Its owner merged or closed it meanwhile (#2805).
+                        Err(PullEnd::Merged) => break (true, false, creds, None),
+                        Err(PullEnd::Closed) => break (false, false, creds, None),
+                    }
                 } else {
                     let merging = agent.run_section().await;
                     sent.merge_attempts.insert(
@@ -3420,6 +3574,15 @@ pub(super) async fn watch_without_peer(
                             keep(ctx, &step.id, &sent);
                         }
                         Err(error) => {
+                            // Its owner merged or closed it meanwhile (#2805): not a merge the
+                            // boss left to them.
+                            match ended(creds.as_ref(), slug, &ready).await {
+                                Some(PullEnd::Merged) => {
+                                    break (true, false, creds, Some(merging));
+                                }
+                                Some(PullEnd::Closed) => break (false, false, creds, None),
+                                None => {}
+                            }
                             let note = format!(
                                 "the boss left the merge to you: {}",
                                 waiting_reason(&error)

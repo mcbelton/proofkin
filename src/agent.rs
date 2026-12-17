@@ -2460,8 +2460,10 @@ impl Agent {
     }
 
     /// Asks the connected peer `peer` (its endpoint ID) to merge the base branch into the
-    /// pull request of the step it runs as task `task_id`; false if it isn't connected.
-    pub(crate) fn ask_pull_update(&self, peer: &str, task_id: u64) -> bool {
+    /// pull request of the step it runs as task `task_id`; false if it isn't connected. Public
+    /// for the integration tests, which ask as the boss's merge queue does.
+    #[doc(hidden)]
+    pub fn ask_pull_update(&self, peer: &str, task_id: u64) -> bool {
         let Ok(id) = peer.parse::<EndpointId>() else {
             return false;
         };

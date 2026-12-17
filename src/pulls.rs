@@ -1521,6 +1521,27 @@ pub trait PullRequests: Send + Sync {
         asked: &Asked,
     ) -> Result<Opened>;
 
+    /// Whether [`Self::open_at`] opens folder `share`'s pull request from a head the step
+    /// made: a merge of the base's latest commit into the branch's commit (#2804).
+    fn opens_on_merge(&self, _share: &str) -> bool {
+        false
+    }
+
+    /// [`Self::open`], with the branch pushed at `head` when there is one (see
+    /// [`Self::opens_on_merge`]): a merge on `ask.commit`, whose proof the pull request
+    /// carries. One opened from the branch at `head` counts as opened before too. It answers
+    /// whether the pull request's head is `head`.
+    async fn open_at(
+        &self,
+        share: &str,
+        ask: &PullRequestAsk,
+        issues: &[String],
+        asked: &Asked,
+        _head: Option<&str>,
+    ) -> Result<(Opened, bool)> {
+        Ok((self.open(share, ask, issues, asked).await?, false))
+    }
+
     /// The pull request an earlier try opened from `ask`'s branch as it is, if there is one.
     async fn find(&self, share: &str, ask: &PullRequestAsk) -> Result<Option<Opened>>;
 
@@ -2254,6 +2275,21 @@ impl PullRequests for ProfilePulls {
         issues: &[String],
         asked: &Asked,
     ) -> Result<Opened> {
+        Ok(self.open_at(share, ask, issues, asked, None).await?.0)
+    }
+
+    fn opens_on_merge(&self, share: &str) -> bool {
+        !self.on_azure(share)
+    }
+
+    async fn open_at(
+        &self,
+        share: &str,
+        ask: &PullRequestAsk,
+        issues: &[String],
+        asked: &Asked,
+        head: Option<&str>,
+    ) -> Result<(Opened, bool)> {
         if let Some(azure) = self.azure(share).await? {
             let profile = self.profile.reload()?;
             // `#N` would name a work item there, and the boss closes only GitHub's (#2529).
@@ -2261,12 +2297,22 @@ impl PullRequests for ProfilePulls {
                 supersedes: Vec::new(),
                 ..asked.clone()
             };
-            return azure.open(&profile, ask, issues, &asked).await;
+            return Ok((azure.open(&profile, ask, issues, &asked).await?, false));
         }
         let (repo, creds) = self.linked(share).await?;
         let api = crate::tracker::GhApi::new(creds.clone());
         if let Some(found) = opened_from(&api, &repo, ask).await? {
-            return Ok(found);
+            return Ok((found, false));
+        }
+        let head = head.filter(|head| *head != ask.commit);
+        if let Some(head) = head {
+            let at_head = PullRequestAsk {
+                commit: head.to_owned(),
+                ..ask.clone()
+            };
+            if let Some(found) = opened_from(&api, &repo, &at_head).await? {
+                return Ok((found, true));
+            }
         }
         let mut refs = crate::github::task_branches(&repo)
             .await?
@@ -2285,7 +2331,11 @@ impl PullRequests for ProfilePulls {
             ..asked.clone()
         };
         let mut body = description(&refs, &repo.slug, &asked, &ask.signoffs);
-        creds.push(&repo, &ask.branch).await?;
+        // The proof stays the local branch's, at the signed commit the merge is on.
+        match head {
+            Some(head) => creds.push_head(&repo, &ask.branch, head).await?,
+            None => creds.push(&repo, &ask.branch).await?,
+        }
         let profile = self.profile.reload()?;
         let proof = match creds.pr_proof(&repo, &ask.branch, &profile).await {
             Ok(Some(proof)) => {
@@ -2299,13 +2349,14 @@ impl PullRequests for ProfilePulls {
             .await?;
         let number = number_of(&url)
             .with_context(|| format!("the GitHub CLI answered {url:?}, not a pull request"))?;
-        Ok(Opened {
+        let opened = Opened {
             number,
             url,
             state: "OPEN".into(),
             existed: false,
             proof,
-        })
+        };
+        Ok((opened, head.is_some()))
     }
 
     async fn find(&self, share: &str, ask: &PullRequestAsk) -> Result<Option<Opened>> {
@@ -2930,7 +2981,20 @@ pub(crate) trait MergeHost: Send + Sync {
 
     /// Whether `ready` was merged: `Some(true)` by this account at the ready head (a merge
     /// whose answer was lost), `Some(false)` otherwise, `None` while it isn't.
-    async fn merged(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>>;
+    async fn merged(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>> {
+        Ok(match self.pull_state(slug, ready).await? {
+            crate::github::PullState::Merged { by_boss } => Some(by_boss),
+            crate::github::PullState::Open | crate::github::PullState::Closed => None,
+        })
+    }
+
+    /// Whether `ready` is open, merged (by this account at the ready head, or otherwise, as
+    /// [`Self::merged`] says) or closed without a merge (#2805).
+    async fn pull_state(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<crate::github::PullState>;
 
     /// Merges `ready` (ID `id`) at its ready head, or adds it to its base branch's merge queue,
     /// as the base branch's rules allow (#2496). A refusal, or no answer, is a
@@ -3093,8 +3157,12 @@ impl MergeHost for GithubCredentials {
             .await
     }
 
-    async fn merged(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>> {
-        self.plan_pull_merged(slug, ready).await
+    async fn pull_state(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<crate::github::PullState> {
+        self.plan_pull_state(slug, ready).await
     }
 
     async fn merge(

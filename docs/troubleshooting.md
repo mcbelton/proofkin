@@ -116,6 +116,7 @@ name or number that changes.
 | `waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, CI fixes 2), and `test` still fails on `abc1234` after the CI fix Retry started` | The CI fix that Retry started on that head didn't fix it. A head gets one such fix: the card no longer offers **Try another round**, and another Retry on the same head starts none. The folder's agent keeps that record only while it runs: after a restart, Retry can start one more. | Push a fix yourself. Its new head gets its own Retry if its checks fail. |
 | `conflict update with main at `abc1234`` | `main` moved on and the pull request conflicts with it. The folder's agent merges `main` into the branch; the progress says `conflict update: merging main at `<commit>` into <branch>`, then `Merging main: resolving conflicts in <files>` while the model resolves them. | Wait, then [check the merge](#check-a-merge-of-main). |
 | `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. If its checks failed, a fix commit was tried after it; the message then names the files the fix changed outside the conflicts and the failing checks, where to start. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
+| `merging main at `abc1234` before the push: checking the merge` | `main` moved on before the step opened its pull request, or while a review round, CI fix or update round worked. The folder's agent merges it into what it is about to push and checks the merge with the step's own checks (#2804). The comment then says `Merged main at `abc1234` right before the push.`, or why the push left main out: the merge conflicts (the conflict round merges it next), a check failed with it merged (an update round fixes that), CI failed on main's latest commit, or main couldn't be read or merged ([more](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)). | Wait. |
 | `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
 | `review comments need a person: <why>` | The review round ended on what waiting doesn't mend: GitHub refused its sign-in or a permission, Proofkin couldn't read the review threads, the round declined a person's thread and fixed none (`declined review threads from people are still open`), its model failed or its model's work failed its checks, or the head or threads changed while it worked. Its comment marks its threads as tried, so no later round takes them up by itself. A failure of GitHub's connection first waits for GitHub ([more](#when-github-fails-during-a-round)). | Fix what it names, such as a sign-in (`gh auth login` on the worker) or a declined thread (answer or resolve it on GitHub), then **Try another round** or **Address review comments** on the card. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped, or one of its checks timed out or ran out of disk space or memory. It is tried again after 10 minutes, then after 30. A CI fix's check that runs the whole suite and timed out (`...: check test timed out after 1800s`) is left to the pull request's CI on its next tries, which run the failing tests CI's log names, by name, instead (#2246); another check that timed out runs again. | Wait, or **Try again** now. |
@@ -906,8 +907,8 @@ Their subjects:
 | --- | --- |
 | `Fix CI: <check>` | A CI fix |
 | `Address review comments` | A review round |
-| `Merge <base> into <branch>` | A conflict update, a merge queue update (main moved since the pull request's CI ran), or a CI fix or review round on a head behind its base |
-| `Fix the merge of <base> into <branch>` | A conflict or merge queue update whose merge failed its checks: the fix on top of the merge |
+| `Merge <base> into <branch>` | A conflict update, a merge queue update (main moved since the pull request's CI ran), a CI fix or review round on a head behind its base, or the base taken right before a push ([below](#each-push-takes-the-latest-base)) |
+| `Fix the merge of <base> into <branch>` | A conflict or merge queue update whose merge failed its checks because of the merge: the fix on top of the merge. A check that fails at the base too gets none ([below](#what-an-update-round-checks)) |
 
 List them:
 
@@ -922,6 +923,57 @@ with the model's `Reason:`, or `CI needs a person: ...`. A round that waits for 
 comments only once it ends, and its later try pushes the commit an earlier try made and
 checked, unless the head moved meanwhile (see
 [When GitHub fails during a round](#when-github-fails-during-a-round)).
+
+### Each push takes the latest base
+
+Issue [#2804](https://github.com/mcbelton/proofkin/issues/2804). The agent merges the
+pull request's latest base into its branch right before each push, so a head isn't already
+behind when CI first runs on it and the merge queue needn't update it again. This covers the
+push that opens the pull request, and the push of each review round, CI fix and conflict
+update, however long the wait or the round before it took:
+
+- **Its own base.** It fetches the pull request's base branch, whatever it is (`main`,
+  `master` or another), and merges it in if the head lacks any of it. It never rebases and
+  never force-pushes, so review threads keep their place and signed commits and proof notes
+  stay valid. The commit is `Merge <base> into <branch>`.
+- **A conflicting base waits for the conflict round.** When the base that moved conflicts with
+  what the round is about to push, the push leaves it out and the round's comment says so; the
+  step's conflict round then merges it, with a push of its own. Resolving it in the same round,
+  so each round pushes once, is still to come.
+- **The merged result is checked.** The step's own `verify=` checks (such as fmt and clippy)
+  run on it again. If they fail, or change a tracked file (as a formatter does), the round
+  pushes what it had checked, without the base, and says why it didn't take it.
+- **A failing base isn't taken.** The agent doesn't merge a base commit whose CI failed, such
+  as a red `main` during [Fix main first](fix-main-first.md): the push keeps the base the pull
+  request has, and its comment says which commit it left out and why. A base commit whose CI
+  hasn't finished, or can't be read, is taken.
+- **The comment names the base.** The comment of each push names the base commit it merged in
+  (`Merged main at 1a2b3c4 right before the push.`), or the one it left out.
+
+### What an update round checks
+
+Issue [#2849](https://github.com/mcbelton/proofkin/issues/2849). An update round that merges
+the base into the branch cleanly, as the boss's merge queue asked, checks the merge with the
+step's own `verify=` checks, such as `verify=fmt,clippy,changed`, and leaves the rest, the
+whole suite and the folder's pull request checks included, to the pull request's CI, as a CI
+fix does: it runs the failing tests CI named, not the whole suite. It leaves a whole-suite
+check of the step's own, such as `test`, to that CI only where that CI runs the folder's
+tests; otherwise it runs it on the merge, as the signed work did. A round that resolves
+conflicts checks its resolution as before, with the folder's lint checks and pull request
+checks.
+
+A check that fails after a clean merge counts as the merge's only if it doesn't fail at the
+base too. The round runs it at the base, on the same worker, as a CI fix does to check whether
+a test fails without the change:
+
+- **It passes at the base:** the merge broke it, and the fix commit follows
+  (`Fix the merge of <base> into <branch>`).
+- **It fails at the base too:** the failure is the worker's own, such as its git settings,
+  its environment variables or the devices it detects. The round says so, pushes no fix and
+  changes nothing in the pull request for it; CI decides.
+
+The round's summary says which checks ran where (on the worker, at the base, left to CI),
+and never says it left a check to CI that it ran.
 
 ### What a CI fix may change
 
@@ -1172,8 +1224,28 @@ conflict. The plan card and `proofkin runs show <id> --profile boss` say where i
 | No place, and the step waits for CI or a person | It left the queue: its CI failed (a CI-fix round runs), CI on its update ran longer than an hour, or it waits for a person, so it doesn't hold up the others | Once it is ready again it joins at the end of the queue |
 | No place, and the step runs a conflict update | Merging main in through GitHub hit a conflict: it left the queue so the next one goes on, while the step's conflict round resolves it | Nothing; once ready again it joins at the end of the queue |
 | **the boss left the merge to you: main moved since its CI ran, and this step doesn't merge main into its branch (update=off)** | The step may not update its branch | Merge main in yourself, or merge the pull request by hand |
-| **the boss left the merge to you: main moved since its CI ran, and GitHub didn't merge it in: …** | GitHub refused to update the branch for another reason than a conflict, such as the boss's token lacking write access | Fix what GitHub said; merge main in or merge the pull request yourself |
+| **the boss left the merge to you: main moved since its CI ran, and GitHub didn't merge it in: …** | GitHub refused to update the branch for another reason than a conflict, such as the boss's token lacking write access, an HTTP 422 while the pull request is still open, or the branch of the still-open pull request was deleted (*its branch doesn't exist there*) | Fix what GitHub said; merge main in or merge the pull request yourself |
+| **the pull request was closed** | The pull request was closed, not merged, before or after the boss's update or merge attempt. It leaves the queue with this note | Reopen it if it should go on |
+| No place, and no note | The pull request was merged, by hand or by the queue, before or after the boss's update or merge attempt | Nothing: the step ends as merged |
 | No place, and **the boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own (.proofkin/plan-conventions.md)** | Its ready head changes the repository's `.proofkin/`, which the boss never merges on its own, so it never joined the queue ([more](../README.md#what-the-boss-does-by-itself)) | Review it and merge it yourself, or **Try the merge again** on the card to have the boss merge it |
+
+The boss checks the pull request's state around each update and merge attempt (issue
+[#2805](https://github.com/mcbelton/proofkin/issues/2805)). It reads it before it asks GitHub
+to update the branch (**Update branch**) and again after any error, and before any
+*left the merge to you* note from a merge attempt, such as *GitHub didn't report the pull
+request as open* on **Try the merge again**:
+
+- **Merged:** the pull request leaves the queue with no note. The boss never asks a person to
+  merge a pull request that is already merged, even if the owner merged it by hand while the
+  update was pending and GitHub answered the update with HTTP 422 (*head ref does not exist*,
+  as it deleted the branch).
+- **Closed:** the note says it was closed.
+- **Open:** an error stays as above, with GitHub's words.
+
+The folder's agent does the same after an update round that pushed nothing: it reads the pull
+request again, clears its wait note and polls at once, and never reports the head ready from
+the reading it took before the round. If the pull request was merged during the round, no
+ready report goes out for the old head and the step ends as merged at once.
 
 The queue is in `merge-queue.json` in the boss's profile folder, shared by its running
 plans. A plan that stops takes its pull requests out; if a boss stopped without doing so,

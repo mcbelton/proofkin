@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "PR-UPDATE-OWN-CHECKS-2849",
+      "area": "pull-requests",
+      "claim": "When the boss's merge queue asks a pull request step's agent to merge the base in and it merges cleanly, the round runs only the step's own verify checks on the merge; it leaves the checks that run the whole test suite, where the pull request's CI runs the tests, and the folder's pull request checks to the pull request's CI, and its comment says which. If the merge breaks one of those checks, the fix commit after the merge runs the same checks.",
+      "tests": [
+        "pull_updates::a_requested_update_runs_only_the_steps_own_checks_and_leaves_the_suite_to_ci",
+        "pull_updates::a_requested_update_whose_merge_breaks_its_own_check_pushes_a_fix_commit_checked_alike"
+      ]
+    },
+    {
+      "id": "PR-UPDATE-WORKER-FAILURE-2849",
+      "area": "pull-requests",
+      "claim": "A check that fails on a requested update's clean merge runs again at the base commit on the same worker; when it fails there too, the round pushes the merge without a fix for it, says in its comment and its report to the boss that the failure is the worker's, not the merge's, and leaves the check to the pull request's CI.",
+      "tests": [
+        "pull_updates::a_requested_update_reports_a_check_that_fails_at_the_base_too_as_the_workers"
+      ]
+    },
+    {
+      "id": "PR-UPDATE-LOOKS-AGAIN-2805",
+      "area": "pull-requests",
+      "claim": "After an update round that pushed nothing, the pull request step reads the pull request again at once instead of going on from what it read before the round: a pull request merged during the round ends the step as merged without waiting for the next poll.",
+      "tests": [
+        "pull_updates::a_pull_request_merged_during_an_update_round_ends_its_step_at_once"
+      ]
+    }
+  ]
+}

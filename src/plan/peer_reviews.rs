@@ -250,10 +250,9 @@ impl PeerReviews {
             return;
         };
         if let Some(reviews) = self.steps.get_mut(&step.id) {
-            let pushed = progress
-                .pull_round
-                .as_ref()
-                .is_some_and(|round| round.pushed && round.kind != RoundKind::Conflict);
+            let pushed = progress.pull_round.as_ref().is_some_and(|round| {
+                round.pushed && !matches!(round.kind, RoundKind::Conflict | RoundKind::Update)
+            });
             if pushed
                 && reviews.prepared.is_some()
                 && let Some(round) = reviews.track.pushed()

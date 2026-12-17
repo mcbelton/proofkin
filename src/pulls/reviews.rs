@@ -952,7 +952,7 @@ impl MaintenanceRounds {
         self.review_retries
             .values()
             .filter_map(|retry| retry.kept.as_ref())
-            .any(|kept| kept.commit.as_deref() == Some(head))
+            .any(|kept| kept.tip().is_some_and(|tip| tip == head))
     }
 
     /// Whether a CI fix or review round waits to try again with work whose checks passed, which
@@ -1519,6 +1519,7 @@ mod tests {
                 })
                 .collect(),
             fact: None,
+            late: None,
         };
         let mut rounds = MaintenanceRounds::default();
         rounds.review_retry(&[&fix, &second]).kept = Some(kept(Some(&commit), false));
@@ -1565,6 +1566,7 @@ mod tests {
             report: String::new(),
             replies: Vec::new(),
             fact: None,
+            late: None,
         });
         assert!(rounds.holds_kept_work());
 
@@ -1624,6 +1626,7 @@ mod tests {
                     })
                     .collect(),
                 fact: None,
+                late: None,
             };
             let (replied, candidates): (Vec<_>, Vec<_>) = now
                 .into_iter()
