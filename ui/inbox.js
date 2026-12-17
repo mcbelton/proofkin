@@ -1064,6 +1064,7 @@ async function inboxIgnoreGroup(g) {
     title: `Ignore all ${what}?`,
     body: "Each stays ignored, under Ignored, until someone asks you directly again or you stop ignoring it. Undo brings them back.",
     confirm: `Ignore all ${g.requests.length}`,
+    irreversible: true,
   });
   if (!yes) return;
   const ids = g.requests.map((r) => r.id);
@@ -1505,6 +1506,7 @@ async function inboxBulkAct(action) {
       title: `Ignore ${ids.length} requests?`,
       body: "Each stays ignored, under Ignored, until someone asks you directly again or you stop ignoring it. Undo brings them back.",
       confirm: `Ignore ${ids.length} requests`,
+      irreversible: true,
     });
     if (!yes || inboxState.bulkBusy) return;
     // Only those still checked and shown once the owner said so.
@@ -2883,7 +2885,7 @@ function inboxEditForm(run, p, n, form) {
   el("div", { class: "field" },
     el("label", { for: text.id, text: plan ? "Plan" : "Text" }),
     text,
-    el("span", { class: "muted small", id: `${id}-edit-text-hint`, text: hint })),
+    el("span", { class: "muted small", id: `${id}-edit-text-hint` }, ...wholeWords(hint))),
   el("p", { class: "form-error", id: `${id}-edit-error`, role: "alert", text: form.error }),
   el("div", { class: "form-actions" },
     inboxHold(el("button", { type: "button", class: "btn small", "data-inbox-focus": `${key}-edit-cancel`, ...back, onclick: () => inboxCloseForm(key, `${key}-edit`) }, "Cancel"), form.busy),

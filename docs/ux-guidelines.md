@@ -1091,8 +1091,8 @@ the owner. These rules assume the text is hostile and the owner is hurried.
     agent can restore it now, or with a short restore window that is simple to add (10
     minutes, like a deleted conversation). Where it lacks a restore path, add the window on the
     server, not a confirm. One exception: **Ignore all** on a group, and a bulk **Ignore** of
-    more than one selected request, ask first, naming the count, because they settle requests
-    the owner hasn't opened; their **Undo** still shows inline.
+    more than one selected request, ask first, naming the count and opening on **Cancel**,
+    because they settle requests the owner hasn't opened; their **Undo** still shows inline.
   - **An unrecoverable action, or one that leads to a merge,** keeps one in-page confirm
     that names the object and says what is lost and what stays, with the contract under
     [Dialogs](#dialogs). Releasing a hold is one.
@@ -1212,7 +1212,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Action | Tier | Why |
 | --- | --- | --- |
 | Remove handler | Recoverable | New 10-minute window: `POST /api/inbox/actions/{kind}/restore` puts it back where it was, after the same checks as adding one (a follow that stopped meanwhile stays stopped) |
-| Ignore all N (a group's, or the selected requests) | Recoverable | Asks first, naming the count, as it settles requests the owner hasn't opened; inline **Undo** on the group or bar sends `unignore` for the same IDs through `POST /api/inbox/bulk` |
+| Ignore all N (a group's, or the selected requests) | Recoverable | Asks first, naming the count and opening on **Cancel**, as it settles requests the owner hasn't opened; inline **Undo** on the group or bar sends `unignore` for the same IDs through `POST /api/inbox/bulk` |
 | Stop following; stop follow-through | Unrecoverable | No resume path |
 | Undo a handler's change | Unrecoverable | Undone once, never made again |
 | Remove a never-answer subject; remove a topic; remove a source | Unrecoverable | No restore path |

@@ -1563,6 +1563,8 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-grade { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
 .inbox-grade legend { overflow-wrap: anywhere; }
 .inbox-grade-choices { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.inbox-grade-choices .check { min-height: 24px; align-items: center; }
+.inbox-grade-choices .check input { margin-top: 0; }
 .inbox-ignored { margin-top: 10px; }
 /* Snoozed requests (#2621): their fold over the Ignored one, the inline Undo a snooze leaves at
    the list's place, the picked time's field, and the Inbox's states: loading, no match with
