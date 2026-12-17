@@ -14399,6 +14399,7 @@ impl TrackerFixture {
             .env("PROOFKIN_HOME", self.home.path())
             .env("PROOFKIN_SECRET_STORE", "file")
             .env("PROOFKIN_GH", &self.gh)
+            .env_remove(proofkin::service::SERVICE_ENV)
             .current_dir(self.home.path())
             .kill_on_drop(true);
         command
@@ -15148,6 +15149,56 @@ async fn a_dev_tunnel_that_rewrites_host_to_localhost_is_refused_with_its_fix_an
             .contains("203.0.113.7"),
         "the feed named the visitor's address"
     );
+    child.kill().await.unwrap();
+}
+
+/// A refused request's small body is read before the refusal is sent, so the client gets its
+/// 403 even when the body comes after the head, as through a relay that passes the head on
+/// first: MCP at an allowed host through a proxy, MCP through a proxy that rewrote its Host,
+/// and a host that isn't allowed. Refused unread, a body that came later reset the connection
+/// on Windows, and the reset dropped the 403 before the relay read it (#2977).
+#[tokio::test]
+async fn a_refused_request_whose_body_comes_after_its_head_still_gets_its_403() {
+    let fixture = TrackerFixture::new();
+    let tunnel = "abc123-7420.usw2.devtunnels.ms";
+    let out = fixture
+        .command(&["ui", "hosts", "add", tunnel, "--profile", "boss"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (mut child, port, _) = fixture.start_ui("60").await;
+    let localhost = format!("localhost:{port}");
+    for (path, host, forwarded) in [
+        ("/mcp", tunnel, true),
+        ("/mcp", localhost.as_str(), true),
+        ("/api/session", "evil.example", false),
+    ] {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+             Content-Length: 2\r\nConnection: close\r\n"
+        );
+        if forwarded {
+            head += &format!("X-Forwarded-Host: {tunnel}\r\nX-Forwarded-For: 203.0.113.7\r\n");
+        }
+        head += "\r\n";
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // Time for an answer that doesn't wait for the body to be sent before it comes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let wrote = stream.write_all(b"{}").await;
+        let mut answer = Vec::new();
+        let read = stream.read_to_end(&mut answer).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(
+            wrote.is_ok() && read.is_ok() && answer.starts_with("HTTP/1.1 403 "),
+            "{path} at {host}: wrote {wrote:?}, read {read:?}: {answer:?}"
+        );
+    }
     child.kill().await.unwrap();
 }
 
@@ -36343,6 +36394,8 @@ async fn relay_one(
     out += &format!(
         "X-Forwarded-Host: {host}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n"
     );
+    // The body follows the head through the pipe, as a real relay can send it: the web UI
+    // reads a refused request's small body before its 403, so the refusal isn't lost (#2977).
     server.write_all(out.as_bytes()).await?;
     tokio::io::copy_bidirectional(&mut client, &mut server).await?;
     Ok(())

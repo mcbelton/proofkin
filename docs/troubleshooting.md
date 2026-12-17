@@ -1673,3 +1673,6 @@ MCP (`/mcp`), A2A (`/a2a`) and the agent card (`/.well-known/agent-card.json`) a
 at this computer's own address (`127.0.0.1:<port>` or `localhost:<port>`), never at an
 allowed host and never to a request a proxy forwarded: there they get `forbidden host` too.
 Connect other agents from the same computer.
+A refused request that sends a body of up to 64 KB has its body read before the `403`, so a
+proxy that passes the body on after the headers still gets the answer rather than a reset
+connection (#2977).
