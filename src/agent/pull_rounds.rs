@@ -1531,8 +1531,10 @@ impl Inner {
             {
                 None
             } else {
-                // Read the log before taking a model slot: it can wait up to 10 minutes for it.
-                let mut log = pulls.ci_log(&share.name, check).await?;
+                // Read the log before taking a model slot: it can wait for the failed job's run
+                // to go on (#2968).
+                let waits = |note: &str| report(&format!("{round}: {note}"));
+                let mut log = pulls.ci_log(&share.name, check, &waits).await?;
                 report(&format!("{round}: {} for failed check `{job}`", log.source));
                 // No change fixes a failure of GitHub's: its jobs run again once instead.
                 if rerun_of(job).is_none()
@@ -1635,7 +1637,8 @@ impl Inner {
                     let log = match queued_log.take_if(|_| failed.same_attempt(check)) {
                         Some(log) => log,
                         None => {
-                            let log = pulls.ci_log(&share.name, &failed).await?;
+                            let waits = |note: &str| report(&format!("{round}: {note}"));
+                            let log = pulls.ci_log(&share.name, &failed, &waits).await?;
                             report(&format!(
                                 "{round}: {} for failed check `{}`",
                                 log.source, failed.name

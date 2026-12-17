@@ -6184,13 +6184,19 @@ ship after ok pr @alice:shop
   and passed checks and say the commit came after the sign-offs.
   If it can't make a checked fix, it comments
   `CI needs a person: <job>` and keeps waiting.
-  It reads the failed job's log only once the job's run has completed, and tries again on a
-  refused or empty answer, up to 5 times over 10 minutes. If the log still isn't available, it
-  uses the failed tests (`TEST FAILED` lines and their output) of the `evidence-report`
-  artifact CI uploads (scripts/evidence.py's report.json), and saves no log or artifacts for
-  the model; only if that names none does it ask for a person, saying why. The progress note
-  and comment say which source it read, e.g. "read the failed job's log on the 2nd try" or
-  "used the evidence report: the job's log wasn't available".
+  It reads the failed job's own log as soon as that job ends, even while other jobs of its
+  run still go, and sends a test failure to the model at once. While the log can't be read
+  yet because the job's run is still in progress, the round waits as long as the run's other
+  jobs run, bounded by the workflow's timeout, not for a fixed 10 minutes
+  (issue #2968, [when the failed job's run is still going](docs/ci-fix-logs.md#when-the-failed-jobs-run-is-still-going)).
+  It tries again on a refused or empty answer. Only if the log still can't be read once the
+  run has completed does it use the failed tests (`TEST FAILED` lines and their output) of
+  the `evidence-report` artifact CI uploads (scripts/evidence.py's report.json), and save no
+  log or artifacts for the model; only if that names none does it ask for a person, saying
+  why. The progress note and comment say which source it read, e.g. "read the failed job's
+  log on the 2nd try" or "used the evidence report: the job's log wasn't available". While it
+  waits, the step's progress says what for: the failed job's log, or the run's other jobs to
+  finish before it re-runs a job that failed for GitHub's reasons.
   On Azure Repos, the round reads a failed build validation's Azure Pipelines build the same
   way: the logs of its failed tasks, which get the same excerpt and saved log, but no
   artifacts; the model has no `az` and no Azure DevOps credentials
@@ -6201,8 +6207,10 @@ ship after ok pr @alice:shop
   Server Error"), a runner that lost contact with GitHub or shut down, or an action or tool
   download that failed. A failed build or test step's marked error is its exit code, so such a
   failure goes to the model at once, even if its output names a server error. For GitHub's
-  reasons, the step re-runs the run's failed jobs instead (GitHub's "re-run failed jobs"),
-  without a model and without counting a CI round, and its card says so, e.g. "re-ran
+  reasons, the step waits for the run to complete, since GitHub can't re-run failed jobs while
+  the run goes on, then re-runs the run's failed jobs once instead (GitHub's "re-run failed
+  jobs"), without a model, without counting a CI round and without asking a person, and its
+  card says so, e.g. "re-ran
   `changes`: it failed for GitHub's reasons (Server Error)". It waits for the re-run like for
   any checks: when it passes, the step goes on to be ready and merged. A job is re-run at most
   once per head (and not if its run was re-run before), so a real failure isn't hidden: if the

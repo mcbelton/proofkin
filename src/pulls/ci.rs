@@ -24,6 +24,7 @@ use crate::tracker::{Api, GhApi};
 mod artifacts;
 mod evidence;
 mod excerpt;
+mod waiting;
 
 pub(crate) use artifacts::{named_zip, zip_text};
 pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
@@ -602,7 +603,7 @@ pub(crate) async fn lead_checks(
     let found = check_results(&api, &repo.slug, number, CheckedHead::Ready(head)).await?;
     let failed = match failed_check(repo, creds.clone(), number, head, &[]).await? {
         Some(failed) => {
-            let log = match failed.log(repo, creds).await {
+            let log = match failed.log(repo, creds, None).await {
                 Ok(log) => format!("{}:\n{}", log.holds, log.text),
                 Err(e) => format!("(no log: {e:#})"),
             };
@@ -759,8 +760,10 @@ pub(crate) fn actions_job(host: &str, slug: &str, url: &str) -> Option<(NonZeroU
     Some((run.parse().ok()?, job.parse().ok()?))
 }
 
-/// How many times a CI-fix round asks for a failed job's (or Azure Pipelines build's) log, and
-/// how long it waits between tries: 4 waits of 150 s, so 10 minutes in all.
+/// How many times a CI-fix round asks for a failed job's log once its run has completed (or an
+/// Azure Pipelines build's log), and how long it waits between tries: 4 waits of 150 s, so 10
+/// minutes in all. While the job's run goes on, the round looks at it as often, without
+/// counting the looks (#2968).
 pub(crate) const LOG_TRIES: u32 = 5;
 const LOG_RETRY_WAIT: Duration = Duration::from_secs(150);
 
@@ -960,7 +963,7 @@ impl CiLog {
     /// round to save with the whole log (issue #1657, see [`artifacts::read`]). It does so
     /// under the rule the round read the job's log by: only for a GitHub Actions job of the
     /// pull request's repository, the only kind [`failed_check`] gives a job, and only once
-    /// the round read the job's log, which it does once the job's run completed.
+    /// the round read the job's log, which it does once the job ended (#2968).
     pub(crate) async fn read_artifacts(
         &mut self,
         check: &FailedCheck,
@@ -1154,6 +1157,38 @@ async fn gh_output(
         .await
         .with_context(|| format!("GitHub didn't answer {what}"))?
         .with_context(|| format!("running gh for {what}"))
+}
+
+/// The status of workflow run `run` of repository `target` (`host/owner/name`), as GitHub
+/// Actions says it (`completed`, `in_progress`, `queued`, `waiting`…), read with `creds`; none
+/// when GitHub didn't say.
+async fn run_status(creds: &GithubCredentials, target: &str, run: &str) -> Option<String> {
+    let args = ["run", "view", run, "--repo", target, "--json", "status"];
+    let out = gh_output(creds, &args, "the failed job's run status request")
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let answer: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let status = answer["status"]
+        .as_str()
+        .filter(|status| !status.is_empty())?;
+    Some(status.to_owned())
+}
+
+/// The whole log of job `job` of `slug`, read with `creds`
+/// (`GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs`), which GitHub gives as soon as the
+/// job ended, even while its run goes on (#2968); none when GitHub doesn't give it yet, or
+/// gives it empty.
+async fn own_job_log(creds: &GithubCredentials, slug: &str, job: &str) -> Option<String> {
+    let endpoint = format!("repos/{slug}/actions/jobs/{job}/logs");
+    let args = ["api", &endpoint, "--hostname", creds.host.as_str()];
+    let out = gh_output(creds, &args, "the failed job's own log request")
+        .await
+        .ok()?;
+    let log = String::from_utf8_lossy(&out.stdout);
+    (out.status.success() && !log.trim().is_empty()).then(|| log.into_owned())
 }
 
 /// The failed steps' log of job `job` of repository `target` (`host/owner/name`), of a run that
@@ -1370,36 +1405,103 @@ impl FailedCheck {
             && self.kept == other.kept
     }
 
-    /// The failed job's log, read once its run has completed and tried again on a refused or
-    /// empty answer ([`LOG_TRIES`] times over 10 minutes), else the failed tests of the
-    /// evidence report the run published. A check without a GitHub Actions job gives what
-    /// GitHub keeps of it instead ([`FailedCheck::kept_log`]).
-    pub(crate) async fn log(&self, repo: &Repo, creds: &GithubCredentials) -> Result<CiLog> {
+    /// The failed job's log, else the failed tests of the evidence report the run published. A
+    /// check without a GitHub Actions job gives what GitHub keeps of it instead
+    /// ([`FailedCheck::kept_log`]).
+    ///
+    /// While the job's run goes on (#2968), it reads the job's own log, which GitHub gives as
+    /// soon as the job ended: a failure of the code is read at once, while one for GitHub's
+    /// reasons waits for the run to complete, for the round to re-run it then (#1267). It waits
+    /// as long as the run's other jobs are queued or running, up to the workflow's timeout
+    /// (see [`waiting::while_running`]), polling every [`log_retry_wait`], and `report`s what
+    /// it waits for (#2968). A look rather than a round, without `report`, as a lead's, takes
+    /// the job's own log as soon as there is one, whatever failed, and counts its looks at a run
+    /// that goes on as tries. Once the run has completed, it reads the failed steps' log, tried
+    /// again on a refused or empty answer ([`LOG_TRIES`] times over 10 minutes), else the job's
+    /// own log read before (#1096).
+    pub(crate) async fn log(
+        &self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+        report: Option<&(dyn for<'n> Fn(&'n str) + Sync)>,
+    ) -> Result<CiLog> {
         let Some((run, job)) = self.job else {
             return self.kept_log(repo, creds).await;
         };
         let target = format!("{}/{}", repo.host, repo.slug);
         let (run, job) = (run.to_string(), job.to_string());
         let wait = log_retry_wait();
+        let api = GhApi::new(creds.clone());
+        // The job's own log, read while its run went on, and when the round stops waiting for
+        // the run, with the workflow's timeout.
+        let mut own: Option<String> = None;
+        let mut until: Option<(tokio::time::Instant, Duration)> = None;
+        let mut said = String::new();
+        let mut gave_up = None;
         let mut completed = false;
-        for attempt in 1..=LOG_TRIES {
+        // The tries in a row for the failed steps' log, or for the run's status, which count
+        // toward [`LOG_TRIES`]; a round's look at a run that goes on doesn't, and starts them
+        // again, so GitHub's refusals now and then over a long wait don't end it.
+        let mut tries = 0;
+        let mut attempt = 0;
+        while tries < LOG_TRIES {
+            attempt += 1;
             if attempt > 1 {
                 tokio::time::sleep(wait).await;
             }
-            let status = gh_output(
-                creds,
-                &["run", "view", &run, "--repo", &target, "--json", "status"],
-                "the failed job's run status request",
-            )
-            .await;
-            completed = status.is_ok_and(|out| {
-                out.status.success()
-                    && serde_json::from_slice::<Value>(&out.stdout)
-                        .is_ok_and(|v| v["status"] == "completed")
-            });
+            let Some(status) = run_status(creds, &target, &run).await else {
+                completed = false;
+                tries += 1;
+                continue;
+            };
+            completed = status == "completed";
             if !completed {
-                continue; // gh refuses a job's log while its run is in progress.
+                if own.is_none() {
+                    own = own_job_log(creds, &repo.slug, &job).await;
+                }
+                // A look, not a round (a lead's), takes the job's own log as it is, and counts
+                // its looks at a run that goes on.
+                let Some(report) = report else {
+                    if let Some(log) = &own {
+                        let read = CiLog::read(log, "the failed job's own log", attempt);
+                        return Ok(self.with_claims(read, creds, &target, &run).await);
+                    }
+                    tries += 1;
+                    continue;
+                };
+                let (deadline, timeout) = match until {
+                    Some(until) => until,
+                    None => {
+                        let timeout = waiting::run_timeout(&api, &repo.slug, &run).await;
+                        let started = tokio::time::Instant::now();
+                        *until.insert((started + timeout + waiting::GRACE, timeout))
+                    }
+                };
+                let past = tokio::time::Instant::now() >= deadline;
+                match waiting::while_running(&self.name, &status, own.as_deref(), past, timeout) {
+                    waiting::WhileRunning::ReadNow => {
+                        let log = own.as_deref().unwrap_or_default();
+                        let read = CiLog::read(log, "the failed job's own log", attempt);
+                        return Ok(self.with_claims(read, creds, &target, &run).await);
+                    }
+                    waiting::WhileRunning::Wait(note) => {
+                        tries = 0;
+                        if note != said {
+                            report(&note);
+                            said = note;
+                        }
+                        continue;
+                    }
+                    waiting::WhileRunning::GiveUp { why, github } => {
+                        if github {
+                            bail!("{why}");
+                        }
+                        gave_up = Some(why);
+                        break;
+                    }
+                }
             }
+            tries += 1;
             let args = [
                 "run",
                 "view",
@@ -1415,17 +1517,16 @@ impl FailedCheck {
             if !out.status.success() || out.stdout.is_empty() {
                 continue;
             }
-            let mut read = CiLog::read(
+            let read = CiLog::read(
                 &String::from_utf8_lossy(&out.stdout),
                 "the failed job's log",
                 attempt,
             );
-            // A failure of CI's claims gate alone: the run's evidence report says what the gate
-            // found, and which tests CI ran (#2246).
-            if let Some(closing) = read.whole.as_deref().and_then(evidence::report_wanted) {
-                read.claims = self.claims_report(creds, &target, &run, closing).await;
-            }
-            return Ok(read);
+            return Ok(self.with_claims(read, creds, &target, &run).await);
+        }
+        if completed && let Some(log) = own {
+            let read = CiLog::read(&log, "the failed job's own log", attempt);
+            return Ok(self.with_claims(read, creds, &target, &run).await);
         }
         if let Some(text) = self.evidence_report(creds, &target, &run).await {
             return Ok(CiLog {
@@ -1439,6 +1540,9 @@ impl FailedCheck {
                 claims: None,
             });
         }
+        if let Some(why) = gave_up {
+            bail!("{why}, and the run's evidence report named no failed tests");
+        }
         if completed {
             bail!(
                 "GitHub didn't provide the failed job's log in {LOG_TRIES} tries over 10 minutes, \
@@ -1446,9 +1550,26 @@ impl FailedCheck {
             );
         }
         bail!(
-            "the failed job's run didn't complete in {LOG_TRIES} tries over 10 minutes, so \
-             GitHub didn't provide its log, and the run's evidence report named no failed tests"
+            "GitHub didn't say whether the failed job's run completed in {LOG_TRIES} tries over \
+             10 minutes, so it didn't provide its log, and the run's evidence report named no \
+             failed tests"
         );
+    }
+
+    /// `read`, the failed job's log of run `run` of repository `target`, with what CI's claims
+    /// gate found, read with `creds`, when it alone failed: the run's evidence report says what
+    /// the gate found, and which tests CI ran (#2246).
+    async fn with_claims(
+        &self,
+        mut read: CiLog,
+        creds: &GithubCredentials,
+        target: &str,
+        run: &str,
+    ) -> CiLog {
+        if let Some(closing) = read.whole.as_deref().and_then(evidence::report_wanted) {
+            read.claims = self.claims_report(creds, target, run, closing).await;
+        }
+        read
     }
 
     /// What GitHub keeps of a failed check without a GitHub Actions job (#1892), read with

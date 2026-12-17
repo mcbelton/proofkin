@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "CI-WAIT-RUNNING-RUN-2968",
+      "area": "pull-requests",
+      "claim": "While a failed GitHub Actions job's workflow run goes on (issue #2968), a pull request step's CI-fix round reads the job's own log, which GitHub gives as soon as the job ended. A failure of the code goes to the model at once. A failure for GitHub's reasons (#1267) waits for the run to complete, to be re-run then, and a job without a log yet waits for it. The round waits as long as the run's other jobs are queued or running, up to the workflow's timeout (the longest of its jobs' `timeout-minutes`, through the workflows of the repository its jobs call; GitHub's 6 hours for a job that sets none, or when a workflow can't be read) and 10 minutes more, and the step's progress says what it waits for. GitHub refusing to say the run's status now and then doesn't end the wait: only as many refusals in a row as the round tries for a log do. Past the workflow's timeout and 10 minutes more, or once the run waits for a person to approve a deployment, it stops waiting: a failure for GitHub's reasons then waits for a person, saying why, and a job without a log falls back to the evidence report and then to a person (#1096).",
+      "tests": [
+        "lib::pulls::ci::waiting::a_runs_timeout_is_its_longest_jobs_through_the_workflows_it_calls_else_six_hours",
+        "lib::pulls::ci::waiting::while_a_failed_jobs_run_goes_on_only_a_failure_of_its_code_goes_to_the_model_at_once",
+        "pull_reviews::ci_fix_reruns_runner_shutdown_after_slow_run_completes"
+      ]
+    }
+  ]
+}
