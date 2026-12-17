@@ -708,6 +708,18 @@ from, so after a sign-off asks for changes and the boss restarts, is upgraded or
 run, the join keeps the rework or shows conflicts, never undoes it. A run saved before this
 was kept merges the earlier work in full.
 
+A fan-in whose checks fail after its merge gets another attempt, told the failing check's
+output, as other steps' retries are (#2974). Two branches can merge without a textual
+conflict and still not build together, such as one adding a struct field while the other
+writes a literal of that struct. A fan-in with no `attempts=` gets 2; an explicit
+`attempts=N` keeps its count. Every attempt after a failed check runs on the plan's code
+model: the model the first applied step names (in `apply=` order), or the peer's default code
+model if none of them names one, not the light model the conventions give the join. The
+retry may change what the failure names, such as a missing field or a renamed function, but
+nothing unrelated. A fan-in whose checks pass keeps one attempt on its light model, and its
+report names the checks it ran: it never says a target compiles without having run a check
+that builds it.
+
 Like skills, plan conventions are trusted like code. A peer never approves a pull request
 that touches `.proofkin/**` on its own, the boss never merges one on its own, and a model's
 file tools change them only as [a plan step names them](#changing-them-with-a-plan). People

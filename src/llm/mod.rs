@@ -192,6 +192,12 @@ pub struct LlmTask {
     /// placement doesn't send them such a step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_in: Option<FanIn>,
+    /// A fan-in step's join (`apply=a,b`, #2974): each attempt after one whose checks failed
+    /// runs on the plan's code model ([`JoinRetry`]), told the failures and that it may change
+    /// what they name. Its result names the checks run on the joined work. Older workers ignore
+    /// it: their retries run on the step's own model, told the failures as any step's are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_retry: Option<JoinRetry>,
     /// Names of the folder's owner-defined MCP servers the model may use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
@@ -297,6 +303,18 @@ pub struct FanIn {
     pub merges: Vec<StepWork>,
 }
 
+/// The model and reasoning effort a fan-in's attempts after one whose checks failed run on
+/// ([`LlmTask::join_retry`], #2974): the plan's code model, one of the task's own provider,
+/// never the light one the join was written with. None: the worker's default for the task's
+/// provider, which its result names as such.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct JoinRetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
 /// The work of one of the steps a [`FanIn`] merges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepWork {
@@ -394,6 +412,7 @@ impl LlmTask {
             patch: None,
             kept_work: false,
             fan_in: None,
+            join_retry: None,
             mcp: Vec::new(),
             team: None,
             title: None,
