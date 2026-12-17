@@ -3,8 +3,10 @@
 //!
 //! - the step issues of ended runs whose work a later plan finished stayed open, so their
 //!   parents never closed. The cleanup closes them as not planned, naming the plan that did the
-//!   work, as a plan that passes does now (see [`close_superseded`]); their run issues then
-//!   close once all their sub-issues are (see [`settle_superseded`]);
+//!   work, as a plan that passes does now (see [`close_superseded`]), issue by issue: a plan
+//!   saved before #2975 finished the issues of its work that are closed as completed now. Their
+//!   run issues then close once all their sub-issues are (see [`settle_superseded`]), if every
+//!   issue of their work is finished;
 //! - issues stayed In Progress on the board after their plan ended. The cleanup moves each
 //!   open issue that is In Progress but that no plan works on back to the status it had before
 //!   its last plan, or Ready when that isn't known, and clears its Agent field (see
@@ -28,7 +30,7 @@
 use std::collections::BTreeSet;
 
 use super::run::{left_comment, pulls_merged};
-use super::superseding::{place, succeeded};
+use super::superseding::{Saved, finished_issues, place, succeeded, superseded_among, work_of};
 use super::*;
 
 /// The cleanup's name in the boss's state.
@@ -194,17 +196,6 @@ fn saved_runs(runs_dir: &Path) -> Vec<RunRecord> {
         .collect()
 }
 
-/// The issues of `run`'s work, as a run that passes finds the runs it superseded on them (see
-/// [`Run::close_superseded`]): its own issue, and those its steps name (`issue=#N`).
-fn work_issues(run: &RunRecord, tracked: &TrackedRun) -> Vec<IssueRef> {
-    let named = run
-        .steps
-        .iter()
-        .filter(|s| s.step.issue.is_some())
-        .filter_map(|s| tracked.steps.get(&s.step.id));
-    tracked.issue.iter().chain(named).cloned().collect()
-}
-
 /// Whether `agent`, the Agent field on the issue `at`, is what `run`, the last of this agent's
 /// runs on it, left there: its agent's name on its own issue, or a step's agent on that step's
 /// issue (a person named `you` or `me` as `login`). Another name there is another agent's.
@@ -345,8 +336,7 @@ pub async fn clean_up(profile: &Profile) -> Option<Cleaned> {
         }
     }
     let _cleaning = CLEANING.lock().await;
-    let runs_dir = profile.runs_dir();
-    let dir = runs_dir.clone();
+    let dir = profile.runs_dir();
     let saved = tokio::task::spawn_blocking(move || saved_runs(&dir))
         .await
         .unwrap_or_default();
@@ -382,7 +372,6 @@ pub async fn clean_up(profile: &Profile) -> Option<Cleaned> {
     }
     clean_up_with(
         &state,
-        &runs_dir,
         &profile.runs_in_progress_dir(),
         saved,
         &trackers,
@@ -392,15 +381,13 @@ pub async fn clean_up(profile: &Profile) -> Option<Cleaned> {
     .await
 }
 
-/// [`clean_up`] with the boss's state at `state`, its saved runs `saved` (from `runs_dir`), the
-/// runs going on kept in `going` and its `trackers`, after `cleaned`, what went wrong opening
-/// the trackers. The run issues of superseded runs are settled in `profile` (see
-/// [`settle_superseded`]) when one is given. None when it ran already. It holds the lock beside
-/// `state` throughout, kept fresh as it goes: another process's cleanup waits for it, then
-/// finds it done.
+/// [`clean_up`] with the boss's state at `state`, its saved runs `saved`, the runs going on
+/// kept in `going` and its `trackers`, after `cleaned`, what went wrong opening the trackers.
+/// The run issues of superseded runs are settled in `profile` (see [`settle_superseded`]) when
+/// one is given. None when it ran already. It holds the lock beside `state` throughout, kept
+/// fresh as it goes: another process's cleanup waits for it, then finds it done.
 async fn clean_up_with(
     state: &Path,
-    runs_dir: &Path,
     going: &Path,
     saved: Vec<RunRecord>,
     trackers: &[Tracker],
@@ -471,6 +458,39 @@ async fn clean_up_with(
         .flat_map(|t| t.issue.iter().chain(t.steps.values()))
         .filter_map(place)
         .collect();
+    // What each plan that did its work finished (#2975): a record from before then doesn't
+    // say, so the issues of its work closed as completed are read now. One that can't be read
+    // finishes nothing, and the next sync tries again.
+    let mut saved = saved;
+    for run in &mut saved {
+        let Some(tracked) = run.tracked.as_ref() else {
+            continue;
+        };
+        if tracked.completed.is_some() || DoneBy::of(run).is_none() {
+            continue;
+        }
+        let work = work_of(run, tracked).all;
+        if !work.iter().filter_map(place).any(|at| left.contains(&at)) {
+            continue;
+        }
+        let Some(tracker) = tracked.repo.as_deref().and_then(tracker_for) else {
+            continue;
+        };
+        // Kept here alone: its saved record stays as it is, for the next sync.
+        let done = match finished_issues(tracker, &work).await {
+            Ok(done) => done,
+            Err(err) => {
+                cleaned.problems.push(format!(
+                    "reading the issues {} worked on: {err:#}",
+                    run_name(run.plan, &run.id)
+                ));
+                Vec::new()
+            }
+        };
+        if let Some(tracked) = run.tracked.as_mut() {
+            tracked.completed = Some(done);
+        }
+    }
     let finished: HashMap<&str, u64> = saved
         .iter()
         .map(|run| (run.id.as_str(), run.finished_unix))
@@ -479,18 +499,21 @@ async fn clean_up_with(
         .iter()
         .filter_map(|run| DoneBy::of(run).map(|by| (run, by)))
         .collect();
-    // The earliest plan that did the work after a run is the one that superseded it.
+    // The earliest plan that did the work after a run is the one that superseded it; a run
+    // superseded in part may be superseded whole by a later one.
     doers.sort_by(|(a, _), (b, _)| (a.finished_unix, &a.id).cmp(&(b.finished_unix, &b.id)));
     let mut handled = BTreeSet::new();
+    let facts = Saved::new(&saved);
     for (run, by) in &doers {
-        let Some(tracked) = run.tracked.as_ref() else {
-            continue;
-        };
-        let on = work_issues(run, tracked);
-        if !on.iter().filter_map(place).any(|at| left.contains(&at)) {
+        if !by
+            .done
+            .iter()
+            .filter_map(place)
+            .any(|at| left.contains(&at))
+        {
             continue;
         }
-        for earlier in superseded_runs(runs_dir, &on, by) {
+        for earlier in superseded_among(&facts, by) {
             lock.refresh();
             let later = finished
                 .get(earlier.run.as_str())
@@ -504,7 +527,9 @@ async fn clean_up_with(
             if later || busy_run || handled.contains(&earlier.run) {
                 continue;
             }
-            handled.insert(earlier.run.clone());
+            if earlier.whole() {
+                handled.insert(earlier.run.clone());
+            }
             let Some(tracker) = earlier.repo.as_deref().and_then(tracker_for) else {
                 continue;
             };
@@ -755,7 +780,6 @@ mod tests {
             let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
             clean_up_with(
                 &self.dir.path().join("tracker-cleanups.json"),
-                &self.runs(),
                 &self.going(),
                 saved_runs(&self.runs()),
                 &[tracker],
@@ -775,17 +799,21 @@ mod tests {
     }
 
     /// #2813: the first sync after the upgrade closes as not planned the step issue that a
-    /// failed run left open on an issue whose work a later plan did, saying which. It takes
-    /// the open issues left In Progress with no plan on them back, clearing their Agent: the
-    /// failed run's issue to the status it had before the run (Backlog), saying what is left;
-    /// one no saved run worked on and no agent is named on to Ready, saying nothing. One no
-    /// saved run worked on that names another agent may be that agent's running plan, on a
+    /// failed run left open on an issue a later plan finished, saying which: r2, saved before
+    /// #2975 without what it finished, finished its work issue, closed as completed now. It
+    /// takes the open issues left In Progress with no plan on them back, clearing their Agent:
+    /// the failed run's issue to the status it had before the run (Backlog), saying what is
+    /// left; one no saved run worked on and no agent is named on to Ready, saying nothing. One
+    /// no saved run worked on that names another agent may be that agent's running plan, on a
     /// shared board: it stays. A closed issue stays as it is.
     #[tokio::test]
     async fn the_first_sync_closes_superseded_step_issues_and_moves_stale_in_progress_issues_back()
     {
         let fake = Fake::ready(&[
-            on_board(28201, "Ready", "Fix it.".into()),
+            FakeIssue {
+                open: false,
+                ..on_board(28201, "Ready", "Fix it.".into())
+            },
             FakeIssue {
                 agent: Some("boss".into()),
                 ..on_board(28202, "In Progress", run_body("r1"))
@@ -849,7 +877,7 @@ mod tests {
         );
         assert_eq!(comments_on(&fake, 28203), [said_by_tracking(&said)]);
         assert!(!fake.open(28203));
-        assert!(fake.open(28201));
+        assert!(!fake.open(28201));
         assert_eq!(fake.status(28201).as_deref(), Some("Ready"));
 
         assert_eq!(fake.status(28202).as_deref(), Some("Backlog"));
@@ -934,7 +962,11 @@ mod tests {
                 parent: Some(28221),
                 ..on_board(28222, "In Progress", step_body("r4", "check"))
             },
-            on_board(28223, "Ready", "Fix it.".into()),
+            // r6 finished it.
+            FakeIssue {
+                open: false,
+                ..on_board(28223, "Done", "Fix it.".into())
+            },
             FakeIssue {
                 open: false,
                 ..on_board(28224, "Done", run_body("r6"))

@@ -6184,13 +6184,19 @@ ship after ok pr @alice:shop
   and passed checks and say the commit came after the sign-offs.
   If it can't make a checked fix, it comments
   `CI needs a person: <job>` and keeps waiting.
-  It reads the failed job's log only once the job's run has completed, and tries again on a
-  refused or empty answer, up to 5 times over 10 minutes. If the log still isn't available, it
-  uses the failed tests (`TEST FAILED` lines and their output) of the `evidence-report`
-  artifact CI uploads (scripts/evidence.py's report.json), and saves no log or artifacts for
-  the model; only if that names none does it ask for a person, saying why. The progress note
-  and comment say which source it read, e.g. "read the failed job's log on the 2nd try" or
-  "used the evidence report: the job's log wasn't available".
+  It reads the failed job's own log as soon as that job ends, even while other jobs of its
+  run still go, and sends a test failure to the model at once. While the log can't be read
+  yet because the job's run is still in progress, the round waits as long as the run's other
+  jobs run, bounded by the workflow's timeout, not for a fixed 10 minutes
+  (issue #2968, [when the failed job's run is still going](docs/ci-fix-logs.md#when-the-failed-jobs-run-is-still-going)).
+  It tries again on a refused or empty answer. Only if the log still can't be read once the
+  run has completed does it use the failed tests (`TEST FAILED` lines and their output) of
+  the `evidence-report` artifact CI uploads (scripts/evidence.py's report.json), and save no
+  log or artifacts for the model; only if that names none does it ask for a person, saying
+  why. The progress note and comment say which source it read, e.g. "read the failed job's
+  log on the 2nd try" or "used the evidence report: the job's log wasn't available". While it
+  waits, the step's progress says what for: the failed job's log, or the run's other jobs to
+  finish before it re-runs a job that failed for GitHub's reasons.
   On Azure Repos, the round reads a failed build validation's Azure Pipelines build the same
   way: the logs of its failed tasks, which get the same excerpt and saved log, but no
   artifacts; the model has no `az` and no Azure DevOps credentials
@@ -6201,8 +6207,10 @@ ship after ok pr @alice:shop
   Server Error"), a runner that lost contact with GitHub or shut down, or an action or tool
   download that failed. A failed build or test step's marked error is its exit code, so such a
   failure goes to the model at once, even if its output names a server error. For GitHub's
-  reasons, the step re-runs the run's failed jobs instead (GitHub's "re-run failed jobs"),
-  without a model and without counting a CI round, and its card says so, e.g. "re-ran
+  reasons, the step waits for the run to complete, since GitHub can't re-run failed jobs while
+  the run goes on, then re-runs the run's failed jobs once instead (GitHub's "re-run failed
+  jobs"), without a model, without counting a CI round and without asking a person, and its
+  card says so, e.g. "re-ran
   `changes`: it failed for GitHub's reasons (Server Error)". It waits for the re-run like for
   any checks: when it passes, the step goes on to be ready and merged. A job is re-run at most
   once per head (and not if its run was re-run before), so a real failure isn't hidden: if the
@@ -7001,6 +7009,15 @@ ship after ok pr @alice:shop
   step like `join`. Its result says how the work came together: "It started from the work
   of step `core`, with the work of step `docs` merged onto it (1 file had conflicts for its
   model to resolve: `README.md`)."
+- Its checks can still fail after a clean merge, such as when one side adds a struct field
+  and the other writes a literal of that struct without it (#2974). A fan-in with no
+  `attempts=` then gets a second attempt (an explicit `attempts=N` keeps its count), told the
+  failing check's output. That attempt, and any after it, runs on the plan's code model: the
+  model of the first step it applies that names one, in `apply=` order, else the worker's
+  default. It may change what the failure names, such as a missing field or a renamed
+  function, and nothing unrelated. A fan-in whose checks pass makes one attempt, on its own
+  light model. Its result names the checks run on the joined work, by attempt, or says none
+  ran, and its model is told not to say a target compiles unless a check it ran built it.
 - Its commit has all the work. A step after it applies it (`apply=join`, here a review), and a
   [pull request step](#pull-request-steps-opening-the-pull-request-from-the-plan) after it
   opens one pull request with all of it. Where a pull request step has work on separate
@@ -8952,10 +8969,15 @@ When a run is tracked:
   doesn't wait for them (#1695): one a pull request missed, or one its saved state lost,
   which it finds by its step's marker among the run issue's sub-issues. A failed step's
   issue, and one whose work waits for a pull request the run didn't open, stay as they are. It
-  also closes as not planned the step issues still open that earlier ended runs on its issue
-  made when they didn't pass, such as failed tries at a fix, each with a comment naming the
-  plan that did the work, so their run issues can close too (#2813; a running plan's, a run's
-  it resumes and those a person made stay). The
+  also closes as not planned the step issues still open that earlier ended runs made when
+  they didn't pass, such as failed tries at a fix, each with a comment naming the plan that
+  did the work, so their run issues can close too (#2813; a running plan's, a run's it
+  resumes and those a person made stay). It does so per issue (#2975): a step issue closes
+  only once the issue it was made for (the run's `track: #N`, or every issue the run worked on
+  when it made its own issue) was closed as completed by a later plan whose pull requests
+  merged. A plan that passes but leaves its issue open supersedes nothing, and a run that made
+  its own issue for #10 and #20 keeps its step issues after a later plan finishes #10, until
+  #20 is finished too. The
   **Tracker** card lists run issues waiting for sub-issues under *Left open until their
   sub-issues close*: how many are closed, and the open ones with the pull request that
   will close them, or *no pull request yet*. Runs outside the linked trackers are listed
@@ -11321,7 +11343,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   request #9* for a later plan on its issue that passed with its pull requests merged, the
   same plan the tracker names when it closes the stopped run's leftover step issues as not
   planned. A failed run superseded so says *No longer needed: #2698 fixed by plan 74 (#9)*,
-  leaves *Needs you*, and its **Resume…** asks first. A resumed step's chip on the old card
+  leaves *Needs you*, and its **Resume…** asks first; only once later plans finished every
+  issue it worked on (#2975). Until then it stays in *Needs you* and says which they finished:
+  *#10 finished by plan 74 (#9); still to do: #20*, each issue with the plan that finished it
+  (*#15 by another plan*). A resumed step's chip on the old card
   says *in plan 71* and goes there. How it stopped is history under it (*Earlier, ship was
   cancelled by you at 11:08 PM.*); only a stopped run whose work goes on nowhere still says
   *Cancelled by you.* A stopped run the boss will resume by

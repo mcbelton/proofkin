@@ -1598,11 +1598,17 @@ pub trait PullRequests: Send + Sync {
     }
 
     /// The log a CI-fix round reads of failed check `check` of folder `share`'s repository:
-    /// its GitHub Actions job's failed steps (see [`FailedCheck::log`]); on Azure Repos, the
-    /// failed tasks of its Azure Pipelines build.
-    async fn ci_log(&self, share: &str, check: &FailedCheck) -> Result<CiLog> {
+    /// its GitHub Actions job's failed steps (see [`FailedCheck::log`]), `report`ing what it
+    /// waits for while the job's run goes on; on Azure Repos, the failed tasks of its Azure
+    /// Pipelines build.
+    async fn ci_log(
+        &self,
+        share: &str,
+        check: &FailedCheck,
+        report: &(dyn for<'n> Fn(&'n str) + Sync),
+    ) -> Result<CiLog> {
         let (repo, creds) = self.merge_repository(share).await?;
-        check.log(&repo, &creds).await
+        check.log(&repo, &creds, Some(report)).await
     }
 
     /// Cancels the queued and running `pull_request` workflow runs on the pull request's
@@ -2494,12 +2500,17 @@ impl PullRequests for ProfilePulls {
     }
 
     /// On Azure Repos, the logs of the failed build's failed tasks.
-    async fn ci_log(&self, share: &str, check: &FailedCheck) -> Result<CiLog> {
+    async fn ci_log(
+        &self,
+        share: &str,
+        check: &FailedCheck,
+        report: &(dyn for<'n> Fn(&'n str) + Sync),
+    ) -> Result<CiLog> {
         if let Some(azure) = self.azure(share).await? {
             return azure.build_log(check).await;
         }
         let (repo, creds) = self.linked(share).await?;
-        check.log(&repo, &creds).await
+        check.log(&repo, &creds, Some(report)).await
     }
 
     async fn cancel_ci(&self, share: &str, _number: u64, head: &str) -> Result<usize> {

@@ -62,6 +62,8 @@ pub(super) struct FakeIssue {
     pub(super) number: u64,
     pub(super) title: String,
     pub(super) open: bool,
+    /// Why it was closed, as closeIssue's stateReason (none, if closed: completed).
+    pub(super) reason: Option<String>,
     pub(super) body: String,
     pub(super) parent: Option<u64>,
     pub(super) parent_repo: Option<&'static str>,
@@ -264,7 +266,8 @@ impl Fake {
         let subs: Vec<&FakeIssue> = issues.values().filter(|s| s.parent == Some(n)).collect();
         let node = |i: &FakeIssue| {
             let mut node = json!({ "id": format!("I{}", i.number), "number": i.number, "title": i.title, "url": format!("https://github.com/acme/app/issues/{}", i.number),
-                    "state": if i.open { "OPEN" } else { "CLOSED" }, "body": i.body });
+                    "state": if i.open { "OPEN" } else { "CLOSED" }, "body": i.body,
+                    "stateReason": if i.open { None } else { Some(i.reason.as_deref().unwrap_or("COMPLETED")) } });
             if let Some((repo, number, stored)) =
                 self.foreign.filter(|(_, _, stored)| *stored == i.number)
             {
@@ -529,11 +532,15 @@ impl Fake {
                 json!({ "clientMutationId": null })
             }
             "closeIssue" => {
-                issues.get_mut(&Fake::number(&s("issueId"))).unwrap().open = false;
+                let issue = issues.get_mut(&Fake::number(&s("issueId"))).unwrap();
+                issue.open = false;
+                issue.reason = input["stateReason"].as_str().map(str::to_owned);
                 json!({ "clientMutationId": null })
             }
             "reopenIssue" => {
-                issues.get_mut(&Fake::number(&s("issueId"))).unwrap().open = true;
+                let issue = issues.get_mut(&Fake::number(&s("issueId"))).unwrap();
+                issue.open = true;
+                issue.reason = None;
                 json!({ "clientMutationId": null })
             }
             "updateIssue" => {

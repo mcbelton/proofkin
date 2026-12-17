@@ -44,7 +44,8 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
   one pull request that don't need each other's work (code in one area, the web UI, the docs)
   get a step each with no `after` between them, then a fan-in step on a light model
   (`after a,b,c apply=a,b,c model=claude-haiku-5.5 effort=low`) joins their work in one
-  branch (#2309). The review applies the fan-in, and the pull request step follows the review.
+  branch (#2309). A fan-in escalates to the code model only after a failed check.
+  The review applies the fan-in, and the pull request step follows the review.
   Steps that build on each other's work stay in order (`after`, with `apply=`).
 - An overlap only in shared files (`shared:`: README.md, the docs in `docs/`, and
   `tests/settings.test.cjs`, whose dialog list every web UI change adds to) holds no plan: updating

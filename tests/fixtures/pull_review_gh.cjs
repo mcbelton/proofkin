@@ -372,6 +372,24 @@ if (filesEndpoint) {
   console.log(JSON.stringify(files.slice((page - 1) * 100, page * 100)));
   process.exit(0);
 }
+// The failed job's own log, which the step's agent reads while the job's run goes on (#2968):
+// `ownJobLogs` gives each read's answer, a log or null for GitHub's refusal.
+const ownLogEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]actions[/]jobs[/]\d+[/]logs$/.test(arg));
+if (ownLogEndpoint) {
+  assert.ok(!boss, "the step's agent reads its failed job's own log");
+  assert.equal(ownLogEndpoint, `repos/acme/app/actions/jobs/${state.failedJob ?? "713"}/logs`);
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  assert.equal(process.env.GH_TOKEN, "fake-token");
+  const n = prior.filter((call) => call.op === "OwnJobLog").length;
+  const answer = state.ownJobLogs?.[n] ?? null;
+  record({ op: "OwnJobLog", variables: { found: answer !== null } });
+  if (answer === null) {
+    fs.writeSync(2, "gh: Not Found (HTTP 404)");
+    process.exit(1);
+  }
+  fs.writeSync(1, answer);
+  process.exit(0);
+}
 // A job whose check run is stuck in progress (#1623): the boss reads its workflow run (42) and
 // the job, and re-runs the job alone, as `gh run rerun 42 --job <job>` does. The run has
 // completed, and each re-run is its next attempt.
@@ -488,9 +506,11 @@ if (runsMatch) {
       record({ op: "RerunFailedJobs", variables: { id: 42, head: head() } });
       console.log("{}");
     } else {
+      // The step's agent also reads it for its workflow's timeout while it goes on (#2968).
       assert.equal(method, "GET");
       record({ op: "RunAttempt", variables: { id: 42, attempt: reruns + 1 } });
-      console.log(JSON.stringify({ id: 42, run_attempt: reruns + 1, status: "completed" }));
+      console.log(JSON.stringify({ id: 42, run_attempt: reruns + 1, status: "completed",
+        path: ".github/workflows/ci.yml", head_sha: head() }));
     }
     process.exit(0);
   }
@@ -594,7 +614,9 @@ if (repoEndpoint) {
     reply(Object.keys(state.workflows).map((name) =>
       ({ name, path: `.github/workflows/${name}`, type: "file" })));
   }
-  match = repoEndpoint.match(/^repos[/]acme[/]app[/]contents[/][.]github[/]workflows[/]([^/]+)$/);
+  // A workflow file, at a commit when `ref` names one (as a run's head, #2968).
+  match = repoEndpoint.match(
+    /^repos[/]acme[/]app[/]contents[/][.]github[/]workflows[/]([^/?]+)(?:[?]ref=[0-9a-f]{40})?$/);
   assert.ok(match, args.join(" "));
   const text = state.workflows?.[match[1]];
   if (text === undefined) refuse(404, "Not Found");
