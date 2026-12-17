@@ -641,6 +641,7 @@ async fn taken_up(
         late: Late::default(),
         refs: IssueRefs::default(),
         kept: Kept::default(),
+        completed: Vec::new(),
     };
     run.seed_record().await;
     if let Some(late) = &tracked.late {

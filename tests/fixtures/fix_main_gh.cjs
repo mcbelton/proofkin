@@ -59,6 +59,7 @@ if (args[1] === "graphql") {
   const node = (issue) => ({
     id: `I${issue.number}`, number: issue.number, title: issue.title, body: issue.body ?? "",
     url: `${url}/issues/${issue.number}`, state: (issue.state ?? "open").toUpperCase(),
+    stateReason: (issue.state ?? "open") === "closed" ? (issue.state_reason ?? "COMPLETED") : null,
   });
   const withSubs = (issue) => {
     const subs = state.issues.filter((sub) => sub.parent === issue.number);

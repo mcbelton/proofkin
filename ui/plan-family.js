@@ -206,11 +206,14 @@ function planFamilyPendingText(pending) {
  * resumeOffer says of it, and `more` the step running there and where: "ship runs there on
  * worker"), else in a plan that builds on its work (base=, see planFamilyBuilds; one running
  * now, else the newest), else in the
- * plan that did its issues' work and superseded its run, as the tracker finds it
+ * plan that finished its issues and superseded its run, as the tracker finds it
  * (`superseded`, GET /api/state's `run_superseded`): "Its work was done in plan 74", with the
  * pull requests it merged, or, for a run with a failed step, `unneeded` with the issues of
- * that work ("No longer needed: #2698 fixed by plan 74", see planGoesOnLine). `plan` is set
- * only for a plan listed in `plans`, else `run` names the run to open. */
+ * that work it finished and the `others` other plans did ("No longer needed: #2698 fixed by
+ * plan 74; #2699 by another plan", see planGoesOnLine). When later plans finished only some of
+ * its issues (#2975), `partial`, with those `issues`, `others` and the ones `left` ("#10
+ * finished by plan 74; still to do: #20"). `plan` is set only for a plan listed in `plans`,
+ * else `run` names the run to open. */
 function planGoesOn(p, plans, offer, superseded = []) {
   const steps = p.steps;
   const stopped = !steps.some(planFamilyGoing) && steps.some((s) => ["failed", "cancelled", "skipped"].includes(s.status));
@@ -233,23 +236,25 @@ function planGoesOn(p, plans, offer, superseded = []) {
   if (!by) return null;
   const listed = by.plan != null && Boolean(plans?.has(by.plan));
   const where = by.plan != null ? `plan ${by.plan}` : `run ${by.run}`;
-  const unneeded = steps.some((s) => s.status === "failed");
+  const left = found.left ?? [];
+  const partial = left.length > 0;
+  const unneeded = !partial && steps.some((s) => s.status === "failed");
   return {
     plan: listed ? by.plan : null, run: listed ? null : by.run,
-    text: unneeded ? where : `Its work was done in ${where}`, pulls: by.pulls ?? [],
-    issues: found.issues ?? [], unneeded,
+    text: unneeded || partial ? where : `Its work was done in ${where}`, pulls: by.pulls ?? [],
+    issues: found.issues ?? [], others: found.others ?? [], left, unneeded, partial,
   };
 }
 
-/** The later plan that superseded run `runId` and the issues of its work (GET /api/state's
- * `run_superseded`, #2785), or null. */
+/** The later plan that superseded run `runId` by finishing every issue it worked on, and those
+ * issues (GET /api/state's `run_superseded` with nothing `left`, #2785, #2975), or null. */
 function planSupersededBy(runId) {
-  return (state.runSuperseded ?? []).find((x) => x.id === runId) ?? null;
+  return (state.runSuperseded ?? []).find((x) => x.id === runId && !x.left?.length) ?? null;
 }
 
 /** Asks before resuming run `runId`, which a later plan superseded (`found`, see
- * planSupersededBy): true to go on. It names the plan that did the work, and what resuming
- * would do again (#2785). */
+ * planSupersededBy): true to go on. It names the plan that did the work, with the issues other
+ * plans finished, and what resuming would do again (#2785). */
 function planSupersededConfirm(found, runId) {
   const by = found.by;
   const where = by.plan != null ? `Plan ${by.plan}` : `Run ${by.run}`;
@@ -257,9 +262,11 @@ function planSupersededConfirm(found, runId) {
   const pulls = (by.pulls ?? []).map((pull) => `#${pull.number}`);
   const on = issues.length ? ` on ${resumeAnd(issues)}` : "";
   const merged = pulls.length ? `, merging ${pulls.length === 1 ? "pull request" : "pull requests"} ${resumeAnd(pulls)}` : "";
+  const others = (found.others ?? []).map((i) => `#${i.number}`);
+  const also = others.length ? `, and ${others.length === 1 ? "another plan" : "other plans"} on ${resumeAnd(others)}` : "";
   return confirmDialog({
     title: `Resume run ${runId}?`,
-    body: `It is no longer needed: ${where} did its work${on}${merged}. Resuming run ${runId} does that work again in another run, which may open and merge pull requests of its own.`,
+    body: `It is no longer needed: ${where} did its work${on}${merged}${also}. Resuming run ${runId} does that work again in another run, which may open and merge pull requests of its own.`,
     confirm: `Resume run ${runId}`,
     irreversible: true,
   });
@@ -326,14 +333,25 @@ function planResumedLink(r) {
 /** The line a stopped card leads with when its work goes on elsewhere (`g`, see planGoesOn):
  * "Its work goes on in plan 71 · ship runs there on worker", a link to where, with the pull
  * requests that did the work; for a failed run no longer needed, "No longer needed: #2698
- * fixed by plan 74 (#2707)". */
+ * fixed by plan 74 (#2707)"; for a run later plans finished only some issues of, "#10
+ * finished by plan 74 (#2707); still to do: #20". The issues other plans than the one named
+ * finished follow it: "; #15 by another plan". */
 function planGoesOnLine(g) {
   const refs = (items, what) => (items ?? []).flatMap((x, i) => [i ? ", " : null,
     externalLink(x.url, `#${x.number}`, `${what} #${x.number}, on GitHub`)]);
+  const others = g.others?.length
+    ? ["; ", ...refs(g.others, "Issue"), g.others.length === 1 ? " by another plan" : " by other plans"]
+    : [];
+  if (g.partial) {
+    const pulls = g.pulls?.length ? [" (", ...refs(g.pulls, "Pull request"), ")"] : [];
+    return el("p", { class: "task-meta plan-goes-on" }, ...refs(g.issues, "Issue"), " finished by ",
+      planResumedLink(g), ...pulls, ...others, "; still to do: ", ...refs(g.left, "Issue"));
+  }
   if (g.unneeded) {
     const issues = g.issues?.length ? [...refs(g.issues, "Issue"), " fixed by "] : ["its work was done in "];
     const pulls = g.pulls?.length ? [" (", ...refs(g.pulls, "Pull request"), ")"] : [];
-    return el("p", { class: "task-meta plan-goes-on" }, "No longer needed: ", ...issues, planResumedLink(g), ...pulls);
+    return el("p", { class: "task-meta plan-goes-on" }, "No longer needed: ", ...issues, planResumedLink(g), ...pulls,
+      ...others);
   }
   const pulls = g.pulls?.length ? [" · pull request ", ...refs(g.pulls, "Pull request")] : [];
   return el("p", { class: "task-meta plan-goes-on" }, planResumedLink(g), g.more ? ` · ${g.more}` : null, ...pulls);

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-SUPERSEDING-FINISHERS-MERGED",
+      "area": "tracker",
+      "claim": "Only a plan that passed with its pull requests merged counts as finishing issues of a failed run's work (#2975): a plan that passed without merging one finishes none of them, so it can't close the failed run's step issues or take it off Needs you.",
+      "tests": [
+        "lib::tracker::superseding::a_plan_that_passed_without_merging_a_pull_request_finishes_no_issue"
+      ]
+    },
+    {
+      "id": "TRACKER-SUPERSEDING-OWN-ISSUE-CLOSED",
+      "area": "tracker",
+      "claim": "A plan that tracks the issue a failed run made and passes with its pull requests merged finishes that issue as it closes it (#2975): it closes the failed run's step issues as not planned, keeps the issue in its completed list, and the failed run counts as superseded whole.",
+      "tests": [
+        "lib::tracker::superseding::a_plan_on_the_issue_a_failed_run_made_finishes_that_issue_as_it_closes_it"
+      ]
+    }
+  ]
+}
