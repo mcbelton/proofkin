@@ -1,0 +1,172 @@
+// Cases for a stopped plan's card when its work goes on in another plan (#2785), run by
+// tests/ui.rs: the cards as the page draws them (app.js's renderTasks and planNode, with
+// ui/plan-family.js) on the small fake page of tests/fake-page.cjs. The section to run is the
+// first argument: "goes-on", a stopped plan that a later plan resumed or superseded leads with
+// that plan, and how it stopped is history under it; "nowhere", a stopped plan whose work goes
+// on nowhere says how it stopped, as before; "unneeded", a failed plan whose issue a later
+// plan fixed says it is no longer needed, leaves Needs you, and Resume… asks first.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+const { loadApp } = require("./app-loader.cjs");
+
+const ui = path.join(__dirname, "..", "ui");
+const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
+
+const sandbox = Object.assign(loadApp({}), {
+  document, Node, HTMLElement: Element,
+  signIn: Promise.resolve(), authLost: false, token: "token",
+  fetch: async () => assert.fail("no request was expected"),
+  toast: () => {},
+  state: { tasks: [], runs: [], peers: [], runLinks: [], autoResumes: [], runSuperseded: [] },
+  autoResumeEnabled: true,
+  openPlans: new Map(), openResults: new Map(), pauseRequests: new Map(),
+  stamp: (ms) => `T${ms}`, duration: () => "1s", providerLabel: () => "Copilot",
+  promptNode: () => null, reviewText: () => "", taskStatusText: (t) => t.status, waitingTitle: () => "",
+  statusNode: (status, label) => sandbox.el("span", { class: `status ${status}` }, label),
+  icon: () => null, ICONS: {}, openRun: () => {},
+  stepRetryRequests: new Set(), stepRetryErrors: new Map(),
+  renderSquads: () => {}, loadBadge: () => null, setTimeout, clearTimeout, console,
+  renderMergeCard() {},
+});
+for (const file of ["resume.js", "plan-family.js", "task-clear.js", "task-groups.js"]) {
+  vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
+}
+sandbox.taskGroupsDraw = undefined;
+mount(index, "section", 'aria-labelledby="tasks-h"');
+mount(index, "dialog", 'id="confirm-dialog"');
+
+const going = (status) => status === "running" || status === "waiting";
+const step = (id, plan, name, status, more = {}) => ({
+  id, plan, step: name, status, provider: "copilot", target: "local", prompt: `step ${name}`,
+  started_ms: 1000 + id, finished_ms: going(status) ? undefined : 2000 + id, ...more,
+});
+const CANCELLED = "Cancelled by you.";
+const PULL = "https://github.com/acme/app/pull/9";
+
+const list = $("#task-list");
+const card = (plan) => list.querySelector(`[data-plan="${plan}"]`);
+/** The card's own lines, in the order it shows them (not those of the runs nested in it). */
+const lines = (plan) => card(plan).children.filter((c) => c.localName === "p");
+const lead = (plan) => card(plan).children.find((c) => c.localName === "p" && /\bplan-goes-on\b/.test(c.className));
+const summary = (plan) => card(plan).children.find((c) => c.localName === "p" && c.className === "task-meta");
+const why = (plan) => card(plan).children.find((c) => c.localName === "p" && /\btask-why\b/.test(c.className));
+
+function show(fixture) {
+  Object.assign(sandbox.state, { runs: [], runLinks: [], autoResumes: [], runSuperseded: [], ...fixture });
+  sandbox.renderTasks();
+}
+
+/** Its work goes on elsewhere: the card leads with where, linked, and "Cancelled by you." is
+ * only history under it. */
+function goesOnCases() {
+  // Plan 10's step b was cancelled, and its run resumed as plan 20, where b runs now.
+  show({
+    tasks: [
+      step(11, 10, "a", "done", { run: "r10" }), step(12, 10, "b", "cancelled", { run: "r10", output: CANCELLED }),
+      step(21, 20, "a", "done", { resumes: "r10" }), step(22, 20, "b", "running", { resumes: "r10" }),
+    ],
+    runs: [{ id: "r10", resumed_by: ["r20"] }],
+    runLinks: [{ id: "r20", resumes: "r10" }, { id: "r10", resumed_by: ["r20"] }],
+  });
+  const resumed = lead(10);
+  assert.ok(resumed, "the card says where its work goes on");
+  assert.equal(lines(10)[0], resumed, "it leads the card");
+  assert.ok(lines(10).indexOf(summary(10)) > 0);
+  assert.equal(resumed.textContent, "Its work goes on in plan 20 · b runs there on local");
+  assert.equal(resumed.querySelector("a").textContent, "Its work goes on in plan 20");
+  assert.equal(resumed.querySelector("a").getAttribute("href"), "#plan-20");
+  assert.equal(why(10).textContent, "Earlier, b was cancelled by you at T2012.");
+  assert.ok(!lines(10).some((p) => p.textContent.includes(CANCELLED)), "no Cancelled by you. line");
+  // Its chip says where the step goes on, with no dot of its own, and goes there.
+  const chip = card(10).querySelector(".plan-graph").querySelectorAll(".step-chip").find((c) => c.textContent.startsWith("b "));
+  assert.match(chip.className, /\bresumed\b/);
+  assert.equal(chip.textContent, "b local in plan 20");
+  assert.equal(chip.getAttribute("aria-label"), "b, local, in plan 20: Resumed in plan 20. Go to plan 20");
+
+  // Plan 40's step was cancelled, and plan 41, a new plan on its issue, did the work and
+  // merged pull request #9: the tracker says plan 41 superseded plan 40's run.
+  const superseded = [{ id: "r40", by: { run: "r41", plan: 41, pulls: [{ number: 9, url: PULL }] } }];
+  const plan40 = [step(41, 40, "fix", "cancelled", { run: "r40", output: "Cancelled by you: a new plan does it" })];
+  show({
+    tasks: [...plan40, step(51, 41, "fix", "done", { run: "r41" }), step(52, 41, "ship", "done", { run: "r41" })],
+    runs: [{ id: "r40" }, { id: "r41" }],
+    runSuperseded: superseded,
+  });
+  const done = lead(40);
+  assert.equal(lines(40)[0], done);
+  assert.equal(done.textContent, "Its work was done in plan 41 · pull request #9");
+  const [to, pull] = done.querySelectorAll("a");
+  assert.equal(to.getAttribute("href"), "#plan-41");
+  assert.equal(pull.getAttribute("href"), PULL);
+  assert.equal(why(40).textContent, "Earlier, fix was cancelled by you at T2041: a new plan does it");
+  assert.ok(!lines(40).some((p) => p.textContent.startsWith("Cancelled by you")));
+  assert.equal(lead(41), undefined, "the plan that did the work goes on nowhere else");
+
+  // Plan 41 was cleared from Tasks: the link opens its run.
+  show({ tasks: plan40, runs: [{ id: "r40" }], runSuperseded: superseded });
+  assert.equal(lead(40).querySelector("a").getAttribute("href"), "#run-r41");
+}
+
+/** Its work goes on nowhere: the card says how it stopped, and nothing leads it. */
+function nowhereCases() {
+  show({
+    tasks: [step(61, 60, "a", "done", { run: "r60" }), step(62, 60, "b", "cancelled", { run: "r60", output: CANCELLED })],
+    runs: [{ id: "r60" }],
+    runSuperseded: [{ id: "r99", by: { run: "r98", plan: 98, pulls: [] } }],
+  });
+  assert.equal(lead(60), undefined);
+  assert.equal(lines(60)[0], summary(60));
+  assert.equal(why(60).textContent, CANCELLED);
+
+  // A plan that failed, with no plan after it, says nothing of one either.
+  show({ tasks: [step(71, 70, "a", "failed", { run: "r70" })], runs: [{ id: "r70" }] });
+  assert.equal(lead(70), undefined);
+  assert.equal(why(70), undefined);
+}
+
+/** A failed run whose issue a later plan's pull request fixed is no longer needed: its card
+ * says so with the issue, the plan and its pull request, it leaves Needs you, and Resume…
+ * asks first. */
+async function unneededCases() {
+  const ISSUE = "https://github.com/acme/app/issues/2698";
+  const FIX = "https://github.com/acme/app/pull/2707";
+  const failed = [step(81, 80, "fix", "failed", { run: "r80" })];
+  const fixed = [step(91, 90, "fix", "done", { run: "r90" }), step(92, 90, "ship", "done", { run: "r90" })];
+  const superseded = [{
+    id: "r80", by: { run: "r90", plan: 90, pulls: [{ number: 2707, url: FIX }] }, issues: [{ number: 2698, url: ISSUE }],
+  }];
+  // With no later plan, it needs its owner.
+  show({ tasks: failed, runs: [{ id: "r80" }] });
+  assert.equal(lead(80), undefined);
+  assert.equal(sandbox.taskGroupOf(failed), "needs");
+
+  show({ tasks: [...failed, ...fixed], runs: [{ id: "r80" }, { id: "r90" }], runSuperseded: superseded });
+  const line = lead(80);
+  assert.equal(lines(80)[0], line, "it leads the card");
+  assert.equal(line.textContent, "No longer needed: #2698 fixed by plan 90 (#2707)");
+  assert.deepEqual(line.querySelectorAll("a").map((a) => a.getAttribute("href")), [ISSUE, "#plan-90", FIX]);
+  assert.equal(sandbox.taskGroupOf(failed), "ended", "it leaves Needs you");
+
+  // Resume… asks first, naming the plan that did the work; Cancel resumes nothing.
+  const resume = card(80).querySelectorAll("button").find((b) => b.textContent === "Resume…");
+  const dialog = $("#confirm-dialog");
+  const clicking = fire(resume, "click");
+  assert.ok(dialog.open, "it asks first");
+  assert.equal($("#confirm-h").textContent, "Resume run r80?");
+  assert.match($("#confirm-body").textContent,
+    /^It is no longer needed: Plan 90 did its work on #2698, merging pull request #2707\. Resuming run r80 does/);
+  dialog.returnValue = "";
+  dialog.close();
+  await clicking;
+}
+
+const section = process.argv[2];
+const sections = { "goes-on": goesOnCases, nowhere: nowhereCases, unneeded: unneededCases };
+assert.ok(sections[section], `a section: ${Object.keys(sections).join(", ")}`);
+Promise.resolve(sections[section]()).then(() => console.log(`ok: ${section}`), (err) => {
+  console.error(err);
+  process.exit(1);
+});

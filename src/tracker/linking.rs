@@ -26,6 +26,7 @@ pub async fn prepare_link(profile: &Profile, repo: &str, project: Option<&str>) 
         project,
         open_runs: Vec::new(),
         hide_plan_details: false,
+        new_issues: NewIssues::default(),
     };
     let creds = match super::mapping::tracker_account(profile, &config.host, &config.repo)? {
         super::mapping::TrackerAccount::Profile => signed_in,
@@ -35,12 +36,15 @@ pub async fn prepare_link(profile: &Profile, repo: &str, project: Option<&str>) 
                 .await?
         }
     };
-    Tracker::connect(Arc::new(GhApi::new(creds)), config).await
+    let mut tracker = Tracker::connect(Arc::new(GhApi::new(creds)), config).await?;
+    tracker.note_newest_issue().await;
+    Ok(tracker)
 }
 
 impl Tracker {
-    /// Saves the link, keeping the open runs of the repository it had and, unless
-    /// `plan_details` says, whether plan records show the plan's details. It replaces the
+    /// Saves the link, keeping the open runs of the repository it had and how far it looked
+    /// for new issues there, which new issues go on the board and, unless `plan_details`
+    /// says, whether plan records show the plan's details. It replaces the
     /// slot's link to an Azure DevOps project, if it had one (see [`BoardsLink`]).
     pub fn save_link(
         &mut self,
@@ -51,16 +55,26 @@ impl Tracker {
         let path = slot.path(profile);
         let _lock = FileLock::acquire(&path)?;
         let boards = slot.boards_path(profile);
+        // Where looks for new issues start, as the link was prepared (see
+        // [`Tracker::note_newest_issue`]): how far an earlier link to the repository looked
+        // goes first.
+        let noted = self.config.new_issues.after.take();
         if let Some(old) = TrackerConfig::load(&path)? {
             self.config.hide_plan_details = old.hide_plan_details;
+            self.config.new_issues.add = old.new_issues.add.clone();
             if old.same_repo(&self.config) {
                 self.config.open_runs = old.open_runs;
+                self.config.new_issues.after = old.new_issues.after;
             }
         } else if let Some(old) = BoardsLink::load(&boards)? {
             self.config.hide_plan_details = old.hide_plan_details;
         }
         if let Some(shown) = plan_details {
             self.config.hide_plan_details = !shown;
+        }
+        // Turned off, its first look once turned on notes where to start.
+        if self.config.new_issues.add != NewIssueFilter::Off {
+            self.config.new_issues.after = self.config.new_issues.after.or(noted);
         }
         self.config.save(&path)?;
         remove_link(&boards)?;

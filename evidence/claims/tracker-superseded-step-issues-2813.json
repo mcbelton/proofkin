@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-SUPERSEDED-STEP-ISSUES",
+      "area": "tracker",
+      "claim": "When a run passes and its pull requests merged (#2813), the tracker closes as not planned the open step issues that earlier ended runs on the same issue left behind when they didn't pass, as Fix main first's runs on a P0 issue do. Each close comments which plan and run did the work and which pull requests merged. The earlier run's issue is then kept with the run issues to settle: it closes as done once nothing under it is open, and stays open while the work issue is.",
+      "tests": [
+        "lib::tracker::superseding::a_passed_plan_closes_the_step_issues_a_failed_run_on_its_issue_left_open",
+        "lib::tracker::superseding::an_earlier_runs_issue_settles_once_the_work_issue_closes"
+      ]
+    },
+    {
+      "id": "TRACKER-SUPERSEDED-RUNS-ONLY",
+      "area": "tracker",
+      "claim": "Only ended runs on the plan's issues that didn't pass are superseded: not the plan's own run, not the runs it resumes one after another, not another run that passed, and not a run on other issues; the plan that did the work is the newest passed run on the issue with its pull requests merged. Closing a superseded run's step issues closes, as not planned, only the open ones that run made, found in its record and among its run issue's sub-issues, and none a running plan has in use; closed issues, another run's step issues and a person's sub-issues are left alone.",
+      "tests": [
+        "lib::tracker::superseding::only_ended_runs_on_the_issue_that_didnt_pass_are_superseded",
+        "lib::tracker::superseding::closing_a_superseded_runs_step_issues_leaves_others_alone",
+        "lib::tracker::superseding::the_step_issues_of_a_plan_still_running_stay_open"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-RESOLVED-CLOSES-LEFTOVERS",
+      "area": "fix main first",
+      "claim": "When a Fix main first issue is resolved (#2813), once no plan on it runs, a plan on it passed with its pull requests merged and a newer run on main passed, the boss closes as not planned the step issues that earlier ended runs on it left open, each with a comment naming the plan and pull request that did the work, then closes the issue saying what resolved it; the earlier run's issue closes once nothing under it is open. Step issues closed already are left as they are, nothing closes while main still fails, and the feed and audit log say so once.",
+      "tests": [
+        "fix_main::a_resolved_issue_closes_with_the_step_issues_earlier_runs_left_open"
+      ]
+    }
+  ]
+}

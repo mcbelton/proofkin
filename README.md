@@ -4270,6 +4270,11 @@ the plan that fixes it, and holds other merges until main passes. The details:
   on the issue the running plan works on, and gets a plan of its own only if it is still open
   once that plan has ended. When a draft or a start fails, the feed says why, and the boss
   tries again 30 minutes later.
+- **Resolved, it cleans up.** Once the boss's plan for the issue has ended, a plan on the issue
+  passed with its pull requests merged, and main's run passed again, the boss closes as not
+  planned the step issues that earlier tries on the issue left open, comments **Resolved** on
+  the issue and closes it, so the earlier tries' run issues can close too (#2813).
+  [More](docs/fix-main-first.md#when-main-is-green-again).
 - **The revert asks you first.** If no fix has merged within 2 hours of the boss finding main
   really broken, it proposes reverting the pull request that broke main (the one the plan's
   first step named, or else the only one merged since main last passed). It comments the
@@ -6656,8 +6661,10 @@ CI passes needs no plan: the boss reviews its diff and merges it.
   plan of a pull request whose CI fails starts, the boss reads the failed steps' log of each
   of its failing GitHub Actions jobs with its own account, and puts the jobs' names and the
   ends of their logs under the text of the plan's first step that runs a model, as CI's
-  output rather than instructions. A log it couldn't read, or a failing check of another CI
-  app, the step's text names as missing. A pull request whose CI passes gets no logs.
+  output rather than instructions. Each job's name stays in one code span, whatever
+  backticks, links, HTML or line breaks it holds (see [Fix main first](docs/fix-main-first.md)).
+  A log it couldn't read, or a failing check of another CI app, the step's text names as
+  missing. A pull request whose CI passes gets no logs.
 - **The bot's words stay out.** The plan's goal names only the update's packages and
   versions, read from the bot's title and description, the pull request and its failing
   checks: the bot's text, which repeats the release notes of what it updates, never reaches
@@ -8909,18 +8916,52 @@ When a run is tracked:
   and is closed once all its sub-issues are (checked every 10 minutes by a running
   agent, or now with `tracker sync`), if a run made it: an issue you named with
   `track: #N` or `track: owner/repo#N` goes back where it was and stays open (from *Done*
-  it goes to *Todo* instead, as the board's workflow would close it). When a run that
+  it goes to *Todo* instead, as the board's workflow would close it). *In progress* on the
+  board means a plan works on the issue now (#2813): the status it had when the plan
+  started is kept with the run, so a restart doesn't lose it, and once the plan ends with the
+  issue open and no other running plan on this agent works on it, the issue goes back to
+  that status (*Todo*/*Ready* if it had none, or was *In progress* already), its `Agent`
+  field is cleared, and one comment says what merged and what is left: the claims not
+  proven and the steps that didn't end done. While another plan still works on it, it stays
+  *In progress*. When a run that
   passed ends and its pull request steps' pull requests merged, it closes as completed its
   own step issues they left open, each with a comment naming the pull request, so its issue
   doesn't wait for them (#1695): one a pull request missed, or one its saved state lost,
   which it finds by its step's marker among the run issue's sub-issues. A failed step's
-  issue, and one whose work waits for a pull request the run didn't open, stay as they are. The
+  issue, and one whose work waits for a pull request the run didn't open, stay as they are. It
+  also closes as not planned the step issues still open that earlier ended runs on its issue
+  made when they didn't pass, such as failed tries at a fix, each with a comment naming the
+  plan that did the work, so their run issues can close too (#2813; a running plan's, a run's
+  it resumes and those a person made stay). The
   **Tracker** card lists run issues waiting for sub-issues under *Left open until their
   sub-issues close*: how many are closed, and the open ones with the pull request that
   will close them, or *no pull request yet*. Runs outside the linked trackers are listed
   with their repository and settled by the same checks.
   **Check now** (`tracker sync`) closes what can be closed at once and says what is still
-  open; `tracker status` prints the same list.
+  open; `tracker status` prints the same list. The first `tracker sync` (or **Check now**)
+  after upgrading to the release that fixes #2813 also cleans up once what earlier releases
+  left: it closes as not planned the open step issues of ended runs a later plan superseded,
+  and takes every open issue left *In progress* on the board that no running plan on this
+  agent works on back to the status it had before its last plan (*Ready* if that isn't
+  known), clearing its `Agent` field and, when its last plan is known, saying what it merged
+  and left. Closed issues, a running plan's issues and an issue none of this agent's runs
+  worked on whose `Agent` names someone (another agent's plan may run on it) stay as they
+  are. It is recorded in
+  the profile's `tracker-cleanups.json` once it ran with no problem; after a problem, the
+  next sync tries again.
+- **new issues go on the board** by themselves: each time the tracker looks (every 10
+  minutes in a running agent, and **Check now** or `tracker sync`), the open issues filed in
+  its repository since the last look go on its board as *Todo* (or *Ready*), including those
+  filed outside Proofkin, with `gh issue create` or on GitHub, so planning from the board
+  doesn't miss them. Issues on the board already keep their place and status, and closed
+  issues and pull requests are left out. The first look after linking only notes the newest
+  issue, so older issues stay where they are (**Add existing issues** puts them on the
+  board). An issue filed in the last 5 minutes waits for the next look, and one GitHub
+  wouldn't add is tried again then. `tracker sync` and the agent's feed name the issues it
+  added. `proofkin tracker link acme/shop --new-issues label:triaged` adds only issues with
+  that label (whatever its case) when they're filed, `--new-issues off` adds none, and
+  `--new-issues all` adds every one again; `tracker link` without the option keeps the
+  setting, and `tracker status` shows it.
 
 ```powershell
 proofkin github login --gh-user alice --profile boss
@@ -8929,7 +8970,7 @@ proofkin tracker link acme/shop --project https://github.com/users/alice/project
 proofkin tracker status --profile boss   # the board's statuses, or why it isn't updated
 proofkin tracker items --profile boss    # what is on the board, by status, with agents and pull requests
 proofkin tracker add --open --closed --profile boss   # put the repository's existing issues and pull requests on the board
-proofkin tracker sync --profile boss     # close run issues whose pull requests have all merged
+proofkin tracker sync --profile boss     # close run issues whose pull requests have all merged, put new issues on the board
 ```
 
 <a id="a-tracker-for-tasks"></a>
@@ -9153,10 +9194,22 @@ model…** opens Describe on its item, with *What should the plan do?* filled in
 target (*Plan #2780 together with #2781, on #web, as medium effort.*), built only from
 issue numbers, a `#squad`, `#any:folder` or `@peer`, and `low`, `medium` or `high`. It
 drafts and sends nothing: you check it and press **Draft plan**.
-**Add existing issues** (`tracker add`) puts the
+**Add existing issues** puts the
 repository's issues and pull requests on the board, with a status from their state (open
 issues to do, open pull requests in review, closed and merged ones done; statuses already
-set stay). Tracked steps link their issue, and a plan its run's.
+set stay). You choose what to add: the open issues not on the board (the default), issues
+by number (*2804, 2805*, up to 100), or everything, open and closed. The dialog counts what
+that adds before adding anything (*Adds 7 items: 7 open issues to Todo. 3 are on the board
+already.*). The agent then adds them, 20 at a time: the Tracker card shows how far it is
+(*Added 182 of 410…*) with **Stop adding**, which stops before the next 20, and it keeps
+going if you leave or reload the page. Once it ends, the card and the feed say what it did
+(*Added 410 items: 7 open issues to Todo, 403 closed ones to Done.*), and the card keeps
+that until the next add or the agent restarts. One add runs at a time
+(`/api/tracker/add`: POST starts one, GET says how far it is, DELETE stops it;
+`/api/tracker/add/preview` counts). `tracker add` adds in a terminal: issue numbers
+(`tracker add 2804 2805`), `--open` or `--closed`. Tracked steps link their issue, and a plan its
+run's. Issues filed later go on the board by themselves at each look (see *new issues go on
+the board* above).
 
 **What an item holds and needs.** `tracker items` and the web UI's list of board items
 (`GET /api/tracker/items`) read, for each issue, its sub-issues three levels down (number,
@@ -10624,7 +10677,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Board items** (what is open, by status, with labels, **Plan it**, **Draft with a model…**
   and **Suggest next**; see [docs/board-items.md](docs/board-items.md)) and
   **Add existing issues**
-  (the repository's issues and pull requests onto the board). A tracked plan's card
+  (the open issues not on the board, issues by number or everything, counted first, then
+  added in the agent with its progress and result on the card; see
+  [tracked work](#tracked-work)). A tracked plan's card
   links its issue, and each step its sub-issue (see
   [tracked work](#tracked-work)). It takes an Azure DevOps project too, as
   `ado:organization/project` (#1891): its runs get work items in the project's Azure Boards, of
@@ -11237,7 +11292,16 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   stays when you **Clear finished** (the Clear selected bar says *Plan M is continued in plan
   N: it stays while that plan runs.*), and goes with the next **Clear finished** once that
   plan ends. A cleared run can still be opened from the continuing plan's card (*Builds on
-  run R*). A stopped run the boss will resume by
+  run R*). A stopped run whose work goes on in another plan leads its card with that plan
+  (#2785): *Its work goes on in plan 71 · ship runs there on worker*, linked, for the run that
+  resumed it or a plan that builds on its work, and *Its work was done in plan 74 · pull
+  request #9* for a later plan on its issue that passed with its pull requests merged, the
+  same plan the tracker names when it closes the stopped run's leftover step issues as not
+  planned. A failed run superseded so says *No longer needed: #2698 fixed by plan 74 (#9)*,
+  leaves *Needs you*, and its **Resume…** asks first. A resumed step's chip on the old card
+  says *in plan 71* and goes there. How it stopped is history under it (*Earlier, ship was
+  cancelled by you at 11:08 PM.*); only a stopped run whose work goes on nowhere still says
+  *Cancelled by you.* A stopped run the boss will resume by
   itself says so: *Resumes automatically at 12:10 (try 1 of 2): belton-devbox stopped before
   it finished the task*, with **Resume now**, which starts that resume at once as a manual
   resume, taking it over. Its button says **Resuming…** while the request runs, a second

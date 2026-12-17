@@ -121,6 +121,13 @@ impl FileLock {
             target.display()
         )
     }
+
+    /// Marks the lock as still held, for a holder that keeps it longer than a lock goes stale.
+    pub fn refresh(&self) {
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
 }
 
 impl Drop for FileLock {

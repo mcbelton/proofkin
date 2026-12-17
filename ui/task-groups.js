@@ -1,7 +1,8 @@
 // Proofkin web UI: Tasks grouped by status (#2498). Each plan family (a plan and the runs that
 // resume it, ui/plan-family.js) and each task on its own is one item, in the group its newest
 // run says: Needs you (a failed or paused step, a held merge, a sign-off or question waiting for
-// the owner, a plan whose start waits for its owner or for an overlap), Running, Waiting
+// the owner, a plan whose start waits for its owner or for an overlap; not a failed run a later
+// plan superseded by doing its work, #2785), Running, Waiting
 // (queued, or waiting for plans, pull requests or a slot), then Ended (done, cancelled or
 // resumed), whose work that ended before today is in "Ended before today". A group shows its
 // count ("2 of 5" while filters or the find hide some) and collapses; what is collapsed is kept
@@ -57,10 +58,20 @@ function taskGroupWaitsForYou(s) {
   return (s.paused?.waits ?? []).some((w) => w.blocked || w.files?.length);
 }
 
+/** Whether the run of `steps` is one a later plan superseded by doing its work (GET
+ * /api/state's `run_superseded`, #2785): a failed run that is no longer needed leaves Needs
+ * you. */
+function taskGroupNoLongerNeeded(steps) {
+  const superseded = typeof state === "object" && state ? state.runSuperseded : null;
+  const run = steps.find((s) => s.run)?.run;
+  return Boolean(run && superseded?.some((x) => x.id === run));
+}
+
 /** The group of the work whose newest run is `steps` (a task: [it]): needs, running, waiting or
  * ended. */
 function taskGroupOf(steps) {
-  if (steps.some((s) => s.status === "failed" || taskGroupWaitsForYou(s))) return "needs";
+  const failed = steps.some((s) => s.status === "failed") && !taskGroupNoLongerNeeded(steps);
+  if (failed || steps.some(taskGroupWaitsForYou)) return "needs";
   const shown = (s) => (typeof shownStatus === "function" ? shownStatus(s) : s.status);
   if (steps.some((s) => shown(s) === "running")) return "running";
   if (steps.some(taskGroupGoing)) return "waiting";

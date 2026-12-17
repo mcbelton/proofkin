@@ -684,7 +684,7 @@ const document = {
 };
 const externalLink = (url, text) => new Node(text);
 const render = vm.runInContext(
-  slice("let tracker = null;", "async function addAllToBoard(") + "loadTracker()",
+  slice("let tracker = null;", "const boardAdd = {") + "loadTracker()",
   Object.assign(loadApp({}), {
     Node, document,
     api: async () => ({ linked: true, signed_in: true, tracker: { repo: "acme/app" }, tasks: {

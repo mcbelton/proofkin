@@ -26,7 +26,11 @@
 //   (an agent that restarts to finish its upgrade says so as a notice, not on the field);
 // - `workitem`: the tracking choice of a plan that works on a work item (as Plan › Draft writes
 //   it) shows it as it shows an issue, linked, in its project's Azure Boards even without a
-//   GitHub sign-in or a tracker link, and keeps the run there when another choice is made.
+//   GitHub sign-in or a tracker link, and keeps the run there when another choice is made;
+// - `add`: Add existing issues (#2814) asks what to add (the open issues not on the board, issue
+//   numbers or everything), counts it before adding anything, and starts it in the agent; the
+//   Tracker card shows how far it is, with Stop, after a refresh too, and what it did once it
+//   ended.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -728,9 +732,203 @@ async function workItemCases() {
   assert.deepEqual([timers.length, requests.length], [0, 0], "nothing is looked up on GitHub for a work item");
 }
 
+// ---------- Settings › Tracker › Add existing issues (#2814) ----------
+async function addCases() {
+  mount(index, "section", 'class="card" aria-labelledby="tracker-h"');
+  mount(index, "dialog", 'id="board-add-dialog"');
+  const fromIssue = document.createElement("button");
+  fromIssue.setAttribute("id", "plan-from-issue");
+  body.append(fromIssue);
+  // The page's waits, run by the test: the count after typing, and the look at a running add.
+  const timers = new Map();
+  let lastTimer = 0;
+  const sandbox = loadApp({
+    document, Node, HTMLElement: Element, console, crypto: require("node:crypto").webcrypto,
+    setTimeout: (fn, ms) => {
+      timers.set(++lastTimer, { fn, ms });
+      return lastTimer;
+    },
+    clearTimeout: (id) => timers.delete(id),
+  }, ...["let tracker = null;", "let github = null;", "const trackRepoLookups", "let planTrack", "let editorTrack", "let syncPlanKind",
+    "let syncEditorKind", "const dayWords", "const boardAdd = {"].map(statement));
+  const waits = () => [...timers.values()].map((t) => t.ms);
+  const wait = async (ms) => {
+    const [id, timer] = [...timers].find(([, t]) => t.ms === ms) ?? assert.fail(`no wait of ${ms} ms: ${waits()}`);
+    timers.delete(id);
+    await timer.fn();
+    await tick();
+  };
+  const requests = [];
+  let answer = (request) => assert.fail(`no request was expected: ${request.at}`);
+  const toasts = [];
+  Object.assign(sandbox, {
+    api: async (url, options = {}) => {
+      const request = { at: `${options.method ?? "GET"} ${url}`, body: options.body ? JSON.parse(options.body) : null };
+      requests.push(request);
+      const { status = 200, body: answered } = await answer(request);
+      if (status >= 400) throw new Error(answered.error);
+      return JSON.parse(JSON.stringify(answered));
+    },
+    toast: (text, kind) => toasts.push(kind ? `${kind}: ${text}` : text),
+    redrawChats() {}, renderGithubScopes() {},
+  });
+  load(sandbox, "plan-text.js");
+  for (const wiring of ['$("#board-add-form").addEventListener("submit"', '$("#board-add-form").addEventListener("change"',
+    '$("#board-add-numbers").addEventListener("input"', '$("#board-add-cancel")', '$("#board-add-dialog").addEventListener("close"']) {
+    wire(sandbox, wiring);
+  }
+  const T = vm.runInContext("({ loadTracker, stamp })", sandbox);
+  const card = $("#tracker");
+  const dialog = $("#board-add-dialog");
+  const field = (id) => $(`#${id}`);
+  const count = field("board-add-count");
+  const submit = field("board-add-submit");
+  const numbers = field("board-add-numbers");
+  const choose = async (value) => {
+    const radios = dialog.querySelectorAll("input[name=board-add-which]");
+    for (const radio of radios) radio.checked = radio.getAttribute("value") === value;
+    await fire(radios.find((r) => r.checked), "change");
+  };
+  const typeNumbers = async (text) => {
+    numbers.value = text;
+    await fire(numbers, "input");
+  };
+  const status = () => card.querySelector("#board-add-status").querySelectorAll("p, li").map((p) => squash(p.textContent));
+  const button = (text) => card.querySelectorAll("button").find((b) => b.textContent === text);
+
+  const main = {
+    repo: "acme/app", host: "github.com", repo_url: "https://github.com/acme/app", login: "ada",
+    board: { title: "Work", url: "https://github.com/users/ada/projects/1", statuses: ["Todo", "Done"] },
+  };
+  const started = Date.now() - 60_000;
+  const add = (more) => ({
+    repo: "acme/app", what: "every issue and pull request", state: "running", started_ms: started, ended_ms: null, done: 0,
+    total: null, stopping: false, summary: null, problems: [], error: null, ...more,
+  });
+  const linked = (boardAdd) => ({ body: { ...trackerState({ main, signedIn: true }), board_add: boardAdd } });
+
+  // A linked repository with a board offers Add existing issues, and nothing has been added yet.
+  answer = () => linked(null);
+  await T.loadTracker();
+  assert.deepEqual(status(), []);
+
+  // It opens on the open issues not on the board, and counts them before adding anything: the
+  // Add button says how many it adds.
+  answer = () => ({ body: { adding: 7, on_board: 3, text: "Adds 7 items: 7 open issues to Todo. 3 are on the board already." } });
+  await fire(button("Add existing issues"), "click");
+  assert.ok(dialog.open);
+  assert.equal(squash(field("board-add-desc").textContent), "Puts issues of acme/app on the board Work.");
+  assert.deepEqual(requests.at(-1), { at: "POST /api/tracker/add/preview", body: { open_issues: true } });
+  assert.equal(count.textContent, "Adds 7 items: 7 open issues to Todo. 3 are on the board already.");
+  assert.equal(submit.textContent, "Add 7 items");
+  assert.equal(shown(numbers), false);
+
+  // Issue numbers: the field shows, empty isn't a mistake until Add, and what isn't a number is
+  // said on the field, with nothing sent.
+  const sent = requests.length;
+  await choose("numbers");
+  assert.equal(shown(numbers), true);
+  assert.deepEqual([count.textContent, submit.textContent, field("board-add-numbers-error").textContent], ["", "Add", ""]);
+  await typeNumbers("2804, x");
+  await wait(400);
+  assert.equal(field("board-add-numbers-error").textContent, "x isn't an issue number: type numbers such as 2804, 2805.");
+  assert.equal(numbers.getAttribute("aria-invalid"), "true");
+  assert.equal(requests.length, sent);
+  // Typed with # and spaces, each once: counted as they are typed.
+  answer = () => ({ body: { adding: 2, on_board: 0, text: "Adds 2 items: 2 open issues to Todo." } });
+  await typeNumbers("#2804, 2805 2804");
+  await wait(400);
+  assert.deepEqual(requests.at(-1), { at: "POST /api/tracker/add/preview", body: { numbers: [2804, 2805] } });
+  assert.deepEqual([field("board-add-numbers-error").textContent, numbers.hasAttribute("aria-invalid")], ["", false]);
+  assert.equal(submit.textContent, "Add 2 items");
+  // Add before typed numbers are counted counts them first, adding nothing.
+  await typeNumbers("2804");
+  assert.equal(submit.textContent, "Add");
+  await fire(field("board-add-form"), "submit");
+  assert.deepEqual(requests.at(-1), { at: "POST /api/tracker/add/preview", body: { numbers: [2804] } });
+  assert.ok(dialog.open);
+  assert.deepEqual(waits(), [], "counted once");
+  // A count the agent refuses says why in its words, keeping what was typed.
+  answer = () => ({ status: 400, body: { error: "issue #9999 isn't in acme/app" } });
+  await typeNumbers("2804, 9999");
+  await wait(400);
+  assert.deepEqual([field("board-add-error").textContent, numbers.value, submit.textContent],
+    ["issue #9999 isn't in acme/app", "2804, 9999", "Add"]);
+
+  // Everything: counted, then added. While it starts, Add is busy and says so; the agent's
+  // refusal shows in the dialog, which stays open.
+  answer = () => ({ body: { adding: 410, on_board: 0, text: "Adds 410 items: 7 open issues to Todo, 403 closed ones to Done." } });
+  await choose("all");
+  assert.deepEqual(requests.at(-1), { at: "POST /api/tracker/add/preview", body: { open: true, closed: true } });
+  assert.equal(field("board-add-error").textContent, "");
+  assert.equal(submit.textContent, "Add 410 items");
+  let release = null;
+  answer = () => new Promise((resolve) => {
+    release = resolve;
+  });
+  const adding = fire(field("board-add-form"), "submit");
+  await tick();
+  assert.deepEqual([submit.getAttribute("aria-disabled"), submit.textContent], ["true", "Adding…"]);
+  assert.deepEqual(requests.at(-1), { at: "POST /api/tracker/add", body: { open: true, closed: true } });
+  const refusal = "issues are being put on the board already: wait for that add to end, or stop it";
+  release({ status: 409, body: { error: refusal } });
+  await adding;
+  assert.ok(dialog.open);
+  assert.equal(field("board-add-error").textContent, refusal);
+  answer = () => ({ body: { add: add() } });
+  await fire(field("board-add-form"), "submit");
+  assert.ok(!dialog.open);
+
+  // The card says how far it is, and looks again every 2 seconds; it keeps going if the page is
+  // left, and can be stopped.
+  const since = `Adding every issue and pull request to the board, since ${T.stamp(started)}.`;
+  assert.deepEqual(status(), [`${since} Reading what to add…`, "It keeps going if you leave this page."]);
+  assert.ok(button("Stop adding"));
+  answer = (request) => {
+    assert.equal(request.at, "GET /api/tracker/add");
+    return { body: { add: add({ done: 182, total: 410 }) } };
+  };
+  await wait(2000);
+  assert.equal(status()[0], `${since} Added 182 of 410…`);
+  assert.deepEqual(waits(), [2000]);
+
+  // After a refresh, the card shows the add as it runs, still.
+  answer = () => linked(add({ done: 200, total: 410 }));
+  await T.loadTracker();
+  assert.equal(status()[0], `${since} Added 200 of 410…`);
+  assert.deepEqual(waits(), [2000], "one look at a time");
+
+  // Stop adding: stopping, it says so until the add ends.
+  answer = () => ({ body: { add: add({ done: 200, total: 410, stopping: true }) } });
+  await fire(button("Stop adding"), "click");
+  assert.deepEqual(requests.at(-1).at, "DELETE /api/tracker/add");
+  const stopping = button("Stopping…");
+  assert.equal(stopping.getAttribute("aria-disabled"), "true");
+
+  // Once it ends, the card and a notice say what it did, and it stops looking.
+  const ended = Date.now();
+  const summary = "Stopped after adding 220 items: 7 open issues to Todo, 213 closed ones to Done.";
+  const stopped = add({ state: "stopped", done: 220, total: 410, ended_ms: ended, summary, problems: ["#12: GitHub refused it"] });
+  answer = () => ({ body: { add: stopped } });
+  await wait(2000);
+  assert.deepEqual(status(), [`${summary} (${T.stamp(ended)})`, "#12: GitHub refused it"]);
+  assert.deepEqual(toasts, [summary]);
+  assert.deepEqual(waits(), []);
+
+  // The result stays after a refresh, without saying it again.
+  answer = () => linked(stopped);
+  await T.loadTracker();
+  assert.deepEqual(status(), [`${summary} (${T.stamp(ended)})`, "#12: GitHub refused it"]);
+  assert.deepEqual(toasts, [summary]);
+  // An add to another repository's board isn't this one's.
+  answer = () => linked({ ...stopped, repo: "acme/old" });
+  await T.loadTracker();
+  assert.deepEqual(status(), []);
+}
+
 const sections = {
   settings: settingsCases, links: linksCases, plans: plansCases, composer: composerCases, draft: draftCases,
-  workitem: workItemCases,
+  workitem: workItemCases, add: addCases,
 };
 const section = process.argv[2];
 assert.ok(sections[section], `say which section to run: ${Object.keys(sections).join(", ")}`);

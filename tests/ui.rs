@@ -8612,6 +8612,15 @@ fn a_drafted_plans_work_item_shows_in_its_tracking_choice_as_an_issue_does() {
     tracker_boards_case("workitem");
 }
 
+/// Issue #2814: Add existing issues asks what to add (the open issues not on the board by
+/// default, issue numbers or everything), counts it before adding anything, and starts it in
+/// the agent; the Tracker card shows how far it is with Stop, after a refresh too, and keeps
+/// what it did once it ended.
+#[test]
+fn add_existing_issues_counts_the_choice_first_and_shows_its_progress_and_result_on_the_card() {
+    tracker_boards_case("add");
+}
+
 /// Runs one section of the cases for the questions a plan's draft leaves open
 /// (tests/plan_draft_questions.test.cjs, #2277) in node: Plan › Draft with a model…'s Describe
 /// view from ui/index.html, with app.js's own functions (tests/app-loader.cjs), on the small
@@ -13029,6 +13038,7 @@ async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_t
         project: None,
         open_runs: Vec::new(),
         hide_plan_details: false,
+        new_issues: Default::default(),
     }
     .save(&profile.tracker_path())
     .unwrap();
@@ -13879,6 +13889,7 @@ impl TrackerFixture {
                 project: None,
                 open_runs: vec![number],
                 hide_plan_details: false,
+                new_issues: Default::default(),
             }
             .save(&slot.path(&self.profile))
             .unwrap();
@@ -17189,6 +17200,46 @@ fn a_plans_resumes_nest_in_its_card_and_only_the_newest_run_offers_resume() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs section `section` of tests/plan_goes_on.test.cjs in node (#2785).
+fn plan_goes_on_cases(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_goes_on.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the plan card tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stdout.trim(), format!("ok: {section}"));
+}
+
+/// Issue #2785: a stopped plan whose work goes on in another plan leads its card with that
+/// plan, linked: "Its work goes on in plan 20" for the run that resumed it, and "Its work was
+/// done in plan 41 · pull request #9" for the plan the tracker says superseded its run, linked
+/// to that plan's card, or to its run once it isn't listed. How it stopped is history under it
+/// ("Earlier, b was cancelled by you at …"), never a "Cancelled by you." line of its own.
+#[test]
+fn a_stopped_plans_card_leads_with_the_plan_its_work_goes_on_in() {
+    plan_goes_on_cases("goes-on");
+}
+
+/// Issue #2785: a stopped plan whose work goes on nowhere still says "Cancelled by you." under
+/// its summary, and nothing about another plan, even with other runs superseded.
+#[test]
+fn a_stopped_plan_with_no_successor_still_says_it_was_cancelled() {
+    plan_goes_on_cases("nowhere");
+}
+
+/// Issue #2785: a failed plan whose issue a later plan's pull request fixed leads its card with
+/// "No longer needed: #2698 fixed by plan 90 (#2707)", each linked, isn't counted in Needs you,
+/// and its Resume… asks first, naming the plan that did the work.
+#[test]
+fn a_failed_plan_another_plan_fixed_is_no_longer_needed_and_leaves_needs_you() {
+    plan_goes_on_cases("unneeded");
 }
 
 /// Issue #2534: a plan that builds on a run's work, started with base= or with Build on it…,

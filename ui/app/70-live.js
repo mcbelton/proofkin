@@ -60,7 +60,7 @@ async function loadState() {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
     ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
     approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
-    runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [],
+    runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
   });
   renderMe();
   if (delayedRefresh) showStreamDelayed();
@@ -501,6 +501,11 @@ function init() {
   for (const id of ["#tracker-repo", "#tracker-tasks-repo"]) $(id).addEventListener("input", syncTrackerFields);
   $("#tracker-cancel").addEventListener("click", () => $("#tracker-dialog").close());
   $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus());
+  $("#board-add-form").addEventListener("submit", submitBoardAdd);
+  $("#board-add-form").addEventListener("change", (e) => { if (e.target.getAttribute("name") === "board-add-which") { syncBoardAddFields(); countBoardAdd(); } });
+  $("#board-add-numbers").addEventListener("input", boardAddTyped);
+  $("#board-add-cancel").addEventListener("click", () => $("#board-add-dialog").close());
+  $("#board-add-dialog").addEventListener("close", () => { boardAdd.seq += 1; clearTimeout(boardAdd.typing); $("#board-add-btn")?.focus(); });
   $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());
   wireTrackerItems();
   $("#link-repo-btn").addEventListener("click", openRepoDialog);
@@ -712,7 +717,7 @@ function init() {
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#run-stats-dialog", "#playbook-dialog",
     "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#inbox-assigned-dialog", "#inbox-snooze-dialog", "#pr-dialog", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
-    "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
+    "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",

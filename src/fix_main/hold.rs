@@ -216,6 +216,7 @@ mod tests {
             real_ms: None,
             revert: None,
             overdue_told: false,
+            resolved: false,
             comment: None,
             acted_ms: None,
         }

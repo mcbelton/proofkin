@@ -15,6 +15,12 @@ pub trait Api: Send + Sync {
     fn pacer(&self) -> Option<Arc<Pacer>> {
         None
     }
+
+    /// The issues the runs tracked through it work on now (see [`super::Working`]): those of
+    /// every run in this process.
+    fn working(&self) -> &WorkingIssues {
+        &super::WORKING
+    }
 }
 
 #[derive(Debug, Clone, Default)]

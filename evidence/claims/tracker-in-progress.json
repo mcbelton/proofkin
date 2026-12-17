@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-IN-PROGRESS-MEANS-WORKED-ON",
+      "area": "tracker",
+      "claim": "In Progress on the board means a plan works on the issue now (#2813). When a plan starts on an issue, the status the issue had is kept with the run's saved state, so a plan that goes on after its agent restarted still knows it. When the plan ends with the issue open and no other running plan on the agent works on it, the issue goes back to that status, or to Ready when it had none or was In Progress already (#2523), its Agent field is cleared, and the run's one closing comment says what merged and what is left: the claims not proven and the steps that didn't end done, with their issues. While another plan still works on the issue, it stays In Progress with that plan's agent, and Tracker::return_to_earlier_status leaves it too; once the last plan ends, it goes back to the status the first plan found.",
+      "tests": [
+        "lib::tracker::run::a_plan_that_merges_part_of_a_ready_issue_leaves_it_ready_with_no_agent_and_says_what_is_left",
+        "lib::tracker::tracking::an_issue_in_backlog_before_its_plan_goes_back_to_backlog_when_it_ends_open",
+        "lib::tracker::run::an_issue_with_no_recorded_earlier_status_goes_back_to_ready",
+        "lib::tracker::run::an_issue_another_running_plan_works_on_stays_in_progress"
+      ]
+    }
+  ]
+}

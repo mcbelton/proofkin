@@ -693,6 +693,9 @@ pub enum FixMainEvent {
     Reverting,
     /// The owner had a pull request the issue held merge anyway.
     MergeAnyway,
+    /// A plan that worked on it passed, its pull requests merged, and main is green again: the
+    /// boss closed the step issues that ended runs on it left open, and the issue if it was open.
+    Resolved,
 }
 
 impl FixMainRecord {
@@ -743,6 +746,10 @@ impl FixMainRecord {
             FixMainEvent::MergeAnyway => format!(
                 "The owner released {pull} from the merge hold of {issue}: merge anyway, though \
                  main is failing"
+            ),
+            FixMainEvent::Resolved => format!(
+                "{issue} is fixed by {plan} and main is green again: the boss closed the step \
+                 issues earlier runs left open, and the issue"
             ),
         }
     }

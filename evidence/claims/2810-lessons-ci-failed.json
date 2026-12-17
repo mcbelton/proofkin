@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-CI-FAILED-TOLD",
+      "area": "development lessons",
+      "claim": "When a lessons pull request's CI fails, the boss tells its owner in the feed once per failing head, with the pull request's link and the failing checks' names as GitHub's rollup lists them, each on one line without hidden characters and in one code span whatever backticks or Markdown it holds, and it doesn't merge it, even past its grace period under auto. A new head whose CI fails is told again.",
+      "tests": [
+        "lib::repo_lessons::merge::a_lessons_pull_request_whose_ci_fails_tells_its_owner_once_per_head_and_never_merges"
+      ]
+    }
+  ]
+}

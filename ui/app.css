@@ -2132,7 +2132,8 @@ mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radiu
 .step-chip.done .dot { background: var(--success); }
 .step-chip.failed .dot { background: var(--danger); }
 .step-chip.cancelled .dot { background: var(--warn); }
-.step-chip.resumed .dot { background: var(--info); }
+/* A step that goes on in a later run (#2785): no dot of its own on the old card, only a ring. */
+.step-chip.resumed .dot { background: transparent; border: 1px solid var(--muted); }
 .step-chip.waiting .dot { background: transparent; border: 1px solid var(--muted); }
 .step-chip.waiting[data-wait="external"] { border-color: color-mix(in srgb, var(--info) 55%, var(--border)); }
 .step-chip.waiting[data-wait="person"] { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
