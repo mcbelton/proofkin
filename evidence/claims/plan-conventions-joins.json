@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CONVENTIONS-JOINS-1",
+      "area": "plans",
+      "claim": "Issue #2890: where a folder's conventions ship its work through pull requests and that work is on separate branches (no apply= joins it), the pull request step the plan check's fix and Apply the conventions add comes after a step that joins that work (join after a,b <target> apply=a,b with the conventions' verify=), and after the plan's last steps, so it waits for their sign-off and ships all of the work; when no such plan parses, no partial fix is offered and the warning stays. Run on #squad:folder is offered only where the plan parses with the folder's steps moved there.",
+      "tests": [
+        "lib::plan::conventions::a_missing_pull_request_joins_work_on_separate_branches_after_the_sign_off",
+        "lib::plan::conventions::run_on_the_squad_is_offered_only_where_the_plan_parses_with_its_steps_there"
+      ]
+    }
+  ]
+}

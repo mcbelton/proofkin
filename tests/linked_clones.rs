@@ -266,7 +266,7 @@ async fn checking_a_plan_reads_the_plan_conventions_its_repository_added_since_t
     let boss = linked.boss(Vec::new()).await;
 
     let problems = boss
-        .check("checks: local\nfix @w1:app Change src/parser.rs")
+        .check("checks: local\nfix @w1:app Change src/parser.rs\nship after fix pr @w1:app")
         .await;
     let warned = coded(&problems, "plan_conventions");
     assert_eq!(warned.len(), 1, "{problems:#?}");

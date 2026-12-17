@@ -18527,7 +18527,8 @@ async fn a_graph_edit_that_breaks_the_plan_shows_the_checks_problem_on_its_node(
 /// ending with the convention it is about, and refuses the plan for none. On the page
 /// (tests/plan_conventions.test.cjs, on the fake page of tests/fake-page.cjs with app.js's
 /// own checkPlan) the warnings show under the plan with their fixes, which add the checks a
-/// step lacks and the `checks:` line and check the plan again.
+/// step lacks and the `checks:` line, move the folder's steps to the conventions' squad, or
+/// apply the conventions all at once, and check the plan again.
 #[tokio::test]
 async fn the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_conventions() {
     use proofkin::github::{Repo, RepoStore};
@@ -18586,19 +18587,48 @@ async fn the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_convent
         warnings.iter().all(|p| p["error"] == false),
         "{problems:#?}"
     );
+    // Each fix the conventions resolve also offers to apply them all (#2890).
+    let all = json!({
+        "label": "Apply the conventions",
+        "edits": [{
+            "do": "set_text",
+            "from": text,
+            "text": warnings[0]["fixes"][1]["edits"][0]["text"],
+        }],
+    });
+    assert!(
+        warnings[0]["fixes"][1]["edits"][0]["text"]
+            .as_str()
+            .is_some_and(|applied| applied.contains("checks: ci")),
+        "{problems:#?}"
+    );
+    assert_eq!(
+        warnings[0]["fixes"],
+        json!([{
+            "label": "Run on #any:app",
+            "edits": [
+                { "do": "set_target", "step": "fix", "target": "#any:app" },
+                { "do": "set_target", "step": "ship", "target": "#any:app" },
+            ],
+        }, all])
+    );
     assert_eq!(
         warnings[1]["fixes"],
         json!([{
             "label": "Add verify=lint",
             "edits": [{ "do": "add", "step": "fix", "option": "verify=lint" }],
-        }])
+        }, all])
     );
     assert_eq!(
         warnings[3]["fixes"],
         json!([{
             "label": "Set checks: ci",
             "edits": [{ "do": "set_header", "header": "checks", "value": "ci" }],
-        }])
+        }, all])
+    );
+    assert!(
+        warnings[4]["fixes"].as_array().is_none_or(Vec::is_empty),
+        "{problems:#?}"
     );
 
     let cases =
@@ -18627,6 +18657,156 @@ async fn the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_convent
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Plan it on an issue in folder app, whose repository acme/app keeps plan conventions (squad
+/// devboxes, `checks: ci`, `verify: fmt, clippy`, `pr_labels: windows`), applies them as it
+/// writes the plan (#2890). In Board items (tests/board_items.test.cjs, on the fake page, its
+/// request sent to this agent's POST /api/plans/conventions) the plan it puts in the composer
+/// runs its step on #devboxes:app with `verify=fmt,clippy` under `checks: ci`, ends with one
+/// pull request step on the squad, after it, with the windows label, and passes the plan
+/// check with no plan conventions warning: the plan the check's Apply the conventions gives
+/// for the plan Plan it wrote before. In a folder without conventions the agent gives
+/// Plan it's plan back as it is.
+#[tokio::test]
+async fn plan_it_applies_the_folders_plan_conventions_as_it_writes_the_plan() {
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::plan::{Plan, Target};
+
+    let home = tempfile::tempdir().unwrap();
+    // w1 is on the boss's allowlist, so the squad can have it.
+    let [boss, _w1] = chat_pages(home.path(), ["boss", "w1"], None).await;
+    let clone = tempfile::tempdir().unwrap();
+    std::fs::create_dir(clone.path().join(".proofkin")).unwrap();
+    std::fs::write(
+        clone.path().join(".proofkin").join("plan-conventions.md"),
+        "---\nsquad: devboxes\nchecks: ci\nverify: fmt, clippy\npr_labels: windows\n---\n",
+    )
+    .unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.path().to_path_buf(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let squad = boss
+        .call(
+            "POST",
+            "/api/squads",
+            Some(json!({ "name": "devboxes", "members": ["w1"] })),
+        )
+        .await;
+    assert_eq!(squad.status, 200, "{}", squad.body);
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/board_items.test.cjs");
+    // tokio's Command: the agent answers node's request on this test's one thread meanwhile.
+    let out = tokio::process::Command::new("node")
+        .arg(&cases)
+        .arg("conventions")
+        .arg(format!("http://{}", boss.host))
+        .arg(&boss.token)
+        .output()
+        .await
+        .expect("node must be installed to run Board items' tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().last().is_some_and(|l| l.starts_with("ok: ")),
+        "{stdout}"
+    );
+    let printed: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    let text = printed["plan"].as_str().unwrap();
+
+    // The plan check's Apply the conventions on the plan Plan it wrote before gives this plan.
+    let before =
+        "// 1 wave: #2890\nkind: bug\ndo #any:app issue=#2890 Plan it ignores the conventions";
+    let checked = boss
+        .call("POST", "/api/plans/check", Some(json!({ "text": before })))
+        .await;
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    let check = checked.json();
+    let fixes: Vec<&Value> = check["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["fixes"].as_array().into_iter().flatten())
+        .filter(|f| f["label"] == "Apply the conventions")
+        .collect();
+    assert!(!fixes.is_empty(), "{check:#}");
+    for fix in fixes {
+        assert_eq!(
+            fix["edits"],
+            json!([{ "do": "set_text", "from": before, "text": text }]),
+            "{check:#}"
+        );
+    }
+    let plan = Plan::parse(text).unwrap();
+    assert_eq!(
+        plan.checks,
+        Some(proofkin::profile::PlanChecks::Ci),
+        "{text}"
+    );
+    let squad = Target::Squad("devboxes".into());
+    let [work, ship] = plan.steps.as_slice() else {
+        panic!("{text}");
+    };
+    assert_eq!(
+        (&work.target, work.share.as_deref(), &work.checks),
+        (
+            &squad,
+            Some("app"),
+            &vec!["fmt".to_owned(), "clippy".to_owned()]
+        ),
+        "{text}"
+    );
+    assert!(ship.pr, "{text}");
+    assert_eq!(
+        (
+            &ship.target,
+            ship.share.as_deref(),
+            &ship.after,
+            &ship.labels
+        ),
+        (
+            &squad,
+            Some("app"),
+            &vec![work.id.clone()],
+            &vec!["windows".to_owned()]
+        ),
+        "{text}"
+    );
+    let checked = boss
+        .call("POST", "/api/plans/check", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    let check = checked.json();
+    let problems = check["problems"].as_array().unwrap();
+    assert_eq!(
+        problems_coded(problems, "plan_conventions").len(),
+        0,
+        "{problems:#?}"
+    );
+
+    // A folder without conventions: the plan as Plan it writes it.
+    let plain = "// 1 wave: #7\nkind: bug\ndo #any:docs issue=#7 Crash on start";
+    let applied = boss
+        .call(
+            "POST",
+            "/api/plans/conventions",
+            Some(json!({ "text": plain })),
+        )
+        .await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    assert_eq!(applied.json(), json!({ "text": plain, "notes": [] }));
 }
 
 /// Runs one section of Plan it's cases (tests/plan_tree.test.cjs) in node, which loads
@@ -21289,6 +21469,17 @@ fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
 #[test]
 fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for() {
     settings_cases("lessons");
+}
+
+/// Issues #2854 and #2889: a lessons pull request that needs a repair, with none running, has
+/// Address now… on its row. It opens a worker picker that lists the workers that may repair it
+/// first and each other peer with what it misses; a pick of yours starts a round, a peer that
+/// isn't yours asks first what it does with the round and offers Mark yours…, which opens its
+/// allowlist entry, and the row follows the round once it starts (tests/settings.test.cjs
+/// lessons-repair).
+#[test]
+fn address_now_on_a_lessons_pull_request_picks_its_worker_and_asks_before_one_that_isnt_yours() {
+    settings_cases("lessons-repair");
 }
 
 /// Issue #2529: the Merging card has a switch for each linked GitHub repository (none for Azure
@@ -36557,7 +36748,8 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
 /// so, a failed load shows the server's words, an empty list says what fills it, and Escape
 /// or Close goes back to the button. Issue #2462: its merge setting, labeled above with its
 /// hint below, sends PUT with the mode picked, says "Saving…" while disabled, and shows a
-/// refusal inline going back to what is saved; the open pull request says why its merge waits
+/// refusal inline going back to what is saved; the open pull request says why its merge waits.
+/// Issue #2889: its repair setting (Automatic, Ask me or Off) does the same with PUT repairs
 /// (tests/repo_lessons.test.cjs, run in node).
 #[test]
 fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch() {
@@ -37727,6 +37919,7 @@ async fn a_linked_repositorys_development_lessons_are_listed_and_switched_throug
             "repository": "acme/app",
             "on": on,
             "merge": "ask",
+            "repairs": "automatic",
             "skills": false,
             "pull_request": null,
             "lessons": [],

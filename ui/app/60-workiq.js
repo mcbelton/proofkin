@@ -1246,9 +1246,9 @@ function trackerItemNode(i, all, repo, shows = {}, claimed = null) {
       plannable ? el("span", { class: "tracker-item-actions" },
         el("button", {
           type: "button", class: "btn small", "aria-label": `Plan it: #${i.number}`,
-          title: "A plan that works on it: a step per open sub-issue at the bottom of its tree, after the steps for what each needs, for you to check and run",
-          onclick: () => trackerWholeTree(ctx, tree.key, i, row,
-            (item, every, at) => planFromItem(item, every, repo, at, { claimed })),
+          title: "A plan that works on it: a step per open sub-issue at the bottom of its tree, after the steps for what each needs, with the folder's plan conventions applied, for you to check and run",
+          onclick: (event) => busyButton(event.currentTarget, null, () => trackerWholeTree(ctx, tree.key, i, row,
+            (item, every, at) => planFromItem(item, every, repo, at, { claimed }))),
         }, "Plan it"),
         el("button", {
           type: "button", class: "btn small", "aria-label": `Draft with a model: a plan for #${i.number}`,
@@ -1375,8 +1375,8 @@ function trackerUnitNode(parent, members, ctx) {
       el("button", {
         type: "button", class: "btn small", "aria-label": `Plan it: ${names} together`,
         title: `A plan for these sub-issues of ${parent.ref}: a step per open issue at the bottom of their trees, after the steps for what each needs`,
-        onclick: () => trackerWholeTree(ctx, parent.key, parent.plan.item, li,
-          (item, every, at) => planFromItem(item, every, ctx.repo, at, { claimed: ctx.claimed, only: members.map((m) => m.key), name: names })),
+        onclick: (event) => busyButton(event.currentTarget, null, () => trackerWholeTree(ctx, parent.key, parent.plan.item, li,
+          (item, every, at) => planFromItem(item, every, ctx.repo, at, { claimed: ctx.claimed, only: members.map((m) => m.key), name: names }))),
       }, "Plan it")),
     el("ul", { class: "tracker-tree", "aria-label": `${names}, one piece of work` }, ...members.map((m) => trackerSubNode(m, ctx))));
   return li;
@@ -1440,27 +1440,45 @@ function kindOfLabels(labels = []) {
  * of its open sub-issue tree (or one for it), after the steps for what it needs, on #any in
  * the first folder a worker shares, of the kind its labels say. The issues a plan has
  * (`claimed`) are left out; with `only`, so are the item's sub-issues it doesn't name, and
- * `name` says which sub-issues the plan is for. A cycle in what its issues need shows in
- * `row`, the item's line, instead. */
-function planFromItem(item, all, repo, row, { claimed = null, only = null, name = null } = {}) {
+ * `name` says which sub-issues the plan is for. The agent then applies the folder's plan
+ * conventions to it (POST /api/plans/conventions, #2890), as the plan check's Apply the
+ * conventions does: their squad, verify=, checks:, and a pull request step with their
+ * pr_labels where they ship through pull requests; a folder without conventions keeps it as
+ * it is. A cycle in what its issues need, or the agent's refusal, shows in `row`, the item's
+ * line, instead, and Board items stays open. */
+async function planFromItem(item, all, repo, row, { claimed = null, only = null, name = null } = {}) {
   const workers = state.peers.filter((p) => p.capabilities.length);
   const share = workers.flatMap((p) => p.shares ?? []).find((s) => s.name !== "data");
   const kind = kindOfLabels(item.labels);
   const made = planTree.plan(item, all, { repo, target: share ? `#any:${share.name}` : "#any", kind, claimed, only });
   row?.querySelector(".form-error")?.remove();
+  const failed = (message) => (row
+    ? row.append(el("p", { class: "form-error", role: "alert", text: message }))
+    : toast(message, "error"));
   if (made.error) {
-    row?.append(el("p", { class: "form-error", role: "alert", text: made.error }));
+    failed(made.error);
     return;
   }
+  // Only the last Plan it asked for fills the composer.
+  const ask = (planFromItem.asked = (planFromItem.asked ?? 0) + 1);
+  let applied;
+  try {
+    applied = await api("/api/plans/conventions", { method: "POST", body: JSON.stringify({ text: made.text }) });
+  } catch (err) {
+    if (ask === planFromItem.asked) failed(err.message);
+    return;
+  }
+  if (ask !== planFromItem.asked) return;
   $("#tracker-items-dialog").close();
   document.querySelector('[data-mode="plan"]')?.click();
   state.playbook = null;
   const composer = $("#composer-input");
-  composer.value = made.text;
+  composer.value = applied.text;
   // Checks the plan and brings Track on GitHub and Kind up to date with it.
   composer.dispatchEvent(new Event("input", { bubbles: true }));
   composer.focus();
-  toast(`A plan for ${name ?? `#${item.number}`}: check who does each step and how it is checked, then run it`);
+  const notes = applied.notes?.length ? `. ${applied.notes.join(". ")}.` : "";
+  toast(`A plan for ${name ?? `#${item.number}`}: check who does each step and how it is checked, then run it${notes}`);
 }
 
 /** The issue Draft with a model… was opened on from Board items, with its tree and needs
