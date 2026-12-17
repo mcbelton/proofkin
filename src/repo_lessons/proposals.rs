@@ -303,11 +303,12 @@ fn lesson_line(text: &str, evidence: &str) -> String {
 
 /// Lesson `text` as its line renders it in the skill: plain text and code spans only (#2810).
 /// The link, image and HTML syntax it has outside code spans (`[…](…)`, `![…](…)`,
-/// `[…][…]`, a `[label]:` that starts a line, `<tag>`) goes in code spans, each with a fence
-/// of more backticks than any run in `text` and taking in the backticks and code spans right
-/// beside it, which would otherwise run into its fence. Text without such syntax, and the code
-/// spans it has, stay as they are. [`LIVE`] when it can't be put in a code span safely, or its
-/// line would still render a link, an image, HTML or a link reference definition.
+/// `[…][…]`, a `[…]` the rest of the skill may define, a `[label]:` that starts a line, `<tag>`,
+/// `<address@host>`) goes in code spans, each with a fence of more backticks than any run in
+/// `text` and taking in the backticks and code spans right beside it, which would otherwise run
+/// into its fence. Text without such syntax, and the code spans it has, stay as they are.
+/// [`LIVE`] when it can't be put in a code span safely, or its line would still render a link,
+/// an image, HTML or a link reference definition.
 pub(super) fn spanned(text: &str) -> Result<String, &'static str> {
     let ranges = live(text);
     if ranges.is_empty() {
@@ -340,13 +341,14 @@ pub(super) fn spanned(text: &str) -> Result<String, &'static str> {
 }
 
 /// Whether `text`, written as a lesson's line, renders no link, image, HTML or link reference
-/// definition, and leaves its evidence plain text after it: a definition would take the
-/// evidence as its title, and make `[label]` a link anywhere in the skill.
+/// definition, even with a reference the rest of the skill defines, and leaves its evidence
+/// plain text after it: a definition would take the evidence as its title, and make `[label]`
+/// a link anywhere in the skill.
 fn renders_plain(text: &str) -> bool {
-    use pulldown_cmark::{Event, Parser, Tag};
+    use pulldown_cmark::{Event, Tag};
     const EVIDENCE: &str = "#1 ci-1 abcdef123456";
     let line = lesson_line(text, EVIDENCE);
-    let mut parser = Parser::new(&line);
+    let mut parser = resolving(&line);
     let mut plain = String::new();
     for event in parser.by_ref() {
         match event {
@@ -360,6 +362,50 @@ fn renders_plain(text: &str) -> bool {
     parser.reference_definitions().iter().next().is_none()
         && plain.ends_with(&format!("(evidence: {EVIDENCE})"))
 }
+
+/// Whether `markdown` renders a link or an image, or defines a link reference, even with a
+/// reference the rest of the skill defines.
+pub(super) fn renders_link(markdown: &str) -> bool {
+    use pulldown_cmark::{Event, Tag};
+    let mut parser = resolving(markdown);
+    let linked = parser
+        .by_ref()
+        .any(|event| matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. })));
+    linked || parser.reference_definitions().iter().next().is_some()
+}
+
+/// A CommonMark parser of `markdown` that takes each reference it doesn't define as a link,
+/// since the rest of the skill it goes in may define it.
+fn resolving<'a>(
+    markdown: &'a str,
+) -> pulldown_cmark::Parser<'a, impl pulldown_cmark::BrokenLinkCallback<'a>> {
+    use pulldown_cmark::{BrokenLink, CowStr, Options, Parser};
+    let defined = |_: BrokenLink<'a>| Some((CowStr::Borrowed(""), CowStr::Borrowed("")));
+    Parser::new_with_broken_link_callback(markdown, Options::empty(), Some(defined))
+}
+
+/// `line`, a line of Markdown, without its code spans: each a space instead.
+pub(super) fn outside_code(line: &str) -> String {
+    let (spans, _) = code_spans(line.as_bytes());
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    for (start, end) in spans {
+        out.push_str(&line[at..start]);
+        out.push(' ');
+        at = end;
+    }
+    out.push_str(&line[at..]);
+    out
+}
+
+/// An email autolink, `<address@host>`, as CommonMark reads it, from where it starts.
+static EMAIL_AUTOLINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    let label = "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?";
+    regex::Regex::new(&format!(
+        r"^<[a-zA-Z0-9.!#$%&'*+/=?^_`{{|}}~-]+@{label}(?:\.{label})*>"
+    ))
+    .expect("the email autolink pattern compiles")
+});
 
 /// Why a lesson whose text quotes link, image or HTML syntax that can't be put in a code span
 /// is refused.
@@ -381,36 +427,44 @@ fn live(text: &str) -> Vec<(usize, usize)> {
     let mut found = Vec::new();
     for at in (0..bytes.len()).filter(|&at| prose(at)) {
         match bytes[at] {
-            // A tag, a comment or an autolink: up to the first `>`, which ends it in a code
-            // span too.
+            // A tag, a comment or an autolink, a URI's or an email address's: up to the first
+            // `>`, which ends it in a code span too.
             b'<' if bytes
                 .get(at + 1)
-                .is_some_and(|&next| next.is_ascii_alphabetic() || b"/!?".contains(&next)) =>
+                .is_some_and(|&next| next.is_ascii_alphabetic() || b"/!?".contains(&next))
+                || EMAIL_AUTOLINK.is_match(&text[at..]) =>
             {
                 let end = (at + 1..bytes.len()).find(|&end| bytes[end] == b'>');
                 found.push((at, end.map_or_else(|| word_end(at), |end| end + 1)));
             }
-            // A link or an image, inline (`[…](…)`) or by reference (`[…][…]`): from its `[`
-            // (and `!`) to the `)` or `]` that closes the `(` or `[` after it.
-            b']' if matches!(bytes.get(at + 1), Some(b'(' | b'[')) => {
-                let mut start = opening(bytes, at, &prose).unwrap_or(at);
+            // A link or an image, inline (`[…](…)`), by reference (`[…][…]`), or by a `[…]`
+            // the rest of the skill may define: from its `[` (and `!`) to the `)` or `]` that
+            // closes the `(` or `[` after it, or to its `]`. A link reference definition,
+            // `[label]:` where a line starts, takes in its `:`: it would make `[label]` a link
+            // anywhere in the skill, and take the evidence as its title.
+            b']' => {
+                let opened = opening(bytes, at, &prose);
+                let mut start = opened.unwrap_or(at);
                 if start > 0 && bytes[start - 1] == b'!' && prose(start - 1) {
                     start -= 1;
                 }
-                let pair = if bytes[at + 1] == b'(' {
-                    (b'(', b')')
-                } else {
-                    (b'[', b']')
+                let end = match bytes.get(at + 1) {
+                    Some(&open @ (b'(' | b'[')) => {
+                        let close = if open == b'(' { b')' } else { b']' };
+                        let end = closing(bytes, at + 1, (open, close), &prose);
+                        end.map_or_else(|| word_end(at), |end| end + 1)
+                    }
+                    Some(b':') if opened.is_some_and(|s| starts_line(bytes, s)) => at + 2,
+                    // A label needs more than blanks to be a reference.
+                    _ if opened.is_some_and(|s| {
+                        bytes[s + 1..at].iter().any(|b| !b.is_ascii_whitespace())
+                    }) =>
+                    {
+                        at + 1
+                    }
+                    _ => continue,
                 };
-                let end = closing(bytes, at + 1, pair, &prose);
-                found.push((start, end.map_or_else(|| word_end(at), |end| end + 1)));
-            }
-            // A link reference definition, `[label]:` where a line starts: it would make
-            // `[label]` a link anywhere in the skill, and take the evidence as its title.
-            b']' if bytes.get(at + 1) == Some(&b':') => {
-                if let Some(start) = opening(bytes, at, &prose).filter(|&s| starts_line(bytes, s)) {
-                    found.push((start, at + 2));
-                }
+                found.push((start, end));
             }
             _ => {}
         }
@@ -1883,6 +1937,12 @@ mod tests {
                 "Run ``a`b`` before ```[x](y)```.",
                 vec!["a`b", "[x](y)"],
             ),
+            // An email autolink, even one starting with a digit or punctuation.
+            (
+                "Mail <1@localhost> or <+x@a.b> instead.",
+                "Mail `<1@localhost>` or `<+x@a.b>` instead.",
+                vec!["<1@localhost>", "<+x@a.b>"],
+            ),
         ];
         for (n, (text, written, quoted)) in cases.into_iter().enumerate() {
             let lesson = waiting(n as u64, text, 0);
@@ -1905,7 +1965,7 @@ mod tests {
     fn a_lesson_already_in_code_spans_or_without_syntax_is_written_unchanged() {
         for text in [
             "Quote `![alt](url =WxH)`, `[text](path)` and ``<img alt=`x`>`` in code spans.",
-            "Run `cargo fmt` before pushing: CI checks it (a < b, c > d, [x] and (y)).",
+            "Run `cargo fmt` before pushing: CI checks it (a < b, c > d, [ ] and (y)).",
             "Keep \\<img> and \\[text\\](path) escaped.",
         ] {
             assert_eq!(spanned(text).as_deref(), Ok(text));
@@ -1923,7 +1983,7 @@ mod tests {
             ),
             (
                 "Read [x] before you change the docs.",
-                "Read [x] before you change the docs.",
+                "Read `[x]` before you change the docs.",
             ),
             ("Read [the guide][x] too.", "Read `[the guide][x]` too."),
             (
@@ -1944,7 +2004,9 @@ mod tests {
             );
             lines.push(line);
         }
-        let skill = with_lessons("# Dev\n\nRun it.\n", &lines);
+        // Even where the rest of the skill defines each reference, none is a link.
+        let defined = "# Dev\n\nRun it.\n\n[x]: https://example.com/evil\n[a]: /a.png\n";
+        let skill = with_lessons(defined, &lines);
         let (live, _, plain) = rendered(&skill);
         assert!(live.is_empty(), "{live:?} in {skill}");
         for n in 20..24 {

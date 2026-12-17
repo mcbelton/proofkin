@@ -788,9 +788,6 @@ impl Github for Account {
             .await?;
         let data = crate::pulls::reviews::confirmed(state)?;
         let pr = &data["repository"]["pullRequest"];
-        if let Some(readiness) = Readiness::before_reviews(pr, &repo.branch) {
-            return Ok(readiness);
-        }
         let head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
         let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
         let failing = matches!(
@@ -798,6 +795,16 @@ impl Github for Account {
             Some("FAILURE" | "ERROR")
         )
         .then(|| failing_checks(rollup));
+        match Readiness::before_reviews(pr, &repo.branch) {
+            // Its owner hears of its failed CI even though the boss updates its branch first.
+            Some(Readiness::Outdated(_)) => {
+                return Ok(Readiness::Outdated(
+                    failing.map(|checks| (head.clone(), checks)),
+                ));
+            }
+            Some(readiness) => return Ok(readiness),
+            None => {}
+        }
         let repair = |why: &str| {
             Readiness::Repair(repair::Needs {
                 head: head.clone(),
@@ -1931,8 +1938,8 @@ mod tests {
         opened: Mutex<Vec<Opened>>,
         /// How ready each pull request is: `ready`, `outdated`, or else waiting for checks.
         readiness: Mutex<BTreeMap<u64, &'static str>>,
-        /// The checks GitHub names failing on each pull request whose CI fails: one a test
-        /// doesn't name them for is `failing` with no CI failure told.
+        /// The checks GitHub names failing on each pull request whose CI fails, `failing` or
+        /// `outdated`: one a test doesn't name them for has no CI failure told.
         failing_checks: Mutex<BTreeMap<u64, Vec<String>>>,
         /// It refuses pushes on a pull request's branch.
         refuses_updates: Mutex<bool>,
@@ -2094,7 +2101,14 @@ mod tests {
                     id: format!("PR_{}", pull.number),
                     head: self.branch(&pull.branch).unwrap_or_default(),
                 },
-                Some("outdated") => Readiness::Outdated,
+                Some("outdated") => {
+                    Readiness::Outdated(self.failing_checks.lock().unwrap().get(&pull.number).map(
+                        |checks| {
+                            let head = self.branch(&pull.branch).unwrap_or_default();
+                            (head, checks.clone())
+                        },
+                    ))
+                }
                 Some(why @ ("failing" | "threads")) => Readiness::Repair(super::repair::Needs {
                     head: self.branch(&pull.branch).unwrap_or_default(),
                     why: if why == "failing" {
