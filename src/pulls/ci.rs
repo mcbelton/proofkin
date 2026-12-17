@@ -1179,16 +1179,26 @@ async fn run_status(creds: &GithubCredentials, target: &str, run: &str) -> Optio
 
 /// The whole log of job `job` of `slug`, read with `creds`
 /// (`GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs`), which GitHub gives as soon as the
-/// job ended, even while its run goes on (#2968); none when GitHub doesn't give it yet, or
-/// gives it empty.
+/// job ended, even while its run goes on (#2968), redacted ([`own_log_text`]); none when GitHub
+/// doesn't give it yet, or gives it empty.
 async fn own_job_log(creds: &GithubCredentials, slug: &str, job: &str) -> Option<String> {
     let endpoint = format!("repos/{slug}/actions/jobs/{job}/logs");
     let args = ["api", &endpoint, "--hostname", creds.host.as_str()];
     let out = gh_output(creds, &args, "the failed job's own log request")
         .await
         .ok()?;
-    let log = String::from_utf8_lossy(&out.stdout);
-    (out.status.success() && !log.trim().is_empty()).then(|| log.into_owned())
+    out.status
+        .success()
+        .then(|| own_log_text(&out.stdout))
+        .flatten()
+}
+
+/// A job's own log as GitHub gave it (`stdout`), redacted before anything reads it, such as the
+/// reason a round's progress gives for a failure of GitHub's ([`github_failure`]); none when
+/// it is empty.
+fn own_log_text(stdout: &[u8]) -> Option<String> {
+    let log = String::from_utf8_lossy(stdout);
+    (!log.trim().is_empty()).then(|| crate::redact::redact(&log).0)
 }
 
 /// The failed steps' log of job `job` of repository `target` (`host/owner/name`), of a run that

@@ -242,6 +242,27 @@ mod tests {
         assert_eq!(workflow_timeout(ci_yml, &looped), 6 * HOUR);
     }
 
+    /// Issue #2968: the reason a round's progress gives for a failure of GitHub's, read from the
+    /// job's own log while its run goes on, is read from the log redacted, so a secret in the
+    /// marked error, such as a URL's password, never reaches the step's progress.
+    #[test]
+    fn the_reason_for_a_failure_of_githubs_is_read_from_the_redacted_own_log() {
+        let raw = "2026-12-17T10:02:00.1Z ##[error]Failed to download \
+            https://bob:hunter2secret@example.com/tool.tar.gz\n";
+        let own = super::super::own_log_text(raw.as_bytes()).unwrap();
+        let WhileRunning::Wait(note) =
+            while_running("test", "in_progress", Some(&own), false, HOUR)
+        else {
+            panic!("a failed download waits for the run");
+        };
+        assert!(!note.contains("hunter2secret"), "{note}");
+        assert!(
+            note.contains("https://bob:[REDACTED:url-password]@example.com"),
+            "{note}"
+        );
+        assert_eq!(super::super::own_log_text(b" \n"), None);
+    }
+
     /// Issue #2968: while a failed job's run goes on, a job whose own log shows a failure of
     /// its code goes to the model at once. One that failed for GitHub's reasons, such as a
     /// runner that shut down, waits for the run to complete to be re-run, as one without a
