@@ -370,6 +370,22 @@ impl repo_lessons::Workers for AgentWorkers {
         REPAIRING.lock().unwrap().contains(&task)
     }
 
+    fn rejoinable(&self, repo: &Repo) -> Vec<Worker> {
+        let trust = &self.recipients.trust;
+        // A peer answers for the round it runs whatever it takes on now (paused, say): it
+        // needs only the folder to run it in (see `assign`).
+        self.agent
+            .peers()
+            .into_iter()
+            .filter(|peer| trust.owns(&self.recipients.own, &peer.id))
+            .filter(|peer| repair_folder(peer, repo).is_some())
+            .map(|peer| Worker {
+                name: peer.name,
+                id: peer.id.to_string(),
+            })
+            .collect()
+    }
+
     fn release(&self, task: u64) {
         self.agent.release_kept_repairs(&[task]);
     }

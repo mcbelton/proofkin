@@ -318,6 +318,11 @@ impl Inner {
                         tokio::time::sleep(REPAIR_WAIT).await;
                         self.expire_requester_absence(id, conn_id, true);
                     },
+                    // And the repairs this agent gave it wait as long as it keeps them.
+                    async {
+                        tokio::time::sleep(self.repair_grace()).await;
+                        self.fail_absent_repairs(id, conn_id);
+                    },
                 );
             } => {
                 let mut left = self.left.lock().unwrap();
@@ -478,10 +483,36 @@ impl Inner {
         }
     }
 
-    /// Fails the ordinary tasks whose grace for `peer` has elapsed.
+    /// Fails the ordinary tasks whose grace for `peer` has elapsed. Its lessons repairs (#2848)
+    /// wait longer (see [`Self::fail_absent_repairs`]).
     fn fail_pending(&self, peer: &EndpointId) {
         let mut pending = self.pending.lock().unwrap();
-        for (id, task) in pending.extract_if(|_, task| &task.peer == peer && !task.is_plan_step()) {
+        for (id, task) in pending
+            .extract_if(|_, task| &task.peer == peer && !task.is_plan_step() && !task.is_repair())
+        {
+            self.kept.lock().unwrap().remove(&id);
+            let _ = task
+                .reply
+                .send(Err("peer disconnected before returning a result".into()));
+        }
+    }
+
+    /// How long a lessons repair (#2848) waits for its worker to come back: as long as its
+    /// worker keeps it for this agent ([`REPAIR_WAIT`]), and the task grace more, so its worker
+    /// has stopped it before this agent gives up on it.
+    fn repair_grace(&self) -> Duration {
+        REPAIR_WAIT + self.task_grace
+    }
+
+    /// Fails the lessons repairs (#2848) this agent gave `peer` once it has been away since
+    /// connection `conn_id` as long as they wait for it (see [`Self::repair_grace`]).
+    fn fail_absent_repairs(&self, peer: EndpointId, conn_id: u64) {
+        let left = self.left.lock().unwrap();
+        if left.get(&peer).map(|outage| outage.conn_id) != Some(conn_id) {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        for (id, task) in pending.extract_if(|_, task| task.peer == peer && task.is_repair()) {
             self.kept.lock().unwrap().remove(&id);
             let _ = task
                 .reply
@@ -888,8 +919,9 @@ impl Inner {
                 at: tokio::time::Instant::now(),
                 plan_step: running.plan_step,
                 repair: running.repair,
-                awaiting_replay: None,
-                named: None,
+                // A repair ending while its requester has yet to ask again still waits for it.
+                awaiting_replay: running.awaiting_replay,
+                named: running.named,
                 sessions: running.sessions,
             },
         );
@@ -1015,9 +1047,16 @@ impl Inner {
                 named_repairs |= task.repair;
             }
         }
+        let retention = self.step_retention;
         for ((p, task_id), result) in &mut served.recent {
-            if *p == peer && result.awaiting_replay == Some(conn_id) && repairs.contains(task_id) {
+            if *p == peer
+                && result.awaiting_replay == Some(conn_id)
+                && repairs.contains(task_id)
+                && result.is_recent(retention)
+            {
                 result.named = Some(conn_id);
+                // It lasts through the wait for it to be asked again.
+                result.at = tokio::time::Instant::now();
             }
         }
         drop(served);
@@ -1181,6 +1220,8 @@ impl Inner {
             {
                 let grace = if task.is_plan_step() {
                     self.step_task_grace
+                } else if task.is_repair() {
+                    self.repair_grace()
                 } else {
                     self.task_grace
                 };
@@ -3358,8 +3399,10 @@ pub(super) mod tests {
         );
         assert!(inner.served.lock().unwrap().recent.contains_key(&(boss, 6)));
 
-        // The boss comes back, names its repairs, and rejoins them well after the grace.
+        // The boss comes back, names its repairs, and rejoins them well after the grace. It
+        // names the ended round's result near the end of its retention: it lasts until collected.
         tokio::time::pause();
+        tokio::time::advance(REPAIR_WAIT - inner.task_grace).await;
         let (registration, mut sent) = register_task_peer(&worker, boss, 2);
         assert!(matches!(registration, Registration::New));
         inner.keep_named_steps(boss, 2, &[], &[5, 6]);
@@ -3398,8 +3441,9 @@ pub(super) mod tests {
     async fn a_lessons_repair_its_boss_no_longer_names_stops_after_the_grace_with_its_result() {
         let (task, origin) = lessons_repair(1);
         let (done, done_origin) = lessons_repair(2);
+        let (late, late_origin) = lessons_repair(3);
         let (worker, boss, mut stops) = boss_gone_past_the_task_grace(
-            &[(5, &task, Some(&origin))],
+            &[(5, &task, Some(&origin)), (7, &late, Some(&late_origin))],
             &[(6, &done, Some(&done_origin))],
         )
         .await;
@@ -3409,7 +3453,9 @@ pub(super) mod tests {
         let back = tokio::time::Instant::now();
         let (_, _sent) = register_task_peer(&worker, boss, 2);
         // Kept steps of its runs don't keep a repair of the same id.
-        inner.keep_named_steps(boss, 2, &[5, 6], &[]);
+        inner.keep_named_steps(boss, 2, &[5, 6, 7], &[]);
+        // A round that ends within the grace isn't kept for it either.
+        inner.finish_serving((boss, 7), late.clone(), refused_task(7, "done".into()));
         let reason =
             tokio::time::timeout(inner.task_grace + Duration::from_secs(1), stops.remove(0))
                 .await
@@ -3417,8 +3463,9 @@ pub(super) mod tests {
         assert!(matches!(reason, Ok(TaskStop::NotReplayed)));
         assert!(back.elapsed() >= inner.task_grace);
         tokio::task::yield_now().await;
+        let served = inner.served.lock().unwrap();
         assert!(
-            !inner.served.lock().unwrap().recent.contains_key(&(boss, 6)),
+            !served.recent.contains_key(&(boss, 6)) && !served.recent.contains_key(&(boss, 7)),
             "and its result is dropped"
         );
     }
@@ -3444,5 +3491,49 @@ pub(super) mod tests {
         }
         let served = worker.inner.served.lock().unwrap();
         assert!(!served.recent.keys().any(|(p, _)| *p == boss));
+    }
+
+    #[tokio::test]
+    async fn a_boss_waits_for_its_lessons_repairs_worker_as_long_as_the_worker_keeps_them() {
+        let task_grace = Duration::from_secs(3);
+        let mut config = local_peer("boss");
+        config.task_grace = task_grace;
+        let (boss, _events) = Agent::bind(config).await.unwrap();
+        let worker = SecretKey::generate().public();
+        let (_, _requests) = register_task_peer(&boss, worker, 1);
+        let ordinary = LlmTask::new(Provider::Copilot, "what changed?");
+        let mut ordinary = boss.send_task(worker, ordinary, None).unwrap();
+        let (task, origin) = lessons_repair(1);
+        let mut repair = boss.send_task(worker, task, Some(origin)).unwrap();
+
+        tokio::time::pause();
+        let disconnected = tokio::time::Instant::now();
+        let reconnected = boss.inner.unregister(worker, 1).unwrap();
+        tokio::spawn(
+            boss.inner
+                .clone()
+                .watch_disconnect(worker, 1, "worker".into(), reconnected),
+        );
+        let error = tokio::time::timeout(task_grace + Duration::from_secs(1), &mut ordinary.reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error, "peer disconnected before returning a result");
+
+        // The round doesn't end while its worker may still run it.
+        tokio::time::sleep_until(disconnected + REPAIR_WAIT).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            repair.reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let error = tokio::time::timeout(task_grace + Duration::from_secs(1), &mut repair.reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error, "peer disconnected before returning a result");
+        assert!(disconnected.elapsed() >= REPAIR_WAIT + task_grace);
     }
 }

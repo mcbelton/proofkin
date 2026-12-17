@@ -993,6 +993,13 @@ impl PendingTask {
             if is_plan_step(origin.as_ref()))
     }
 
+    /// A round of a lessons repair (#2848), which its worker keeps through this agent's
+    /// absence: it waits for its worker as long (see [`Inner::fail_absent_repairs`]).
+    fn is_repair(&self) -> bool {
+        matches!(&self.request, Some(Message::TaskRequest { task, origin, .. })
+            if is_repair(task, origin.as_ref()))
+    }
+
     /// Tells its delegation `progress`, as its peer would.
     fn tell(&self, progress: Progress) {
         if let Some(tx) = &self.progress {

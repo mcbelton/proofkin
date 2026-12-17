@@ -417,7 +417,12 @@ updated as the worker reports:
   is away. Back, the boss names the rounds it still waits for to each worker as it connects,
   so the worker keeps them, and rejoins the same task there: the round ends once and its model
   runs once. A worker before this release stops the round after its grace, as before (see
-  [A repair round outlives a boss restart](#a-repair-round-outlives-a-boss-restart)).
+  [A repair round outlives a boss restart](#a-repair-round-outlives-a-boss-restart)). The boss
+  rejoins it whatever GitHub says of the pull request meanwhile (waiting for its checks, or
+  ready), on a worker since paused for new work too, and lets go of it, for the worker to stop
+  it, once the pull request closes or the repair is left to you. A worker that drops while the
+  boss runs is waited for as long: the round doesn't end, and no next round starts, while the
+  worker may still run it.
 - **Bounded.** At most 5 rounds for each pull request. After a round that leaves its head as it
   was, the boss waits 30 minutes before the next; a second such round in a row stops it until
   someone else pushes to it. Then the feed says once why the boss stopped, and leaves it to you.
