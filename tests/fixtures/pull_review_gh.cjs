@@ -9,9 +9,17 @@ const log = path.join(__dirname, "calls.jsonl");
 const state = JSON.parse(fs.readFileSync(path.join(__dirname, "state.json"), "utf8"));
 const boss = process["env"].GH_TOKEN === "boss-token";
 const threads = boss ? state.bossThreads ?? state.threads : state.threads;
-// #7's merges are recorded without a number; other pull requests' with theirs.
-const pullState = (prior) => prior.some((call) => call.op === "Merged" && call.variables.number === undefined)
-  ? "MERGED" : state.state;
+// #7's merges are recorded without a number; other pull requests' with theirs. Only the boss
+// reads `state.bossState` (#2805): its owner merged or closed #7, and the step's agent hasn't
+// seen it yet. `state.updateBranchGone`, when it is a state, is what the boss reads once
+// GitHub refused to update the branch for a head ref that doesn't exist.
+const pullState = (prior) => {
+  if (prior.some((call) => call.op === "Merged" && call.variables.number === undefined)) return "MERGED";
+  const gone = prior.some((call) => call.op === "BossUpdateBranch" && call.variables.gone);
+  if (boss && gone && typeof state.updateBranchGone === "string") return state.updateBranchGone;
+  if (boss && state.bossState) return state.bossState;
+  return state.state;
+};
 
 // For push tests this launcher also stands in for git. Refuse the first branch
 // push and pass subsequent pushes (and all other commands) to real git.
@@ -302,6 +310,11 @@ if (args.includes("repos/acme/app/pulls/7/update-branch")) {
     process.exit(1);
   };
   const main = execFileSync("git", ["--git-dir", state.origin, "rev-parse", "main"], { encoding: "utf8" }).trim();
+  // As when its owner merged or closed the pull request, and GitHub deleted its branch (#2805).
+  if (state.updateBranchGone) {
+    record({ op: "BossUpdateBranch", variables: { head: expected, base: main, gone: true } });
+    refuse("Head ref does not exist");
+  }
   if (expected !== head()) {
     record({ op: "BossUpdateBranch", variables: { head: expected, base: main, moved: true } });
     refuse("expected head sha didn't match current head ref.");
@@ -828,10 +841,17 @@ switch (op) {
     data({ addComment: { clientMutationId: null } });
     break;
   // CI on a batch's branch: `state.batchChecks` holds it (e.g. "PENDING"); otherwise it fails
-  // when the batch has one of the heads in `state.batchFailWith`, and passes.
+  // when the batch has one of the heads in `state.batchFailWith`, and passes. The step's agent
+  // reads CI on the base commit it merges right before a push too (#2804): `state.baseChecks`,
+  // else it passed.
   case "BatchChecks": {
-    assert.ok(boss);
     assert.deepEqual([variables.owner, variables.name], ["acme", "app"]);
+    if (!boss) {
+      const rollup = state.baseChecks ?? "SUCCESS";
+      data({ repository: { object: { statusCheckRollup: { state: rollup,
+        contexts: { nodes: [{ name: "ci", conclusion: rollup }] } } } } });
+      break;
+    }
     const failing = (state.batchFailWith ?? []).some((sha) => spawnSync("git", ["--git-dir",
       state.origin, "merge-base", "--is-ancestor", sha, variables.oid]).status === 0);
     const rollup = state.batchChecks ?? (failing ? "FAILURE" : "SUCCESS");

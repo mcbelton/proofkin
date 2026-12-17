@@ -57,7 +57,7 @@ use serde_json::{Value, json};
 use crate::Profile;
 use crate::github::{
     BatchBuild, BranchUpdate, CloneUpdate, GithubCredentials, LabeledChecks, MergeRefusal,
-    PlanMergeCheck, Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
+    PlanMergeCheck, PullState, Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
 use crate::plan::NamedWorkItem;
 use crate::protocol::{MergeRule, ReadyPullRequest};
@@ -1919,13 +1919,17 @@ impl MergeHost for AzureRepos {
         }
     }
 
-    /// `Some(true)` once the pull request completed at the ready head by this account (with
-    /// a token, whose user Azure DevOps doesn't name here, at the ready head), `Some(false)`
-    /// once it completed otherwise, `None` while it hasn't.
-    async fn merged(&self, _slug: &str, ready: &ReadyPullRequest) -> Result<Option<bool>> {
+    /// [`PullState::Merged`] once the pull request completed, by the boss (`by_boss`) at the
+    /// ready head by this account (with a token, whose user Azure DevOps doesn't name here,
+    /// at the ready head), [`PullState::Closed`] once abandoned, [`PullState::Open`] while
+    /// active.
+    async fn pull_state(&self, _slug: &str, ready: &ReadyPullRequest) -> Result<PullState> {
         let pr = self.show(ready.number).await?;
-        if state_of(&pr) != Some("MERGED") {
-            return Ok(None);
+        match state_of(&pr) {
+            Some("OPEN") => return Ok(PullState::Open),
+            Some("CLOSED") => return Ok(PullState::Closed),
+            Some("MERGED") => {}
+            _ => bail!("Azure DevOps didn't report whether the pull request is active"),
         }
         let by = pr["closedBy"]["uniqueName"].as_str();
         let by_boss = source_commit(&pr) == Some(ready.head.as_str())
@@ -1933,7 +1937,7 @@ impl MergeHost for AzureRepos {
                 RepoAccount::AzLogin { user } => by.is_some_and(|by| by.eq_ignore_ascii_case(user)),
                 _ => true,
             };
-        Ok(Some(by_boss))
+        Ok(PullState::Merged { by_boss })
     }
 
     /// Completes the pull request at its ready head, with the first merge type its target

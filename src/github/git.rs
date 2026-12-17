@@ -420,9 +420,11 @@ impl GithubCredentials {
 
     /// Publishes a commit made on `head`, but only if the remote branch is still at `head`.
     /// With `merge`, the commit is made on `merge`, a merge of the base into `head`, and both
-    /// are published. The lease also prevents recreating a branch that was deleted while the
-    /// model worked. The branch is a task's (`p2p/...`) or a lessons pull request's
-    /// (`proofkin/lessons-...`) that a worker repairs for the boss (#2816).
+    /// are published. With `late`, a merge of the base's latest commit into the commit made
+    /// right before the push (#2804), `late` is published on top of them. The lease also
+    /// prevents recreating a branch that was deleted while the model worked. The branch is a
+    /// task's (`p2p/...`) or a lessons pull request's (`proofkin/lessons-...`) that a worker
+    /// repairs for the boss (#2816).
     pub(crate) async fn push_pr_commit(
         &self,
         repo: &Repo,
@@ -430,6 +432,7 @@ impl GithubCredentials {
         head: &str,
         merge: Option<&str>,
         commit: &str,
+        late: Option<&str>,
     ) -> Result<()> {
         if !crate::pulls::task_branch_ok(branch) && !crate::repo_lessons::lessons_branch(branch) {
             bail!("only branches agents' tasks made (p2p/...) are pushed from here");
@@ -446,12 +449,37 @@ impl GithubCredentials {
         } else if parent != head {
             bail!("the commit doesn't build on the pull request's head");
         }
+        let tip = match late {
+            Some(late) => {
+                let first = self.git(dir, &["rev-parse", &format!("{late}^1")]).await?;
+                if first != commit {
+                    bail!("the merge of the latest base doesn't build on the round's commit");
+                }
+                late
+            }
+            None => commit,
+        };
         let target = format!("refs/heads/{branch}");
         let lease = format!("--force-with-lease={target}:{head}");
-        let refspec = format!("{commit}:{target}");
+        let refspec = format!("{tip}:{target}");
         self.push_refs(
             &repo.path,
             &["push", "-q", "--no-verify", &lease, "origin", &refspec],
+        )
+        .await
+    }
+
+    /// Pushes `commit` to the repository as task branch `branch` (`p2p/...`) for the pull
+    /// request a step opens (#2804): a merge of the base's latest commit into the branch's
+    /// signed head. The push doesn't force, so it overwrites no other commit on the branch.
+    pub(crate) async fn push_head(&self, repo: &Repo, branch: &str, commit: &str) -> Result<()> {
+        if !crate::pulls::task_branch_ok(branch) {
+            bail!("only branches agents' tasks made (p2p/...) are pushed from here");
+        }
+        let refspec = format!("{commit}:refs/heads/{branch}");
+        self.push_refs(
+            &repo.path,
+            &["push", "-q", "--no-verify", "origin", &refspec],
         )
         .await
     }
@@ -500,7 +528,7 @@ impl GithubCredentials {
                 ],
             )
             .await?;
-        self.push_pr_commit(repo, branch, head, None, &commit)
+        self.push_pr_commit(repo, branch, head, None, &commit, None)
             .await?;
         let notes = format!("--ref={notes_ref}");
         let refspec = format!("{commit}:refs/heads/{branch}");

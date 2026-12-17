@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PR-OPEN-ON-LATEST-BASE-2804",
+      "area": "pull-requests",
+      "claim": "When a pull request step opens its pull request on GitHub after the base branch moved on, the agent merges the base's latest commit into the signed work right before the push, checks the merge with only the step's own verify checks, and opens the pull request at that merge; its comment says which base commit it merged.",
+      "tests": [
+        "pull_updates::a_step_opens_its_pull_request_with_the_latest_base_merged_and_checked"
+      ]
+    },
+    {
+      "id": "PR-ROUND-MERGES-BASE-BEFORE-PUSH-2804",
+      "area": "pull-requests",
+      "claim": "A review round, a CI fix and an update round each fetch the pull request's base again right before they push: when it moved on while the round's model or checks ran, the round merges its latest commit on top of its own commit, checks the merge with the step's own checks, pushes the merge, and says in its comment which base commit it merged.",
+      "tests": [
+        "pull_updates::a_review_round_merges_the_base_it_moved_to_right_before_its_push",
+        "pull_updates::a_ci_fix_merges_the_base_it_moved_to_right_before_its_push",
+        "pull_updates::an_update_round_merges_the_base_again_when_it_moved_on_during_the_round"
+      ]
+    },
+    {
+      "id": "PR-FAILING-BASE-LEFT-OUT-2804",
+      "area": "pull-requests",
+      "claim": "Right before a push, the agent doesn't merge in a base commit whose CI failed: the push keeps the base the pull request has, its checks don't run on that merge, and its comment says which base commit it left out and why.",
+      "tests": [
+        "pull_updates::a_base_commit_whose_ci_failed_is_not_merged_in_before_the_push"
+      ]
+    }
+  ]
+}
