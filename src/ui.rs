@@ -84,6 +84,7 @@ mod plan_view;
 mod playbooks;
 mod profile_name;
 mod proxy;
+mod queued_resume;
 mod releases;
 mod repo_connect;
 mod repo_deps;
@@ -433,6 +434,10 @@ struct TaskView {
     /// sent it again, to which peer, and what became of it (#1991).
     #[serde(skip_serializing_if = "Option::is_none")]
     restart: Option<crate::plan::StepRestart>,
+    /// For a failed step of a plan still running: what happens next to it once its run stops
+    /// (#2961, see [`crate::resume::retries`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry: Option<crate::resume::retries::Retry>,
 }
 
 /// A plan step's pauses as its card shows them: who paused its plan, and the step itself,
@@ -1824,6 +1829,8 @@ async fn start_inner(
     // Plan runs the agent stopped in the middle of go on: their tasks aren't cancelled.
     stopped.steps = stopped.steps.saturating_sub(resume_plans(&shared));
     retries.restore();
+    queued_resume::restore(&shared);
+    queued_resume::follow_setting(&shared);
     let stopped_note = stopped.note();
     if let Some(note) = &stopped_note {
         shared.system("warn", note.clone());
@@ -2399,6 +2406,12 @@ async fn start_inner(
         .route("/api/checks/run", post(checks::run_checks))
         .route("/api/runs/{id}/pull-request", post(open_run_pull_request))
         .route("/api/runs/{id}/resume", post(resume_run))
+        .route(
+            "/api/runs/{id}/queued-resume",
+            get(queued_resume::get_queued_resume)
+                .post(queued_resume::queue_resume)
+                .delete(queued_resume::cancel_queued_resume),
+        )
         .route("/api/plans/{id}/pause", post(pause_plan_route))
         .route("/api/plans/{id}/resume", post(resume_plan_route))
         .route("/api/plans/{id}/move", post(move_plan_steps_route))
@@ -3901,6 +3914,7 @@ mod tests {
             chat: None,
             asked_again: None,
             restart: None,
+            retry: None,
         }
     }
 }

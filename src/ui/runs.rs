@@ -505,6 +505,7 @@ pub(super) async fn open_run_pull_request(
         chat: None,
         asked_again: None,
         restart: None,
+        retry: None,
     };
     s.add_task(&view);
     s.system(

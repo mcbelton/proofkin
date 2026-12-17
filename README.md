@@ -3827,6 +3827,39 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
 - A run is resumed once. Requests to resume it that arrive together start one run; the
   others are refused with 409, saying it is being resumed or was resumed. A manual resume
   takes over an automatic one that is still pending, and the boss then leaves that run alone.
+- **A failed step of a run that still goes on** (#2961) needn't wait for you to notice that
+  the run stopped. Its card says what happens next:
+  - Where an [automatic resume](#what-the-boss-does-by-itself) will follow, the card says
+    so and names the step it waits for: *Tries again when `add` ends (automatic resume 1 of
+    2), with twice the time* (a step its timeout cancelled runs again with twice its
+    timeout). A plan whose failed steps all wait for such a resume isn't under **Needs you**.
+  - Otherwise the card offers **Try again when the run stops**, which queues a resume with
+    the choices of the [**Resume…**](#web-ui-resume) dialog: the step, **Run it again** or
+    **Send its work back**, and a new timeout. Proofkin makes the resume once the run's
+    last step ends, and the card names the step it waits for. The queued resume can be
+    cancelled before then, it is kept across a restart of the boss, and it replaces the
+    automatic resume the run would have had. A plan waiting on a queued resume isn't under
+    **Needs you** either.
+- While a run goes on, a step of it that failed can't run again yet, but you can queue its
+  resume (#2961): `POST /api/runs/{id}/queued-resume` takes the same body as
+  `POST /api/runs/{id}/resume` and names at least one failed step. It is refused for a step
+  that hasn't failed, or that sends its work back with no model work before it, and with 409
+  once the run has stopped (resume it then). Its answer
+  (`queued`) has the `ask`, when it was queued and the steps the run still `waits_for`;
+  `GET` shows it (null when none is) and `DELETE` cancels it. A run keeps one queued resume,
+  the latest, in its folder (`queued-resume.json`), across restarts of the boss. As soon as
+  the run's last running step ends, the boss makes that resume as **Resume…** would, and no
+  automatic resume follows for that run. A run you cancel drops its queued resume.
+- While a run goes on, each failed step's task in `GET /api/state` has a `retry` that says
+  what happens next (#2961): its `kind` is `automatic` (the boss will resume it by the
+  [rules for automatic resumes](#what-the-boss-does-by-itself), try `automatic_n` of
+  `automatic_of`), `queued` (you queued its resume) or `offer` (it waits for you); `waits_for`
+  lists the steps still running, and `mode` is `again` or `send_back`. `time_factor` is how
+  many times its timeout the step runs again with: for `queued`, as the queued resume asks
+  (1 when it sends the work back or gives no timeout); else 2 for a step its timeout
+  cancelled and 1 otherwise. Such a step also has `timeout_secs`, the timeout that cancelled
+  it. It updates when a step ends, a resume is queued or
+  cancelled, or automatic resumes are turned on or off, and goes once the run ends.
 - `GET /api/state` lists the automatic resumes still pending (`auto_resumes`: the `run`,
   when it is due as `due_unix`, `try_number` of `tries`, and the `reason` it stopped) and,
   for each run that resumes another or is resumed, saved or still going, what it
@@ -3850,7 +3883,9 @@ whether a run was resumed, and why a second resume is refused, see
 
 While the boss runs, it resumes a plan that stopped because a peer stopped or could
 not be reached, the worker reported a stopped model run or check (such as a timeout or
-an out-of-memory error), or GitHub still refused a pull request push after its retries.
+an out-of-memory error), or GitHub still refused a pull request push after its retries,
+or a step's own `timeout=` cancelled it (#2961): such a step runs again with twice the
+timeout it ran with, at most 7 days.
 A dropped connection alone doesn't stop a step: the boss gives the worker up to 15 minutes
 (900 s) of awake time away, added up over its drops while the step waits until it stays back
 that long, to reconnect before failing the step, and a step whose model has started keeps
@@ -3894,6 +3929,12 @@ resume's reason and try number are in the feed (on the terminal, in the output) 
 evidence run. After two automatic resumes the boss tells the owner if the plan stops again.
 Checks that ran and failed, rejected sign-offs, cancelled runs, and work a model says it
 can't do wait for the owner.
+
+While the run still goes on, a failed step's card says when an automatic resume will follow:
+the step it waits for, which try it is (*1 of 2*) and, for a timeout, that it runs again
+with twice the time. Where none will follow, the card offers **Try again when the run
+stops**, a [queued resume](#run-resume) that replaces the automatic one. Plans waiting on
+either aren't under **Needs you**.
 
 Automatic resumes are on by default. Change this in the **Plans** card or with
 `proofkin plans auto-resume on|off --profile boss`. To turn them off for one plan, add
@@ -11036,7 +11077,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   count of how many match (*20 of 57*), and **Load older** pages back to the first (see
   [Searching evidence runs and the audit log](docs/runs-and-audit-search.md#in-the-web-ui)).
   **Tasks** lists its plans and tasks by status: **Needs you** (a failed or paused step, a
-  held merge, a sign-off or question for you, a plan whose start waits on an overlap),
+  held merge, a sign-off or question for you, a plan whose start waits on an overlap; not a
+  failed step that waits for an automatic or queued resume),
   **Running**, **Waiting** and **Ended**, whose work that ended before today starts
   collapsed. Each group collapses and shows its count, and what you collapse is kept. Its
   toolbar filters by status, kind (plans, single tasks, chat questions, or started by a
@@ -11366,8 +11408,17 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   change files it only runs the same review again, as its title says; **Fix with these
   findings** beside it resumes the run with that review sent back, see [a review that changes
   nothing](#review-that-changes-nothing)). The button you clicked says **Resuming…**
-  while the request runs. If the run is still going or has no saved record, the card says
-  why you can't retry. Once resumed, the step says **Resumed in plan N** (or **run**, when
+  while the request runs. If the run has no saved record, the card says why you can't retry.
+  While the run still goes on (#2961), a failed step's card says what happens next. Where an
+  automatic resume follows, it says when, with no action (*Tries again when `add` ends
+  (automatic resume 1 of 2), with twice the time*), and the plan stays out of **Needs you**.
+  Otherwise it says which steps still run and offers **Try again when the run stops**: it
+  opens the Resume dialog to queue a resume, with its choices (the step, **Run it again** or
+  **Send its work back with its result**, and for a step its timeout cancelled how much more
+  time it gets), sent to `POST /api/runs/{id}/queued-resume`. Proofkin makes that resume as
+  soon as the run's last step ends; meanwhile the card says *Queued: tries again when `add`
+  ends, with twice the time*, the plan stays out of **Needs you**, and **Cancel retry**
+  (`DELETE /api/runs/{id}/queued-resume`) takes it back. Once resumed, the step says **Resumed in plan N** (or **run**, when
   its plan isn't listed) and links to it, adding how the same step ended there when known (for example, *pull request #646
   merged*). A team run you led for a peer's team step is that peer's to resume, with the
   plan the step is in.

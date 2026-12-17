@@ -228,6 +228,12 @@ pub(super) fn start_resumed(
                 format!("Could not clear the pending automatic resume of run {earlier}: {e}"),
             );
         }
+        if let Err(e) = crate::resume::queued::cancel(profile, &earlier) {
+            s.system(
+                "warn",
+                format!("Could not clear the queued resume of run {earlier}: {e:#}"),
+            );
+        }
     }
     carried.report(&s.agent, &s.info.profile, &resumed.earlier, &run);
     if let Some(pause) = &carried.paused.plan {
@@ -1109,6 +1115,8 @@ async fn run_plan_here(
         ..progress
     }));
     progress.lock().unwrap().save(&dir);
+    // A run that goes on after a restart shows again what happens next to its failed steps.
+    queued_resume::show_retries(&shared, &run_id);
     // The step issues its tracking makes after the run started (GitHub's limit held them
     // back) are kept for a restart as they are made, with those still to make (#1695): the
     // run that goes on takes them up, and makes the others.
@@ -1418,6 +1426,9 @@ async fn run_plan_here(
                 let mut kept = progress.lock().unwrap();
                 kept.step(step, state);
                 kept.save(&dir);
+                drop(kept);
+                // What happens next to its failed steps changes as each step ends (#2961).
+                queued_resume::show_retries(&shared, &run_id);
                 if resuming.is_some() {
                     shared.runs_changed();
                 }
@@ -1450,7 +1461,11 @@ async fn run_plan_here(
     // When it ended, as the plan view shows it (#1399).
     let ended = now_ms();
     for id in step_ids.values() {
-        shared.update_task(*id, |t| t.plan_run.ended_ms = Some(ended));
+        shared.update_task(*id, |t| {
+            t.plan_run.ended_ms = Some(ended);
+            // Once it has stopped, its resume is made or offered as its record says.
+            t.retry = None;
+        });
     }
     let mut run = RunRecord::new(
         shared.agent.name(),
@@ -1541,7 +1556,10 @@ async fn run_plan_here(
     if !knowledge.is_empty() {
         shared.system("info", format!("Knowledge saved: {}", knowledge.join(", ")));
     }
+    // A resume its owner queued while it went on takes the place of the automatic one (#2961).
+    let queued = saved_run.is_ok() && queued_resume::run_ended(&shared, &run);
     if saved_run.is_ok()
+        && !queued
         && let Some(retries) = shared.auto_resumes.get()
     {
         retries.saved(&run);

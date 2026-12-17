@@ -10,9 +10,11 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use tokio::time::{Instant, sleep_until};
 
-use super::{AUTO_DELAYS, Ask, Automatic, ReadyResume, prepare_profile, ready_with, still_going};
+use super::{AUTO_DELAYS, Automatic, ReadyResume, prepare_profile, ready_with, still_going};
 use crate::Agent;
-use crate::plan::{Plan, SquadStore, Target, admits_step, choose_peer, model_wait, pause_wait};
+use crate::plan::{
+    Plan, SquadStore, Step, StepState, Target, admits_step, choose_peer, model_wait, pause_wait,
+};
 use crate::profile::Profile;
 use crate::runs::{RunLinks, RunRecord, unix_now};
 
@@ -36,18 +38,57 @@ pub(crate) fn clear(profile: &Profile, id: &str) -> Result<()> {
 
 /// Whether `profile`'s boss resumes `run` by itself, with why the run stopped.
 fn decide(profile: &Profile, run: &RunRecord) -> Result<Option<(Automatic, String)>> {
-    if profile.config.auto_resume_off {
-        return Ok(None);
-    }
-    decide_by_plan(run)
+    let ended = run.steps.iter().map(|record| (&record.step, &record.state));
+    follows(
+        profile,
+        &run.plan_text,
+        &run.id,
+        ended,
+        run.automatic_resume.as_ref(),
+    )
 }
 
 /// [`decide`] with automatic resumes on: whether `run`'s plan leaves it to the boss.
 fn decide_by_plan(run: &RunRecord) -> Result<Option<(Automatic, String)>> {
-    if Plan::parse(&run.plan_text)?.resume_off {
+    let ended = run.steps.iter().map(|record| (&record.step, &record.state));
+    by_plan(
+        &run.plan_text,
+        &run.id,
+        ended,
+        run.automatic_resume.as_ref(),
+    )
+}
+
+/// Whether `profile`'s boss resumes run `id` of plan `text` by itself once it stops, its steps
+/// having ended as `ended` says, after the automatic resume `earlier` (the one that made it, if
+/// one did): none when its owner turned automatic resumes off or its plan says `resume: off`,
+/// else as [`Automatic::of_steps`] says (an error once the automatic resumes are used up).
+/// What [`decide`] asks of a run that stopped, and what a failed step's `retry` says while its
+/// run still goes on (#2961, see [`super::retries`]).
+pub(crate) fn follows<'a>(
+    profile: &Profile,
+    text: &str,
+    id: &str,
+    ended: impl IntoIterator<Item = (&'a Step, &'a StepState)>,
+    earlier: Option<&Automatic>,
+) -> Result<Option<(Automatic, String)>> {
+    if profile.config.auto_resume_off {
         return Ok(None);
     }
-    Automatic::after(run).map_err(anyhow::Error::msg)
+    by_plan(text, id, ended, earlier)
+}
+
+/// [`follows`] with automatic resumes on.
+fn by_plan<'a>(
+    text: &str,
+    id: &str,
+    ended: impl IntoIterator<Item = (&'a Step, &'a StepState)>,
+    earlier: Option<&Automatic>,
+) -> Result<Option<(Automatic, String)>> {
+    if Plan::parse(text)?.resume_off {
+        return Ok(None);
+    }
+    Automatic::of_steps(id, ended, earlier).map_err(anyhow::Error::msg)
 }
 
 /// An automatic resume the boss still means to make (see `GET /api/state`).
@@ -251,7 +292,9 @@ impl Retrier {
         {
             return Ok(());
         }
-        let resumed = prepare_profile(&profile, id, &self.agent.id().to_string(), &Ask::default())?;
+        // A step its timeout cancelled runs again with twice the time (#2961).
+        let ask = Automatic::ask(&RunRecord::load(&dir, id)?);
+        let resumed = prepare_profile(&profile, id, &self.agent.id().to_string(), &ask)?;
         let running = resumed.running_plan();
         loop {
             if !pending(&profile, id) || self.profile.reload()?.config.auto_resume_off {

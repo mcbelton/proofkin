@@ -435,6 +435,8 @@ pub(super) async fn change_auto_resume_setting(
         .set_auto_resume(setting.enabled)
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
+    // Which failed steps of the runs going the boss resumes by itself changes with it (#2961).
+    queued_resume::show_all_retries(&s);
     Ok(Json(json!({ "enabled": setting.enabled })))
 }
 

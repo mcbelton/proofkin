@@ -718,6 +718,7 @@ pub(super) fn standalone_task(
         chat: None,
         asked_again: None,
         restart: None,
+        retry: None,
     }
 }
 

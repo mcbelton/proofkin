@@ -212,6 +212,7 @@ impl StoredTask {
             chat: self.chat,
             asked_again: self.asked_again,
             restart: self.restart,
+            retry: None,
         }
     }
 }
