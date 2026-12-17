@@ -7,7 +7,8 @@
 //!   items, pull requests, issues and repositories it links to or names (see [`refs`]);
 //! - items with the same ref join one [`requests::Request`], which remembers every place it
 //!   was asked, its state, its triage and the owner's grades of it. One that needs action
-//!   waits for the owner: nothing acts on it;
+//!   waits for the owner: nothing acts on it. One whose pull request, issue or work item ended
+//!   or no longer asks the owner is done elsewhere (see [`sources::elsewhere`]);
 //! - each connected repository's Inbox settings (see [`repos`]);
 //! - the sources that feed it, Teams, mail, GitHub notifications and Azure Boards, each with
 //!   its checkpoint and its share of a daily budget (see [`sources`]);
@@ -51,7 +52,10 @@ pub mod view;
 
 pub use refs::Ref;
 pub use repos::{ChannelRef, InboxRepos, RepoChange, RepoSettings, WorkItems};
-pub use requests::{Added, Back, Grade, Held, Place, Request, Requests, State, Triage, Verdict};
+pub use requests::{
+    Added, Back, DoneElsewhere, Fact, Grade, Held, Place, Reason, Request, Requests, State, Triage,
+    Verdict, Watch,
+};
 
 /// A day, in seconds.
 const DAY_SECS: u64 = 24 * 60 * 60;
