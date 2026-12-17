@@ -328,10 +328,12 @@ fn stop_leftovers(
         .chain(bridge)
         .chain(copilot.iter().map(|process| process.pid()))
     {
-        // A launcher of a shared provider is part of the server, not a task's shell.
-        let mut parent = Some(pid);
-        while let Some(pid) = parent.filter(|pid| protected.insert(*pid)) {
-            parent = system.process(pid).and_then(Process::parent);
+        // A launcher of a shared provider is part of the server, not a task's shell. Only
+        // live parents count: Windows soon gives an exited ancestor's PID to a new process,
+        // which may be one the task left behind.
+        protected.insert(pid);
+        if let Some(process) = system.process(pid) {
+            protected.extend(live_ancestors(&system, process).map(Process::pid));
         }
     }
 
