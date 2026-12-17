@@ -115,18 +115,24 @@ pub(super) fn place(issue: &IssueRef) -> Option<(String, String, u64)> {
     ))
 }
 
+/// Where an issue is, see [`place`].
+type Place = (String, String, u64);
+
+/// Where the issues `run` was tracked on are: its own issue, the one that issue continues, and
+/// its steps'.
+fn places_of(run: &TrackedRun) -> impl Iterator<Item = Place> + '_ {
+    run.issue
+        .iter()
+        .chain(run.steps.values())
+        .cloned()
+        .chain(continued(run))
+        .filter_map(|i| place(&i))
+}
+
 /// Whether `run` was tracked on one of the issues at `on`: its own issue, the one that issue
 /// continues, or a step's.
-fn tracked_on(run: &TrackedRun, on: &BTreeSet<(String, String, u64)>) -> bool {
-    !run.in_boards()
-        && run
-            .issue
-            .iter()
-            .chain(run.steps.values())
-            .cloned()
-            .chain(continued(run))
-            .filter_map(|i| place(&i))
-            .any(|p| on.contains(&p))
+fn tracked_on(run: &TrackedRun, on: &BTreeSet<Place>) -> bool {
+    !run.in_boards() && places_of(run).any(|p| on.contains(&p))
 }
 
 /// The issue a person named that `run`'s issue continues (see [`TrackedRun::continues`]).
@@ -169,6 +175,8 @@ pub(super) struct Work {
 /// works on it alone. The steps without an issue of their own are for the run's issue when its
 /// plan named it, else for all of its work. A plan that doesn't parse counts as naming it.
 pub(super) fn work_of(run: &RunRecord, tracked: &TrackedRun) -> Work {
+    #[cfg(test)]
+    tests::WORK_READ.with(|n| n.set(n.get() + 1));
     let named = run
         .steps
         .iter()
@@ -207,10 +215,29 @@ fn ended_on(runs_dir: &Path, on: &[IssueRef]) -> Vec<RunRecord> {
 
 /// The saved runs in `runs_dir` whose tracking `keep` keeps, each read whole only then.
 fn tracked_runs(runs_dir: &Path, keep: impl Fn(&TrackedRun) -> bool) -> Vec<RunRecord> {
+    let ids = tracking_in(runs_dir)
+        .into_iter()
+        .filter(|t| keep(&t.tracked))
+        .map(|t| t.id);
+    load_runs(runs_dir, ids)
+}
+
+/// A saved run's ID, its tracking and the run it resumes, read without the rest of its record.
+struct Tracking {
+    id: String,
+    tracked: TrackedRun,
+    resumes: Option<String>,
+}
+
+/// The tracking of each saved run in `runs_dir` that was tracked; records that don't parse are
+/// left out.
+fn tracking_in(runs_dir: &Path) -> Vec<Tracking> {
     #[derive(Deserialize)]
     struct Tracked {
         #[serde(default)]
         tracked: Option<TrackedRun>,
+        #[serde(default)]
+        resumes: Option<String>,
     }
     let Ok(entries) = std::fs::read_dir(runs_dir) else {
         return Vec::new();
@@ -220,18 +247,29 @@ fn tracked_runs(runs_dir: &Path, keep: impl Fn(&TrackedRun) -> bool) -> Vec<RunR
         let Ok(text) = std::fs::read_to_string(entry.path().join("run.json")) else {
             continue;
         };
-        let Ok(Tracked { tracked: Some(t) }) = serde_json::from_str::<Tracked>(&text) else {
+        let Ok(Tracked {
+            tracked: Some(tracked),
+            resumes,
+        }) = serde_json::from_str::<Tracked>(&text)
+        else {
             continue;
         };
-        if !keep(&t) {
-            continue;
-        }
         let id = entry.file_name().to_string_lossy().into_owned();
-        if let Ok(run) = RunRecord::load(runs_dir, &id) {
-            runs.push(run);
-        }
+        runs.push(Tracking {
+            id,
+            tracked,
+            resumes,
+        });
     }
     runs
+}
+
+/// The saved runs `ids` in `runs_dir`, read whole (see [`RunRecord::load`]); those that don't
+/// parse are left out.
+fn load_runs(runs_dir: &Path, ids: impl IntoIterator<Item = String>) -> Vec<RunRecord> {
+    ids.into_iter()
+        .filter_map(|id| RunRecord::load(runs_dir, &id).ok())
+        .collect()
 }
 
 /// Whether `run` ended as a run that did its work: it passed, or it has no claims and all its
@@ -246,34 +284,116 @@ pub(super) fn succeeded(run: &RunRecord) -> bool {
 }
 
 /// The ended runs that `by` superseded, whole or in part, among the saved runs in `runs_dir`
-/// (see [`superseded_among`]). Only the runs tracked on an issue `by` finished, and those that
-/// may have finished issues of their own (see [`completed`]), are read whole.
+/// (see [`superseded_among`]). Only the runs tracked on an issue `by` finished are read whole,
+/// with those tracked on an issue one of those was tracked on, the only ones that may have
+/// finished an issue of their work (see [`completed`]), and the runs they and `by` resume, one
+/// after another.
 pub fn superseded_runs(runs_dir: &Path, by: &DoneBy) -> Vec<Superseded> {
     let on: BTreeSet<_> = by.done.iter().filter_map(place).collect();
     if on.is_empty() {
         return Vec::new();
     }
-    let saved = tracked_runs(runs_dir, |t| {
-        tracked_on(t, &on) || t.completed.as_ref().is_none_or(|c| !c.is_empty())
-    });
-    superseded_among(&saved, by)
+    let all = tracking_in(runs_dir);
+    let near: BTreeSet<Place> = all
+        .iter()
+        .filter(|r| tracked_on(&r.tracked, &on))
+        .flat_map(|r| places_of(&r.tracked))
+        .collect();
+    let mut read: BTreeSet<&str> = all
+        .iter()
+        .filter(|r| tracked_on(&r.tracked, &near))
+        .map(|r| r.id.as_str())
+        .collect();
+    let resumes: HashMap<&str, &str> = all
+        .iter()
+        .filter_map(|r| Some((r.id.as_str(), r.resumes.as_deref()?)))
+        .collect();
+    let mut next: Vec<&str> = read.iter().copied().collect();
+    next.extend(by.resumes.as_deref().filter(|id| read.insert(id)));
+    while let Some(id) = next.pop() {
+        if let Some(&resumed) = resumes.get(id)
+            && read.insert(resumed)
+        {
+            next.push(resumed);
+        }
+    }
+    let saved = load_runs(runs_dir, read.into_iter().map(str::to_owned));
+    superseded_among(&Saved::new(&saved), by)
 }
 
-/// The run `id`, which resumes `resumes`, and the runs it resumes, one after another, among
-/// `saved`.
-fn resume_chain(saved: &[RunRecord], id: &str, resumes: Option<String>) -> BTreeSet<String> {
-    let mut chain = BTreeSet::from([id.to_owned()]);
-    let mut next = resumes;
-    while let Some(id) = next.take() {
-        if !chain.insert(id.clone()) {
-            break;
-        }
-        next = saved
+/// What [`superseded_among`] needs of the saved runs, worked out once for a pass over them all,
+/// since each run's work is read from its plan (see [`work_of`]), and found by issue.
+pub(super) struct Saved<'a> {
+    /// The run each resumes, by ID.
+    resumes: HashMap<&'a str, &'a str>,
+    /// The runs that didn't pass, each with its work.
+    failed: Vec<(&'a RunRecord, Work)>,
+    /// Those of [`Saved::failed`] by each issue of their work.
+    failed_on: BTreeMap<Place, Vec<usize>>,
+    /// The runs that passed and finished issues (see [`completed`]), each with the runs it
+    /// resumes, one after another.
+    doers: Vec<(&'a RunRecord, BTreeSet<String>)>,
+    /// Those of [`Saved::doers`] by each issue they finished.
+    doers_on: BTreeMap<Place, Vec<usize>>,
+}
+
+impl<'a> Saved<'a> {
+    pub(super) fn new(saved: &'a [RunRecord]) -> Self {
+        let resumes = saved
             .iter()
-            .find(|r| r.id == id)
-            .and_then(|r| r.resumes.clone());
+            .filter_map(|r| Some((r.id.as_str(), r.resumes.as_deref()?)))
+            .collect();
+        let mut this = Self {
+            resumes,
+            failed: Vec::new(),
+            failed_on: BTreeMap::new(),
+            doers: Vec::new(),
+            doers_on: BTreeMap::new(),
+        };
+        for run in saved {
+            let Some(tracked) = run.tracked.as_ref() else {
+                continue;
+            };
+            if !succeeded(run) {
+                let work = work_of(run, tracked);
+                for at in work.all.iter().filter_map(place) {
+                    this.failed_on
+                        .entry(at)
+                        .or_default()
+                        .push(this.failed.len());
+                }
+                this.failed.push((run, work));
+                continue;
+            }
+            // As [`completed`] says, with its run's work read once.
+            let done: BTreeSet<Place> = match &tracked.completed {
+                Some(done) => done.iter().filter_map(place).collect(),
+                None => work_of(run, tracked).all.iter().filter_map(place).collect(),
+            };
+            if done.is_empty() {
+                continue;
+            }
+            for at in done {
+                this.doers_on.entry(at).or_default().push(this.doers.len());
+            }
+            let chain = this.chain(&run.id, run.resumes.as_deref());
+            this.doers.push((run, chain));
+        }
+        this
     }
-    chain
+
+    /// The run `id`, which resumes `resumes`, and the runs it resumes, one after another.
+    fn chain(&self, id: &str, resumes: Option<&str>) -> BTreeSet<String> {
+        let mut chain = BTreeSet::from([id.to_owned()]);
+        let mut next = resumes;
+        while let Some(id) = next.take() {
+            if !chain.insert(id.to_owned()) {
+                break;
+            }
+            next = self.resumes.get(id).copied();
+        }
+        chain
+    }
 }
 
 /// The ended runs among `saved` that `by` superseded, whole or in part (#2975): those with an
@@ -284,42 +404,43 @@ fn resume_chain(saved: &[RunRecord], id: &str, resumes: Option<String>) -> BTree
 /// did, and doesn't resume it. A run's steps without an issue of their own are to close once
 /// all the issues they are for are finished (see [`Work::unnamed`]); their issues leave out
 /// those of the work itself.
-pub(super) fn superseded_among(saved: &[RunRecord], by: &DoneBy) -> Vec<Superseded> {
+pub(super) fn superseded_among(saved: &Saved, by: &DoneBy) -> Vec<Superseded> {
     let now: BTreeSet<_> = by.done.iter().filter_map(place).collect();
     if now.is_empty() {
         return Vec::new();
     }
-    let chain = resume_chain(saved, &by.run, by.resumes.clone());
+    let chain = saved.chain(&by.run, by.resumes.as_deref());
     let by_then = |run: &RunRecord| by.finished.is_none_or(|ended| run.finished_unix <= ended);
-    // The other plans that finished issues by then, each with the runs it resumes and what it
-    // finished.
-    type Place = (String, String, u64);
-    let doers: Vec<(&RunRecord, BTreeSet<String>, Vec<Place>)> = saved
+    let on_now: BTreeSet<usize> = now
         .iter()
-        .filter(|d| d.id != by.run && by_then(d) && succeeded(d))
-        .map(|d| (d, completed(d).iter().filter_map(place).collect::<Vec<_>>()))
-        .filter(|(_, done)| !done.is_empty())
-        .map(|(d, done)| (d, resume_chain(saved, &d.id, d.resumes.clone()), done))
+        .filter_map(|at| saved.failed_on.get(at))
+        .flatten()
+        .copied()
         .collect();
     let mut superseded = Vec::new();
-    for run in saved {
-        if chain.contains(&run.id) || succeeded(run) || !by_then(run) {
+    for (run, work) in on_now.into_iter().map(|i| &saved.failed[i]) {
+        if chain.contains(&run.id) || !by_then(run) {
             continue;
         }
         let Some(tracked) = run.tracked.as_ref() else {
             continue;
         };
-        let work = work_of(run, tracked);
-        if !work.all.iter().filter_map(place).any(|p| now.contains(&p)) {
-            continue;
-        }
-        let mut finished = now.clone();
-        for (doer, resumes, done) in &doers {
-            if doer.finished_unix >= run.finished_unix && !resumes.contains(&run.id) {
-                finished.extend(done.iter().cloned());
-            }
-        }
-        let is_done = |issue: &IssueRef| place(issue).is_some_and(|p| finished.contains(&p));
+        // Another plan that finished the issue by then, after the run ended, without resuming it.
+        let done_since = |at: &Place| {
+            saved.doers_on.get(at).is_some_and(|doers| {
+                doers
+                    .iter()
+                    .map(|&d| &saved.doers[d])
+                    .any(|(doer, resumes)| {
+                        doer.id != by.run
+                            && by_then(doer)
+                            && doer.finished_unix >= run.finished_unix
+                            && !resumes.contains(&run.id)
+                    })
+            })
+        };
+        let is_done =
+            |issue: &IssueRef| place(issue).is_some_and(|at| now.contains(&at) || done_since(&at));
         let (done, left): (Vec<IssueRef>, Vec<IssueRef>) =
             work.all.iter().cloned().partition(is_done);
         let step_ids: Vec<String> = if work.unnamed.iter().all(is_done) {
@@ -372,12 +493,13 @@ pub struct SupersededBy {
 pub fn superseded_by(runs_dir: &Path) -> BTreeMap<String, SupersededBy> {
     let mut saved = tracked_runs(runs_dir, |t| !t.in_boards());
     saved.sort_by(|a, b| a.finished_unix.cmp(&b.finished_unix).then(a.id.cmp(&b.id)));
+    let facts = Saved::new(&saved);
     let mut found: BTreeMap<String, SupersededBy> = BTreeMap::new();
     for run in &saved {
         let Some(by) = DoneBy::of(run) else {
             continue;
         };
-        for earlier in superseded_among(&saved, &by) {
+        for earlier in superseded_among(&facts, &by) {
             let whole = earlier.whole();
             let (issues, left) = (earlier.done, earlier.left);
             match found.entry(earlier.run) {
@@ -641,6 +763,11 @@ mod tests {
     use crate::tracker::tracking::{start_planned, start_with, take_up_with};
 
     const PULL: &str = "https://github.com/acme/app/pull/9";
+
+    thread_local! {
+        /// How many times [`work_of`] read a run's work on this thread.
+        pub(super) static WORK_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn issue(number: u64) -> IssueRef {
         IssueRef {
@@ -1355,6 +1482,66 @@ mod tests {
         assert_eq!(found["r1"].by.run, "r2");
         assert_eq!(found["r1"].issues, [issue(10)]);
         assert!(found["r1"].left.is_empty());
+    }
+
+    /// The run lists' rebuild and a plan's superseding read each saved run's work from its plan
+    /// once a pass, not once for each plan that passed: with 150 issues, each with a failed run
+    /// and a plan saved before #2975 that did its work, naming the plans that superseded them
+    /// reads each run's work about once, and a plan's own pass reads only the runs on its issue.
+    #[test]
+    fn superseding_reads_each_saved_runs_work_once_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path();
+        let text = "fix @worker:app issue=#10 Fix it\nship after fix pr @worker:app";
+        let broke = BTreeMap::from([("fix".to_owned(), failed())]);
+        let fixed = BTreeMap::from([
+            ("fix".to_owned(), done("worker", None)),
+            ("ship".to_owned(), merged()),
+        ]);
+        let on = |work: u64, own: u64| TrackedRun {
+            repo: Some("acme/app".into()),
+            issue: Some(issue(own)),
+            steps: BTreeMap::from([("fix".to_owned(), issue(work))]),
+            ..TrackedRun::default()
+        };
+        let issues = 150;
+        for k in 0..issues {
+            let (work, at) = (100 + k, 2 * k);
+            save(
+                runs,
+                &format!("f{k:03}"),
+                text,
+                &broke,
+                on(work, 1000 + k),
+                None,
+                at + 1,
+            );
+            save(
+                runs,
+                &format!("p{k:03}"),
+                text,
+                &fixed,
+                on(work, 2000 + k),
+                None,
+                at + 2,
+            );
+        }
+
+        WORK_READ.with(|n| n.set(0));
+        let found = superseded_by(runs);
+        let read = WORK_READ.with(std::cell::Cell::get);
+        assert_eq!(found.len(), issues as usize);
+        assert_eq!(found["f007"].by.run, "p007");
+        assert_eq!(found["f007"].issues, [issue(107)]);
+        assert!(read <= 4 * issues as usize, "{read} reads");
+
+        let by = DoneBy::of(&RunRecord::load(runs, "p007").unwrap()).unwrap();
+        WORK_READ.with(|n| n.set(0));
+        let superseded = superseded_runs(runs, &by);
+        let read = WORK_READ.with(std::cell::Cell::get);
+        assert_eq!(superseded.len(), 1, "{superseded:?}");
+        assert_eq!(superseded[0].run, "f007");
+        assert!(read <= 2, "{read} reads");
     }
 
     /// Issue #2813: closing a superseded run's step issues closes only the open ones its

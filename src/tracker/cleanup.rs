@@ -30,7 +30,7 @@
 use std::collections::BTreeSet;
 
 use super::run::{left_comment, pulls_merged};
-use super::superseding::{finished_issues, place, succeeded, superseded_among, work_of};
+use super::superseding::{Saved, finished_issues, place, succeeded, superseded_among, work_of};
 use super::*;
 
 /// The cleanup's name in the boss's state.
@@ -500,6 +500,7 @@ async fn clean_up_with(
     // superseded in part may be superseded whole by a later one.
     doers.sort_by(|(a, _), (b, _)| (a.finished_unix, &a.id).cmp(&(b.finished_unix, &b.id)));
     let mut handled = BTreeSet::new();
+    let facts = Saved::new(&saved);
     for (run, by) in &doers {
         if !by
             .done
@@ -509,7 +510,7 @@ async fn clean_up_with(
         {
             continue;
         }
-        for earlier in superseded_among(&saved, by) {
+        for earlier in superseded_among(&facts, by) {
             lock.refresh();
             let later = finished
                 .get(earlier.run.as_str())
