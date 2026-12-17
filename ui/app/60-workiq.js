@@ -1291,6 +1291,10 @@ function draftFromItem(item, all, repo, claimed = null) {
   issue.value = `#${item.number}`;
   issue.removeAttribute("aria-invalid");
   showPlanDraftIssueHint();
+  // The editor opened on this issue: Discard keeps it, and the kept draft follows (#2894); a
+  // drafting session for another issue ends.
+  planDraftOpenedWith("issue");
+  planDraftIssueChanged();
 }
 
 /** The tree and needs Draft with a model… sends for issue `issue` (as typed), if any. */
@@ -1453,8 +1457,11 @@ function draftFromSuggestion(s) {
     issue.value = trackerSuggestRef(s);
     issue.removeAttribute("aria-invalid");
     showPlanDraftIssueHint();
+    planDraftOpenedWith("issue");
+    planDraftIssueChanged();
   }
   $("#plan-draft-goal").value = trackerSuggestGoal(s);
+  planDraftOpenedWith("goal");
 }
 
 // ---------- audit log ----------
