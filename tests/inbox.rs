@@ -1352,6 +1352,11 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
         ("POST", format!("{one}/retriage"), Value::Null),
         (
             "POST",
+            "/api/inbox/bulk".to_owned(),
+            json!({ "action": "ignore", "ids": [&seeded.waiting] }),
+        ),
+        (
+            "POST",
             format!("{one}/grade"),
             json!({ "kind_right": true, "repo_right": true }),
         ),
@@ -1584,6 +1589,346 @@ async fn the_inbox_api_answers_only_the_owners_session_and_changes_only_the_inbo
         assert!(error.contains("is a digital worker of 'alice'"), "{error}");
     }
     worker.shutdown().await;
+}
+
+/// `POST /api/inbox/bulk` (#2893) on the web UI at `port`, as the owner, `token`: `action` on
+/// `ids`.
+async fn bulk(port: u16, token: &str, action: &str, ids: &[&str]) -> Response {
+    let body = json!({ "action": action, "ids": ids });
+    call(port, Some(token), "POST", "/api/inbox/bulk", body).await
+}
+
+/// The states of `ids` in `profile`'s Inbox, as kept.
+fn states(profile: &Profile, ids: &[&str]) -> Vec<State> {
+    let requests = Requests::load(profile).unwrap();
+    ids.iter()
+        .map(|id| requests.get(id).unwrap().state)
+        .collect()
+}
+
+/// One bulk call (#2893) acts on each request it names, once, and answers a result for each,
+/// in the order given: ignoring two of the three leaves the third as it was, and triaging two
+/// again clears their triage, as Triage again does. A body with an action it doesn't know, or
+/// IDs that aren't a list, is refused with 400, naming the field, and changes nothing.
+#[tokio::test]
+async fn a_bulk_call_acts_on_each_id_given_once_with_a_result_per_id() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let ignored = bulk(port, &token, "ignore", &[waiting, new]).await;
+    assert_eq!(ignored.status, 200, "{}", ignored.body);
+    assert_eq!(
+        ignored.body["results"],
+        json!([
+            { "id": waiting, "ok": true, "error": null },
+            { "id": new, "ok": true, "error": null },
+        ])
+    );
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Ignored, State::Ignored, State::Triaged]
+    );
+
+    let again = bulk(port, &token, "triage", &[waiting, fyi]).await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.body["results"].as_array().unwrap().len(), 2);
+    let kept = Requests::load(&profile).unwrap();
+    for id in [waiting, fyi] {
+        assert_eq!(kept.get(id).unwrap().state, State::New, "{id}");
+        assert!(kept.get(id).unwrap().triage.is_none(), "{id}");
+    }
+    assert_eq!(kept.get(new).unwrap().state, State::Ignored);
+
+    for (body, field) in [
+        (json!({ "action": "delete", "ids": [new] }), "action"),
+        (json!({ "action": "unignore", "ids": new }), "ids"),
+        (json!({ "action": "unignore", "ids": [3] }), "ids"),
+        (
+            json!({ "action": "unignore", "ids": [new], "all": true }),
+            "bulk.all",
+        ),
+    ] {
+        let refused = call(port, Some(&token), "POST", "/api/inbox/bulk", body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], field, "{}", refused.body);
+    }
+    assert_eq!(states(&profile, &[new]), [State::Ignored]);
+    agent.shutdown().await;
+}
+
+/// An ID a bulk call (#2893) names twice is acted on once, with one result: stopping ignoring
+/// a request given twice succeeds, where a second stop would be refused as not ignored.
+#[tokio::test]
+async fn a_duplicate_id_in_a_bulk_call_is_acted_on_once() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let waiting = &*seeded.waiting;
+
+    let ignored = bulk(port, &token, "ignore", &[waiting]).await;
+    assert_eq!(ignored.body["results"][0]["ok"], true, "{}", ignored.body);
+    let back = bulk(port, &token, "unignore", &[waiting, waiting]).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(
+        back.body["results"],
+        json!([{ "id": waiting, "ok": true, "error": null }])
+    );
+    assert_eq!(states(&profile, &[waiting]), [State::Waiting]);
+    agent.shutdown().await;
+}
+
+/// A bulk call (#2893) refuses an ID that isn't in the Inbox on its own, with why in its
+/// result, and acts on the others it names.
+#[tokio::test]
+async fn an_unknown_id_in_a_bulk_call_is_refused_on_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new) = (&*seeded.waiting, &*seeded.new);
+
+    let ignored = bulk(port, &token, "ignore", &[waiting, "0000aaaa", new]).await;
+    assert_eq!(ignored.status, 200, "{}", ignored.body);
+    let results = ignored.body["results"].as_array().unwrap();
+    let oks: Vec<_> = results.iter().map(|r| (&r["id"], &r["ok"])).collect();
+    assert_eq!(
+        oks,
+        [
+            (&json!(waiting), &json!(true)),
+            (&json!("0000aaaa"), &json!(false)),
+            (&json!(new), &json!(true)),
+        ]
+    );
+    let error = results[1]["error"].as_str().unwrap();
+    assert!(error.contains("there is no request"), "{error}");
+    assert_eq!(
+        states(&profile, &[waiting, new]),
+        [State::Ignored, State::Ignored]
+    );
+    agent.shutdown().await;
+}
+
+/// Stopping ignoring in bulk (#2893), as the Inbox's Undo does, brings each ignored request
+/// back where its triage put it: one triaged act waits for the owner, one triaged fyi is
+/// triaged. A request named that isn't ignored is refused on its own, and stays as it was.
+#[tokio::test]
+async fn a_bulk_unignore_brings_ignored_requests_back() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let ignored = bulk(port, &token, "ignore", &[waiting, fyi]).await;
+    assert_eq!(ignored.status, 200, "{}", ignored.body);
+    assert_eq!(
+        states(&profile, &[waiting, fyi]),
+        [State::Ignored, State::Ignored]
+    );
+    let back = bulk(port, &token, "unignore", &[waiting, new, fyi]).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    let oks: Vec<_> = back.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["ok"].as_bool().unwrap())
+        .collect();
+    assert_eq!(oks, [true, false, true]);
+    let error = back.body["results"][1]["error"].as_str().unwrap();
+    assert!(error.contains("isn't ignored"), "{error}");
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Waiting, State::New, State::Triaged]
+    );
+    agent.shutdown().await;
+}
+
+/// `POST /api/inbox/bulk` snoozing `ids` until `until` (#2621), on the web UI at `port`, as
+/// the owner, `token`.
+async fn snooze(port: u16, token: &str, until: Value, ids: &[&str]) -> Response {
+    let body = json!({ "action": "snooze", "ids": ids, "until": until });
+    call(port, Some(token), "POST", "/api/inbox/bulk", body).await
+}
+
+/// The IDs of `list`'s requests under `key`: `requests`, or `snoozed`.
+fn ids_in(list: &Value, key: &str) -> Vec<String> {
+    list[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {key} in {list}"))
+        .iter()
+        .map(|request| request["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A bulk snooze (#2621) takes each request out of the Inbox's list and its counts until its
+/// time, with a result per ID, and lists it apart with when it comes back; the snooze is kept
+/// across a restart of the agent, and once its time passes the request is back in the list on
+/// its own. A time that has passed, none, or `until` with another action is refused with 400,
+/// naming `until`, and changes nothing.
+#[tokio::test]
+async fn a_bulk_snooze_hides_requests_until_their_time_even_across_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+    let now_ms = proofkin::runs::unix_now() * 1000;
+    let soon_ms = now_ms + 5_000;
+    let later_ms = now_ms + HOUR * 1000;
+
+    let later = snooze(port, &token, json!(later_ms), &[waiting]).await;
+    assert_eq!(later.status, 200, "{}", later.body);
+    assert_eq!(
+        later.body["results"],
+        json!([{ "id": waiting, "ok": true, "error": null }])
+    );
+    let soon = snooze(port, &token, json!(soon_ms), &[fyi, "0000aaaa"]).await;
+    let oks: Vec<_> = soon.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["id"].as_str().unwrap(), r["ok"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(oks, [(fyi, true), ("0000aaaa", false)]);
+
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(ids_in(&listed.body, "requests"), [new]);
+    assert_eq!(ids_in(&listed.body, "snoozed"), [waiting, fyi]);
+    assert_eq!(listed.body["snoozed"][0]["snoozed"]["until_ms"], later_ms);
+    let counts = &listed.body["counts"];
+    assert_eq!(
+        (&counts["waiting"], &counts["triaged"]),
+        (&json!(0), &json!(0))
+    );
+
+    for body in [
+        json!({ "action": "snooze", "ids": [new], "until": now_ms - 1000 }),
+        json!({ "action": "snooze", "ids": [new], "until": "tomorrow" }),
+        json!({ "action": "snooze", "ids": [new] }),
+        json!({ "action": "ignore", "ids": [new], "until": later_ms }),
+    ] {
+        let refused = call(port, Some(&token), "POST", "/api/inbox/bulk", body).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(refused.body["field"], "until", "{}", refused.body);
+    }
+    let kept = Requests::load(&profile).unwrap();
+    assert_eq!(kept.get(new).unwrap().snoozed, None);
+    assert_eq!(kept.get(new).unwrap().state, State::New);
+    agent.shutdown().await;
+
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert!(
+        ids_in(&listed.body, "snoozed").contains(&waiting.to_owned()),
+        "{}",
+        listed.body
+    );
+    let left = soon_ms.saturating_sub(proofkin::runs::unix_now() * 1000);
+    tokio::time::sleep(std::time::Duration::from_millis(left + 1_100)).await;
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(ids_in(&listed.body, "requests"), [new, fyi]);
+    assert_eq!(ids_in(&listed.body, "snoozed"), [waiting]);
+    assert_eq!(listed.body["counts"]["triaged"], 1);
+    agent.shutdown().await;
+}
+
+/// A bulk unsnooze (#2621), the snooze's Undo, brings each snoozed request back into the
+/// Inbox's list and its counts at once, with a result per ID; one not snoozed is refused on its
+/// own.
+#[tokio::test]
+async fn a_bulk_unsnooze_brings_snoozed_requests_back() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let (waiting, new, fyi) = (&*seeded.waiting, &*seeded.new, &*seeded.fyi);
+
+    let snoozed = snooze(port, &token, json!("activity"), &[waiting, fyi]).await;
+    assert_eq!(snoozed.status, 200, "{}", snoozed.body);
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(ids_in(&listed.body, "requests"), [new]);
+    assert_eq!(
+        listed.body["snoozed"][0]["snoozed"]["until_ms"],
+        Value::Null
+    );
+
+    let back = bulk(port, &token, "unsnooze", &[waiting, new, fyi]).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    let results = back.body["results"].as_array().unwrap();
+    let oks: Vec<_> = results.iter().map(|r| r["ok"].as_bool().unwrap()).collect();
+    assert_eq!(oks, [true, false, true]);
+    let error = results[1]["error"].as_str().unwrap();
+    assert!(error.contains("isn't snoozed"), "{error}");
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(ids_in(&listed.body, "requests"), [waiting, new, fyi]);
+    assert_eq!(listed.body["snoozed"], json!([]));
+    assert_eq!(listed.body["counts"]["waiting"], 1);
+    assert_eq!(
+        states(&profile, &[waiting, new, fyi]),
+        [State::Waiting, State::New, State::Triaged]
+    );
+    agent.shutdown().await;
+}
+
+/// The Inbox's list says how each source stands (#2621): whether it is on, when it last
+/// looked, and why that look failed, so a source that can't be read shows apart from an empty
+/// Inbox; when the sources' checkpoints can't be read, it lists none and says why, rather than
+/// seeming to read them all.
+#[tokio::test]
+async fn the_inbox_list_reports_a_source_that_failed_to_read() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    seed(&profile);
+    let looked = json!({
+        "teams": { "last": 1_800_000_000u64 },
+        "github": {
+            "last": 1_800_000_060u64,
+            "failures": 2,
+            "failed": {
+                "why": "GitHub answered 502 on github.com",
+                "at": 1_800_000_060u64,
+            },
+        },
+    });
+    let path = proofkin::inbox::sources::State::path(&profile);
+    std::fs::write(&path, looked.to_string()).unwrap();
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.body["sources_error"], Value::Null);
+    let sources = listed.body["sources"].as_array().unwrap();
+    let named: Vec<_> = sources
+        .iter()
+        .map(|s| s["source"].as_str().unwrap())
+        .collect();
+    assert_eq!(named, ["teams", "mail", "github", "azure-boards"]);
+    assert_eq!(sources[0]["checked_ms"], 1_800_000_000_000u64);
+    assert_eq!(sources[0]["error"], Value::Null);
+    assert_eq!(sources[1]["checked_ms"], Value::Null);
+    let github = &sources[2];
+    assert_eq!(
+        (&github["name"], &github["on"]),
+        (&json!("GitHub"), &json!(true))
+    );
+    assert_eq!(github["error"]["at_ms"], 1_800_000_060_000u64);
+    assert_eq!(github["error"]["partial"], false);
+    assert_eq!(
+        github["error"]["error"],
+        "GitHub answered 502 on github.com"
+    );
+    assert_eq!(sources[3]["on"], false);
+
+    std::fs::write(&path, "{ not json").unwrap();
+    let listed = call(port, Some(&token), "GET", "/api/inbox", Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.body["sources"], json!([]));
+    assert!(listed.body["sources_error"].is_string(), "{}", listed.body);
+    agent.shutdown().await;
 }
 
 /// While the handlers can't be read, the Inbox's list offers only the verdicts as the right

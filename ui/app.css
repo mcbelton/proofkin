@@ -1463,13 +1463,94 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .ideas-panel > p { margin: 0 0 8px; }
 .ideas-panel .task-list:empty { display: none; }
 /* The Inbox (inbox.js, #2192): what people asked the owner for, above Tasks while it is on or
-   holds requests; each request a card with its triage, its grade form opened under it, the
-   ignored ones folded, then how often triage was right. */
-.inbox-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
+   holds requests; each request a compact row (#2893), the selected one's reading pane beside the
+   list on a wide panel and under its row on a narrow one, the ignored ones folded, then how often
+   triage was right. Nothing in a row is cut: its text wraps. */
+.inbox-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; container: inbox-panel / inline-size; }
 .inbox-panel > p { margin: 0 0 8px; }
+.inbox-panel .task-list { gap: 4px; }
 .inbox-panel .task-list:empty { display: none; }
 .inbox-panel .form-error:empty { display: none; }
+.inbox-rows { container: inbox-rows / inline-size; }
+.inbox-request.task { min-width: 0; padding: 0; border: 0; background: none; }
+.inbox-row-open {
+  display: flex; flex-direction: column; align-items: stretch; gap: 2px; width: 100%; min-width: 0; padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit;
+  text-align: start; cursor: pointer;
+}
+.inbox-row-open:hover { background: var(--surface-2); }
+.inbox-row-open[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.inbox-row-top, .inbox-row-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
+.inbox-row-open .task-title { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.inbox-row-open :is(.status, .badge) { flex: none; white-space: nowrap; }
+.inbox-row-meta { flex: 1 1 10rem; min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+/* A wide list: each row on one line, its state last. */
+@container inbox-rows (min-width: 560px) {
+  .inbox-row-open { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+  .inbox-row-top, .inbox-row-sub { display: contents; }
+  .inbox-row-open .status { order: 1; }
+}
+.inbox-reading { margin-top: 4px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.inbox-reading:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.inbox-reading-h { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+/* A wide panel: the list and the selected request's pane side by side, each scrolling in itself. */
+@container inbox-panel (min-width: 720px) {
+  .inbox-workspace[data-reading] { position: relative; height: min(70vh, 640px); }
+  .inbox-workspace[data-reading] .inbox-rows { width: 40%; height: 100%; padding: 2px; overflow-y: auto; overscroll-behavior: contain; }
+  .inbox-workspace[data-reading] .inbox-reading {
+    position: absolute; top: 0; bottom: 0; inset-inline-end: 0; width: calc(60% - 12px); margin: 0;
+    overflow-y: auto; overscroll-behavior: contain;
+  }
+}
 .inbox-request p { margin: 4px 0 0; overflow-wrap: anywhere; }
+/* Like requests folded into one row (#2893): how many, where and what triage said, the fix of
+   their cause and Ignore all; its rows, under it, folded while it holds more than three. */
+.inbox-group.task { min-width: 0; padding: 0; border: 0; background: none; }
+.inbox-group-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2);
+}
+.inbox-group-toggle {
+  display: flex; flex: 1 1 16rem; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; min-height: 24px;
+  padding: 0; border: 0; border-radius: var(--radius-sm); background: none; color: var(--text); font: inherit;
+  text-align: start; cursor: pointer;
+}
+.inbox-group-toggle::before { content: "▾" / ""; display: inline-block; width: 1em; color: var(--muted); transition: transform 0.15s; }
+.inbox-group-toggle[aria-expanded="false"]::before { transform: rotate(-90deg); }
+.inbox-group-toggle .task-title { flex: 1 1 12rem; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.inbox-group-toggle .status { flex: none; white-space: nowrap; }
+.inbox-group-head .task-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
+.inbox-group > .form-error { margin: 4px 0 0; }
+.inbox-group-rows { margin: 4px 0 0 12px; padding: 0; }
+.inbox-group-rows[hidden] { display: none; }
+.inbox-group-undo.empty { padding: 0; }
+.inbox-group-undo .form-error { margin: 4px 0 0; overflow-wrap: anywhere; }
+/* Checking requests for a bulk action (#2893): a checkbox before each row and group of the list,
+   and the bar that acts on the checked ones the list shows, with how many and what became of
+   each. */
+.inbox-row-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.inbox-row-line > .inbox-row-open { flex: 1 1 0; width: auto; }
+.inbox-pick { flex: none; width: 18px; height: 18px; margin: 3px; accent-color: var(--accent); cursor: pointer; }
+.inbox-bulk {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0 0 8px; padding: 6px 8px;
+  border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--accent-soft);
+}
+.inbox-bulk[hidden] { display: none; }
+.inbox-bulk p { margin: 0; overflow-wrap: anywhere; }
+.inbox-bulk-count { flex: 1 1 14rem; min-width: 0; }
+.inbox-bulk-count:empty { display: none; }
+.inbox-bulk .task-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
+.inbox-bulk > .form-error, .inbox-bulk-done { flex: 1 1 100%; min-width: 0; }
+.inbox-bulk-done[hidden] { display: none; }
+.inbox-bulk-results ul { max-height: 12rem; margin: 4px 0 0; padding-inline-start: 18px; overflow-y: auto; font-size: 12.5px; }
+.inbox-bulk-results li { overflow-wrap: anywhere; }
+.inbox-bulk-refused { color: var(--danger); }
+/* A long list (#2893): its first rows, then Show more; the requests that came in since it was
+   drawn wait over it, behind "N new – show". */
+.inbox-fresh > button { margin: 0 0 8px; }
+.inbox-more { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 8px 0 0; }
+.inbox-more[hidden] { display: none; }
+.inbox-more p { margin: 0; }
 /* Who sent a request, apart from what they wrote (#2624): their name as code, isolated, so it can't
    pass for the standing after it nor reorder it; what they wrote folded, its hidden characters
    counted on the fold. */
@@ -1483,6 +1564,21 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-grade legend { overflow-wrap: anywhere; }
 .inbox-grade-choices { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .inbox-ignored { margin-top: 10px; }
+/* Snoozed requests (#2621): their fold over the Ignored one, the inline Undo a snooze leaves at
+   the list's place, the picked time's field, and the Inbox's states: loading, no match with
+   Clear filters, and a source that couldn't be read, with Retry. */
+.inbox-snoozed { margin-top: 10px; }
+.inbox-snoozed > summary { min-height: 24px; cursor: pointer; font-size: 13px; font-weight: 600; }
+.inbox-snoozed > .task-list { margin-top: 8px; }
+.inbox-snooze-undo.empty { padding: 0; }
+.inbox-snooze-undo .form-error { margin: 4px 0 0; overflow-wrap: anywhere; }
+.inbox-snooze-at { margin: 6px 0 0 24px; }
+.inbox-snooze-at[hidden] { display: none; }
+#inbox-snooze-dialog .check { display: flex; align-items: center; gap: 6px; min-height: 24px; }
+.inbox-no-match, .inbox-retry { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0 0 8px; }
+.inbox-no-match[hidden], .inbox-retry[hidden] { display: none; }
+.inbox-no-match p { margin: 0; overflow-wrap: anywhere; }
+#inbox-sources-error { overflow-wrap: anywhere; }
 .inbox-how { margin: 0 0 8px; }
 .inbox-how > summary { min-height: 24px; cursor: pointer; font-size: 13px; }
 .inbox-how > p { margin: 4px 0 0; }

@@ -36761,11 +36761,12 @@ fn the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_a
 }
 
 /// Issue #2892: a request done elsewhere, in the Inbox panel. A request whose state is
-/// done_elsewhere shows a "Done elsewhere" chip and "Done elsewhere: {ref} {reason} {time}" from
+/// done_elsewhere shows a "Done elsewhere: {outcome}" chip on its row (#2893), "Done elsewhere"
+/// alone for a reason the page doesn't know, and "Done elsewhere: {ref} {reason} {time}" from
 /// its done_elsewhere object ({reason, ref, at}, at in RFC 3339), for each reason; it counts in no
 /// badge or count (waiting, changes to sign off, Ignored, the counts the panel keeps); its actions
-/// are any request's, and Triage again brings it back to count again (tests/inbox.test.cjs's
-/// done-elsewhere section, run in node).
+/// are any request's but Snooze…, and Triage again brings it back to count again
+/// (tests/inbox.test.cjs's done-elsewhere section, run in node).
 #[test]
 fn a_request_done_elsewhere_says_why_counts_nowhere_and_can_be_brought_back() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
@@ -36779,6 +36780,150 @@ fn a_request_done_elsewhere_says_why_counts_nowhere_and_can_be_brought_back() {
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(
         stdout.starts_with("ok: a request done elsewhere"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2893: the Inbox panel's compact rows and reading pane. Each request is one row, a
+/// button showing what it is about, its state (done elsewhere, with what became of it), why it
+/// is the owner's, how many hidden characters its text holds, and where, when and in how many
+/// messages it was asked; a click selects it and shows its reading pane, which holds the rest,
+/// and a second click closes it, one pane at a time. Each list is one tab stop, the row last
+/// used: Up, Down, Home and End move between the rows' buttons, the Ignored fold's only while it
+/// is open, and leave keys with a modifier to the browser; Enter opens the row's pane and moves
+/// focus into it, where the arrows are its own, and Escape there goes back to the row. A request
+/// gone from the Inbox is no longer selected, and a selected one folded away lays out nothing
+/// beside the list (tests/inbox.test.cjs's reading-pane section, run in node).
+#[test]
+fn the_inbox_rows_open_a_reading_pane_and_move_by_keyboard() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("reading-pane")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: a click on an Inbox row"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2893: like requests in the Inbox panel fold into one group row. Requests with the same
+/// reason, repository (or place), state and triage outcome show as one row saying how many, where
+/// and what triage said ("110 review requests in widgets · no handler takes pull request reviews
+/// there"), folded while it holds more than three, its compact rows newest first once opened and
+/// reached by the arrow keys only then. Its fix ("Add a pr-review handler for widgets…") opens
+/// the handler dialog with the built-in picked and the repository named in each action's
+/// policies, and saves nothing. Ignore all asks first, naming how many, sends nothing on Cancel,
+/// then every ID in one call to POST /api/inbox/bulk, says "Ignoring…" meanwhile, shows
+/// a failed call or a refused request with why, and leaves an inline Undo where the group was,
+/// with focus on it, which brings them back in one call (tests/inbox.test.cjs's groups section,
+/// run in node).
+#[test]
+fn like_inbox_requests_fold_into_a_group_with_its_fix_and_ignore_all_with_undo() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("groups")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: like Inbox requests fold into one group row"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2893: selecting Inbox requests and acting on them together. Each row and group of the
+/// list has a checkbox, a filter or the find that hides a checked request unchecks it, the bar
+/// counts those shown and those hidden, and Ignore and Triage again send only the checked
+/// requests shown, in one bulk call, saying what became of each; ignoring more than one asks
+/// first, and an inline Undo in the bar brings those ignored back.
+#[test]
+fn inbox_selection_counts_hidden_rows_unchecks_them_and_bulk_acts_only_on_checked_shown_rows() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("selection")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: each Inbox row and group has a checkbox"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2893: paging and calm live updates in the Inbox. The list draws its first 50 rows or
+/// groups, then Show 50 more, which keeps the focus and lets the keyboard and the checkboxes
+/// work across pages; a live update holds newcomers behind "N new – show" and, while the
+/// pointer or the focus is in the list, moves and removes no row until both have left it.
+#[test]
+fn a_long_inbox_pages_by_50_and_live_updates_move_no_row_under_the_pointer_or_focus() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("paging")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: a long Inbox draws its first 50 rows"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2621: Snooze in the Inbox. The reading pane's Snooze…, a group's Snooze all N… and the
+/// selection bar's Snooze N requests… open one dialog that asks until when (new activity, in an
+/// hour, tomorrow or Monday at 09:00 local time, or a time picked after now, said under its field
+/// otherwise), send the IDs and the time (in milliseconds since the Unix epoch, or "activity")
+/// in one POST /api/inbox/bulk call, its button saying "Snoozing…" meanwhile and a failure in
+/// the dialog. The requests the agent lists apart as snoozed fold under Snoozed, and an inline
+/// Undo where they were sends them back (unsnooze); a snoozed request offers Stop snoozing.
+#[test]
+fn inbox_snooze_asks_until_when_folds_the_requests_and_leaves_an_inline_undo() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("snooze")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: Snooze… on a request, Snooze all N… on a group"),
+        "{stdout}"
+    );
+}
+
+/// Issue #2621: the Inbox's four states each look their own. Loading says so after a second (or
+/// at once on Retry); empty says "Nothing waits for you · checked … · Teams, GitHub OK" only
+/// when the Inbox was read and every source answered; a source that couldn't be read is named in
+/// an alert with Retry, and the Inbox's own read error shows with Retry, neither ever as an empty
+/// Inbox; and when the filters or the find hide every request, Clear filters shows them again.
+#[test]
+fn the_inbox_loading_empty_no_match_and_source_error_states_are_distinct() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("states")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: the Inbox's loading, empty, no-match and source-error states"),
         "{stdout}"
     );
 }

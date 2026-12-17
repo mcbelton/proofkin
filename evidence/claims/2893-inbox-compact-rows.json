@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-COMPACT-ROWS",
+      "area": "inbox",
+      "claim": "The Inbox panel lists each request as a compact row (#2893): one button showing what it is about, its state (a request done elsewhere saying what became of it), a chip saying why it is the owner's (Review requested, Mentions you, Assigned to you or Message to you, none for a reason the page doesn't know), how many hidden characters its text holds, and where, when and in how many messages it was asked. A click selects it and shows its reading pane, with the rest of what the request's card showed: who sent it and their standing, why it came back or is done elsewhere, what they wrote, its triage, places and grade, its actions and what its handlers did. A second click closes it, and one request is read at a time; on a wide panel the pane shows beside the list, on a narrow one under its row. Each list is one tab stop, the row last used: Up, Down, Home and End move between the rows' buttons (the Ignored fold's only while it is open), keys with a modifier are left to the browser, Enter opens the row's pane and moves focus into it, and Escape there goes back to the row. A request gone from the Inbox is no longer selected.",
+      "tests": [
+        "ui::the_inbox_rows_open_a_reading_pane_and_move_by_keyboard",
+        "ui::the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_and_grade"
+      ]
+    },
+    {
+      "id": "INBOX-REQUEST-ASK",
+      "area": "inbox",
+      "claim": "GET /api/inbox answers each request's ask (#2893): why it is the owner's, by its newest item that says (a review request, a mention, an assignment or a direct message, the item's own ask or the standing one it carries), or null when none does. The panel shows it as the row's reason chip.",
+      "tests": [
+        "lib::inbox::view::a_request_says_why_it_is_the_owners_by_its_newest_ask"
+      ]
+    }
+  ]
+}

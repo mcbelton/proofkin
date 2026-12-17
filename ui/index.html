@@ -674,15 +674,57 @@
           <p class="muted small">Requests come from Teams, mail, GitHub and Azure Boards. Proofkin's rules triage them first, then your model. Each Inbox action acts by its policy: under the request, you grade what it drafted in practice, sign off or decline what waits for your sign-off, and undo a change where its host allows. You can also ignore a request, have it triaged again, open it where it was asked, or grade its triage.</p>
         </details>
         <p class="small" id="inbox-off" hidden>The Inbox is off: no connected repository is on for it, so nothing new comes in. Turn it on for a repository with its Inbox settings, under <a href="#settings/github">GitHub and the tracker</a>.</p>
+        <p class="muted small" id="inbox-loading" role="status"></p>
         <p class="form-error" id="inbox-error" role="alert"></p>
+        <p class="form-error" id="inbox-sources-error" role="alert"></p>
+        <div class="inbox-retry" id="inbox-retry-row" hidden>
+          <button type="button" class="btn small" id="inbox-retry" data-icon="refresh" title="Read the Inbox again, with what its sources answered at their last look">Retry</button>
+        </div>
         <p class="small" id="inbox-triage-error" hidden></p>
-        <p class="muted small" id="inbox-empty" hidden>Nothing asked of you yet. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.</p>
+        <p class="muted small" id="inbox-empty" hidden>Nothing waits for you.</p>
         <div class="task-filter-host" id="inbox-filter-host" hidden></div>
-        <ol class="task-list" id="inbox-list"></ol>
-        <details class="inbox-ignored" id="inbox-ignored" hidden>
-          <summary id="inbox-ignored-summary">Ignored</summary>
-          <ol class="task-list" id="inbox-ignored-list"></ol>
-        </details>
+        <div class="inbox-no-match" id="inbox-no-match" hidden>
+          <p class="muted small" id="inbox-no-match-text">No request matches the filters or the find.</p>
+          <button type="button" class="btn small" id="inbox-clear-filters" title="Turn off the Inbox's filters and clear the find, to show every request again">Clear filters</button>
+        </div>
+        <div class="inbox-bulk" id="inbox-bulk" role="group" aria-label="Selected requests" hidden>
+          <p class="small inbox-bulk-count" id="inbox-bulk-count" role="status"></p>
+          <div class="task-actions">
+            <button type="button" class="btn small" id="inbox-bulk-snooze" title="Put the checked requests the list shows away until a time you choose, or until there's new activity: Undo brings them back">Snooze…</button>
+            <button type="button" class="btn small" id="inbox-bulk-ignore" title="Ignore the checked requests the list shows: each stays ignored until someone asks you directly again or you stop ignoring it">Ignore</button>
+            <button type="button" class="btn small" id="inbox-bulk-triage" data-icon="refresh" title="Have the checked requests the list shows triaged again at the agent's next look">Triage again</button>
+            <button type="button" class="btn small" id="inbox-bulk-clear">Clear selection</button>
+          </div>
+          <p class="form-error" id="inbox-bulk-error" role="alert"></p>
+          <div class="inbox-bulk-done" id="inbox-bulk-done" hidden>
+            <p class="small" id="inbox-bulk-said" role="status" tabindex="-1"></p>
+            <div id="inbox-bulk-undo"></div>
+            <details class="inbox-bulk-results" id="inbox-bulk-results">
+              <summary>Each request's result</summary>
+              <ul id="inbox-bulk-list"></ul>
+            </details>
+          </div>
+        </div>
+        <div class="inbox-fresh" id="inbox-fresh" role="status">
+          <button type="button" class="btn small" id="inbox-fresh-show" title="Add the requests that came in since the list was drawn, each in its place" hidden></button>
+        </div>
+        <div class="inbox-workspace" id="inbox-workspace">
+          <div class="inbox-rows" id="inbox-rows">
+            <ol class="task-list" id="inbox-list" aria-label="Requests"></ol>
+            <div class="inbox-more" id="inbox-more" hidden>
+              <p class="muted small" id="inbox-more-count"></p>
+              <button type="button" class="btn small" id="inbox-more-show" title="Add the next rows of the list under these">Show more</button>
+            </div>
+            <details class="inbox-snoozed" id="inbox-snoozed" hidden>
+              <summary id="inbox-snoozed-summary">Snoozed</summary>
+              <ol class="task-list" id="inbox-snoozed-list" aria-label="Snoozed requests"></ol>
+            </details>
+            <details class="inbox-ignored" id="inbox-ignored" hidden>
+              <summary id="inbox-ignored-summary">Ignored</summary>
+              <ol class="task-list" id="inbox-ignored-list" aria-label="Ignored requests"></ol>
+            </details>
+          </div>
+        </div>
         <section class="inbox-tallies" aria-labelledby="inbox-tallies-h">
           <h3 id="inbox-tallies-h">How often triage was right</h3>
           <p class="muted small">By your grades, per kind of request, for as long as the Inbox keeps them.</p>
@@ -3978,6 +4020,31 @@
           <button type="button" class="btn" id="inbox-handler-cancel">Cancel</button>
           <button type="submit" class="btn primary" id="inbox-handler-save" data-icon="save" disabled>Add handler</button>
         </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="inbox-snooze-dialog" aria-labelledby="inbox-snooze-dialog-h">
+    <form id="inbox-snooze-form" novalidate>
+      <h2 id="inbox-snooze-dialog-h">Snooze</h2>
+      <p class="muted small" id="inbox-snooze-what"></p>
+      <fieldset class="field" aria-describedby="inbox-snooze-hint">
+        <legend>Until</legend>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-activity" value="activity"><span>There's new activity on it</span></label>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-hour" value="hour"><span>In an hour</span></label>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-tomorrow" value="tomorrow" checked><span>Tomorrow at 09:00</span></label>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-monday" value="monday"><span>Monday at 09:00</span></label>
+        <label class="check"><input type="radio" name="inbox-snooze-until" id="inbox-snooze-pick" value="pick"><span>A time you pick</span></label>
+        <div class="inbox-snooze-at" id="inbox-snooze-at-field" hidden>
+          <label class="field"><span>Date and time</span><input id="inbox-snooze-at" type="datetime-local" aria-describedby="inbox-snooze-at-error"></label>
+          <p class="form-error field-error" id="inbox-snooze-at-error" role="alert"></p>
+        </div>
+        <p class="muted small" id="inbox-snooze-hint">Snoozed requests wait under Snoozed and come back to the list at that time. Undo brings them back now.</p>
+      </fieldset>
+      <p class="form-error" id="inbox-snooze-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="inbox-snooze-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="inbox-snooze-save" disabled>Snooze</button>
       </div>
     </form>
   </dialog>

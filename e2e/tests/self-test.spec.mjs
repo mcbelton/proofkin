@@ -200,6 +200,19 @@ test.describe("focus not obscured (rule 3)", () => {
     expect(await page.evaluate(() => [document.querySelector("#pane").scrollTop, document.activeElement === document.body])).toEqual([0, true]);
   });
 
+  test("leaves alone a control laid out beside the scroller it sits in, as the Inbox's reading pane is", async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 16px/1.4 sans-serif; margin: 8px; }</style></head><body><main>
+      <div style="position: relative; height: 200px">
+        <div id="rows" style="width: 40%; height: 100%; overflow-y: auto">
+          <button type="button" id="row">Row</button>
+          <div style="height: 400px"></div>
+          <div style="position: absolute; top: 0; right: 0; width: 55%"><button type="button" id="read">Read</button></div>
+        </div>
+      </div></main></body></html>`);
+    expect(await focusFailures(page, { root: "body" })).toEqual([]);
+  });
+
   test("fails a control out of view only when each move to it leaves it so, not when the page moved once on its own", async ({ page }) => {
     /** A page whose #late, as it takes the focus, has 1200 px drawn above it a moment later:
      * the first time only, or `every` time. */

@@ -729,6 +729,9 @@ if (typeof document === "object" && typeof window === "object" && document.addEv
       onChange: () => {
         if (typeof renderTasks === "function") renderTasks();
         if (typeof panePagesFindChanged === "function") panePagesFindChanged();
+        // The Inbox pages the rows the find keeps, and a find that hides a checked request
+        // unchecks it (#2893).
+        if (typeof renderInbox === "function") renderInbox();
       },
     });
   }, { once: true });

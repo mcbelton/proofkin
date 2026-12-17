@@ -81,7 +81,7 @@ async function loadState() {
     typeof loadDevelop === "function" ? loadDevelop() : null,
     typeof loadDevelopAfter === "function" ? loadDevelopAfter() : null,
     typeof loadIdeas === "function" ? loadIdeas() : null,
-    typeof loadInbox === "function" ? loadInbox() : null,
+    typeof loadInbox === "function" ? loadInbox({ live: true }) : null,
     typeof loadInboxHandlers === "function" ? loadInboxHandlers() : null,
     typeof loadInboxAssigned === "function" ? loadInboxAssigned() : null,
     typeof loadTunnel === "function" ? loadTunnel() : null]);
@@ -578,8 +578,9 @@ function init() {
     loadInvites(); // Expiries and invites changed through the CLI.
     // The stand-in decides on questions from Teams and peers while you are away.
     if (typeof loadStandinLog === "function") loadStandinLog();
-    // The Inbox (#2192) gathers and triages requests in the background.
-    if (typeof loadInbox === "function") loadInbox();
+    // The Inbox (#2192) gathers and triages requests in the background: a live update, which
+    // moves no row under the pointer or the focus (#2893).
+    if (typeof loadInbox === "function") loadInbox({ live: true });
   }, 20000);
   $("#run-close").addEventListener("click", () => $("#run-dialog").close());
   $("#graph-close").addEventListener("click", () => $("#graph-dialog").close());
@@ -709,7 +710,7 @@ function init() {
     openScheduleDialog();
   });
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#run-stats-dialog", "#playbook-dialog",
-    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#inbox-assigned-dialog", "#pr-dialog", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
+    "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#inbox-assigned-dialog", "#inbox-snooze-dialog", "#pr-dialog", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",

@@ -1515,7 +1515,7 @@ async fn done_elsewhere_requests_are_left_out_of_counts_and_a_new_direct_ask_bri
         .collect();
     assert_eq!(listed, [alice.about(&pull(WIDGETS, 13)).id]);
     // The panel's counts and the Inbox's badge (its waiting count) leave it out.
-    let counts = crate::inbox::view::counts(&requests.requests);
+    let counts = crate::inbox::view::counts(&requests.requests, secs_at("2026-12-15 10:00"));
     let total: u64 = counts.values().filter_map(Value::as_u64).sum();
     assert_eq!(total, 1);
     assert!(!counts.contains_key("done_elsewhere"));
@@ -1985,6 +1985,33 @@ fn looks_come_more_often_while_away_and_less_often_after_a_quiet_while() {
     assert_eq!(pace(1, true, false), 60);
     assert_eq!(pace(30, false, true), 3600);
     assert_eq!(pace(120, false, true), 7200);
+}
+
+/// A source's failed look is kept with why and when (#2621), so the Inbox's list shows it apart
+/// from an empty Inbox, and the next look that reads it all forgets it.
+#[tokio::test]
+async fn a_failed_look_is_kept_until_a_look_reads_the_source_again() {
+    let mut alice = Alice::new(600);
+    alice.connect(WIDGETS, octo(), RepoChange::default());
+    alice.only(&[Source::Github], 5);
+    alice.at("2026-12-15 09:00").await;
+    let state = alice.state();
+    let checked = state.checked(Source::Github);
+    assert_eq!(checked.last, Some(secs_at("2026-12-15 09:00")));
+    let failed = checked.failed.expect("the failed look is kept");
+    assert_eq!(
+        (failed.at, failed.partial),
+        (secs_at("2026-12-15 09:00"), false)
+    );
+    assert!(!failed.why.is_empty());
+    assert_eq!(state.checked(Source::Teams).failed, None);
+
+    serve(&alice, "Tue, 15 Dec 2026 09:30:00 GMT", &[]);
+    alice.at("2026-12-15 09:30").await;
+    let state = alice.state();
+    let checked = state.checked(Source::Github);
+    assert_eq!(checked.last, Some(secs_at("2026-12-15 09:30")));
+    assert_eq!(checked.failed, None);
 }
 
 /// Teams: Alice's own message in a chat, and her reply in a channel's thread, answer what was

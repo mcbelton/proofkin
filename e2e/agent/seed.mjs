@@ -131,7 +131,8 @@ export const UNTRUSTED = {
  * acme/app connected to the GitHub CLI's account (the profile's own, so nothing else changes),
  * its Inbox settings, off, so no source looks, and requests already triaged, so triage leaves
  * them as they are: two waiting for the owner, one asked in two places, one for their
- * information, graded, one from outside whose text is hostile (UNTRUSTED), and one ignored.
+ * information, graded, one from outside whose text is hostile (UNTRUSTED), and one ignored; the
+ * two waiting say why they are the owner's (a review request, a mention), as their rows show.
  * Its handlers (#2188): one on, whose run on the first
  * request left a practice draft to grade, an approval waiting for the owner's sign-off and a
  * comment made, and which follows the board's issue #101, its next look an hour away, so nothing
@@ -166,14 +167,14 @@ export function inboxFiles(now) {
           id: "1a2b3c4d", state: "waiting", revision: 1,
           items: [
             item("mail", "m1", 7200, bob, "Inbox", "Passkey review", "Could you review the passkey sign in before Friday?"),
-            item("github", "n1", 3600, bob, "github.com/acme/app", "Review requested: passkey sign in",
-              "Bob asked for your review.", "https://github.com/acme/app/pull/12"),
+            { ...item("github", "n1", 3600, bob, "github.com/acme/app", "Review requested: passkey sign in",
+              "Bob asked for your review.", "https://github.com/acme/app/pull/12"), ask: "review_request" },
           ],
           triage: triage("act", "github.com/acme/app", 90, "Bob asks you to review pull request 12 before Friday.", "Review the passkey sign in"),
         },
         {
           id: "2b3c4d5e", state: "waiting", revision: 1,
-          items: [item("teams", "t1", 1800, ana, "19:design@thread.v2", "", "Can the login page ship this week?")],
+          items: [{ ...item("teams", "t1", 1800, ana, "19:design@thread.v2", "", "Can the login page ship this week?"), ask: "mention" }],
           triage: triage("act", null, 60, "A question about when the login page ships.", "When does the login page ship", "copilot"),
         },
         {

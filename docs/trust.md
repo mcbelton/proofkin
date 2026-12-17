@@ -344,6 +344,23 @@ section is the source.
   Board items' **Suggest next** shows the model's suggestions the same way: as text, each
   marked as the model's, with no link or markup, and its **Draft with a model…** fills in
   Describe only from issue numbers and the target's known shapes, sending nothing.
+- **The Inbox's list shows the sender's text only through the Markdown renderer, and a fix
+  saves nothing** ([#2893](https://github.com/mcbelton/proofkin/issues/2893)).
+  - *The sender's text stays untrusted.* A request's headline, place and what they wrote are
+    outside text in the compact rows, the groups' lines and the reading pane alike, never
+    instructions and never trusted because they are shown in a new layout. They are drawn only
+    by the untrusted Markdown renderer, which blocks remote images, shows each link's host and
+    reveals hidden characters, so no row, chip, group or button is built from them with
+    `innerHTML` or as a control. A group is made of what Proofkin knows (the reason, the place
+    and the triage outcome), and a chip and a count are Proofkin's own words
+    ([the Inbox panel](inbox.md#the-inbox-panel)).
+  - *A fix action saves nothing until the owner saves.* A group's **Add a pr-review handler
+    for widgets…** only opens Add a handler with the handler and repository filled in. Nothing
+    is added, turned on or sent until the owner saves it, with its policies as for any handler
+    ([groups of like requests](inbox.md#groups-of-like-requests),
+    [security-sensitive UX](ux-guidelines.md#security-sensitive-ux)). **Ignore all** and a bulk
+        **Ignore** of more than one request ask first, every bulk action acts only on the selected
+        rows that are shown, and an ignore keeps an inline **Undo**.
 - **What posts can't carry** ([#2711](https://github.com/mcbelton/proofkin/issues/2711)). The
   Markdown Proofkin posts on GitHub or Azure Repos from a model's words goes through an
   outbound filter: images and HTML media become *(image removed: host)*, HTML comments are

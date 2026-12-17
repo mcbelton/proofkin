@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-PAGING",
+      "area": "inbox",
+      "claim": "The Inbox panel's list shows its first 50 rows or groups (#2893), then Show 50 more under them with how many it shows of how many; the focus stays on the button while more are left and moves to the first row added once none are. The keyboard and the checkboxes work across the rows shown. A live update holds requests that came in behind \"N new – show\" (a polite status), which adds them in their places and moves the focus to the first; while the pointer or the focus is in the list, it moves and removes no row there, and it is drawn once both have left.",
+      "tests": [
+        "ui::a_long_inbox_pages_by_50_and_live_updates_move_no_row_under_the_pointer_or_focus"
+      ]
+    }
+  ]
+}

@@ -53,8 +53,8 @@ pub mod view;
 pub use refs::Ref;
 pub use repos::{ChannelRef, InboxRepos, RepoChange, RepoSettings, WorkItems};
 pub use requests::{
-    Added, Back, DoneElsewhere, Fact, Grade, Held, Place, Reason, Request, Requests, State, Triage,
-    Verdict, Watch,
+    Added, Back, DoneElsewhere, Fact, Grade, Held, Place, Reason, Request, Requests, Snooze, State,
+    Triage, Verdict, Watch,
 };
 
 /// A day, in seconds.

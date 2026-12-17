@@ -32,7 +32,7 @@ async function api(p, options = {}) {
 }
 
 const toasts = [];
-const sandbox = Object.assign(loadApp({}, statement("let github =")), {
+const sandbox = Object.assign(loadApp({}, statement("let github ="), statement("const undoOffers")), {
   document, Node, HTMLElement: Element, console, api, crypto: globalThis.crypto,
   toast: (text, kind) => toasts.push({ text, kind }),
   stamp: (ms) => `at ${ms}`,
@@ -51,11 +51,21 @@ const panel = $("#inbox-panel");
 const rows = () => $("#inbox-list").querySelectorAll("li.inbox-request");
 const ignoredRows = () => $("#inbox-ignored-list").querySelectorAll("li.inbox-request");
 const rowOf = (id) => panel.querySelector(`[data-request="${id}"]`);
+// Request `id`'s row, selected so its reading pane shows (#2893).
+const readRow = (id) => {
+  const open = rowOf(id).querySelector(".inbox-row-open");
+  if (open.getAttribute("aria-expanded") !== "true") open.click();
+  return rowOf(id);
+};
+const meta = (li) => words(li.querySelector(".inbox-row-meta"));
+const reason = (li) => (li.querySelector(".inbox-reason") ? words(li.querySelector(".inbox-reason")) : null);
 const title = (li) => words(li.querySelector(".task-title"));
 const chip = (li) => words(li.querySelector(".status"));
-const lines = (li) => li.querySelectorAll("p").filter((p) => p.textContent).map(words);
-const actions = (li) => li.querySelector(".task-actions").children.map(words);
-const control = (li, key) => li.querySelector(`[data-inbox-focus="${key}"]`);
+// What a request's reading pane says, offers and holds: each selects its row first (#2893).
+const lines = (li) => readRow(li.dataset.request).querySelectorAll("p").filter((p) => p.textContent).map(words);
+const actions = (li) => readRow(li.dataset.request).querySelector(".task-actions").children.map(words);
+const control = (li, key) => readRow(li.dataset.request).querySelector(`[data-inbox-focus="${key}"]`);
+const rowButton = (id) => rowOf(id).querySelector(".inbox-row-open");
 const deferred = () => {
   let release;
   const answered = new Promise((resolve) => { release = resolve; });
@@ -71,6 +81,7 @@ const place = (more) => ({ source: "github", source_name: "GitHub", where: "gith
 const review = {
   id: "a1b2c3d4", state: "waiting", revision: 2, asked_ms: 9000,
   headline: "Review the passkey sign-in <b>before</b> Friday", from: "Bob Example", standing: "organization", item_count: 2,
+  ask: "review_request",
   places: [
     place({ source: "mail", source_name: "mail", where: "Inbox", at_ms: 8000 }),
     place({ link: "https://github.com/acme/app/pull/12", at_ms: 9000 }),
@@ -81,14 +92,14 @@ const review = {
 };
 const question = {
   id: "b2c3d4e5", state: "waiting", revision: 1, asked_ms: 7000,
-  headline: "Can the login page ship this week?", from: "Ana Example", standing: "tenant", item_count: 1,
+  headline: "Can the login page ship this week?", from: "Ana Example", standing: "tenant", item_count: 1, ask: "mention",
   places: [place({ source: "teams", source_name: "Teams", where: "19:design@thread.v2", link: "javascript:alert(1)", at_ms: 7000 })],
   link: null, refs: [], account: null, triage: triage({ repo: null, confidence: 60, why: "A question about a date." }),
   graded: null, grades: [],
 };
 const notice = {
   id: "c3d4e5f6", state: "triaged", revision: 1, asked_ms: 6000,
-  headline: "The release notes are out", from: "Cy Example", item_count: 1,
+  headline: "The release notes are out", from: "Cy Example", item_count: 1, ask: "constructor",
   places: [place({ source: "mail", source_name: "mail", where: "Inbox", at_ms: 6000 })],
   link: null, refs: [], account: null, triage: triage({ verdict: "fyi", repo: null, confidence: 90, why: "For your information only." }),
   graded: { at_ms: 6500, revision: 1, verdict: "fyi", kind: null, repo: null, kind_right: true, repo_right: false },
@@ -164,22 +175,35 @@ async function everything() {
   assert.deepEqual(rows().map(chip), ["Waits for you", "Waits for you", "Not triaged yet", "Triaged"]);
   assert.equal(rows()[0].querySelector(".status").getAttribute("data-wait"), "person");
 
-  // A request: what it is about, as plain text; who asked, where and when; its triage and why,
-  // what is missing, and the owner's grade.
+  // A request is a compact row (#2893): what it is about, as plain text, and its state; why it
+  // is the owner's, a reason Proofkin doesn't know saying none; where and when it was asked, and
+  // in how many messages. Nothing more shows until it is selected.
   const [first, second, third, fourth] = rows();
   assert.equal(title(first), "Review the passkey sign-in <b>before</b> Friday");
   assert.deepEqual(panel.querySelectorAll("b"), [], "no markup from what people wrote");
   assert.equal(first.getAttribute("aria-labelledby"), "inbox-a1b2c3d4-title");
+  assert.deepEqual(rows().map(reason), ["Review requested", "Mentions you", null, null]);
+  assert.deepEqual(rows().slice(0, 3).map(meta), [
+    "GitHub in github.com/acme/app · at 9000 · 2 messages",
+    "Teams in 19:design@thread.v2 · at 7000 · 1 message",
+    "GitHub in github.com/acme/app · at 8500 · 1 message",
+  ]);
+  assert.equal(panel.querySelector(".inbox-reading"), null, "no request is read until one is selected");
+  assert.deepEqual(rows().map((li) => li.querySelector(".inbox-row-open").getAttribute("aria-expanded")), ["false", "false", "false", "false"]);
+  assert.equal($("#inbox-workspace").hasAttribute("data-reading"), false);
+
+  // Selected, its reading pane holds the rest: who asked and what Proofkin checked of them; its
+  // triage and why, what is missing, and the owner's grade.
   assert.deepEqual(lines(first), [
     "From Bob Example · Standing: your organization's mail domain",
-    "GitHub in github.com/acme/app · at 9000 · 2 messages",
     "Triage: needs action in github.com/acme/app. 80% sure, by copilot gpt-5, at 5000.",
     "Why: Bob asks you to review pull request 12.",
     "Missing: which branch",
     "Not graded yet.",
   ]);
+  assert.equal(words($("#inbox-a1b2c3d4-reading").querySelector("h3")), "Review the passkey sign-in <b>before</b> Friday");
   // Asked in two places, each with when, and a link to it where it has one.
-  const places = first.querySelector("details.inbox-places");
+  const places = readRow("a1b2c3d4").querySelector("details.inbox-places");
   assert.equal(words(places.querySelector("summary")), "Asked in 2 places");
   assert.deepEqual(places.querySelectorAll("li").map(words), [
     "mail in Inbox, at 8000",
@@ -192,20 +216,23 @@ async function everything() {
   assert.equal(open.getAttribute("target"), "_blank");
   assert.equal(open.getAttribute("rel"), "noopener");
   assert.equal(open.getAttribute("aria-label"), "Open it in GitHub (opens a new tab)");
-  // Nothing acts: Open, Ignore, Triage again and Grade… are all a request offers.
-  assert.deepEqual(actions(first), ["Open", "Ignore", "Triage again", "Grade…"]);
-  assert.deepEqual(actions(second), ["Ignore", "Triage again", "Grade…"]);
-  assert.deepEqual(actions(third), ["Ignore", "Triage again"], "no grade before a triage");
+  // Nothing acts: Open, Snooze…, Ignore, Triage again and Grade… are all a request offers.
+  assert.deepEqual(actions(first), ["Open", "Snooze…", "Ignore", "Triage again", "Grade…"]);
+  assert.deepEqual(actions(second), ["Snooze…", "Ignore", "Triage again", "Grade…"]);
+  assert.deepEqual(actions(third), ["Snooze…", "Ignore", "Triage again"], "no grade before a triage");
   assert.deepEqual(actions(ignoredRows()[0]), ["Stop ignoring", "Triage again", "Grade…"]);
   for (const li of [...rows(), ...ignoredRows()]) {
-    for (const button of li.querySelectorAll("button")) assert.equal(button.getAttribute("aria-describedby"), `${li.getAttribute("aria-labelledby")}`);
+    const row = readRow(li.dataset.request);
+    for (const button of row.querySelector(".inbox-reading").querySelectorAll("button")) {
+      assert.equal(button.getAttribute("aria-describedby"), `${row.getAttribute("aria-labelledby")}`);
+    }
   }
   // A link that isn't https isn't one.
+  readRow("a1b2c3d4");
   assert.deepEqual($("#inbox-list").querySelectorAll("a").map((a) => a.getAttribute("href")),
     ["https://github.com/acme/app/pull/12", "https://github.com/acme/app/pull/12"]);
   assert.deepEqual(lines(second), [
     "From Ana Example · Standing: same tenant: Teams checked they are in your organization's Microsoft 365 tenant",
-    "Teams in 19:design@thread.v2 · at 7000",
     "Triage: needs action. 60% sure, by Proofkin's rules, at 5000.",
     "Why: A question about a date.",
     "Not graded yet.",
@@ -213,14 +240,15 @@ async function everything() {
   assert.equal(title(third), "No subject");
   assert.deepEqual(lines(third), [
     "Sender not named · Standing: not checked: nothing confirmed write access to the repository or your tenant",
-    "GitHub in github.com/acme/app · at 8500",
     "Not triaged yet: the agent triages it at its next look.",
   ]);
-  assert.deepEqual(lines(fourth).slice(2), [
+  assert.deepEqual(lines(fourth).slice(1), [
     "Triage: for your information. 90% sure, by Proofkin's rules, at 5000.",
     "Why: For your information only.",
     "Your grade: kind right, repository wrong.",
   ]);
+  // One request is read at a time: selecting one closes the one before.
+  assert.equal(panel.querySelectorAll(".inbox-reading").length, 1);
   // How often triage was right, per kind.
   assert.deepEqual($("#inbox-tallies").children.map(words), [
     "For your information: right 0% of the time, 0 of 1 (kind 1 of 1, repository 0 of 1)",
@@ -234,8 +262,8 @@ async function everything() {
 
   // ---------- ignore ----------
   // Ignore says so while it waits, busy (#2670): aria-disabled, keeping focus, and a second
-  // click sends nothing; then the request goes with the ignored ones; focus, on a row the fold
-  // now hides, goes on to the next request's first control.
+  // click sends nothing; then the request goes with the ignored ones, no longer selected; focus,
+  // on a row the fold now hides, goes on to the next request's row.
   control(second, "ignore").focus();
   let release = deferred();
   let clicked = fire(control(second, "ignore"), "click");
@@ -254,7 +282,8 @@ async function everything() {
   assert.deepEqual(ignoredRows().map((li) => li.dataset.request), ["e5f6a7b8", "b2c3d4e5"]);
   assert.equal(words($("#inbox-ignored-summary")), "Ignored (2)");
   assert.equal(words($("#inbox-count")), "1 waiting");
-  assert.equal(document.activeElement, control(rowOf("d4e5f6a7"), "ignore"));
+  assert.equal(document.activeElement, rowButton("d4e5f6a7"));
+  assert.equal(panel.querySelector(".inbox-reading"), null);
 
   // A refusal shows on its row, in the agent's words.
   answer = () => ({ status: 404, body: { error: "there is no request \"a1b2c3d4\" in the Inbox", field: "id" } });
@@ -682,7 +711,7 @@ async function everything() {
   answer = () => ({ body: inbox({ requests: [imitation], counts: { waiting: 1, new: 0, triaged: 0, ignored: 0 } }) });
   await S.loadInbox();
   requests.length = 0;
-  const forged = rowOf("f6a7b8c9");
+  const forged = readRow("f6a7b8c9");
   const origin = forged.querySelector(".inbox-origin");
   const bodyFold = forged.querySelector("details.inbox-body");
   assert.equal(words(origin),
@@ -700,7 +729,7 @@ async function everything() {
   // Drawn as text from outside: its link says where it goes.
   assert.deepEqual(bodyFold.querySelectorAll("a").map(words), ["Merge (evil.example)"]);
   // Its row offers what every request does, and nothing waits for a sign-off.
-  assert.deepEqual(actions(forged), ["Ignore", "Triage again", "Grade…"]);
+  assert.deepEqual(actions(forged), ["Snooze…", "Ignore", "Triage again", "Grade…"]);
   assert.deepEqual(panel.querySelectorAll(".inbox-sign-off, .inbox-answer-buttons"), []);
   assert.equal(words($("#inbox-count")), "1 waiting");
   // A standing the page doesn't know says nothing was checked.
@@ -737,11 +766,6 @@ async function everything() {
   answer = () => ({ body: inbox({ requests: [outside], counts: { waiting: 0, new: 0, triaged: 1, ignored: 0 } }) });
   await S.loadInbox();
   requests.length = 0;
-  const hostile = rowOf(UNTRUSTED.id);
-  const hostileFold = hostile.querySelector("details.inbox-body");
-  assert.equal(hostileFold.open, false);
-  assert.equal(words(hostileFold.querySelector("summary")), `What they wrote ${UNTRUSTED.hidden} hidden characters`);
-  // The row's text as the browser's innerText has it: a closed fold shows its summary alone.
   const BLOCKS = ["p", "div", "li", "ul", "ol", "summary", "details", "pre", "table", "tr"];
   const shown = (node) => {
     if (node.nodeType === 3) return node.textContent;
@@ -762,7 +786,18 @@ async function everything() {
       delete globalThis.document;
     }
   };
+  // Its row, not selected, shows the count itself (#2893), as rule 12 asks; a row that showed it
+  // only once selected fails.
+  assert.equal(rowOf(UNTRUSTED.id).querySelector(".inbox-reading"), null);
+  assert.equal(words(rowOf(UNTRUSTED.id).querySelector(".inbox-row-hidden")), `${UNTRUSTED.hidden} hidden characters`);
   assert.deepEqual(ruleTwelve(), []);
+  rowOf(UNTRUSTED.id).querySelector(".inbox-row-hidden").remove();
+  assert.equal(ruleTwelve().length, 1);
+  const hostile = readRow(UNTRUSTED.id);
+  const hostileFold = hostile.querySelector("details.inbox-body");
+  assert.equal(hostileFold.open, false);
+  assert.equal(words(hostileFold.querySelector("summary")), `What they wrote ${UNTRUSTED.hidden} hidden characters`);
+  // The row's text as the browser's innerText has it: a closed fold shows its summary alone.
   const drawn = hostileFold.querySelector("div.md");
   const all = (node) => [node, ...node.children.flatMap(all)];
   assert.deepEqual(all(hostile).filter((n) => ["img", "iframe", "object", "embed", "video", "audio", "source", "link", "script", "style"]
@@ -780,6 +815,9 @@ async function everything() {
   assert.equal(drawn.querySelectorAll(".md-hidden").length, UNTRUSTED.hidden);
   assert.match(words(drawn.querySelector(".md-hidden-count")), new RegExp(`^${UNTRUSTED.hidden} hidden characters `));
   // Rule 12 fails a row whose count shows only once the fold is open.
+  assert.deepEqual(ruleTwelve(), []);
+  hostile.querySelector(".inbox-row-hidden").remove();
+  assert.deepEqual(ruleTwelve(), [], "selected, its fold's summary says it");
   hostileFold.querySelector("summary .badge").remove();
   assert.equal(ruleTwelve().length, 1);
   assert.deepEqual(toasts, []);
@@ -826,15 +864,29 @@ async function doneElsewhere() {
   await S.loadInbox();
   requests.length = 0;
 
-  // Listed with the rest, after them, each under its own chip, never one that waits on you.
+  // Listed with the rest, after them, each under its own chip, never one that waits on you, which
+  // says what became of it on its row (#2893).
   assert.deepEqual(rows().map((li) => li.dataset.request), [review.id, notice.id, ...gone.map((r) => r.id)]);
   assert.deepEqual(ignoredRows().map((li) => li.dataset.request), [newsletter.id]);
+  assert.deepEqual(gone.map((r) => chip(rowOf(r.id))), [
+    "Done elsewhere: merged",
+    "Done elsewhere: closed",
+    "Done elsewhere: review not requested",
+    "Done elsewhere: issue closed",
+    "Done elsewhere: work item closed",
+    "Done elsewhere: unassigned",
+  ]);
   for (const r of gone) {
     const status = rowOf(r.id).querySelector(".status");
-    assert.equal(words(status), "Done elsewhere");
     assert.equal(status.className, "status done");
     assert.equal(status.getAttribute("data-wait"), null);
+    assert.ok(rowOf(r.id).hasAttribute("data-find-uncounted"), "the find bar counts it in none of its counts");
   }
+  assert.equal(rowOf(review.id).hasAttribute("data-find-uncounted"), false);
+  // An outcome the page doesn't know says only that it was done elsewhere.
+  const stateText = vm.runInContext("inboxStateText", sandbox);
+  assert.equal(stateText({ ...merged, done_elsewhere: { ...merged.done_elsewhere, reason: "constructor" } }), "Done elsewhere");
+  assert.equal(stateText({ ...merged, done_elsewhere: null }), "Done elsewhere");
   // Its reason line: what it names, what became of it and when, from `at` in RFC 3339 as the
   // agent writes it, in the time the card shows.
   const at = (time) => `at ${Date.parse(time)}`;
@@ -850,7 +902,8 @@ async function doneElsewhere() {
   // Counted nowhere: not waiting, nor its handler's change to sign off, nor the Ignored fold.
   assert.equal(words($("#inbox-count")), "1 waiting · 1 to sign off");
   assert.equal(words($("#inbox-ignored-summary")), "Ignored (1)");
-  // Its actions are any request's: only its chip and reason line differ.
+  // Its actions are any request's but Snooze…, which the agent refuses for it: only its chip and
+  // reason line differ.
   assert.deepEqual(actions(rowOf(merged.id)), ["Ignore", "Triage again", "Grade…"]);
 
   // Triage again brings it back: it counts again, and says nothing of where it was.
@@ -867,10 +920,1015 @@ async function doneElsewhere() {
   assert.deepEqual(JSON.parse(JSON.stringify(counts)), { waiting: 1, new: 1, triaged: 1, ignored: 1 });
   assert.deepEqual(toasts, []);
 
-  console.log("ok: a request done elsewhere shows Done elsewhere and why from its done_elsewhere object, counts in no badge or count, and Triage again brings it back to count again");
+  console.log("ok: a request done elsewhere shows Done elsewhere and what became of it on its row, and why from its done_elsewhere object, counts in no badge or count, and Triage again brings it back to count again");
 }
 
-(process.argv[2] === "done-elsewhere" ? doneElsewhere : everything)().catch((err) => {
+// ---------- the reading pane and the keyboard (#2893) ----------
+// A click on a row selects it, showing its reading pane under it (beside the list on a wide
+// panel, by the workspace's data-reading); a second click closes it. Each list is one tab stop:
+// Up, Down, Home and End move between the rows' buttons while one has focus, Enter opens the
+// row's pane and moves focus into it, and Escape there goes back to its row.
+async function readingPane() {
+  answer = () => ({ body: inbox() });
+  await S.loadInbox();
+  requests.length = 0;
+  const workspace = $("#inbox-workspace");
+  const key = async (node, k, more) => fire(node, "keydown", { key: k, ...more });
+  const stops = (list) => $(list).querySelectorAll(".inbox-row-open").map((b) => b.getAttribute("tabindex"));
+
+  // Selected by a click: its pane is under its row, which says it is open and what it controls.
+  await fire(rowButton("b2c3d4e5"), "click");
+  const pane = $("#inbox-b2c3d4e5-reading");
+  assert.ok(rowOf("b2c3d4e5").contains(pane));
+  assert.equal(pane.getAttribute("role"), "region");
+  assert.equal(pane.getAttribute("aria-labelledby"), "inbox-b2c3d4e5-heading");
+  assert.equal(rowButton("b2c3d4e5").getAttribute("aria-expanded"), "true");
+  assert.equal(rowButton("b2c3d4e5").getAttribute("aria-controls"), "inbox-b2c3d4e5-reading");
+  assert.ok(workspace.hasAttribute("data-reading"));
+  assert.equal(panel.querySelectorAll(".inbox-reading").length, 1);
+  // A refresh keeps it selected; clicked again, it closes.
+  await S.loadInbox();
+  requests.length = 0;
+  assert.ok($("#inbox-b2c3d4e5-reading"));
+  await fire(rowButton("b2c3d4e5"), "click");
+  assert.equal(panel.querySelector(".inbox-reading"), null);
+  assert.equal(rowButton("b2c3d4e5").getAttribute("aria-expanded"), "false");
+  assert.equal(rowButton("b2c3d4e5").getAttribute("aria-controls"), null);
+  assert.equal(workspace.hasAttribute("data-reading"), false);
+
+  // One tab stop per list: the row last used, else its first.
+  assert.deepEqual(stops("#inbox-list"), ["-1", "0", "-1", "-1"]);
+  assert.deepEqual(stops("#inbox-ignored-list"), ["0"]);
+  rowButton("a1b2c3d4").focus();
+  await key(rowButton("a1b2c3d4"), "ArrowDown");
+  assert.equal(document.activeElement, rowButton("b2c3d4e5"));
+  assert.deepEqual(stops("#inbox-list"), ["-1", "0", "-1", "-1"]);
+  await key(rowButton("b2c3d4e5"), "ArrowUp");
+  assert.equal(document.activeElement, rowButton("a1b2c3d4"));
+  assert.deepEqual(stops("#inbox-list"), ["0", "-1", "-1", "-1"]);
+  await key(rowButton("a1b2c3d4"), "ArrowUp");
+  assert.equal(document.activeElement, rowButton("a1b2c3d4"), "the first row stays first");
+  // The Ignored fold's rows are reached only while it is open.
+  await key(rowButton("a1b2c3d4"), "End");
+  assert.equal(document.activeElement, rowButton("c3d4e5f6"));
+  $("#inbox-ignored").open = true;
+  await fire($("#inbox-ignored"), "toggle");
+  await key(rowButton("c3d4e5f6"), "ArrowDown");
+  assert.equal(document.activeElement, rowButton("e5f6a7b8"));
+  await key(rowButton("e5f6a7b8"), "Home");
+  assert.equal(document.activeElement, rowButton("a1b2c3d4"));
+  // With a modifier, a key is the browser's.
+  await key(rowButton("a1b2c3d4"), "ArrowDown", { shiftKey: true });
+  assert.equal(document.activeElement, rowButton("a1b2c3d4"));
+
+  // Enter opens its pane and moves focus there; the arrows there are the pane's own.
+  await key(rowButton("a1b2c3d4"), "ArrowDown");
+  await key(rowButton("b2c3d4e5"), "Enter");
+  assert.equal(document.activeElement, $("#inbox-b2c3d4e5-reading"));
+  assert.equal(rowButton("b2c3d4e5").getAttribute("aria-expanded"), "true");
+  const retriage = control(rowOf("b2c3d4e5"), "retriage");
+  retriage.focus();
+  await key(retriage, "ArrowDown");
+  assert.equal(document.activeElement, retriage);
+  // Escape there goes back to its row, still open.
+  await key(retriage, "Escape");
+  assert.equal(document.activeElement, rowButton("b2c3d4e5"));
+  assert.ok($("#inbox-b2c3d4e5-reading"));
+  assert.deepEqual(stops("#inbox-list"), ["-1", "0", "-1", "-1"]);
+
+  // A selected ignored request read with its fold closed lays out nothing beside the list.
+  await fire(rowButton("e5f6a7b8"), "click");
+  assert.ok(workspace.hasAttribute("data-reading"));
+  $("#inbox-ignored").open = false;
+  await fire($("#inbox-ignored"), "toggle");
+  assert.equal(workspace.hasAttribute("data-reading"), false);
+  // A request gone from the Inbox is no longer selected.
+  answer = () => ({ body: inbox({ requests: [review, question] }) });
+  await S.loadInbox();
+  requests.length = 0;
+  assert.equal(panel.querySelector(".inbox-reading"), null);
+  assert.equal(vm.runInContext("inboxState.selected", sandbox), null);
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: a click on an Inbox row opens its reading pane and a second closes it; Up, Down, Home and End move between rows, Enter opens a row's pane and Escape goes back to its row");
+}
+
+// ---------- groups of like requests (#2893) ----------
+// Requests with the same reason, repository and triage outcome fold into one row saying how
+// many, where and what triage said, folded while it holds more than three, its rows newest
+// first. Its fix opens the handler dialog filled in and saves nothing; Ignore all asks first,
+// sends every ID in one call and leaves Undo where the group was.
+async function groups() {
+  mount(index, "section", 'class="settings-section" id="settings-inbox"');
+  mount(index, "dialog", 'id="inbox-handler-dialog"');
+  mount(index, "dialog", 'id="confirm-dialog"');
+  vm.runInContext('initInboxHandlers(); guardDialog($("#inbox-handler-dialog")); guardDialog($("#confirm-dialog"));', sandbox);
+  const WIDGETS = "github.com/acme/widgets";
+  const asked = (i) => ({
+    id: `f${String(i).padStart(7, "0")}`, state: "waiting", revision: 1, asked_ms: 20000 + i,
+    headline: `Review pull request ${i + 1}`, from: "Bob Example", standing: "organization", item_count: 1, ask: "review_request",
+    places: [place({ where: WIDGETS, link: `https://github.com/acme/widgets/pull/${i + 1}`, at_ms: 20000 + i })],
+    link: `https://github.com/acme/widgets/pull/${i + 1}`, refs: [], account: WIDGETS,
+    triage: triage({ repo: WIDGETS, why: "No handler takes pull request reviews." }), graded: null, grades: [],
+  });
+  const many = Array.from({ length: 110 }, (_, i) => asked(i));
+  const ids = many.map((r) => r.id);
+  const newestFirst = [...ids].reverse();
+  let listed = [review, ...many, question];
+  const answering = (more = {}) => (call, sent) => {
+    if (call === "GET /api/inbox") return { body: inbox({ requests: listed, counts: {} }) };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    if (more[call]) return more[call](sent);
+    return assert.fail(`no answer for ${call}`);
+  };
+  answer = answering();
+  await S.loadInbox();
+  requests.length = 0;
+  const group = () => panel.querySelector("li.inbox-group");
+  const toggle = () => group().querySelector(".inbox-group-toggle");
+  const groupRows = () => group().querySelector(".inbox-group-rows");
+  const groupButtons = () => group().querySelector(".task-actions").children;
+
+  // One row for the 110, with how many, where and why, its fix, Snooze all and Ignore all; the
+  // others stay rows.
+  assert.equal(panel.querySelectorAll("li.inbox-group").length, 1);
+  assert.equal(words(group().querySelector(".task-title")), "110 review requests in widgets · no handler takes pull request reviews there");
+  assert.equal(words(group().querySelector(".status")), "Waits for you");
+  assert.deepEqual(groupButtons().map(words), ["Add a pr-review handler for widgets…", "Snooze all 110…", "Ignore all 110"]);
+  assert.equal(group().getAttribute("aria-labelledby"), toggle().querySelector(".task-title").id);
+  for (const b of groupButtons()) assert.equal(b.getAttribute("aria-describedby"), toggle().querySelector(".task-title").id);
+  assert.deepEqual($("#inbox-list").children.filter((li) => li.dataset.request).map((li) => li.dataset.request).sort(), [review.id, question.id].sort());
+  // Folded, its rows are there for the find bar but not shown, nor reached by the arrow keys.
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  assert.equal(toggle().getAttribute("aria-controls"), groupRows().id);
+  assert.equal(groupRows().hidden, true);
+  assert.ok(group().hasAttribute("data-find-group"));
+  assert.deepEqual(groupRows().children.map((li) => li.dataset.request), newestFirst);
+  const top = $("#inbox-list").children.map((li) => li.dataset.request ?? `group:${li.dataset.group}`);
+  const reachable = () => Array.from(vm.runInContext("inboxRowButtons()", sandbox), (b) => b.dataset.row);
+  assert.deepEqual(reachable(), top);
+  // Opened, its compact rows show under it, newest first, and the arrows go through them.
+  toggle().focus();
+  await fire(toggle(), "click");
+  assert.equal(toggle().getAttribute("aria-expanded"), "true");
+  assert.equal(groupRows().hidden, false);
+  assert.equal(document.activeElement, toggle(), "focus stays on the group drawn again");
+  assert.equal(words(groupRows().children[0].querySelector(".task-title")), "Review pull request 110");
+  await fire(toggle(), "keydown", { key: "ArrowDown" });
+  assert.equal(document.activeElement, rowButton(newestFirst[0]));
+  await fire(rowButton(newestFirst[0]), "keydown", { key: "ArrowUp" });
+  assert.equal(document.activeElement, toggle());
+  // A refresh keeps it open; folded again, focus stays on it.
+  await S.loadInbox();
+  requests.length = 0;
+  assert.equal(groupRows().hidden, false);
+  await fire(toggle(), "click");
+  assert.equal(groupRows().hidden, true);
+  assert.equal(document.activeElement, toggle());
+
+  // ---------- its fix ----------
+  // Opens Add a handler with the pull request review built-in picked and widgets named in each of
+  // its actions' policies; it saves nothing, and Cancel goes back to the fix.
+  const ACTIONS = [
+    { action: "reply", about: "reply in the Teams thread it was asked in", policy: "practice" },
+    { action: "review", about: "comment on or review a pull request, in its threads", policy: "practice" },
+    { action: "approve", about: "approve a pull request, in your name", policy: "ask" },
+  ];
+  const PR_REVIEW = {
+    name: "pr-review", kind: "pr-review", about: "Someone asks you to review or approve a pull request", mode: "practice",
+    actions: { reply: { policy: "auto" }, review: { policy: "auto" }, approve: { policy: "ask" } },
+    settings: { max_lines: 1500, max_files: 60, max_reviews_per_day: 3 },
+  };
+  const handlers = {
+    handlers: [], actions: ACTIONS, policies: ["off", "practice", "ask", "auto"], places: [], builtins: [PR_REVIEW], auto_approvals_forbidden_by: null,
+  };
+  answer = answering({
+    "GET /api/inbox/actions": () => ({ body: handlers }),
+    "GET /api/standin": () => ({ body: { offer: { knowledge: [], skills: [], mcp: [] } } }),
+    "GET /api/inbox/repos": () => ({ body: { repos: [{ host: "github.com", slug: "acme/app", name: "github.com/acme/app", connected: true, on: true }] } }),
+    // The dialog asks for its Rule of Two's legs (tests/inbox_rule_of_two.test.cjs): none here.
+    "POST /api/inbox/actions/rule-of-two": () => ({ status: 404, body: { error: "not found" } }),
+  });
+  const fix = () => groupButtons()[0];
+  fix().focus();
+  await fire(fix(), "click");
+  await tick();
+  assert.deepEqual(requests.splice(0).filter((r) => !r.startsWith("POST /api/inbox/actions/rule-of-two")),
+    ["GET /api/inbox/actions", "GET /api/standin", "GET /api/inbox/repos"]);
+  const dialog = $("#inbox-handler-dialog");
+  assert.equal(dialog.open, true);
+  assert.equal(words($("#inbox-handler-h")), "Add a handler");
+  assert.equal($("#inbox-handler-builtin").value, "pr-review");
+  assert.equal($("#inbox-handler-kind").value, "pr-review");
+  const taken = $("#inbox-handler-actions").children.filter((row) => row.inputs.take.checked);
+  assert.deepEqual(taken.map((row) => row.dataset.action), ["reply", "review", "approve"]);
+  for (const row of taken) {
+    const named = row.repos.querySelectorAll(".inbox-handler-repo");
+    assert.deepEqual(named.map((r) => r.inputs.repo.value), [WIDGETS], `${row.dataset.action} names widgets`);
+    assert.equal(named[0].inputs.policy.value, row.inputs.policy.value, `${row.dataset.action} keeps its policy there`);
+  }
+  await fire($("#inbox-handler-cancel"), "click");
+  await tick();
+  assert.equal(dialog.open, false);
+  assert.deepEqual(requests.filter((r) => !r.startsWith("GET ") && !r.startsWith("POST /api/inbox/actions/rule-of-two")), [], "the fix saves nothing");
+  requests.length = 0;
+  assert.equal(document.activeElement, fix());
+  // Once a pull request review handler is made, the fix changes it instead.
+  S.inboxState.handlers = { ...handlers, handlers: [{ kind: "pr-review", builtin: "pr-review", on: true, actions: {} }] };
+  vm.runInContext("renderInbox()", sandbox);
+  assert.equal(words(fix()), "Change the pr-review handler for widgets…");
+
+  // ---------- Ignore all ----------
+  const ignoreAll = () => groupButtons().at(-1);
+  const confirmWith = (yes) => {
+    const confirm = $("#confirm-dialog");
+    assert.ok(confirm.open, "a confirmation is asked");
+    if (yes) confirm.returnValue = "ok";
+    confirm.close();
+  };
+  // It asks first, naming how many and where; Cancel sends nothing.
+  ignoreAll().focus();
+  let clicked = fire(ignoreAll(), "click");
+  await tick();
+  assert.equal(words($("#confirm-h")), "Ignore all 110 review requests in widgets?");
+  assert.equal(words($("#confirm-ok")), "Ignore all 110");
+  confirmWith(false);
+  await clicked;
+  assert.deepEqual(requests, []);
+  assert.ok(group());
+
+  // A failed call says why on the group, which stays.
+  answer = answering({ "POST /api/inbox/bulk": () => ({ status: 502, body: { error: "the agent is restarting" } }) });
+  clicked = fire(ignoreAll(), "click");
+  await tick();
+  confirmWith(true);
+  await clicked;
+  assert.equal(words(group().querySelector(".form-error")), "Couldn't ignore them: the agent is restarting");
+  assert.equal(group().querySelector(".form-error").getAttribute("role"), "alert");
+  requests.length = 0;
+
+  // Confirmed: every ID in one call, its button saying so meanwhile. Those ignored go; where the
+  // group was, Undo, with focus on it, and the one the agent refused named with why.
+  let release;
+  const sent = [];
+  answer = answering({
+    "POST /api/inbox/bulk": (body) => {
+      sent.push(body);
+      return new Promise((resolve) => { release = resolve; });
+    },
+  });
+  const at = $("#inbox-list").children.indexOf(group());
+  clicked = fire(ignoreAll(), "click");
+  await tick();
+  confirmWith(true);
+  await tick();
+  assert.equal(words(ignoreAll()), "Ignoring…");
+  assert.equal(ignoreAll().getAttribute("aria-disabled"), "true");
+  assert.deepEqual(sent, [{ action: "ignore", ids: newestFirst }]);
+  const refusedId = newestFirst[0];
+  listed = [review, ...many.map((r) => (r.id === refusedId ? r : { ...r, state: "ignored" })), question];
+  release({ body: { results: newestFirst.map((id) => (id === refusedId ? { id, ok: false, error: "it changed meanwhile" } : { id, ok: true })) } });
+  await clicked;
+  assert.equal(group(), null, "the one left is a row of its own");
+  assert.ok(rowOf(refusedId));
+  const undoItem = $("#inbox-list").children[at];
+  assert.ok(undoItem.getAttribute("class").split(" ").includes("inbox-group-undo"));
+  assert.equal(words(undoItem.querySelector(".undo-inline span")), "Ignored 110 review requests in widgets: Undo brings it back for 10 minutes.");
+  assert.equal(words(undoItem.querySelector(".form-error")), "1 couldn't be ignored: Review pull request 110: it changed meanwhile.");
+  const undo = undoItem.querySelector("[data-undo]");
+  assert.equal(document.activeElement, undo);
+  assert.equal(words($("#inbox-ignored-summary")), "Ignored (109)");
+  // A refresh keeps the Undo where it was, and its focus.
+  await S.loadInbox();
+  assert.equal($("#inbox-list").children[at].querySelector("[data-undo]"), undo);
+  assert.equal(document.activeElement, undo);
+  requests.length = 0;
+
+  // Undo stops ignoring those it ignored, in one call: the group is back, with focus on it.
+  answer = answering({
+    "POST /api/inbox/bulk": (body) => {
+      sent.push(body);
+      listed = [review, ...many, question];
+      return { body: { results: body.ids.map((id) => ({ id, ok: true })) } };
+    },
+  });
+  await fire(undo, "click");
+  assert.deepEqual(sent.at(-1), { action: "unignore", ids: newestFirst.filter((id) => id !== refusedId) });
+  assert.equal(panel.querySelector(".inbox-group-undo"), null);
+  assert.equal(words(group().querySelector(".task-title")), "110 review requests in widgets · no handler takes pull request reviews there");
+  assert.equal(document.activeElement, toggle());
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: like Inbox requests fold into one group row with how many, where and what triage said, its rows newest first; its fix opens the handler dialog filled in and saves nothing; Ignore all asks first, sends every ID in one bulk call, names those refused, and leaves an inline Undo that brings them back");
+}
+
+// ---------- selection and bulk actions (#2893) ----------
+// Each row and group of the list has a checkbox; the bar says how many of those shown are
+// checked and how many the filters hide, and a filter or the find that hides a checked request
+// unchecks it. Ignore N requests and Triage N again send only the checked requests the list
+// shows, in one call, and the bar says what became of each.
+async function selection() {
+  // The page's confirmation, which a bulk Ignore asks first.
+  mount(index, "dialog", 'id="confirm-dialog"');
+  vm.runInContext('guardDialog($("#confirm-dialog"));', sandbox);
+  // The page's toolbar (ui/pane-sections.js) and find bar (ui/pane-find.js), as on the page.
+  sandbox.URLSearchParams = URLSearchParams;
+  for (const file of ["pane-filter.js", "pane-find.js", "pane-sections.js"]) {
+    vm.runInContext(read(file), sandbox, { filename: file });
+  }
+  const win = {
+    location: { hash: "", pathname: "/", search: "" },
+    history: { replaceState: (_, __, url) => { win.location.hash = url.startsWith("#") ? url : ""; } },
+    addEventListener() {},
+    setTimeout: () => 0,
+    clearTimeout() {},
+  };
+  const stored = new Map();
+  const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
+  vm.runInContext("paneSectionsInit", sandbox)({ win, storage, profile: "work" });
+  const find = (query) => vm.runInContext(`paneFindOnPage = ${JSON.stringify(query === null ? null : { query })}; renderInbox();`, sandbox);
+
+  // Six like review requests in widgets (one group, folded), and the five of the other sections.
+  const WIDGETS = "github.com/acme/widgets";
+  const like = Array.from({ length: 6 }, (_, i) => ({
+    id: `s${i}`, state: "waiting", revision: 1, asked_ms: 20000 + i,
+    headline: `Review pull request ${i + 1}`, from: "Bob Example", standing: "organization", item_count: 1, ask: "review_request",
+    places: [place({ where: WIDGETS, at_ms: 20000 + i })], link: null, refs: [], account: WIDGETS,
+    triage: triage({ repo: WIDGETS }), graded: null, grades: [],
+  }));
+  let listed = [review, question, notice, fresh, newsletter, ...like];
+  let bulk = () => assert.fail("no bulk call was expected");
+  const sent = [];
+  answer = (call, body) => {
+    if (call === "GET /api/inbox") return { body: inbox({ requests: listed, counts: {} }) };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    if (call === "POST /api/inbox/bulk") {
+      sent.push(body);
+      return bulk(body);
+    }
+    return assert.fail(`no answer for ${call}`);
+  };
+  await S.loadInbox();
+
+  const bar = $("#inbox-bulk");
+  const count = () => words($("#inbox-bulk-count"));
+  const box = (id) => rowOf(id).querySelector(".inbox-pick");
+  const groupBox = () => panel.querySelector("li.inbox-group .inbox-group-head .inbox-pick");
+  const check = async (node, on) => {
+    node.checked = on;
+    await fire(node, "change");
+  };
+  const checked = () => [...S.inboxState.checked].sort();
+  const chip = (value) => $("#inbox-filter-host").querySelector(`[data-param="source"][data-chip="${value}"]`);
+
+  // A checkbox on each row and group of the list, named for it; none in the Ignored fold. Only the
+  // list's tab stop's checkbox is reached with Tab. Nothing checked: no bar.
+  assert.equal($("#inbox-list").querySelectorAll(".inbox-pick").length, 4 + 1 + 6);
+  assert.deepEqual($("#inbox-ignored-list").querySelectorAll(".inbox-pick"), []);
+  assert.equal(box(question.id).getAttribute("aria-label"), "Select Can the login page ship this week?");
+  assert.equal(groupBox().getAttribute("aria-label"), "Select the 6 review requests in widgets");
+  assert.deepEqual($("#inbox-list").querySelectorAll(".inbox-pick").filter((b) => b.getAttribute("tabindex") === "0"), [groupBox()]);
+  assert.equal(bar.hidden, true);
+
+  // Checked: the bar says how many of those shown, and offers the actions for them.
+  await check(box(review.id), true);
+  await check(box(question.id), true);
+  assert.equal(bar.hidden, false);
+  assert.equal(count(), "2 of 10 shown selected");
+  assert.equal(words($("#inbox-bulk-ignore")), "Ignore 2 requests");
+  assert.equal(words($("#inbox-bulk-triage")), "Triage 2 again");
+  assert.equal(words($("#inbox-bulk-clear")), "Clear selection");
+  // A group's checkbox checks all its requests, folded too; one unchecked leaves it mixed.
+  await check(groupBox(), true);
+  assert.equal(count(), "8 of 10 shown selected");
+  assert.ok(like.every((r) => box(r.id).checked));
+  await check(box("s5"), false);
+  assert.equal(groupBox().checked, false);
+  assert.equal(groupBox().indeterminate, true);
+  assert.equal(count(), "7 of 10 shown selected");
+  assert.equal(groupBox().getAttribute("tabindex"), "0", "a folded group's rows aren't tab stops: the group stays one");
+  assert.equal(box("s5").getAttribute("tabindex"), "-1");
+
+  // A filter that hides a checked request unchecks it, and the bar counts those it hides.
+  await fire(chip("github"), "click");
+  assert.equal(rowOf(question.id), null);
+  assert.deepEqual(checked(), [review.id, "s0", "s1", "s2", "s3", "s4"].sort());
+  assert.equal(count(), "6 of 8 shown selected · 3 hidden by filters");
+  assert.equal(words($("#inbox-bulk-ignore")), "Ignore 6 requests");
+  // Shown again, it stays unchecked.
+  await fire(chip("github"), "click");
+  assert.equal(box(question.id).checked, false);
+  assert.equal(count(), "6 of 10 shown selected");
+  await fire(chip("github"), "click");
+  // So does the find: it hides the review in acme/app.
+  find("widgets");
+  assert.deepEqual(checked(), ["s0", "s1", "s2", "s3", "s4"]);
+  assert.equal(count(), "5 of 6 shown selected · 5 hidden by filters");
+  assert.deepEqual(requests.filter((r) => r.startsWith("POST")), []);
+
+  // Ignore asks first, naming how many; Cancel sends nothing.
+  const confirm = $("#confirm-dialog");
+  $("#inbox-bulk-ignore").focus();
+  let clicked = fire($("#inbox-bulk-ignore"), "click");
+  await tick();
+  assert.ok(confirm.open, "a confirmation is asked");
+  assert.equal(words($("#confirm-h")), "Ignore 5 requests?");
+  assert.equal(words($("#confirm-ok")), "Ignore 5 requests");
+  confirm.close();
+  await clicked;
+  assert.deepEqual(sent, []);
+
+  // Confirmed, it sends only the checked requests shown, in one call, its button saying so
+  // meanwhile: not the unchecked one, nor those the filter and the find hid.
+  let release;
+  bulk = () => new Promise((resolve) => { release = resolve; });
+  $("#inbox-bulk-ignore").focus();
+  clicked = fire($("#inbox-bulk-ignore"), "click");
+  await tick();
+  confirm.returnValue = "ok";
+  confirm.close();
+  await tick();
+  assert.deepEqual(sent, [{ action: "ignore", ids: ["s4", "s3", "s2", "s1", "s0"] }]);
+  assert.equal(words($("#inbox-bulk-ignore")), "Ignoring…");
+  for (const id of ["#inbox-bulk-ignore", "#inbox-bulk-triage", "#inbox-bulk-clear"]) assert.equal($(id).getAttribute("aria-disabled"), "true");
+  // Each request's result: those ignored are no longer checked; the one refused stays, with why.
+  listed = listed.map((r) => (["s1", "s2", "s3", "s4"].includes(r.id) ? { ...r, state: "ignored" } : r));
+  release({ body: { results: ["s4", "s3", "s2", "s1"].map((id) => ({ id, ok: true })).concat({ id: "s0", ok: false, error: "it changed meanwhile" }) } });
+  await clicked;
+  assert.deepEqual(checked(), ["s0"]);
+  assert.equal(words($("#inbox-bulk-said")), "Ignored 4 of 5 requests; 1 couldn't be.");
+  assert.equal($("#inbox-bulk-results").open, true);
+  assert.deepEqual($("#inbox-bulk-list").children.map(words), [
+    "Review pull request 5: ignored", "Review pull request 4: ignored", "Review pull request 3: ignored",
+    "Review pull request 2: ignored", "Review pull request 1: not ignored: it changed meanwhile",
+  ]);
+  assert.equal(count(), "1 of 2 shown selected · 5 hidden by filters");
+  assert.equal(words($("#inbox-bulk-ignore")), "Ignore 1 request");
+  assert.equal($("#inbox-bulk-ignore").getAttribute("aria-disabled"), null);
+  assert.equal(document.activeElement, $("#inbox-bulk-ignore"));
+  // Undo shows inline in the bar, and stops ignoring those it ignored, in one call.
+  const bulkUndo = () => $("#inbox-bulk-undo").querySelector("[data-undo]");
+  assert.equal(words($("#inbox-bulk-undo").querySelector(".undo-inline span")), "Ignored 4 requests: Undo brings it back for 10 minutes.");
+  bulk = (body) => {
+    listed = listed.map((r) => (body.ids.includes(r.id) ? like.find((l) => l.id === r.id) : r));
+    return { body: { results: body.ids.map((id) => ({ id, ok: true })) } };
+  };
+  await fire(bulkUndo(), "click");
+  assert.deepEqual(sent.at(-1), { action: "unignore", ids: ["s4", "s3", "s2", "s1"] });
+  assert.equal(bulkUndo(), null);
+  assert.equal($("#inbox-bulk-done").hidden, true);
+  assert.deepEqual(checked(), ["s0"]);
+  assert.equal(count(), "1 of 6 shown selected · 5 hidden by filters");
+  assert.equal(document.activeElement, panel.querySelector("li.inbox-group .inbox-group-toggle"), "the group they are back in");
+
+  // A failed call says why in the bar, and keeps what was checked.
+  bulk = () => ({ status: 502, body: { error: "the agent is restarting" } });
+  await fire($("#inbox-bulk-triage"), "click");
+  assert.equal(words($("#inbox-bulk-error")), "Couldn't have them triaged again: the agent is restarting");
+  assert.equal($("#inbox-bulk-error").getAttribute("role"), "alert");
+  assert.equal($("#inbox-bulk-done").hidden, true);
+  assert.deepEqual(checked(), ["s0"]);
+
+  // Triage again: with nothing left checked, its button goes and focus goes to what it did.
+  bulk = (body) => ({ body: { results: body.ids.map((id) => ({ id, ok: true })) } });
+  $("#inbox-bulk-triage").focus();
+  await fire($("#inbox-bulk-triage"), "click");
+  assert.deepEqual(sent.at(-1), { action: "triage", ids: ["s0"] });
+  assert.deepEqual(checked(), []);
+  assert.equal(words($("#inbox-bulk-error")), "");
+  assert.equal(words($("#inbox-bulk-said")), "Asked to triage 1 of 1 request again.");
+  assert.deepEqual($("#inbox-bulk-list").children.map(words), ["Review pull request 1: triaged again at the agent's next look"]);
+  assert.equal($("#inbox-bulk-results").open, false);
+  assert.equal($("#inbox-bulk-triage").hidden, true);
+  assert.equal(document.activeElement, $("#inbox-bulk-said"));
+  assert.equal(words($("#inbox-bulk-clear")), "Close");
+  // Close: the bar goes, and focus goes back to the list's row.
+  await fire($("#inbox-bulk-clear"), "click");
+  assert.equal(bar.hidden, true);
+  assert.ok(document.activeElement.matches(".inbox-row-open, .inbox-group-toggle"));
+  assert.equal(document.activeElement.getAttribute("tabindex"), "0");
+  find(null);
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: each Inbox row and group has a checkbox; the bar says how many of those shown are selected and how many the filters hide, a filter or the find that hides a selected request deselects it, and Ignore N requests and Triage N again send only the selected requests shown, in one bulk call, saying what became of each; ignoring more than one asks first, and the bar's inline Undo brings them back");
+}
+
+async function paging() {
+  // 120 requests, each in a repository of its own, so none fold into a group: 120 rows.
+  const asked = (n, from, ms) => Array.from({ length: n }, (_, k) => {
+    const i = from + k;
+    const repo = `github.com/acme/r${i}`;
+    return {
+      id: `p${i}`, state: "waiting", revision: 1, asked_ms: ms - k, headline: `Request ${i + 1}`, from: "Bob Example",
+      standing: "organization", item_count: 1, ask: "mention", places: [place({ where: repo, at_ms: ms - k })],
+      link: null, refs: [], account: repo, triage: triage({ repo }), graded: null, grades: [],
+    };
+  });
+  const first = asked(120, 0, 100000);
+  let listed = first;
+  answer = (call) => {
+    if (call === "GET /api/inbox") return { body: inbox({ requests: listed, counts: {} }) };
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    return assert.fail(`no answer for ${call}`);
+  };
+  await S.loadInbox();
+  const drawn = () => rows().map((li) => li.dataset.request);
+  const ids = (from, to) => Array.from({ length: to - from }, (_, k) => `p${from + k}`);
+  const more = $("#inbox-more-show");
+  const box = (id) => rowOf(id).querySelector(".inbox-pick");
+
+  // 120 rows draw 50, then Show 50 more.
+  assert.deepEqual(drawn(), ids(0, 50));
+  assert.equal($("#inbox-more").hidden, false);
+  assert.equal(words($("#inbox-more-count")), "Showing 50 of 120");
+  assert.equal(words(more), "Show 50 more");
+  box("p10").checked = true;
+  await fire(box("p10"), "change");
+  assert.equal(words($("#inbox-bulk-count")), "1 of 50 shown selected");
+
+  // Show 50 more keeps the focus on itself, and the first row it drew is the list's tab stop;
+  // what was checked stays checked, and the bar counts the rows it drew.
+  more.focus();
+  await fire(more, "click");
+  assert.deepEqual(drawn(), ids(0, 100));
+  assert.equal(document.activeElement, more, "the focus stays on Show more");
+  assert.equal(words(more), "Show 20 more");
+  assert.equal(words($("#inbox-more-count")), "Showing 100 of 120");
+  assert.equal(rowButton("p50").getAttribute("tabindex"), "0");
+  assert.equal(box("p10").checked, true);
+  box("p60").checked = true;
+  await fire(box("p60"), "change");
+  assert.equal(words($("#inbox-bulk-count")), "2 of 100 shown selected");
+  // Down moves from the first page's last row to the next page's first.
+  rowButton("p49").focus();
+  await fire(rowButton("p49"), "keydown", { key: "ArrowDown" });
+  assert.equal(document.activeElement, rowButton("p50"));
+  // The last rows: Show more goes, and the focus goes to the first row it drew.
+  more.focus();
+  await fire(more, "click");
+  assert.deepEqual(drawn(), ids(0, 120));
+  assert.equal($("#inbox-more").hidden, true);
+  assert.equal(document.activeElement, rowButton("p100"));
+
+  // A live update while the focus is in the list: new requests wait for "N new – show", and no
+  // row moves or goes, though one changed state and one is gone from the Inbox.
+  const focused = rowButton("p3");
+  focused.focus();
+  const before = drawn();
+  const fresh = asked(2, 200, 200001).map((r, k) => ({ ...r, id: `n${k + 1}`, headline: `New request ${k + 1}` }));
+  listed = [...fresh, { ...first[0], state: "triaged" }, ...first.slice(2)];
+  await S.loadInbox({ live: true });
+  assert.deepEqual(drawn(), before, "no row moved or went");
+  assert.equal(document.activeElement, focused, "the focused row is the same, with the focus");
+  assert.equal($("#inbox-fresh-show").hidden, false);
+  assert.equal(words($("#inbox-fresh-show")), "2 new – show");
+  assert.equal($("#inbox-fresh").getAttribute("role"), "status");
+  // The pointer over the list holds it too, once the focus has left.
+  const list = $("#inbox-rows");
+  await fire(list, "pointerenter");
+  $("#inbox-h").focus();
+  await fire(list, "focusout");
+  assert.deepEqual(drawn(), before, "the pointer over the list holds its rows");
+  // Neither in the list: the update is drawn, the new requests still waiting.
+  await fire(list, "pointerleave");
+  assert.deepEqual(drawn(), [...ids(2, 120), "p0"]);
+  assert.equal(words($("#inbox-fresh-show")), "2 new – show");
+  // "2 new – show" draws them in their places, and the focus goes to the first.
+  await fire($("#inbox-fresh-show"), "click");
+  assert.deepEqual(drawn().slice(0, 3), ["n1", "n2", "p2"]);
+  assert.equal($("#inbox-fresh-show").hidden, true);
+  assert.equal(document.activeElement, rowButton("n1"));
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: a long Inbox draws its first 50 rows, and Show 50 more draws 50 more, keeping the focus, with the keyboard and the checked rows working across pages; a live update shows \"N new – show\" and moves or removes no row while the pointer or the focus is in the list, and draws its changes once both leave");
+}
+
+// ---------- Snooze (#2621) ----------
+// The reading pane's Snooze…, a group's Snooze all N… and the bulk bar's Snooze N requests… open
+// one dialog that asks until when; it sends their IDs and the time in one bulk call, and an inline
+// Undo where their rows were sends them back. Snoozed requests fold apart under Snoozed.
+async function snoozing() {
+  mount(index, "dialog", 'id="inbox-snooze-dialog"');
+  vm.runInContext('initInboxSnooze(); guardDialog($("#inbox-snooze-dialog"));', sandbox);
+
+  // When each choice ends, in local time, from Monday 6 January 2025 at 15:30.
+  const until = (...args) => JSON.parse(JSON.stringify(vm.runInContext("inboxSnoozeUntil", sandbox)(...args)));
+  const monday = new Date(2025, 0, 6, 15, 30).getTime();
+  const at9 = (day) => new Date(2025, 0, day, 9).getTime();
+  assert.deepEqual(until("activity", monday), { until: "activity", ms: null });
+  assert.equal(until("hour", monday).ms, monday + 3_600_000);
+  assert.deepEqual(until("tomorrow", monday), { until: at9(7), ms: at9(7) }, "in milliseconds, as the bulk route takes it");
+  assert.equal(until("monday", monday).ms, at9(13), "on a Monday, the next one");
+  assert.equal(until("monday", new Date(2025, 0, 8, 8).getTime()).ms, at9(13));
+  assert.equal(until("monday", new Date(2025, 0, 12, 23).getTime()).ms, at9(13), "on a Sunday, the next day");
+  assert.deepEqual(until("pick", monday, ""), { error: "Pick a date and a time." });
+  assert.deepEqual(until("pick", monday, "2025-01-06T15:00"), { error: "Pick a time after now." });
+  assert.equal(until("pick", monday, "2025-01-06T18:00").ms, new Date(2025, 0, 6, 18).getTime());
+
+  const WIDGETS = "github.com/acme/widgets";
+  const like = Array.from({ length: 3 }, (_, i) => ({
+    id: `w${i}`, state: "waiting", revision: 1, asked_ms: 20000 + i,
+    headline: `Review pull request ${i + 1}`, from: "Bob Example", standing: "organization", item_count: 1, ask: "review_request",
+    places: [place({ where: WIDGETS, at_ms: 20000 + i })], link: null, refs: [], account: WIDGETS,
+    triage: triage({ repo: WIDGETS }), graded: null, grades: [],
+  }));
+  // Snoozed until a time, and until there's new activity (until_ms null), as the agent lists them:
+  // apart, under `snoozed`, each in its own state.
+  const napping = { ...notice, id: "f6a7b8c9", headline: "Lunch on Friday?", snoozed: { until_ms: 50000, at_ms: 1000 } };
+  const dozing = { ...question, id: "a7b8c9d0", headline: "Slides for the review?", snoozed: { until_ms: null, at_ms: 1000 } };
+  // What the agent keeps of a snooze the page sent, `until` as the bulk route takes it.
+  const snoozedAs = (until) => ({ until_ms: until === "activity" ? null : until, at_ms: 1000 });
+  let listed = [review, question, ...like, napping, dozing, newsletter];
+  let bulk = () => assert.fail("no bulk call was expected");
+  const sent = [];
+  answer = (call, body) => {
+    if (call === "GET /api/inbox") {
+      return { body: inbox({ requests: listed.filter((r) => !r.snoozed), snoozed: listed.filter((r) => r.snoozed), counts: {} }) };
+    }
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    if (call === "POST /api/inbox/bulk") {
+      sent.push(body);
+      return bulk(body);
+    }
+    return assert.fail(`no answer for ${call}`);
+  };
+  const ok = (body) => ({ body: { results: body.ids.map((id) => ({ id, ok: true })) } });
+  await S.loadInbox();
+  const inList = (id) => $("#inbox-list").querySelector(`[data-request="${id}"]`);
+  const inSnoozed = (id) => $("#inbox-snoozed-list").querySelector(`[data-request="${id}"]`);
+
+  // ---------- the Snoozed fold ----------
+  // Snoozed requests fold apart, over the Ignored ones, saying until when; none counts as waiting.
+  assert.equal($("#inbox-snoozed").hidden, false);
+  assert.equal($("#inbox-snoozed").open, false);
+  assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (2)");
+  assert.deepEqual($("#inbox-snoozed-list").children.map((li) => li.dataset.request).sort(), [napping.id, dozing.id].sort());
+  assert.equal(inList(napping.id), null);
+  assert.equal(chip(inSnoozed(napping.id)), "Snoozed until at 50000");
+  assert.equal(chip(inSnoozed(dozing.id)), "Snoozed until there's new activity");
+  assert.equal(words($("#inbox-count")), "5 waiting");
+  // A snoozed request offers Stop snoozing in Snooze's place; the others Snooze… before Ignore.
+  assert.deepEqual(actions(inSnoozed(dozing.id)).slice(0, 2), ["Stop snoozing", "Ignore"]);
+  assert.deepEqual(actions(inList(question.id)).slice(0, 2), ["Snooze…", "Ignore"]);
+
+  // ---------- the reading pane's Snooze… ----------
+  // It opens the dialog, Tomorrow at 09:00 chosen and focused; Cancel sends nothing and gives the
+  // focus back.
+  const dialog = $("#inbox-snooze-dialog");
+  const radios = () => document.querySelectorAll('#inbox-snooze-dialog input[name="inbox-snooze-until"]');
+  const choose = async (value) => {
+    for (const radio of radios()) radio.checked = radio.value === value;
+    await fire(radios().find((radio) => radio.value === value), "change");
+  };
+  const submit = () => fire($("#inbox-snooze-form"), "submit");
+  control(inList(question.id), "snooze").focus();
+  await fire(control(inList(question.id), "snooze"), "click");
+  assert.equal(dialog.open, true);
+  assert.equal(words($("#inbox-snooze-dialog-h")), "Snooze a request");
+  assert.equal(words($("#inbox-snooze-what")), "Snoozes “Can the login page ship this week?”.");
+  assert.deepEqual(radios().map((radio) => words(radio.parentNode)), [
+    "There's new activity on it", "In an hour", "Tomorrow at 09:00", "Monday at 09:00", "A time you pick",
+  ]);
+  assert.equal($("#inbox-snooze-tomorrow").checked, true);
+  assert.equal(document.activeElement, $("#inbox-snooze-tomorrow"));
+  assert.equal($("#inbox-snooze-at-field").hidden, true);
+  assert.match($("#inbox-snooze-save").className, /\bprimary\b/);
+  await fire($("#inbox-snooze-cancel"), "click");
+  assert.equal(dialog.open, false);
+  assert.equal(document.activeElement, control(inList(question.id), "snooze"));
+
+  // A time to pick: missing or past, it says so under its field and sends nothing.
+  await fire(control(inList(question.id), "snooze"), "click");
+  await choose("pick");
+  assert.equal($("#inbox-snooze-at-field").hidden, false);
+  await submit();
+  assert.equal(words($("#inbox-snooze-at-error")), "Pick a date and a time.");
+  assert.equal($("#inbox-snooze-at-error").getAttribute("role"), "alert");
+  assert.equal($("#inbox-snooze-at").getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, $("#inbox-snooze-at"));
+  $("#inbox-snooze-at").value = "2020-01-01T09:00";
+  await fire($("#inbox-snooze-at"), "input");
+  assert.equal(words($("#inbox-snooze-at-error")), "");
+  await submit();
+  assert.equal(words($("#inbox-snooze-at-error")), "Pick a time after now.");
+  assert.deepEqual(sent, []);
+  assert.equal(dialog.open, true);
+
+  // A failed call says why in the dialog, which keeps what was chosen.
+  await choose("activity");
+  assert.equal($("#inbox-snooze-at-field").hidden, true);
+  bulk = () => ({ status: 502, body: { error: "the agent is restarting" } });
+  await submit();
+  assert.deepEqual(sent, [{ action: "snooze", ids: [question.id], until: "activity" }]);
+  assert.equal(dialog.open, true);
+  assert.match(words($("#inbox-snooze-error")), /the agent is restarting/);
+  assert.equal($("#inbox-snooze-error").getAttribute("role"), "alert");
+  assert.equal($("#inbox-snooze-activity").checked, true);
+
+  // Snoozed: its button says so meanwhile; the dialog closes, the request folds under Snoozed,
+  // and an inline Undo shows where its row was, naming until when, with the focus on it.
+  let release;
+  bulk = () => new Promise((resolve) => { release = resolve; });
+  const at = $("#inbox-list").children.indexOf(inList(question.id));
+  let submitted = submit();
+  await tick();
+  assert.equal(words($("#inbox-snooze-save")), "Snoozing…");
+  assert.equal($("#inbox-snooze-save").getAttribute("aria-disabled"), "true");
+  listed = listed.map((r) => (r.id === question.id ? { ...r, snoozed: snoozedAs("activity") } : r));
+  release(ok(sent.at(-1)));
+  await submitted;
+  assert.equal(dialog.open, false);
+  assert.equal(inList(question.id), null);
+  assert.ok(inSnoozed(question.id));
+  assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (3)");
+  const undoItem = $("#inbox-list").children[at];
+  assert.ok(undoItem.getAttribute("class").split(" ").includes("inbox-snooze-undo"));
+  assert.equal(words(undoItem.querySelector(".undo-inline span")),
+    "Snoozed “Can the login page ship this week?” until there's new activity: Undo brings it back for 10 minutes.");
+  const undo = undoItem.querySelector("[data-undo]");
+  assert.equal(document.activeElement, undo);
+  // A refresh keeps the Undo where it was, and its focus.
+  await S.loadInbox();
+  assert.equal($("#inbox-list").children[at].querySelector("[data-undo]"), undo);
+  assert.equal(document.activeElement, undo);
+  // Undo stops snoozing it, through the same bulk route: its row is back, with the focus.
+  bulk = (body) => {
+    listed = listed.map((r) => (r.id === question.id ? question : r));
+    return ok(body);
+  };
+  await fire(undo, "click");
+  assert.deepEqual(sent.at(-1), { action: "unsnooze", ids: [question.id] });
+  assert.equal(panel.querySelector(".inbox-snooze-undo"), null);
+  assert.ok(inList(question.id));
+  assert.equal(document.activeElement, rowButton(question.id));
+
+  // ---------- a group's Snooze all N… ----------
+  const group = () => panel.querySelector("li.inbox-group");
+  const snoozeAll = () => group().querySelector(".task-actions").children.find((b) => words(b) === "Snooze all 3…");
+  const groupAt = $("#inbox-list").children.indexOf(group());
+  snoozeAll().focus();
+  await fire(snoozeAll(), "click");
+  assert.equal(words($("#inbox-snooze-dialog-h")), "Snooze 3 requests");
+  assert.equal(words($("#inbox-snooze-what")), "Snoozes 3 review requests in widgets.");
+  await choose("hour");
+  bulk = (body) => {
+    listed = listed.map((r) => (body.ids.includes(r.id) ? { ...r, snoozed: snoozedAs(body.until) } : r));
+    return ok(body);
+  };
+  const before = Date.now();
+  await submit();
+  const asked = sent.at(-1);
+  assert.equal(asked.action, "snooze");
+  assert.deepEqual(asked.ids, ["w2", "w1", "w0"]);
+  assert.ok(Number.isInteger(asked.until) && Math.abs(asked.until - before - 3_600_000) < 60_000, asked.until);
+  assert.equal(group(), null);
+  assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (5)");
+  const groupUndo = $("#inbox-list").children[groupAt];
+  assert.match(words(groupUndo.querySelector(".undo-inline span")),
+    /^Snoozed 3 review requests in widgets until at \d+: Undo brings it back for 10 minutes\.$/);
+  assert.equal(document.activeElement, groupUndo.querySelector("[data-undo]"));
+  bulk = (body) => {
+    listed = listed.map((r) => (body.ids.includes(r.id) ? like.find((l) => l.id === r.id) : r));
+    return ok(body);
+  };
+  await fire(groupUndo.querySelector("[data-undo]"), "click");
+  assert.deepEqual(sent.at(-1), { action: "unsnooze", ids: ["w2", "w1", "w0"] });
+  assert.ok(group());
+  assert.equal(group().querySelector(".inbox-group-toggle").getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, rowButton("w2"), "its first row, the group being open");
+
+  // ---------- the bulk bar's Snooze N requests… ----------
+  // It snoozes the checked requests; one the agent refused stays checked, named under the Undo.
+  const check = async (id) => {
+    const box = rowOf(id).querySelector(".inbox-pick");
+    box.checked = true;
+    await fire(box, "change");
+  };
+  await check(review.id);
+  await check(question.id);
+  assert.equal(words($("#inbox-bulk-snooze")), "Snooze 2 requests…");
+  $("#inbox-bulk-snooze").focus();
+  await fire($("#inbox-bulk-snooze"), "click");
+  assert.equal(words($("#inbox-snooze-dialog-h")), "Snooze 2 requests");
+  assert.equal(words($("#inbox-snooze-what")), "Snoozes 2 requests.");
+  bulk = (body) => {
+    listed = listed.map((r) => (r.id === review.id ? { ...r, snoozed: snoozedAs(body.until) } : r));
+    return { body: { results: [{ id: review.id, ok: true }, { id: question.id, ok: false, error: "it changed meanwhile" }] } };
+  };
+  await submit();
+  const tomorrow = sent.at(-1);
+  assert.deepEqual([tomorrow.action, tomorrow.ids], ["snooze", [review.id, question.id]]);
+  const nine = new Date(tomorrow.until);
+  assert.deepEqual([nine.getHours(), nine.getMinutes()], [9, 0], "Tomorrow at 09:00, local time");
+  assert.ok(nine.getTime() > Date.now() && nine.getTime() - Date.now() <= 2 * 86_400_000);
+  assert.deepEqual([...S.inboxState.checked], [question.id]);
+  const bulkUndo = panel.querySelector(".inbox-snooze-undo");
+  assert.match(words(bulkUndo.querySelector(".undo-inline span")), /^Snoozed 1 of 2 requests until at \d+: Undo brings it back for 10 minutes\.$/);
+  assert.equal(words(bulkUndo.querySelector(".form-error")), "1 couldn't be snoozed: Can the login page ship this week?: it changed meanwhile.");
+  assert.equal(document.activeElement, bulkUndo.querySelector("[data-undo]"));
+  // Its Undo brings back only the one it snoozed.
+  bulk = (body) => {
+    listed = listed.map((r) => (r.id === review.id ? review : r));
+    return ok(body);
+  };
+  await fire(bulkUndo.querySelector("[data-undo]"), "click");
+  assert.deepEqual(sent.at(-1), { action: "unsnooze", ids: [review.id] });
+  assert.ok(inList(review.id));
+
+  // ---------- Stop snoozing ----------
+  bulk = (body) => {
+    listed = listed.map((r) => (r.id === dozing.id ? { ...r, snoozed: null } : r));
+    return ok(body);
+  };
+  await fire(control(inSnoozed(dozing.id), "unsnooze"), "click");
+  assert.deepEqual(sent.at(-1), { action: "unsnooze", ids: [dozing.id] });
+  assert.equal(inSnoozed(dozing.id), null);
+  assert.ok(inList(dozing.id));
+  assert.deepEqual(actions(inList(dozing.id)).slice(0, 2), ["Snooze…", "Ignore"]);
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: Snooze… on a request, Snooze all N… on a group and Snooze N requests… on the selection ask until when (new activity, an hour, tomorrow or Monday at 09:00, or a time picked after now), send the IDs and the time in one bulk call, saying Snoozing… meanwhile and why it failed in the dialog, fold the requests under Snoozed, and leave an inline Undo where they were that brings them back; a snoozed request offers Stop snoozing");
+}
+
+// ---------- the Inbox's states (#2621) ----------
+// Loading, empty, no match and a source error each look their own: an error never reads as an
+// empty Inbox.
+async function states() {
+  const timers = [];
+  sandbox.setTimeout = (fn, ms) => timers.push({ fn, ms });
+  sandbox.clearTimeout = (id) => {
+    if (timers[id - 1]) timers[id - 1].cleared = true;
+  };
+  let read = null;
+  let listed = [];
+  let sources = [];
+  // A source as GET /api/inbox reports it (src/ui/inbox.rs): an off one says nothing of itself.
+  const source = (name, checked, error = null, { on = true, partial = false } = {}) => ({
+    source: name.toLowerCase(), name, on, checked_ms: checked,
+    error: error ? { error, at_ms: checked ?? 1000, partial } : null,
+  });
+  answer = (call) => {
+    if (call === "GET /api/inbox") {
+      return read ? read() : { body: inbox({ requests: listed.filter((r) => !r.snoozed), snoozed: listed.filter((r) => r.snoozed), counts: {}, sources }) };
+    }
+    if (call === "GET /api/inbox/runs") return { body: { runs: [] } };
+    if (call === "GET /api/inbox/follows") return { body: { follows: [] } };
+    return assert.fail(`no answer for ${call}`);
+  };
+  const shown = (id) => !$(id).hidden;
+  const later = () => {
+    let release;
+    const answered = new Promise((resolve) => { release = resolve; });
+    read = () => answered;
+    return (value) => {
+      read = null;
+      release(value);
+    };
+  };
+
+  // ---------- loading ----------
+  // The first load says nothing for its first second (a quick answer, or a digital worker's
+  // refusal, flashes nothing), then that it is reading.
+  let release = later();
+  const first = S.loadInbox();
+  await tick();
+  assert.equal(panel.hidden, true);
+  const wait = timers.find((t) => t.ms === 1000);
+  assert.ok(wait, "a one-second wait");
+  wait.fn();
+  assert.equal(panel.hidden, false);
+  assert.equal(words($("#inbox-loading")), "Reading your Inbox…");
+  assert.equal($("#inbox-loading").getAttribute("role"), "status");
+  for (const id of ["#inbox-empty", "#inbox-retry-row", "#inbox-no-match"]) assert.equal(shown(id), false, id);
+
+  // ---------- empty ----------
+  // Every source on answered and nothing waits: it says so, when it last looked and what it
+  // read; one off isn't named.
+  sources = [source("Teams", 41000), source("Mail", 30000, null, { on: false }), source("GitHub", 42000)];
+  release({ body: inbox({ requests: [], counts: {}, sources }) });
+  await first;
+  assert.equal(words($("#inbox-loading")), "");
+  assert.equal(shown("#inbox-empty"), true);
+  assert.equal(words($("#inbox-empty")), "Nothing waits for you · checked at 42000 · Teams, GitHub OK");
+  for (const id of ["#inbox-retry-row", "#inbox-no-match"]) assert.equal(shown(id), false, id);
+  // Snoozed and ignored requests leave it empty all the same.
+  listed = [{ ...notice, snoozed: { until_ms: null, at_ms: 1000 } }, newsletter];
+  await S.loadInbox();
+  assert.equal(shown("#inbox-empty"), true);
+  // Without a report of its sources, what fills it.
+  listed = [];
+  sources = undefined;
+  await S.loadInbox();
+  assert.equal(words($("#inbox-empty")), "Nothing waits for you. Requests from Teams, mail, GitHub and Azure Boards show here once the Inbox reads them.");
+
+  // ---------- a source error ----------
+  // A source its last read failed: an alert names it, with why, and Retry; not empty.
+  sources = [source("Teams", 43000), source("GitHub", 40000, "401 Bad credentials")];
+  await S.loadInbox();
+  assert.equal(shown("#inbox-empty"), false, "an error is never an empty Inbox");
+  assert.equal(words($("#inbox-sources-error")), "GitHub couldn't be read at its last look, so the Inbox may miss what it holds: GitHub: 401 Bad credentials");
+  assert.equal($("#inbox-sources-error").getAttribute("role"), "alert");
+  assert.equal(shown("#inbox-retry-row"), true);
+  assert.equal(words($("#inbox-retry")), "Retry");
+  // Two of them, named both; one that read only part of it says so.
+  sources = [source("Teams", null, "throttled", { partial: true }), source("GitHub", null, "401 Bad credentials")];
+  await S.loadInbox();
+  assert.equal(words($("#inbox-sources-error")),
+    "Teams and GitHub couldn't be read at their last look, so the Inbox may miss what they hold: Teams: read only in part, throttled; GitHub: 401 Bad credentials");
+  // The agent couldn't read how its sources stand: never an empty Inbox either.
+  const report = sources;
+  sources = undefined;
+  read = () => ({ body: inbox({ requests: [], counts: {}, sources: [], sources_error: "sources.json: permission denied" }) });
+  await S.loadInbox();
+  read = null;
+  sources = report;
+  assert.equal(shown("#inbox-empty"), false);
+  assert.match(words($("#inbox-sources-error")), /The Inbox's sources: sources\.json: permission denied$/);
+  assert.equal(shown("#inbox-retry-row"), true);
+
+  // Retry reads it again, its button and the panel saying so meanwhile; once every source
+  // answered, the alert and Retry go, and focus goes to the panel's heading.
+  release = later();
+  $("#inbox-retry").focus();
+  const retried = fire($("#inbox-retry"), "click");
+  await tick();
+  assert.equal(words($("#inbox-retry")), "Retrying…");
+  assert.equal($("#inbox-retry").getAttribute("aria-disabled"), "true");
+  assert.equal(words($("#inbox-loading")), "Reading the Inbox again…");
+  assert.equal(words($("#inbox-sources-error")), "", "cleared, so the same error is read out again");
+  assert.equal(shown("#inbox-empty"), false);
+  sources = [source("Teams", 44000), source("GitHub", 44500)];
+  release({ body: inbox({ requests: [], counts: {}, sources }) });
+  await retried;
+  assert.equal(words($("#inbox-sources-error")), "");
+  assert.equal(shown("#inbox-retry-row"), false);
+  assert.equal(words($("#inbox-empty")), "Nothing waits for you · checked at 44500 · Teams, GitHub OK");
+  assert.equal(document.activeElement, $("#inbox-h"));
+
+  // The Inbox itself can't be read: its error, Retry, and not empty, though the last read was.
+  read = () => ({ status: 502, body: { error: "the agent is restarting" } });
+  await S.loadInbox();
+  read = null;
+  assert.equal(words($("#inbox-error")), "The Inbox can't be read: the agent is restarting");
+  assert.equal(shown("#inbox-empty"), false);
+  assert.equal(shown("#inbox-retry-row"), true);
+  await fire($("#inbox-retry"), "click");
+  assert.equal(words($("#inbox-error")), "");
+  assert.equal(shown("#inbox-retry-row"), false);
+  assert.equal(shown("#inbox-empty"), true);
+
+  // ---------- no match ----------
+  // The page's toolbar (ui/pane-sections.js) and find bar (ui/pane-find.js), as on the page.
+  sandbox.URLSearchParams = URLSearchParams;
+  for (const file of ["pane-filter.js", "pane-find.js", "pane-sections.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
+  }
+  const win = {
+    location: { hash: "", pathname: "/", search: "" },
+    history: { replaceState: (_, __, url) => { win.location.hash = url.startsWith("#") ? url : ""; } },
+    addEventListener() {},
+    setTimeout: () => 0,
+    clearTimeout() {},
+  };
+  const stored = new Map();
+  const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
+  vm.runInContext("paneSectionsInit", sandbox)({ win, storage, profile: "work" });
+  listed = [review, question, notice, fresh, newsletter];
+  await S.loadInbox();
+  assert.equal(shown("#inbox-no-match"), false);
+  // A filter that hides them all: not empty, but none matching, with Clear filters.
+  const grade = $("#inbox-filter-host").querySelector('[data-param="grade"][data-chip="right"]');
+  await fire(grade, "click");
+  assert.equal(rows().length, 0);
+  assert.equal(shown("#inbox-no-match"), true);
+  assert.equal(words($("#inbox-no-match-text")), "No request matches the filters or the find.");
+  assert.equal(shown("#inbox-empty"), false);
+  // Clear filters shows them all again, focus on the list.
+  await fire($("#inbox-clear-filters"), "click");
+  assert.equal(win.location.hash, "#tasks");
+  assert.equal(shown("#inbox-no-match"), false);
+  assert.equal(rows().length, 4);
+  assert.equal(document.activeElement, rowButton(review.id));
+  // So does the find, which Clear filters clears too.
+  vm.runInContext('paneFindOnPage = { query: "nothing like it", set(q) { this.query = q; renderInbox(); } }; renderInbox();', sandbox);
+  assert.equal(shown("#inbox-no-match"), true);
+  await fire($("#inbox-clear-filters"), "click");
+  assert.equal(vm.runInContext("paneFindOnPage.query", sandbox), "");
+  assert.equal(shown("#inbox-no-match"), false);
+  assert.equal(shown("#inbox-empty"), false);
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: the Inbox's loading, empty, no-match and source-error states each look their own: it says it is reading after a second, says nothing waits with when it checked and which sources answered only when every source answered, names a source it couldn't read in an alert with Retry, and offers Clear filters when the filters or the find hide every request");
+}
+
+const sections = {
+  "done-elsewhere": doneElsewhere, "reading-pane": readingPane, groups, selection, paging, snooze: snoozing, states,
+};
+(sections[process.argv[2]] ?? everything)().catch((err) => {
   console.error(err);
   process.exit(1);
 });
