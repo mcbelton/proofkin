@@ -28,7 +28,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::merge::{self, Following, MergeMode};
-use super::repair::{Repair, Workers};
+use super::repair::{Answer, Repair, RepairAsk, RepairMode, Workers};
 use super::{
     Account, Cited, Github, Lesson, Store, development_skill, ensure_commit, git, line, same, says,
     words,
@@ -164,6 +164,9 @@ pub struct OpenPull {
     /// Its repair assignment (#2816), if it has had one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repair: Option<Repair>,
+    /// The boss found it needs a repair when it last looked (#2889): its checks failed or a
+    /// review asks for changes, at the head GitHub checked. A round may run on it already.
+    pub repair_needed: bool,
 }
 
 /// What the boss keeps of a linked repository's development lessons, for its owner.
@@ -175,6 +178,9 @@ pub struct Listing {
     pub on: bool,
     /// Who merges its lessons pull requests (#2462): `ask` by default.
     pub merge: MergeMode,
+    /// Whether the boss starts its lessons pull requests' repairs by itself (#2889):
+    /// `automatic` by default.
+    pub repairs: RepairMode,
     /// Its clone keeps skills in `.proofkin/skills/`: lessons need its development skill.
     pub skills: bool,
     /// Its open lessons pull request, if it has one.
@@ -257,6 +263,7 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
         repository: repo.slug.clone(),
         on: !store.off,
         merge: store.merge,
+        repairs: store.repairs,
         skills: keeps_skills(&repo.path),
         pull_request: store.pull.as_ref().map(|pull| {
             let following = &pull.following;
@@ -272,6 +279,7 @@ pub fn listing(profile: &Profile, repo: &Repo) -> Result<Listing> {
                 asking,
                 asked: following.asking.clone().filter(|_| asking),
                 repair: pull.repair.clone(),
+                repair_needed: following.needs_repair(),
             }
         }),
         lessons,
@@ -450,25 +458,49 @@ pub(super) async fn tend_with(
     mode: MergeMode,
     now: u64,
 ) -> Result<Vec<String>> {
+    Ok(
+        tend_asked(github, workers, profile, repo, by, mode, None, now)
+            .await?
+            .0,
+    )
+}
+
+/// [`tend_with`], with the repair round its owner `asked` for now, if any (#2889): what it
+/// said, and what became of their ask, when its lessons pull request was followed to a
+/// repair.
+#[allow(clippy::too_many_arguments)]
+async fn tend_asked(
+    github: &dyn Github,
+    workers: Option<&dyn Workers>,
+    profile: &Profile,
+    repo: &Repo,
+    by: &By,
+    mode: MergeMode,
+    asked: Option<&RepairAsk>,
+    now: u64,
+) -> Result<(Vec<String>, Option<Answer>)> {
     let _one = TENDING.lock().await;
     let store = Store::read(&profile.dir, repo)?;
     if store.off {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let mut said = Vec::new();
+    let mut answer = None;
     if let Some(pull) = &store.pull {
         let mut outcome = crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?;
         if outcome == PullOutcome::Open {
-            let follows = merge::follow(github, workers, profile, repo, by, mode, now).await?;
+            let follows =
+                merge::follow(github, workers, profile, repo, by, mode, asked, now).await?;
             said.extend(follows.said);
+            answer = follows.answer;
             if !follows.merged {
                 // Still open, or closed or reopened by the boss: the next tending goes on.
-                return Ok(said);
+                return Ok((said, answer));
             }
             outcome = crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?;
         }
         let merged = match outcome {
-            PullOutcome::Open => return Ok(said),
+            PullOutcome::Open => return Ok((said, answer)),
             PullOutcome::Merged(commit) => Some(commit),
             PullOutcome::Closed => None,
         };
@@ -480,7 +512,111 @@ pub(super) async fn tend_with(
         said.extend(followed(github, profile, repo, by, &pull, merged.as_deref(), now).await?);
     }
     said.extend(propose(github, profile, repo, by, now).await?);
-    Ok(said)
+    Ok((said, answer))
+}
+
+/// Runs one repair round of linked repository `repo`'s open lessons pull request `number` now,
+/// as its owner `owner` asked from `from` (#2889, see [`super::repair`]), with the boss's
+/// GitHub account, as `boss`, and `workers`: the boss follows it first, as it does every hour,
+/// and the round starts only while it needs a repair and none runs. What the boss said, and
+/// what became of the ask; a round that starts is audited.
+#[allow(clippy::too_many_arguments)]
+pub async fn repair_now(
+    profile: &Profile,
+    boss: &By,
+    workers: &dyn Workers,
+    repo: &Repo,
+    number: u64,
+    asked: &RepairAsk,
+    owner: &By,
+    from: &str,
+) -> Result<(Vec<String>, Answer)> {
+    let github = Account::new(profile.github()?);
+    let now = crate::runs::unix_now();
+    repair_now_with(
+        &github, workers, profile, repo, boss, number, asked, owner, from, now,
+    )
+    .await
+}
+
+/// [`repair_now`], asking GitHub with `github`, at `now`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn repair_now_with(
+    github: &dyn Github,
+    workers: &dyn Workers,
+    profile: &Profile,
+    repo: &Repo,
+    boss: &By,
+    number: u64,
+    asked: &RepairAsk,
+    owner: &By,
+    from: &str,
+    now: u64,
+) -> Result<(Vec<String>, Answer)> {
+    let store = Store::read(&profile.dir, repo)?;
+    if store.off {
+        return Ok((
+            Vec::new(),
+            Answer::Refused {
+                why: format!("development lessons are off for {}", repo.slug),
+                confirm: false,
+            },
+        ));
+    }
+    if store.pull.as_ref().is_none_or(|pull| pull.number != number) {
+        return Ok((
+            Vec::new(),
+            Answer::Refused {
+                why: format!("#{number} isn't {}'s open lessons pull request", repo.slug),
+                confirm: false,
+            },
+        ));
+    }
+    let (said, answer) = tend_asked(
+        github,
+        Some(workers),
+        profile,
+        repo,
+        boss,
+        store.merge,
+        Some(asked),
+        now,
+    )
+    .await?;
+    let open = Store::read(&profile.dir, repo)?
+        .pull
+        .filter(|pull| pull.number == number);
+    let answer = answer.unwrap_or_else(|| Answer::Refused {
+        why: match open.and_then(|pull| pull.following.waiting) {
+            Some(waiting) => format!("no repair round can start now: {waiting}"),
+            None => format!("#{number} of {} is no longer open", repo.slug),
+        },
+        confirm: false,
+    });
+    if let Answer::Started { worker, round } = &answer {
+        let url = Store::read(&profile.dir, repo)?
+            .pull
+            .map(|pull| pull.url)
+            .unwrap_or_else(|| format!("#{number}"));
+        audit(
+            profile,
+            repo,
+            owner,
+            "",
+            format!(
+                "repair round {round} of development lessons pull request {url} of {} asked of \
+                 {worker}{} by {} from {from}",
+                repo.slug,
+                if asked.confirmed {
+                    ", confirmed though not theirs"
+                } else {
+                    ""
+                },
+                owner.name
+            ),
+        );
+    }
+    Ok((said, answer))
 }
 
 /// Follows up lessons pull request `pull` of `repo` once it merged as commit `merged`, or

@@ -21218,6 +21218,17 @@ fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_
     settings_cases("lessons");
 }
 
+/// Issues #2854 and #2889: a lessons pull request that needs a repair, with none running, has
+/// Address now… on its row. It opens a worker picker that lists the workers that may repair it
+/// first and each other peer with what it misses; a pick of yours starts a round, a peer that
+/// isn't yours asks first what it does with the round and offers Mark yours…, which opens its
+/// allowlist entry, and the row follows the round once it starts (tests/settings.test.cjs
+/// lessons-repair).
+#[test]
+fn address_now_on_a_lessons_pull_request_picks_its_worker_and_asks_before_one_that_isnt_yours() {
+    settings_cases("lessons-repair");
+}
+
 /// Issue #2529: the Merging card has a switch for each linked GitHub repository (none for Azure
 /// Repos), off unless the agent says it is on, that turns taking over its Dependabot and
 /// Renovate pull requests on or off, busy while it saves; it lists the bot pull requests the
@@ -36484,7 +36495,8 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
 /// so, a failed load shows the server's words, an empty list says what fills it, and Escape
 /// or Close goes back to the button. Issue #2462: its merge setting, labeled above with its
 /// hint below, sends PUT with the mode picked, says "Saving…" while disabled, and shows a
-/// refusal inline going back to what is saved; the open pull request says why its merge waits
+/// refusal inline going back to what is saved; the open pull request says why its merge waits.
+/// Issue #2889: its repair setting (Automatic, Ask me or Off) does the same with PUT repairs
 /// (tests/repo_lessons.test.cjs, run in node).
 #[test]
 fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch() {

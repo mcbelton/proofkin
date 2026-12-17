@@ -1,0 +1,61 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-MODE-ASK-2889",
+      "area": "repo-lessons",
+      "claim": "With a repository's lessons repairs set to ask, the boss starts no repair round by itself, however often it looks, and the row says once what needs a repair and that Address now runs a round. Address now runs one round on the first worker that may, counted toward the pull request's rounds; asked again while it runs, nothing else starts; after a round that left its head as it was, the next ask starts the next round without the automatic retry's wait.",
+      "tests": [
+        "lib::repo_lessons::repair::in_ask_mode_no_repair_starts_by_itself_and_address_now_runs_one_counted_round"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-MODE-OFF-2889",
+      "area": "repo-lessons",
+      "claim": "With a repository's lessons repairs set to off, the boss starts no repair round by itself and the row says only why the pull request waits; Address now still runs one round. The lessons pull requests data says a pull request needs a repair while it waits for one, and no longer once it is held.",
+      "tests": [
+        "lib::repo_lessons::repair::in_off_mode_no_round_starts_and_the_row_says_only_why_it_waits"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-NOT-YOURS-CONFIRM-2889",
+      "area": "repo-lessons",
+      "claim": "Address now on a peer that isn't its owner's own but misses nothing else is refused, asking for confirmation and saying what that peer then does and how to make it yours, and sends nothing; once confirmed, it runs the round, saved as confirmed, and a restart rejoins it on that peer. A peer that isn't yours and misses something else, or one that isn't connected, is refused even when confirmed. The lessons pull requests data says which peers may be confirmed.",
+      "tests": [
+        "lib::repo_lessons::repair::address_now_on_a_peer_that_isnt_yours_runs_only_once_confirmed",
+        "lib::ui::repo_lessons::a_peer_that_meets_everything_but_isnt_yours_misses_only_that"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-REFUSED-ASK-CHANGES-NOTHING-2889",
+      "area": "repo-lessons",
+      "claim": "An Address now ask that is refused, such as one for a peer that isn't yours before its owner confirms it, leaves the pull request's repair as it was: a repair the boss stopped stays stopped, and its next look starts no round by itself.",
+      "tests": [
+        "lib::repo_lessons::repair::a_refused_address_now_leaves_a_stopped_repair_stopped"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-MODE-AUTOMATIC-NO-WORKER-2889",
+      "area": "repo-lessons",
+      "claim": "In automatic mode, the default, with no worker that may repair a lessons pull request, its row names each connected peer with the first condition it misses, and Address now without a pick is refused with the same words.",
+      "tests": [
+        "lib::repo_lessons::repair::in_automatic_mode_without_an_eligible_worker_the_row_names_what_each_peer_misses"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-MODE-SETTING-UI-2889",
+      "area": "web-ui",
+      "claim": "A linked repository's Lessons dialog has a select for repairs of its lessons pull requests, Automatic, Ask me or Off, with a hint below it saying what each does; a change saves at once, saying Saving… while disabled, and a refusal shows inline in the server's words and puts the select back.",
+      "tests": [
+        "ui::a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-ADDRESS-NOW-UI-2889",
+      "area": "web-ui",
+      "claim": "On Settings › Merging, a lessons pull request that needs a repair, isn't held and has no round sent or running, and where the boss hasn't stopped after its most rounds, has Address now…. It opens a worker picker that says why the pull request waits and lists the workers that may repair it first, the first one picked, then each other peer with what it misses; a peer that isn't yours but misses nothing else can be picked, the others can't. Cancel or Escape start nothing and return to Address now…. A pick starts a round, saying Starting… meanwhile; once started the picker closes, a toast names the round and its worker, and the row follows the round. A refusal shows in the picker in the agent's words, keeping the pick.",
+      "tests": [
+        "ui::address_now_on_a_lessons_pull_request_picks_its_worker_and_asks_before_one_that_isnt_yours"
+      ]
+    }
+  ]
+}

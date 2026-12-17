@@ -229,6 +229,17 @@ pub struct Following {
     /// What the boss last told of it, so that it tells each once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told: Option<String>,
+    /// Why it waited when the boss last found it needs a repair (#2889): while `waiting` still
+    /// says that, it needs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repairing: Option<String>,
+}
+
+impl Following {
+    /// Whether the boss found it needs a repair when it last looked (#2889).
+    pub fn needs_repair(&self) -> bool {
+        self.waiting.is_some() && self.waiting == self.repairing
+    }
 }
 
 impl Following {
@@ -244,18 +255,20 @@ impl Following {
     }
 }
 
-/// What following a lessons pull request did: what it said, and whether it merged it.
+/// What following a lessons pull request did: what it said, whether it merged it, and what
+/// became of its owner's ask for a repair round, if they asked (#2889).
 #[derive(Debug, Default)]
 pub(super) struct Followed {
     pub(super) said: Vec<String>,
     pub(super) merged: bool,
+    pub(super) answer: Option<super::repair::Answer>,
 }
 
 impl Followed {
     fn said(said: impl Into<String>) -> Self {
         Self {
             said: vec![said.into()],
-            merged: false,
+            ..Self::default()
         }
     }
 }
@@ -342,7 +355,9 @@ pub fn approve(profile: &Profile, repo: &Repo, head: &str, by: &By, from: &str) 
 
 /// Follows linked repository `repo`'s open lessons pull request, which GitHub says is open,
 /// at `now`, as `by`, merging it as `mode` lets the boss (see the module's docs), and having
-/// one of `workers` repair it when it needs that (see [`super::repair`]).
+/// one of `workers` repair it when it needs that, as its repair setting says or with the round
+/// its owner `asked` for (see [`super::repair`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn follow(
     github: &dyn Github,
     workers: Option<&dyn super::repair::Workers>,
@@ -350,11 +365,13 @@ pub(super) async fn follow(
     repo: &Repo,
     by: &By,
     mode: MergeMode,
+    asked: Option<&super::repair::RepairAsk>,
     now: u64,
 ) -> Result<Followed> {
     let store = Store::read(&profile.dir, repo)?;
     // The merge setting it started under: one its owner changes meanwhile stops a merge.
     let stored = store.merge;
+    let repairs = store.repairs;
     let Some(pull) = store.pull else {
         return Ok(Followed::default());
     };
@@ -403,7 +420,9 @@ pub(super) async fn follow(
         Readiness::Ready { id, head } => (id, head),
         Readiness::Outdated => return follow.update(&base, &head, &lines).await,
         Readiness::Repair(needs) if needs.head == head => {
-            return super::repair::needed(profile, repo, &pull, workers, &needs, now);
+            return super::repair::needed(
+                profile, repo, &pull, workers, repairs, asked, &needs, now,
+            );
         }
         Readiness::Repair(_) => {
             follow.wait("its branch moved: waiting for GitHub to check it".into())?;
@@ -985,6 +1004,7 @@ impl Follow<'_> {
         Ok(Followed {
             said,
             merged: false,
+            answer: None,
         })
     }
 
@@ -1056,6 +1076,7 @@ impl Follow<'_> {
                 pull.url, repo.slug
             )],
             merged: true,
+            answer: None,
         })
     }
 }

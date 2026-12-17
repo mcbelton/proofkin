@@ -554,7 +554,8 @@ function initRepoSkill() {
 // What your model learned from a linked repository's merged pull requests, for its development
 // skill (GET /api/repos/{name}/lessons): the lessons waiting for a lessons pull request, those
 // in the open one, linked, and those its owner rejected, each with its evidence, the switch
-// that turns them on or off (PUT), and who merges its lessons pull requests (#2462). Nothing
+// that turns them on or off (PUT), who merges its lessons pull requests (#2462), and whether the
+// boss repairs them by itself (#2889). Nothing
 // here applies a lesson: the boss proposes them by pull request, which merges as that setting
 // says. Lesson text and evidence show as plain text.
 
@@ -564,11 +565,12 @@ const repoLessons = {
   opener: null,
   /// What the API answered for it last; null until it does.
   shown: null,
-  /// Whether the dialog loads, the folders whose switch saves now, and those whose merge
-  /// setting does (#2462).
+  /// Whether the dialog loads, the folders whose switch saves now, those whose merge setting
+  /// does (#2462), and those whose repair setting does (#2889).
   loading: false,
   saving: new Set(),
   savingMerge: new Set(),
+  savingRepairs: new Set(),
   /// Answers older than the last request for the dialog are dropped.
   seq: 0,
 };
@@ -592,6 +594,7 @@ async function openRepoLessons(r, opener) {
   $("#repo-lessons-h").textContent = `Development lessons of ${r.slug}`;
   $("#repo-lessons-error").textContent = "";
   $("#repo-lessons-merge-error").textContent = "";
+  $("#repo-lessons-repairs-error").textContent = "";
   $("#repo-lessons-on-why").textContent = "";
   $("#repo-lessons-list").replaceChildren(el("p", { class: "muted small", text: "Loading the lessons…" }));
   syncRepoLessonsSwitch();
@@ -636,6 +639,19 @@ function syncRepoLessonsMerge() {
   const said = saving ? "Saving…" : loading ? "Loading…" : "";
   const line = $("#repo-lessons-merge-state");
   if (line.textContent !== said) line.textContent = said;
+  syncRepoLessonsRepairs();
+}
+
+/** Shows the repair setting as the dialog's repository has it, or that it saves (#2889). */
+function syncRepoLessonsRepairs() {
+  const { repo: r, shown, loading } = repoLessons;
+  const saving = Boolean(r && repoLessons.savingRepairs.has(r.name));
+  const select = $("#repo-lessons-repairs");
+  select.disabled = saving || loading || !shown;
+  if (shown?.repairs && !saving) select.value = shown.repairs;
+  const said = saving ? "Saving…" : loading ? "Loading…" : "";
+  const line = $("#repo-lessons-repairs-state");
+  if (line.textContent !== said) line.textContent = said;
 }
 
 /** Shows `shown`, what the API answers for the dialog's repository: whether its lessons are on,
@@ -659,7 +675,8 @@ function renderRepoLessons(shown) {
     groups.push(repoLessonsGroup("waiting", "Waiting", repoLessonsWait(shown, lessons), waiting));
   }
   if (shown.pull_request) {
-    groups.push(repoLessonsGroup("proposed", "In the open pull request", repoLessonsPull(shown), proposed));
+    groups.push(repoLessonsGroup("proposed", "In the open pull request", repoLessonsPull(shown), proposed,
+      repoLessonsWorkers(shown)));
   }
   if (rejected.length) {
     groups.push(repoLessonsGroup("rejected", "Rejected", ["They are never proposed again."], rejected));
@@ -668,14 +685,32 @@ function renderRepoLessons(shown) {
     : [el("p", { class: "muted small", text: repoLessonsEmpty(shown) })]));
 }
 
-/** A group of the dialog's lessons: `title` with how many, then `note` (text and links) and
- * the lessons' `items`. */
-function repoLessonsGroup(id, title, note, items) {
+/** A group of the dialog's lessons: `title` with how many, then `note` (text and links),
+ * `extra` if any, and the lessons' `items`. */
+function repoLessonsGroup(id, title, note, items, extra = null) {
   const heading = `repo-lessons-${id}-h`;
   return el("section", { class: "repo-lessons-group", "aria-labelledby": heading },
     el("h3", { id: heading, text: `${title} (${items.length})` }),
     el("p", { class: "small" }, ...note),
+    extra,
     items.length ? el("ul", { class: "repo-lessons-items" }, ...items) : null);
+}
+
+/** Who could repair the dialog's repository's open lessons pull request (`shown`), while it
+ * needs a repair (#2854): each connected peer that shares a folder linked to the repository,
+ * named with whether it may or the first condition it misses, in the agent's words. Null
+ * while it needs none. */
+function repoLessonsWorkers(shown) {
+  if (!shown.pull_request?.repair_needed) return null;
+  const workers = (shown.workers ?? []).filter((w) => w.misses !== "no_folder");
+  if (!workers.length) {
+    return el("p", { class: "muted small", "data-repo-lessons-workers": "" },
+      "No connected peer shares a folder linked to it: share one with pull request steps on from your own peer.");
+  }
+  return el("div", { "data-repo-lessons-workers": "" },
+    el("p", { class: "small", id: "repo-lessons-workers-h", text: "Who could repair it:" }),
+    el("ul", { class: "repo-lessons-workers", "aria-labelledby": "repo-lessons-workers-h" },
+      ...workers.map((w) => el("li", { class: "small" }, el("strong", { text: peerShown(w.name) }), ` ${w.said}`))));
 }
 
 /** What the lessons waiting for the dialog's repository (`shown`, its `lessons`) wait for. */
@@ -805,9 +840,39 @@ async function setRepoLessonsMerge() {
   }
 }
 
+/** Sets whether the boss repairs the dialog's repository's lessons pull requests by itself, as
+ * its select asks (#2889): automatic, ask (only on Address now) or off. It says "Saving…"
+ * meanwhile; a refusal shows under it in the server's words, the select going back to what is
+ * saved. */
+async function setRepoLessonsRepairs() {
+  const { repo: r, shown } = repoLessons;
+  const repairs = $("#repo-lessons-repairs").value;
+  if (!r || !shown || repoLessons.loading || repoLessons.savingRepairs.has(r.name) || repairs === shown.repairs) return;
+  repoLessons.savingRepairs.add(r.name);
+  $("#repo-lessons-repairs-error").textContent = "";
+  syncRepoLessonsRepairs();
+  try {
+    const answer = await api(repoLessonsPath(r.name), { method: "PUT", body: JSON.stringify({ repairs }) });
+    if (repoLessonsShows(r)) {
+      repoLessons.seq += 1;
+      repoLessons.loading = false;
+      repoLessons.savingRepairs.delete(r.name);
+      renderRepoLessons(answer);
+    }
+  } catch (err) {
+    if (repoLessonsShows(r)) $("#repo-lessons-repairs-error").textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    repoLessons.savingRepairs.delete(r.name);
+    syncRepoLessonsRepairs();
+    if (repoLessonsShows(r) && !$("#repo-lessons-dialog").contains(document.activeElement)) $("#repo-lessons-repairs").focus();
+  }
+}
+
 function initRepoLessons() {
   $("#repo-lessons-on").addEventListener("click", switchRepoLessons);
   $("#repo-lessons-merge").addEventListener("change", setRepoLessonsMerge);
+  $("#repo-lessons-repairs").addEventListener("change", setRepoLessonsRepairs);
   $("#repo-lessons-close").addEventListener("click", () => $("#repo-lessons-dialog").close());
   // Back to the button that opened it, drawn again by then if the card was: found by its folder.
   $("#repo-lessons-dialog").addEventListener("close", () => {
