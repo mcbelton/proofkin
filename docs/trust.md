@@ -112,8 +112,13 @@ section is the source.
   under every name git may read from it (its `diff --git`, `---`, `+++`, `rename` and `copy`
   lines), and a part that isn't, byte for byte, a part of the earlier work the step started
   from is its own change, each such part once: putting a file back as a step further up the
-  chain left it, or making a change again, is a change of its own. A fan-in's merge of a file
-  two or more of the steps it joins changed, not all alike, counts as theirs, as the boss
+  chain left it, removing it again, or making a change again, is a change of its own. A file
+  is taken only by a name every step that changed it gave alike, read as the worker reads a
+  step's names (`..` and all). When the boss can't read back a step's patch along the chain
+  (it isn't done, or an earlier run's kept patch is gone or no longer matches its signed
+  record), the work may change nothing in `.proofkin/`. A fan-in's merge of a file
+  two or more of the steps it joins changed, not all alike (as the headers of their parts
+  name it, never a hunk's line), counts as theirs, as the boss
   can't redo the merge; its change to a file they all carry alike is its own. Older requesters
   and workers keep working as they do now. The step may commit such a file only as that work
   left it, or as git merges it onto a newer commit when its

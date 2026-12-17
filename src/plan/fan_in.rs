@@ -3,9 +3,10 @@
 //! onto it in the order `apply=` names them. Work they share from an earlier step is merged
 //! once: each goes with the part of it already there, so only what it adds is merged.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{Plan, Resume, Step, StepState};
+use crate::llm::policy::repository_path;
 use crate::llm::{FanIn, LlmTask, StepWork};
 
 /// How `apply=` is saved (see [`Step::apply`]): one step's name as a string, as before
@@ -76,8 +77,10 @@ pub(super) struct EarlierWork {
 pub(super) struct Recorded<'a> {
     /// A step of the plan, by its id: the patch of the commit it made, from the commit it
     /// started on, as the boss kept it (its done state, or its own earlier work it is done again
-    /// from); None if it made none.
-    pub(super) patch: &'a dyn Fn(&str) -> Option<String>,
+    /// from); None if it made none; an error if the boss can't tell, as when it kept no done
+    /// state for it, or no patch of the commit its record names, or that record doesn't check
+    /// out.
+    pub(super) patch: &'a dyn Fn(&str) -> anyhow::Result<Option<String>>,
     /// An earlier run's step, by `RUN:STEP`.
     pub(super) base: &'a dyn Fn(&str) -> anyhow::Result<EarlierWork>,
 }
@@ -88,15 +91,20 @@ pub(super) struct Recorded<'a> {
 /// ([`super::waits::files_changed`]), as the plan allowed it to. What a step changed is what its
 /// own commit changed from the work it started from, as the boss recorded both ([`Recorded`]):
 /// each file's part of its patch that isn't, as it is, a part of the patch of the work it
-/// started from ([`started_from`]), each such part once. So a step that puts back a file as a
-/// step further up its chain left it, or makes a change of the work it started from again,
-/// changed that file. A name a step's own work didn't use allows nothing, not even a later
-/// step's change to that file, and the names of steps whose work the patch doesn't hold never
-/// count. A file two or more of the steps a fan-in applies changed, not all alike, is taken as
-/// merged by the fan-in, from their work: the boss can't merge it again to tell, and the
-/// fan-in's worker refuses its own change there unless its step names the file. An earlier
+/// started from ([`started_from`]), each such part once, and each part of that work its patch
+/// doesn't carry as it is, as when it puts a file back as it was before that work. So a step
+/// that puts back a file as a step further up its chain left it, or makes a change of the work
+/// it started from again, changed that file. A name a step's own work didn't use allows nothing,
+/// not even a later step's change to that file, and the names of steps whose work the patch
+/// doesn't hold never count. When the boss can't tell what a step whose work the patch holds
+/// changed ([`Recorded::patch`]), the patch may change none. A file two or more of the steps a
+/// fan-in applies changed, as git surely reads their work ([`surely_changed`]), not all alike,
+/// is taken as merged by the fan-in, from their work: the boss can't merge it again to tell, and
+/// the fan-in's worker refuses its own change there unless its step names the file. An earlier
 /// run's work it holds (`base=RUN:STEP`) may change what `recorded.base` finds in that run.
-/// Paths are compared regardless of case, as some workers' file systems compare them.
+/// Paths are read as the worker reads a step's names ([`repository_path`]). Whose work changed a
+/// file is found regardless of case, as some workers' file systems compare paths so; a file
+/// may be changed by the name every one of them gave it, alike.
 pub(super) fn may_change(
     plan: &Plan,
     id: &str,
@@ -105,6 +113,7 @@ pub(super) fn may_change(
     let works = work_in(plan, id);
     let mut named: HashMap<&str, BTreeSet<String>> = HashMap::new();
     let mut patches: HashMap<&str, String> = HashMap::new();
+    let mut unknown = false;
     for work in &works {
         if let Some(base) = work.strip_prefix("base=") {
             let earlier = (recorded.base)(base)?;
@@ -115,16 +124,25 @@ pub(super) fn may_change(
                 .find(|s| s.id == *work)
                 .filter(|s| s.runs_model());
             let names = step.map(|s| super::waits::files_changed(s.own_text()));
-            named.insert(work, names.unwrap_or_default());
-            if let Some(patch) = (recorded.patch)(work) {
-                patches.insert(work, patch);
+            let names = names.iter().flatten().filter_map(|n| repository_path(n));
+            named.insert(work, names.collect());
+            match (recorded.patch)(work) {
+                Ok(Some(patch)) => {
+                    patches.insert(work, patch);
+                }
+                Ok(None) => {}
+                Err(_) => unknown = true,
             }
         }
+    }
+    // What the others changed can't be told apart from what that one did.
+    if unknown {
+        return Ok(Vec::new());
     }
     let diffs: HashMap<&str, Vec<FileDiff>> = (patches.iter())
         .map(|(work, patch)| (*work, file_diffs(patch)))
         .collect();
-    // The steps whose own work changed each file, by its key.
+    // The steps whose own work changed each file, by its path in lower case.
     let mut changed_by: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for work in &works {
         let Some(own) = diffs.get(work.as_str()) else {
@@ -139,20 +157,22 @@ pub(super) fn may_change(
             0 | 1 => BTreeSet::new(),
             _ => merged_files(&earlier),
         };
-        let mut inherited: HashSet<&str> = earlier.iter().map(|(_, part)| part.text).collect();
-        for diff in own {
-            if inherited.remove(diff.text) {
-                continue;
-            }
+        let mut inherited: HashMap<&str, &FileDiff> =
+            earlier.iter().map(|(_, part)| (part.text, *part)).collect();
+        let mut changed: Vec<&FileDiff> = (own.iter())
+            .filter(|diff| inherited.remove(diff.text).is_none())
+            .collect();
+        changed.extend(inherited.into_values());
+        for diff in changed {
+            let paths: Vec<String> = (diff.paths.iter())
+                .filter_map(|path| repository_path(path))
+                .collect();
             // A part that names no file could change any: then none may be changed.
-            if diff.paths.is_empty() {
+            if paths.is_empty() {
                 return Ok(Vec::new());
             }
-            for key in diff.paths.iter().map(|path| file_key(path)) {
-                if merged.contains(&key) {
-                    continue;
-                }
-                let makers = changed_by.entry(key).or_default();
+            for path in paths.into_iter().filter(|path| !merged.contains(path)) {
+                let makers = changed_by.entry(path.to_lowercase()).or_default();
                 if !makers.contains(&work.as_str()) {
                     makers.push(work);
                 }
@@ -161,10 +181,20 @@ pub(super) fn may_change(
     }
     let mut allowed = BTreeSet::new();
     for (key, makers) in &changed_by {
-        let names: Option<Vec<&String>> = (makers.iter())
-            .map(|maker| named.get(maker)?.iter().find(|n| file_key(n) == *key))
-            .collect();
-        allowed.extend(names.into_iter().flatten().cloned());
+        let named_by = |maker: &str| -> BTreeSet<&String> {
+            (named.get(maker).into_iter().flatten())
+                .filter(|name| name.to_lowercase() == *key)
+                .collect()
+        };
+        let Some((first, others)) = makers.split_first() else {
+            continue;
+        };
+        let mut alike = named_by(first);
+        for maker in others {
+            let theirs = named_by(maker);
+            alike.retain(|name| theirs.contains(name));
+        }
+        allowed.extend(alike.into_iter().cloned());
     }
     Ok(allowed.into_iter().collect())
 }
@@ -181,20 +211,21 @@ fn started_from(plan: &Plan, id: &str) -> Vec<String> {
     }
 }
 
-/// The files, by their keys, a fan-in's worker merged from `earlier`, the parts of the work of
-/// the steps it applies, each with its step: those two or more of them changed, not all alike.
+/// The files, by their paths, a fan-in's worker merged from `earlier`, the parts of the work of
+/// the steps it applies, each with its step: those two or more of them surely changed
+/// ([`surely_changed`]), not all alike.
 fn merged_files(earlier: &[(&str, &FileDiff)]) -> BTreeSet<String> {
     let mut changes: BTreeMap<String, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
     for (work, part) in earlier {
-        for key in part.paths.iter().map(|path| file_key(path)) {
-            let (works, texts) = changes.entry(key).or_default();
+        for path in surely_changed(part.text) {
+            let (works, texts) = changes.entry(path).or_default();
             works.insert(*work);
             texts.insert(part.text);
         }
     }
     (changes.into_iter())
         .filter(|(_, (works, texts))| works.len() > 1 && texts.len() > 1)
-        .map(|(key, _)| key)
+        .map(|(path, _)| path)
         .collect()
 }
 
@@ -400,14 +431,105 @@ fn unquote(quoted: &str) -> (String, &str) {
     (quoted.to_owned(), "")
 }
 
-/// A repository path as [`may_change`] compares it: `/` between names, without empty or `.`
-/// names, lower case.
-fn file_key(path: &str) -> String {
-    (path.split(['/', '\\']))
-        .filter(|name| !name.is_empty() && *name != ".")
-        .collect::<Vec<_>>()
-        .join("/")
-        .to_lowercase()
+/// The files git surely reads `text`, one file's part of a patch, as changing: those its header
+/// names, the lines from its `diff --git` line that git reads as that (never a hunk's), when git
+/// reads them as written. Its `---` and `+++` lines' names past their first name (`a/`, `b/`) and
+/// its `rename` and `copy` lines' as they are, or else the name both sides of its `diff --git`
+/// line give, as git's `git_header_name` finds it. None when it has no `diff --git` line, or one
+/// of those names could be read otherwise: quoted, with a tab, a carriage return or another
+/// space git may end it at, or not a [`repository_path`] as it is.
+fn surely_changed(text: &str) -> Vec<String> {
+    const HEADER: [&str; 7] = [
+        "old mode ",
+        "new mode ",
+        "deleted file mode ",
+        "new file mode ",
+        "similarity index ",
+        "dissimilarity index ",
+        "index ",
+    ];
+    let as_written = |name: &str, past_first: bool| {
+        if name.contains(|c: char| c == '"' || (c.is_ascii_whitespace() && c != ' ')) {
+            return None;
+        }
+        let name = match past_first {
+            true => &name[name.find('/')? + 1..],
+            false => name,
+        };
+        repository_path(name).filter(|path| path == name)
+    };
+    let mut lines = text.split('\n');
+    let Some(both) = lines.next().and_then(|l| l.strip_prefix("diff --git ")) else {
+        return Vec::new();
+    };
+    let (mut old, mut new) = (None, None);
+    for line in lines {
+        let (side, name, past_first) = if let Some(name) = line.strip_prefix("--- ") {
+            (&mut old, name, true)
+        } else if let Some(name) = line.strip_prefix("+++ ") {
+            (&mut new, name, true)
+        } else if let Some(name) = ["rename from ", "rename old ", "copy from "]
+            .iter()
+            .find_map(|start| line.strip_prefix(start))
+        {
+            (&mut old, name, false)
+        } else if let Some(name) = ["rename to ", "rename new ", "copy to "]
+            .iter()
+            .find_map(|start| line.strip_prefix(start))
+        {
+            (&mut new, name, false)
+        } else if HEADER.iter().any(|h| line.starts_with(h)) {
+            continue;
+        } else {
+            break;
+        };
+        if past_first && name == "/dev/null" {
+            continue;
+        }
+        if past_first && side.is_some() {
+            continue;
+        }
+        let Some(name) = as_written(name, past_first) else {
+            return Vec::new();
+        };
+        *side = Some(name);
+    }
+    if old.is_none() && new.is_none() {
+        return git_header_name(both).into_iter().collect();
+    }
+    let mut paths: Vec<String> = old.into_iter().chain(new).collect();
+    paths.dedup();
+    paths
+}
+
+/// The name git's `git_header_name` gives a `diff --git` line's two sides, `both`, unquoted: the
+/// first, past its first name, that the second, past its first name, is exactly; None if a side
+/// is quoted or has a carriage return, or it isn't a [`repository_path`] as it is.
+fn git_header_name(both: &str) -> Option<String> {
+    if both.contains(['"', '\r']) {
+        return None;
+    }
+    fn past_first(side: &str) -> Option<&str> {
+        match side.find('/') {
+            Some(0) | None => None,
+            Some(at) => Some(&side[at + 1..]),
+        }
+    }
+    let name = past_first(both)?;
+    for (at, byte) in name.bytes().enumerate() {
+        if byte != b' ' && byte != b'\t' {
+            continue;
+        }
+        let rest = &name[at + 1..];
+        if rest.is_empty() {
+            return None;
+        }
+        if past_first(rest)? == &name[..at] {
+            let found = &name[..at];
+            return repository_path(found).filter(|path| path == found);
+        }
+    }
+    None
 }
 
 /// The work `step` starts from, as `states` has it: the patch of the first step it applies,
@@ -687,11 +809,15 @@ mod tests {
         )
     }
 
-    /// The patch of each step of `states` that left one, as the boss keeps it.
-    fn kept_patch(states: &BTreeMap<String, StepState>, id: &str) -> Option<String> {
+    /// The patch of each step of `states` that left one, as the boss keeps it; an error for one
+    /// that isn't done.
+    fn kept_patch(
+        states: &BTreeMap<String, StepState>,
+        id: &str,
+    ) -> anyhow::Result<Option<String>> {
         match states.get(id) {
-            Some(StepState::Done { patch, .. }) => patch.clone(),
-            _ => None,
+            Some(StepState::Done { patch, .. }) => Ok(patch.clone()),
+            _ => anyhow::bail!("step {id} isn't done"),
         }
     }
 
@@ -764,6 +890,132 @@ mod tests {
         };
         assert!(may_change(&plan, "skills", &unreadable).is_err());
         assert!(may_change(&plan, "review", &unreadable).is_ok());
+    }
+
+    /// What step `id` of the plan `text` may change, `states` its steps' done states.
+    fn may_change_in(text: &str, states: &[(String, StepState)], id: &str) -> Vec<String> {
+        let plan = Plan::parse(text).unwrap();
+        let states: BTreeMap<String, StepState> = states.iter().cloned().collect();
+        let patch = |id: &str| kept_patch(&states, id);
+        let no_base = |_: &str| -> anyhow::Result<EarlierWork> { unreachable!() };
+        let recorded = Recorded {
+            patch: &patch,
+            base: &no_base,
+        };
+        may_change(&plan, id, &recorded).unwrap()
+    }
+
+    /// Review of #2899: `a` adds and names `.proofkin/x.md`; `b`, which applies a's work and
+    /// doesn't name it, removes it again, so its patch has no part for it. Putting it back as it
+    /// was before a's work is b's change: b's work may not change x, so a fan-in that merges
+    /// b's work onto a's can't take the removal by a's name.
+    #[test]
+    fn a_step_that_undoes_a_proofkin_file_its_chain_made_changed_it() {
+        let text = "a @w1:app Change .proofkin/x.md.\n\
+                    b after a @w1:app apply=a Change README.md.";
+        let states = [
+            done("a", Some(adds(".proofkin/x.md", "A.").as_str())),
+            done("b", Some(adds("README.md", "B.").as_str())),
+        ];
+        assert_eq!(may_change_in(text, &states, "a"), [".proofkin/x.md"]);
+        assert_eq!(may_change_in(text, &states, "b"), ["README.md"]);
+    }
+
+    /// Review of #2899: when the boss can't tell what a step whose work the patch holds made (it
+    /// isn't done, so the boss kept no patch of it), what the others made can't be told apart
+    /// from it: the patch may change nothing, not even by the names of the steps after it.
+    #[test]
+    fn work_holding_a_step_the_boss_cant_tell_the_work_of_may_change_nothing() {
+        let text = "a @w1:app Change README.md.\n\
+                    b after a @w1:app apply=a Change .proofkin/x.md.";
+        let both = format!(
+            "{}{}",
+            adds(".proofkin/x.md", "A."),
+            adds("README.md", "B.")
+        );
+        let states = [done("b", Some(both.as_str()))];
+        assert!(may_change_in(text, &states, "b").is_empty());
+    }
+
+    /// Review of #2899: a file is changed by the name every step that changed it gave it, alike.
+    /// `a` names `.proofkin/x.md`, `b` only `.proofkin/X.md`, a file of its own where paths'
+    /// case counts: b's change to x is allowed by neither name.
+    #[test]
+    fn a_proofkin_file_two_steps_changed_needs_the_same_name_from_both() {
+        let text = "a @w1:app Change .proofkin/x.md.\n\
+                    b after a @w1:app apply=a Change .proofkin/X.md.";
+        let states = [
+            done("a", Some(adds(".proofkin/x.md", "A.").as_str())),
+            done("b", Some(adds(".proofkin/x.md", "A and B.").as_str())),
+        ];
+        let allowed = may_change_in(text, &states, "b");
+        assert!(allowed.is_empty(), "{allowed:?}");
+        let alike = text.replace("X.md", "x.md");
+        assert_eq!(may_change_in(&alike, &states, "b"), [".proofkin/x.md"]);
+    }
+
+    /// Review of #2899: names and paths are read as the worker reads a step's names, `..` and
+    /// all. `a` names `.proofkin/skills/../x.md` and adds `.proofkin/x.md`: its work may change
+    /// it. `b`, which applies a's work and doesn't name it, changes it by the path
+    /// `.proofkin/b/../x.md`: that change is b's, and b's work may not change x.
+    #[test]
+    fn a_proofkin_files_name_and_path_are_read_as_the_worker_reads_them() {
+        let text = "a @w1:app Change .proofkin/skills/../x.md.\n\
+                    b after a @w1:app apply=a Change README.md.";
+        let a = adds(".proofkin/x.md", "A.");
+        let b = format!(
+            "{a}diff --git a/.proofkin/b/../x.md b/.proofkin/b/../x.md\n\
+             index 1111111..2222222 100644\n--- a/.proofkin/b/../x.md\n\
+             +++ b/.proofkin/b/../x.md\n@@ -1 +1 @@\n-A.\n+Planted.\n"
+        );
+        let states = [done("a", Some(a.as_str())), done("b", Some(b.as_str()))];
+        assert_eq!(may_change_in(text, &states, "a"), [".proofkin/x.md"]);
+        let allowed = may_change_in(text, &states, "b");
+        assert!(
+            !allowed.contains(&".proofkin/x.md".to_owned()),
+            "{allowed:?}"
+        );
+    }
+
+    /// Review of #2899: a file counts as merged by a fan-in only where the steps it applies
+    /// changed it as git surely reads their work, by the header of each one's part, never by a
+    /// hunk's line that reads like one. `a` and `b` name `.proofkin/x.md` but each only adds to
+    /// README.md a line `++ b/.proofkin/x.md` (in their patches, `+++ b/.proofkin/x.md`): the
+    /// x that `join`, which names no file, adds is join's own change, which its work may not
+    /// make.
+    #[test]
+    fn a_fan_in_merges_only_the_files_its_steps_headers_name() {
+        let text = "a @w1:app Change .proofkin/x.md. Change README.md.\n\
+                    b @w1:app Change .proofkin/x.md. Change README.md.\n\
+                    join after a,b @w1:app apply=a,b Join them.";
+        let readme = |lines: &str| {
+            format!(
+                "diff --git a/README.md b/README.md\nindex 1111111..2222222 100644\n\
+                 --- a/README.md\n+++ b/README.md\n@@ -1 +1,{} @@\n README\n{lines}",
+                lines.lines().count() + 1
+            )
+        };
+        let a = readme("+++ b/.proofkin/x.md\n+A\n");
+        let b = readme("+++ b/.proofkin/x.md\n+B\n");
+        let join = format!(
+            "{}{}",
+            readme("+++ b/.proofkin/x.md\n+A\n+++ b/.proofkin/x.md\n+B\n"),
+            adds(".proofkin/x.md", "Planted.")
+        );
+        let states = [
+            done("a", Some(a.as_str())),
+            done("b", Some(b.as_str())),
+            done("join", Some(join.as_str())),
+        ];
+        let allowed = may_change_in(text, &states, "join");
+        assert!(
+            !allowed.contains(&".proofkin/x.md".to_owned()),
+            "{allowed:?}"
+        );
+        assert_eq!(
+            may_change_in(text, &states, "a"),
+            [".proofkin/x.md", "README.md"]
+        );
     }
 
     /// Issue #2795: a fan-in's task says, for the patch it starts from, what the chain of the step

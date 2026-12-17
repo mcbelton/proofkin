@@ -2728,17 +2728,30 @@ pub(crate) async fn run_plan_reporting(
                     // steps that made it changed and named, as the plan allowed them to (#2795,
                     // #2899): never those of the plan's other steps, nor names their own work
                     // didn't use. What each changed is what the boss kept of its work: its own
-                    // earlier work, which it is done again from, or the others' done states.
+                    // earlier work, which it is done again from, or the others' done states; one
+                    // whose work it can't read back that way lets it change none.
                     let own_earlier = (patch_from.as_deref() == Some(step.id.as_str()))
                         .then(|| task.patch.clone())
                         .flatten();
-                    let kept_patch = |id: &str| {
+                    let kept_patch = |id: &str| -> anyhow::Result<Option<String>> {
                         if id == step.id {
-                            return own_earlier.clone();
+                            return Ok(own_earlier.clone());
                         }
                         match states.get(id) {
-                            Some(StepState::Done { patch, .. }) => patch.clone(),
-                            _ => None,
+                            Some(StepState::Done {
+                                patch: Some(patch), ..
+                            }) => Ok(Some(patch.clone())),
+                            Some(StepState::Done { evidence, .. })
+                                if !evidence.as_ref().is_some_and(|e| {
+                                    e.git.as_ref().is_some_and(|g| g.commit.is_some())
+                                }) =>
+                            {
+                                Ok(None)
+                            }
+                            Some(StepState::Done { .. }) => {
+                                Err(anyhow!("step {id} made a commit the boss kept no patch of"))
+                            }
+                            _ => Err(anyhow!("step {id} isn't done")),
                         }
                     };
                     let earlier_work = |base: &str| match runs_dir {
