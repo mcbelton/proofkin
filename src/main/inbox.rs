@@ -19,12 +19,13 @@ pub(super) enum InboxCommand {
 examples:
   proofkin inbox list --profile alice
   proofkin inbox list --state waiting --profile alice
+  proofkin inbox list --state done-elsewhere --profile alice
   proofkin inbox list --all --json --profile alice")]
     List {
         /// Only the requests in this state.
         #[arg(long, value_enum)]
         state: Option<StateArg>,
-        /// The ignored requests too.
+        /// The ignored requests, and those done elsewhere, too.
         #[arg(long)]
         all: bool,
         /// Print the requests, and how often triage was right per kind, as JSON.
@@ -53,7 +54,8 @@ examples:
         profile: ProfileArg,
     },
     /// Stop ignoring a request: it goes back to where its triage put it, or is triaged again
-    /// when it changed since.
+    /// when it changed since. Brings back a request done elsewhere the same way; it stays back
+    /// until something new happens to the pull request, issue or work item it is about.
     Unignore {
         id: String,
         #[command(flatten)]
@@ -705,6 +707,7 @@ pub(super) enum StateArg {
     Waiting,
     New,
     Triaged,
+    DoneElsewhere,
     Ignored,
 }
 
@@ -714,6 +717,7 @@ impl StateArg {
             Self::Waiting => State::Waiting,
             Self::New => State::New,
             Self::Triaged => State::Triaged,
+            Self::DoneElsewhere => State::DoneElsewhere,
             Self::Ignored => State::Ignored,
         }
     }
@@ -763,7 +767,7 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                 .into_iter()
                 .filter(|r| match state {
                     Some(state) => r.state == state.state(),
-                    None => all || r.state != State::Ignored,
+                    None => all || !r.put_away(),
                 })
                 .collect();
             if json {
@@ -820,14 +824,24 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
         }
         InboxCommand::Unignore { id, profile } => {
             let profile = owners_profile(&profile.name)?;
+            let mut was = None;
             let requests = Requests::update(&profile, |requests| {
+                was = requests.get(id.trim()).map(|request| request.state);
                 requests.unignore(id.trim())?;
                 Ok(requests.clone())
             })?;
             let state = requests
                 .get(id.trim())
                 .map_or("gone", |request| view::state_name(request.state));
-            println!("request {} is no longer ignored: {state}", id.trim());
+            if was == Some(State::DoneElsewhere) {
+                println!(
+                    "request {} is back from done elsewhere: {state}; only a new change to what \
+                     it is about moves it again",
+                    id.trim()
+                );
+            } else {
+                println!("request {} is no longer ignored: {state}", id.trim());
+            }
         }
         InboxCommand::Retriage { id, profile } => {
             let profile = owners_profile(&profile.name)?;

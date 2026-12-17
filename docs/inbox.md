@@ -225,7 +225,55 @@ A request is in one of these states:
 | `waiting` | Triage says it needs action. It waits for you |
 | `new` | Not triaged yet, or to be triaged again. The panel says why when it can: the Inbox is off, or triage can't run |
 | `triaged` | Triage says it is for your information or needs nothing |
+| `done_elsewhere` | What it is about was done elsewhere: its pull request merged or closed, or no longer asks for your review, or its issue or work item closed or is no longer assigned to you (see [A request done elsewhere](#a-request-done-elsewhere)). It isn't counted |
 | `ignored` | You ignored it. A later message about it doesn't bring it back, but a new direct ask does (see [Coming back](#an-ignored-request-coming-back)). Retriage and stop ignoring also bring it back |
+
+### A request done elsewhere
+
+A request waiting for you, or new, is often done before you get to it: someone else reviewed
+the pull request, or the issue closed. It then leaves **Waits for you** on its own
+([#2892](https://github.com/mcbelton/proofkin/issues/2892)). After each GitHub and Azure
+Boards look, the Inbox reads what such requests are about, with no model, and moves those done
+elsewhere to `done_elsewhere`:
+
+| What it is about | Done elsewhere (`reason`) when |
+| --- | --- |
+| A GitHub pull request | It merged (`merged`) or closed (`closed`), or a review request asked you and it no longer requests your review, nor a team you are in (`review_not_requested`) |
+| A GitHub issue | It closed (`issue_closed`), or an assignment asked you and it is no longer assigned to you (`unassigned`) |
+| An Azure Boards work item | It reached a done state, such as Closed, Done or Removed (`work_item_closed`), or it is no longer assigned to you (`unassigned`; known only with an `az` login account) |
+
+The panel shows it under a **Done elsewhere** chip, with a line that says why and when, in your
+local time: "Done elsewhere: github.com/acme/app#8 merged 14:02".
+
+- **The reads only read.** GitHub is read with one GraphQL query (`gh api graphql`) for each
+  repository, with that repository's own account, of up to 50 requests: those never read
+  first, then those read longest ago, so the rest get their turn at the next look. Azure
+  Boards is read with one WIQL query (`az boards query`) for each project, with the account of
+  the repository that read the work item, while it is still on. Each query counts toward its
+  source's **Calls a day**, and is in the agent's audit log, as its looks are.
+- **At most once an hour.** A request is read an hour after its first item came, then at
+  most once an hour, as kept with it (`inbox/requests.json`); comments that keep coming don't
+  put it off. One the answer says nothing of,
+  such as a pull request GitHub can't find, waits the hour too. A failed query changes nothing
+  and isn't counted as a read; it waits 10 minutes before it is tried again. A request is read
+  only through a repository still on for the Inbox.
+- **Left out of the counts.** A request done elsewhere isn't counted in the panel's states, its
+  head (what waits, and the changes to sign off of its handlers), the daily digest or the count
+  of requests not triaged yet, and isn't triaged. `proofkin inbox list` leaves it out unless you add `--all` or
+  `--state done-elsewhere`. It stays listed under its state until the stand-in log's retention
+  period ends, as any request does.
+- **The API names it.** `GET /api/inbox` and `proofkin inbox list --json` give its state as
+  `done_elsewhere`, and `done_elsewhere: {"reason", "ref", "at"}`: why, what it is about
+  (`github.com/owner/repo#8`, or `organization/project#4521`), and when it merged or closed
+  as its source says, else when it was read, in RFC 3339 (`2026-12-15T09:30:00Z`).
+- **Bringing it back.** **Triage again** brings it back, to be triaged; `proofkin inbox
+  unignore`, or `POST /api/inbox/requests/{id}/unignore`, puts it back where its triage left
+  it, as stopping ignoring does. It keeps waiting at later reads: only what happens after then
+  moves it again, such as its pull request merging or closing after you brought it back, or
+  after a read found it open; or it no longer asking you after a read found it asking you
+  again, or after the new review request or assignment that brought it back. A new direct ask
+  (see [Coming back](#an-ignored-request-coming-back)) made after the
+  read that moved it brings it back the same way, and says who asked.
 
 ### An ignored request coming back
 
@@ -1552,7 +1600,14 @@ expands the pane and the panel if they are folded. Its head says in one line wha
 first, then those not triaged yet, then the rest, each group newest first. Ignored requests
 are folded under **Ignored**, each with **Stop ignoring** (as **Triage again** does today),
 and one that came back on a new direct ask shows "Back: Bob asked you again, 09:41" (see
-[An ignored request coming back](#an-ignored-request-coming-back)). Its head counts the
+[An ignored request coming back](#an-ignored-request-coming-back)). A request whose pull
+request, issue or work item was done elsewhere
+([#2892](https://github.com/mcbelton/proofkin/issues/2892)) is listed after the rest with a
+**Done elsewhere** chip and a line saying why and when, in your local time ("Done elsewhere:
+github.com/acme/app#8 merged 14:02"; or closed, review no longer requested of you, issue closed,
+work item closed, no longer assigned to you). It counts in none of the panel's counts, and
+offers what any request does: **Triage again** brings it back (see
+[A request done elsewhere](#a-request-done-elsewhere)). Its head counts the
 requests waiting for you, and the changes
 that wait for your sign-off and the practice drafts that wait for your grade. Each request
 shows:
@@ -1626,10 +1681,10 @@ it.
 
 | Command | What it does |
 | --- | --- |
-| `proofkin inbox list [--state waiting\|new\|triaged\|ignored] [--all] [--json] --profile P` | Lists the requests in the panel's order, one line each: its ID, state, what triage said, and when and where it was last asked (a Teams place by its topic or channel's name, as the panel shows it), then what it is about. Ignored requests are left out unless you add `--all` or `--state ignored`. `--json` adds how often triage was right, per kind |
-| `proofkin inbox show <id> [--json] --profile P` | Shows a request: each place it was asked, with its link; what it is about; its triage, with why, how sure and by which model; your grade; who asked you again, how and when, if it came back after you ignored it; and its items |
+| `proofkin inbox list [--state waiting\|new\|triaged\|done-elsewhere\|ignored] [--all] [--json] --profile P` | Lists the requests in the panel's order, one line each: its ID, state, what triage said, and when and where it was last asked (a Teams place by its topic or channel's name, as the panel shows it), then what it is about. Ignored requests, and those done elsewhere, are left out unless you add `--all` or `--state ignored` (`--state done-elsewhere`). `--json` adds how often triage was right, per kind |
+| `proofkin inbox show <id> [--json] --profile P` | Shows a request: each place it was asked, with its link; what it is about; its triage, with why, how sure and by which model; your grade; who asked you again, how and when, if it came back after you ignored it; what was done elsewhere, and when; and its items |
 | `proofkin inbox ignore <id> --profile P` | Ignores a request, until someone asks you directly again |
-| `proofkin inbox unignore <id> --profile P` | Stops ignoring a request: it goes back where its triage left it. Refuses a request that isn't ignored |
+| `proofkin inbox unignore <id> --profile P` | Stops ignoring a request, or brings one back from done elsewhere: it goes back where its triage left it. Refuses a request that is neither |
 | `proofkin inbox retriage <id> --profile P` | Has a request triaged again at the agent's next look, ignored or not |
 | `proofkin inbox digest [--daily on\|off] [--json] --profile P` | Says where the daily digest goes and where the last one went, and shows what it would hold now; `--daily` turns it on or off |
 | `proofkin inbox repo list [--json] --profile P` | Lists each connected repository's Inbox settings |
@@ -1683,13 +1738,13 @@ Kept, on the owner's machine only:
 | Data | Purpose | Where | How long | Who can read it |
 | --- | --- | --- | --- | --- |
 | Items: each item's source and its ID there, when it was asked and when it was kept, its sender's name and ID, where it was asked, a link to it, its subject and text (secrets redacted; the text cut to 4,000 characters), whether it had the owner only on Cc and whether they answered it, its refs, and the account (never a token) of the connected repository that read it | Gathering what people ask the owner for | `inbox/requests.json`: an owner-only file in the owner's profile. Never sent to peers, and never in evidence runs or the audit log. Triage sends the newest 10 items its rules keep to the owner's model, as data in envelopes | The stand-in log's retention period (`proofkin standin retention`, 30 days by default, 1 to 90), counted from when the item was kept. The agent removes older items when it starts and once a day | The owner only |
-| Requests: each request's ID, its revision, its items, and its state (`new`, `waiting`, `triaged` or `ignored`) | Listing what waits for the owner, joining what is asked about one thing | `inbox/requests.json`, as above | Until its last item goes, so no longer than the stand-in log's retention period | The owner only |
+| Requests: each request's ID, its revision, its items, and its state (`new`, `waiting`, `triaged`, `done_elsewhere` or `ignored`); for one done elsewhere, why, what it is about and when; and when what it is about was last read, and when it was brought back from done elsewhere, with whether a read since found it open or asking the owner again | Listing what waits for the owner, joining what is asked about one thing, and not leaving done work in Waits for you | `inbox/requests.json`, as above | Until the stand-in log's retention period ends, counted from when its newest item was kept; the request goes with its last item. A request done elsewhere stays listed under its state until then, and the owner can bring it back before | The owner only |
 | Triage: a request's verdict, kind of action, repository, what's missing, how sure, its summary and why (secrets redacted, each cut to 1,000 characters), when, the provider and model (none for the rules), and the revision it triaged | Sorting requests, and showing why | `inbox/requests.json`, as above. The digest carries a waiting request's triage to the owner | Until it is replaced by the next triage, the owner retriages, an item leaves the request, or the request goes | The owner only |
 | Grades: when, the revision graded, the verdict, kind and repository the triage named, and whether its kind and repository were right | Showing how often triage was right, per kind | `inbox/requests.json`, as above | The stand-in log's retention period, from when the grade was given, or until its request goes | The owner only |
 | Each connected repository's Inbox settings: on or off, its description, its Azure Boards project and area paths or GitHub repository, its Teams channels, keywords, and whether it is a work repository | Which repositories the Inbox reads for, and triage's repositories catalog | `inbox/repos.json`: an owner-only file in the owner's profile. Triage gives the description, keywords, work flag, work items and Teams channels of those on to the owner's model | Until the owner changes them | The owner only |
 | The sources' settings: each one's on or off, how often it looks and its calls a day | How each source looks | `inbox/sources.json`: an owner-only file in the owner's profile | Until the owner changes them | The owner only |
 | Checkpoints: when each source first looked, last looked, last found something and looks next, its failures in a row, its calls today, and its checkpoint (see [Checkpoints](#checkpoints)): IDs, times and links, never a message, notification or work item | Reading only what is new, within each source's budget | `inbox/sources-state.json`: an owner-only file in the owner's profile | Until the source is turned off, which forgets its checkpoint | The owner only |
-| GitHub's and Azure Boards' calls: for each call, when, the source, what it called (`gh api notifications`, `az boards query` or `az repos pr list`), where (a GitHub host, or an Azure DevOps project or repository), the account as Proofkin names it (never its token), how it ended (`ok`, `not_modified` or `failed`) and how many items it gave; never what it read | Accountability for what the Inbox read with the owner's accounts | The agent's audit log (`audit.jsonl`), shown by `proofkin audit` and the web UI's audit log; sent to the audit sink, when one is set, with the owner as the requester | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
+| GitHub's and Azure Boards' calls: for each call, when, the source, what it called (`gh api notifications`, `gh api graphql` to see what was [done elsewhere](#a-request-done-elsewhere), `az boards query` or `az repos pr list`), where (a GitHub host, or an Azure DevOps project or repository), the account as Proofkin names it (never its token), how it ended (`ok`, `not_modified` or `failed`) and how many items it gave; never what it read | Accountability for what the Inbox read with the owner's accounts | The agent's audit log (`audit.jsonl`), shown by `proofkin audit` and the web UI's audit log; sent to the audit sink, when one is set, with the owner as the requester | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
 | Teams' and mail's calls, the handlers' reads of who can read a chat or channel, and the digest's send: one line per Work IQ call with purpose `inbox`: time, tool, the query's SHA-256 and length (never its text), outcome, result counts and duration | Accountability, and the stand-in's daily budget | The Work IQ audit log (`workiq-audit.jsonl`) in the owner's profile | Append-only: Proofkin doesn't remove its lines | The owner |
 | The digest's state: whether the daily digest is on, the day the last one was due, and when the last one was made, how many requests waited and where it went (or the kind of failure); never a digest's text | Sending the digest once a day, and showing the last one | `inbox/digest.json`: an owner-only file in the owner's profile | Until the next digest replaces it | The owner only |
 | Handlers: each one's kind and what it covers, its built-in handler if any, whether it is on, whether it practices or is live, where it takes requests, the owner's instructions, its skills and MCP tools, its actions with their policies, when `auto` acts, its follow, its budget and its built-in's settings | Running the owner's handlers, and triage's actions catalog | `inbox/handlers.json`: an owner-only file in the owner's profile. A run gives the handler's instructions and skills to the owner's model, and triage gives each kind with what it covers | Until the owner changes or removes them | The owner only |

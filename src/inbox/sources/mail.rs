@@ -195,6 +195,7 @@ fn mail(message: &Value, domain: Option<&str>, owner: Option<&str>, at: i64) -> 
         }),
         answered: false,
         ask,
+        standing_ask: None,
         conversation: Some(text_of(message, "conversationId"))
             .filter(|id| !id.is_empty())
             .map(str::to_owned),

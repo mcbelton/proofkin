@@ -758,7 +758,8 @@ pub struct InboxCallRecord {
     pub ts_ms: u64,
     /// The source: `github` or `azure-boards`.
     pub inbox_call: crate::inbox::Source,
-    /// What it called: `gh api notifications`, `az boards query` or `az repos pr list`.
+    /// What it called: `gh api notifications`, `gh api graphql`, `az boards query` or `az repos
+    /// pr list`.
     pub call: String,
     /// Where: a GitHub host, an Azure DevOps project or repository.
     pub target: String,

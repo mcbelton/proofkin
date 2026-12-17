@@ -35,6 +35,7 @@ pub fn state_name(state: State) -> &'static str {
         State::New => "new",
         State::Waiting => "waiting",
         State::Triaged => "triaged",
+        State::DoneElsewhere => "done_elsewhere",
         State::Ignored => "ignored",
     }
 }
@@ -82,16 +83,30 @@ pub fn state_rank(state: State) -> u8 {
         State::Waiting => 0,
         State::New => 1,
         State::Triaged => 2,
-        State::Ignored => 3,
+        State::DoneElsewhere => 3,
+        State::Ignored => 4,
     }
 }
 
 /// `requests` as the Inbox lists them: those waiting for the owner first, then those not
-/// triaged yet, then the rest, then those ignored; each group asked last first.
+/// triaged yet, then the rest, then those done elsewhere, then those ignored; each group asked
+/// last first.
 pub fn sorted(requests: &[Request]) -> Vec<&Request> {
     let mut sorted: Vec<&Request> = requests.iter().collect();
     sorted.sort_by_key(|r| (state_rank(r.state), std::cmp::Reverse(r.last_asked())));
     sorted
+}
+
+/// How many of `requests` are in each state, by its name, as the panel's head and the Inbox's
+/// badge count them: those done elsewhere (#2892) are left out.
+pub fn counts(requests: &[Request]) -> serde_json::Map<String, Value> {
+    [State::Waiting, State::New, State::Triaged, State::Ignored]
+        .into_iter()
+        .map(|state| {
+            let count = requests.iter().filter(|r| r.state == state).count();
+            (state_name(state).to_owned(), json!(count))
+        })
+        .collect()
 }
 
 /// The newest item of `request`.
@@ -143,6 +158,12 @@ pub fn current_grade(request: &Request) -> Option<&Grade> {
 
 fn ms(secs: u64) -> u64 {
     secs.saturating_mul(1000)
+}
+
+/// `secs` since the Unix epoch in RFC 3339, in UTC: `2026-12-15T09:00:00Z`.
+fn rfc3339(secs: u64) -> Option<String> {
+    let time = DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)?;
+    Some(time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
 fn grade_json(grade: &Grade) -> Value {
@@ -262,6 +283,11 @@ pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Valu
             "by": back.by,
             "kind": back.kind,
             "at_ms": ms(back.at),
+        })),
+        "done_elsewhere": request.done_elsewhere.as_ref().map(|done| json!({
+            "reason": done.reason.name(),
+            "ref": done.what,
+            "at": rfc3339(done.at),
         })),
         "context": request.context,
     });
@@ -507,12 +533,22 @@ where
         State::New => "new, to be triaged again",
         State::Waiting => "waiting for you",
         State::Triaged => "triaged, nothing waits",
+        State::DoneElsewhere => "done elsewhere",
         State::Ignored => "ignored",
     };
     let mut text = format!(
         "request {}: {state} (revision {})\n",
         request.id, request.revision
     );
+    if let Some(done) = &request.done_elsewhere {
+        text.push_str(&format!(
+            "done elsewhere: {} {} {}; bring it back with proofkin inbox unignore {}\n",
+            plain(&done.what, LINE_CHARS),
+            done.reason.words(),
+            when(done.at, tz),
+            request.id
+        ));
+    }
     if let Some(held) = &request.held {
         text.push_str(&format!(
             "handed over to you {} by the handler {}: {}; triage it again to give it back to the \
@@ -688,6 +724,8 @@ mod tests {
             grades: Vec::new(),
             held: None,
             back: None,
+            done_elsewhere: None,
+            elsewhere: Default::default(),
             context: Default::default(),
         };
         let json = request_json(&request, false, domain);
@@ -748,6 +786,8 @@ mod tests {
             grades: Vec::new(),
             held: None,
             back: None,
+            done_elsewhere: None,
+            elsewhere: Default::default(),
             context: Default::default(),
         };
         let json = request_json(&request, false, None);
