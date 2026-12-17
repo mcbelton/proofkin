@@ -137,7 +137,12 @@ The plan's steps can't run `gh`, so the boss fetches the run's evidence with its
 account before the plan starts, and puts it in the text of the step that finds the merge (the
 step `find`, else the plan's first step that runs a model):
 
-- the names of the run's failing jobs (failed, timed out or failed to start), all of them;
+- the names of the run's failing jobs (failed, timed out or failed to start), all of them. A
+  job's name can come from a workflow a bot bumps or from an expression such as a pull
+  request's title, so each one is redacted, put on one line, stripped of hidden characters
+  and cut to 100 characters, and written as one code span whose fence is longer than any run
+  of backticks in it: no Markdown, link or HTML in a name renders, and none of it reads as the
+  plan's own words;
 - the end of each failing job's failed steps' log, as `gh run view --job ID --log-failed`
   gives it, redacted and cut to its errors as a CI-fix round cuts it, for the first 8 jobs.
   The logs share about 16 KB, so a short log stays whole and the longer ones keep their ends,
@@ -203,6 +208,24 @@ run on main.
   pull requests go on in their order.
 
 With Fix main first off, nothing is held.
+
+## When main is green again
+
+Each try at a fix is a plan on the issue, and a try that failed or was cancelled leaves its step
+issues open, which keeps its run's issue open (#2813). Once the plan the boss started for the
+issue has ended, a plan on the issue passed with its pull requests merged, and main's latest run
+of the workflow passed, the boss's next look resolves the issue:
+
+- it closes as not planned the step issues that earlier plans on the issue left open when they
+  didn't pass, each with a comment naming the plan that did the work (as a run that passes
+  does, see [Earlier runs that didn't pass](troubleshooting.md#a-tracked-runs-step-issues));
+- it comments **Resolved** on the issue, naming that plan, its pull requests and main's run
+  that passed, and closes it;
+- the earlier plans' run issues then close as completed once nothing under them is open.
+
+The feed and the audit log say so. While main still fails, or a plan on the issue still runs,
+nothing is closed. An issue that closed already (the fix's pull request or the workflow closed
+it) has its leftover step issues closed the same way.
 
 ## The revert
 

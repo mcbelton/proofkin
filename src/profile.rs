@@ -2743,6 +2743,11 @@ impl Profile {
         self.dir.join("tracker-runs.json")
     }
 
+    /// The one-time tracker cleanups this boss has done (see [`crate::tracker::clean_up`]).
+    pub fn tracker_cleanups_path(&self) -> PathBuf {
+        self.dir.join("tracker-cleanups.json")
+    }
+
     /// The GitHub account for repositories (a digital worker uses its owner's).
     pub fn github(&self) -> Result<crate::github::GithubCredentials> {
         if self.config.owner.is_some() {

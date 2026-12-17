@@ -67,6 +67,21 @@ section is the source.
   the England, Scotland and Wales flags
   ([hidden characters in what the model reads](inbox.md#hidden-characters-in-what-the-model-reads),
   [what tasks may do](../README.md#what-tasks-may-do)).
+- **Lessons and CI job names are plain text, never live Markdown**
+  ([#2810](https://github.com/mcbelton/proofkin/issues/2810),
+  [#2792](https://github.com/mcbelton/proofkin/issues/2792)). Text a model wrote, and names
+  that come from a repository's workflows (which a dependency bot can bump), reach skills and
+  plans only as plain text and code spans, never as live links, images or HTML:
+  - a development lesson's line is plain text and code spans only: link, image and HTML syntax
+    in it is put in a code span, or the lesson fails its checks
+    ([development lessons](skills.md#what-feeds-them)). When CI fails on a lessons pull
+    request, the owner is told and the boss doesn't merge it
+    ([the boss merges lessons](skills.md#the-boss-merges-lessons));
+  - a failing CI job's name in a plan's CI evidence (a Fix main plan, or a plan that takes over
+    a dependency bot's failing pull request) stays inside one code span: its line breaks
+    become spaces, hidden characters are removed, the name is cut short, and the span's fence
+    is longer than any run of backticks in it. Its log stays inside the `<external_content>`
+    envelope.
 - **Secrets redacted, and length cuts.** Results, check output, error messages, knowledge
   topics and the proof added to pull requests are scanned for known secret formats before they
   are sent or saved ([what tasks may do](../README.md#what-tasks-may-do)). An Inbox item is
@@ -365,6 +380,20 @@ section is the source.
   drafted, so what the owner sees and signs off is what is posted. The Inbox's replies in Teams
   and to mail are plain text and aren't filtered
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+- **What Proofkin closes and comments on the tracker, unasked**
+  ([#2813](https://github.com/mcbelton/proofkin/issues/2813),
+  [#2814](https://github.com/mcbelton/proofkin/issues/2814)). On the tracker it keeps for a
+  run, it closes as not planned the step issues that earlier failed, skipped or superseded
+  runs left open once another plan finishes the issue's work, and those of a resolved *Fix
+  main first* incident. Each close has a comment naming the plan. When a plan ends and its
+  issue stays open, it comments what merged and what is left, and sets the board status back
+  to what it was (*Ready* when unknown) and clears the agent, unless another plan still works
+  on it. It puts the tracked repository's new open issues on the board as *Ready*, but only
+  those filed by the tracker's account or by someone who can push to the repository (owner,
+  member or collaborator): on a public repository anyone can file an issue, and the board's
+  *Ready* items are what **Plan it** and **Suggest next** work from, so other people's stay off
+  the board until you add them by number. **Add existing issues** adds only what you chose
+  ([Leftover step issues, board status and new issues](troubleshooting.md#leftover-step-issues-board-status-and-new-issues)).
 - **What the stand-in posts and shows is sanitized Teams HTML**
   ([#2825](https://github.com/mcbelton/proofkin/issues/2825)). A reply the stand-in posts, a
   written one or the template's (paragraphs and line breaks), and an answer the owner sends

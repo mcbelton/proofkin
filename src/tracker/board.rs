@@ -42,6 +42,88 @@ impl Tracker {
         ))
     }
 
+    /// Clears item `item`'s Agent field: no one works on it.
+    fn clear_agent_op(&self, item: &str) -> Option<Op> {
+        let board = self.board.as_ref()?;
+        Some(op(
+            "clearProjectV2ItemFieldValue",
+            "ClearProjectV2ItemFieldValueInput",
+            json!({ "projectId": board.id, "itemId": item, "fieldId": board.agent.as_ref()? }),
+        ))
+    }
+
+    /// The board status, by name, that an issue goes back to once no plan works on it
+    /// (#2813): `earlier`, the one it had before a plan set it In progress, unless it had none,
+    /// it was In progress already (no plan works on it now) or it was Done while the issue is
+    /// `open` (the board's workflow would close it, #801); else to do (Ready). None if the
+    /// board has no such status.
+    pub(super) fn earlier_status(&self, earlier: Option<&str>, open: bool) -> Option<String> {
+        let field = self.board.as_ref()?.status.as_ref()?;
+        earlier
+            .filter(|name| field.named(name).is_some())
+            .filter(|name| !self.status_is(name, Status::InProgress))
+            .filter(|name| !(open && self.status_is(name, Status::Done)))
+            .map(str::to_owned)
+            .or_else(|| field.option_name(Status::Todo))
+    }
+
+    /// The changes that take board item `item` back from In progress once no plan works on
+    /// its issue: to its earlier status (see [`Tracker::earlier_status`]), with its Agent field
+    /// cleared.
+    pub(super) fn back_from_in_progress_ops(
+        &self,
+        item: &str,
+        earlier: Option<&str>,
+        open: bool,
+    ) -> Vec<Op> {
+        let status = self.earlier_status(earlier, open);
+        let mut ops: Vec<Op> = status
+            .and_then(|name| self.status_named_op(item, &name))
+            .into_iter()
+            .collect();
+        ops.extend(self.clear_agent_op(item));
+        ops
+    }
+
+    /// Takes issue `repo#number` (open or not, `open`), on the board as item `item`, back from
+    /// In progress as a plan that ended leaves it (#2813): to `earlier`, the status it had
+    /// before a plan set it In progress (see [`Tracker::earlier_status`]), with its Agent field
+    /// cleared. Nothing changes while a run works on the issue: "In progress" means a plan
+    /// works on it now. `said`, the issue's node id and a comment, is posted first, then the
+    /// Agent field is cleared and the status changed last: a change GitHub refuses stops there,
+    /// leaving the issue In progress for the next try to find again, not moved without its
+    /// comment. Whether it changed it; an error if GitHub refused a change.
+    pub async fn return_to_earlier_status(
+        &self,
+        repo: &str,
+        number: u64,
+        item: &str,
+        earlier: Option<&str>,
+        open: bool,
+        said: Option<(&str, &str)>,
+    ) -> Result<bool> {
+        if self.api.working().runs(&self.config.host, repo, number) > 0
+            || step_in_use(&self.config.host, repo, number)
+        {
+            return Ok(false);
+        }
+        if let Some((id, body)) = said {
+            let ops = vec![tracking_comment(id, body)];
+            for result in self.run_ops("LeftComment", ops).await {
+                result.with_context(|| format!("saying what is left on {repo}#{number}"))?;
+            }
+        }
+        let status = self
+            .earlier_status(earlier, open)
+            .and_then(|name| self.status_named_op(item, &name));
+        for op in [self.clear_agent_op(item), status].into_iter().flatten() {
+            for result in self.run_ops("BackFromInProgress", vec![op]).await {
+                result.with_context(|| format!("taking #{number} back from In progress"))?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Puts issues and pull requests (by node id) on the board; their item ids, in order.
     /// An add GitHub answers with an error is looked up on the board before it counts as
     /// failed: GitHub may have carried it out anyway (a 502 for a batch it did), or put it
@@ -142,12 +224,114 @@ pub struct AddItems {
     /// These issues or pull requests, by number.
     #[serde(default)]
     pub numbers: Vec<u64>,
+    /// Every open issue (no pull request): Add existing issues' default (#2814).
+    #[serde(default)]
+    pub open_issues: bool,
     /// Every open issue and pull request.
     #[serde(default)]
     pub open: bool,
     /// Every closed issue and closed or merged pull request.
     #[serde(default)]
     pub closed: bool,
+}
+
+impl AddItems {
+    /// The most numbers one add takes.
+    pub const MAX_NUMBERS: usize = 100;
+
+    /// Why it can't be added: it names nothing, or too many numbers.
+    pub fn check(&self) -> Result<()> {
+        if self.numbers.is_empty() && !self.open_issues && !self.open && !self.closed {
+            bail!(
+                "say what to add: the open issues not on the board, issue numbers, or \
+                 everything"
+            );
+        }
+        if self.numbers.len() > Self::MAX_NUMBERS {
+            bail!(
+                "{} numbers are more than one add takes: give at most {}",
+                self.numbers.len(),
+                Self::MAX_NUMBERS
+            );
+        }
+        Ok(())
+    }
+
+    /// What it adds, in words: "the open issues", "#2804 and #2805", "every issue and pull
+    /// request".
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.numbers.is_empty() {
+            let mut numbers: Vec<u64> = self.numbers.clone();
+            numbers.sort_unstable();
+            numbers.dedup();
+            let named: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+            parts.push(and_list(&named));
+        }
+        if self.open && self.closed {
+            parts.push("every issue and pull request".to_owned());
+        } else {
+            if self.open {
+                parts.push("the open issues and pull requests".to_owned());
+            } else if self.open_issues {
+                parts.push("the open issues".to_owned());
+            }
+            if self.closed {
+                parts.push("the closed issues and pull requests".to_owned());
+            }
+        }
+        and_list(&parts)
+    }
+}
+
+/// `items` as "a", "a and b" or "a, b and c".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// `n` `word`s: "1 item", "7 items".
+fn count(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// How many of the issues and pull requests (kind, open, status) go to each status, in words:
+/// "7 open issues to Ready, 403 closed ones to Done".
+fn grouped<'a>(items: impl Iterator<Item = (&'a str, bool, Option<&'a str>)>) -> String {
+    const ORDER: [&str; 3] = ["open issue", "open pull request", "closed one"];
+    let mut groups: Vec<(&str, Option<&str>, usize)> = Vec::new();
+    for (kind, open, status) in items {
+        let what = match (kind, open) {
+            ("issue", true) => ORDER[0],
+            (_, true) => ORDER[1],
+            _ => ORDER[2],
+        };
+        match groups.iter_mut().find(|g| g.0 == what && g.1 == status) {
+            Some(group) => group.2 += 1,
+            None => groups.push((what, status, 1)),
+        }
+    }
+    groups.sort_by_key(|g| ORDER.iter().position(|o| *o == g.0));
+    groups
+        .iter()
+        .map(|(what, status, n)| match status {
+            Some(status) => format!("{} to {status}", count(*n, what)),
+            None => count(*n, what),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// " 3 are on the board already.", or nothing for none.
+fn on_board_already(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => " 1 is on the board already.".to_owned(),
+        n => format!(" {n} are on the board already."),
+    }
 }
 
 /// An issue or pull request [`Tracker::add_to_board`] put on the board, or found there.
@@ -157,6 +341,8 @@ pub struct Added {
     /// `issue` or `pull_request`.
     pub kind: &'static str,
     pub title: String,
+    /// It is open (closed, or merged, when not).
+    pub open: bool,
     /// Its status on the board: the one it had, else the one it was given.
     pub status: Option<String>,
     /// It was on the board already.
@@ -168,6 +354,39 @@ pub struct Added {
 pub struct AddResult {
     pub added: Vec<Added>,
     pub problems: Vec<String>,
+    /// It was stopped before it added them all (see [`Tracker::add_to_board_with`]).
+    pub stopped: bool,
+}
+
+impl AddResult {
+    /// What it did, in words: "Added 410 items: 7 open issues to Ready, 403 closed ones to
+    /// Done. 2 are on the board already."
+    pub fn summary(&self) -> String {
+        let new: Vec<&Added> = self.added.iter().filter(|a| !a.already).collect();
+        let what = grouped(new.iter().map(|a| (a.kind, a.open, a.status.as_deref())));
+        let mut text = match (new.len(), self.stopped) {
+            (0, false) => "Added nothing.".to_owned(),
+            (0, true) => "Stopped before adding any.".to_owned(),
+            (n, false) => format!("Added {}: {what}.", count(n, "item")),
+            (n, true) => format!("Stopped after adding {}: {what}.", count(n, "item")),
+        };
+        text.push_str(&on_board_already(self.added.len() - new.len()));
+        if !self.problems.is_empty() {
+            text.push_str(&format!(" {}.", count(self.problems.len(), "problem")));
+        }
+        text
+    }
+}
+
+/// What [`Tracker::preview_board_add`] found [`Tracker::add_to_board`] would do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AddPreview {
+    /// How many it would put on the board.
+    pub adding: usize,
+    /// How many are on it already.
+    pub on_board: usize,
+    /// In words: "Adds 7 items: 7 open issues to Ready. 2 are on the board already."
+    pub text: String,
 }
 
 /// An issue or pull request as [`Tracker::add_to_board`] reads it.
@@ -228,18 +447,173 @@ impl Tracker {
         })
     }
 
-    /// Puts issues and pull requests of the repository on the board (see
-    /// [`AddItems`]). Those not on it are added, and those without a status get one
-    /// from their state: open issues to do, open pull requests in review, closed and
-    /// merged ones done. Statuses already set stay.
-    pub async fn add_to_board(&self, which: &AddItems) -> Result<AddResult> {
-        let board = self
-            .board
+    /// The board issues and pull requests go on, or why there is none.
+    fn add_board(&self) -> Result<&Board> {
+        self.board
             .as_ref()
             .with_context(|| match &self.board_problem {
                 Some(problem) => format!("the board isn't used: {problem}"),
                 None => "the tracker has no board: link it with a project (--project)".to_owned(),
-            })?;
+            })
+    }
+
+    /// Whether issues can be put on the board: why not.
+    pub fn can_add_to_board(&self) -> Result<()> {
+        self.add_board().map(|_| ())
+    }
+
+    /// The status an issue or pull request without one gets from its state: open issues to
+    /// do, open pull requests in review, closed and merged ones done.
+    fn status_for(c: &Candidate) -> Status {
+        match (c.kind, c.state.as_str()) {
+            ("issue", "OPEN") => Status::Todo,
+            ("pull_request", "OPEN") => Status::InReview,
+            _ => Status::Done,
+        }
+    }
+
+    /// Says what [`Tracker::add_to_board`] would do with `which` now, without doing it: how
+    /// many it would add, to which statuses, and how many are on the board already (#2814).
+    pub async fn preview_board_add(&self, which: &AddItems) -> Result<AddPreview> {
+        let board = self.add_board()?;
+        let found = self.add_candidates(board, which).await?;
+        let field = board.status.as_ref();
+        let new: Vec<(&str, bool, Option<String>)> = found
+            .iter()
+            .filter(|c| c.item.is_none())
+            .map(|c| {
+                let status = field.and_then(|f| f.option_name(Self::status_for(c)));
+                (c.kind, c.state == "OPEN", status)
+            })
+            .collect();
+        let adding = new.len();
+        let mut text = match adding {
+            0 => "Nothing to add.".to_owned(),
+            n => format!(
+                "Adds {}: {}.",
+                count(n, "item"),
+                grouped(new.iter().map(|(k, o, s)| (*k, *o, s.as_deref())))
+            ),
+        };
+        let on_board = found.len() - adding;
+        text.push_str(&on_board_already(on_board));
+        Ok(AddPreview {
+            adding,
+            on_board,
+            text,
+        })
+    }
+
+    /// Puts issues and pull requests of the repository on the board (see
+    /// [`AddItems`]). Those not on it are added, and those without a status get one
+    /// from their state: open issues to do, open pull requests in review, closed and
+    /// merged ones done. Statuses already set stay, and so do those on the board when only
+    /// the open issues not on it are chosen.
+    pub async fn add_to_board(&self, which: &AddItems) -> Result<AddResult> {
+        self.add_to_board_with(which, &|_, _| true).await
+    }
+
+    /// As [`Tracker::add_to_board`], a batch at a time (#2814): before each batch, and once
+    /// all are added, `progress` gets how many it has added and of how many. When it answers
+    /// false the add stops there, `stopped`, with what it did kept.
+    pub async fn add_to_board_with(
+        &self,
+        which: &AddItems,
+        progress: &(dyn Fn(usize, usize) -> bool + Send + Sync),
+    ) -> Result<AddResult> {
+        let board = self.add_board()?;
+        let mut found = self.add_candidates(board, which).await?;
+        let already: Vec<bool> = found.iter().map(|c| c.item.is_some()).collect();
+        let mut status: Vec<Option<String>> = found.iter().map(|c| c.status.clone()).collect();
+        let mut result = AddResult::default();
+        // The open issues not on the board leave those on it as they are, as counted.
+        let only_new =
+            which.open_issues && !which.open && !which.closed && which.numbers.is_empty();
+        let unset: Vec<usize> = (0..found.len())
+            .filter(|i| !only_new && already[*i] && status[*i].is_none())
+            .collect();
+        self.give_statuses(&found, &unset, &mut status, &mut result.problems)
+            .await;
+        let missing: Vec<usize> = (0..found.len()).filter(|i| !already[*i]).collect();
+        let total = missing.len();
+        let mut done = 0;
+        for batch in missing.chunks(BATCH) {
+            if !progress(done, total) {
+                result.stopped = true;
+                break;
+            }
+            let ids: Vec<String> = batch.iter().map(|i| found[*i].id.clone()).collect();
+            let mut put = Vec::new();
+            for (&i, item) in batch.iter().zip(self.board_add(&ids).await) {
+                match item {
+                    Ok(item) => {
+                        found[i].item = Some(item);
+                        put.push(i);
+                    }
+                    Err(e) => result.problems.push(format!("#{}: {e:#}", found[i].number)),
+                }
+            }
+            self.give_statuses(&found, &put, &mut status, &mut result.problems)
+                .await;
+            done += put.len();
+        }
+        if !result.stopped {
+            progress(done, total);
+        }
+        for (i, c) in found.iter().enumerate() {
+            if c.item.is_none() {
+                continue;
+            }
+            result.added.push(Added {
+                number: c.number,
+                kind: c.kind,
+                title: c.title.clone(),
+                open: c.state == "OPEN",
+                status: status[i].clone(),
+                already: already[i],
+            });
+        }
+        Ok(result)
+    }
+
+    /// Gives the items of `found` at `indices` the status their state calls for (see
+    /// [`Tracker::status_for`]), noting it in `status`, and what failed in `problems`.
+    async fn give_statuses(
+        &self,
+        found: &[Candidate],
+        indices: &[usize],
+        status: &mut [Option<String>],
+        problems: &mut Vec<String>,
+    ) {
+        let field = self.board.as_ref().and_then(|b| b.status.as_ref());
+        let mut ops = Vec::new();
+        for &i in indices {
+            let c = &found[i];
+            let Some(item) = &c.item else {
+                continue;
+            };
+            let wanted = Self::status_for(c);
+            if let Some(op) = self.status_op(item, wanted) {
+                ops.push(((i, wanted), op));
+            }
+        }
+        if ops.is_empty() {
+            return;
+        }
+        let (given, ops): (Vec<(usize, Status)>, Vec<Op>) = ops.into_iter().unzip();
+        for ((i, wanted), r) in given
+            .into_iter()
+            .zip(self.run_ops("BoardStatuses", ops).await)
+        {
+            match r {
+                Ok(_) => status[i] = field.and_then(|f| f.option_name(wanted)),
+                Err(e) => problems.push(format!("#{}'s status: {e:#}", found[i].number)),
+            }
+        }
+    }
+
+    /// The issues and pull requests `which` names, by number, as they are now.
+    async fn add_candidates(&self, board: &Board, which: &AddItems) -> Result<Vec<Candidate>> {
         let fields = Self::candidate_fields(board);
         let (owner, name) = self.config.repo.split_once('/').unwrap_or_default();
         let mut found: Vec<Candidate> = Vec::new();
@@ -277,6 +651,8 @@ impl Tracker {
         let mut lists = Vec::new();
         if which.open {
             lists.extend([("issues", "OPEN"), ("pullRequests", "OPEN")]);
+        } else if which.open_issues {
+            lists.push(("issues", "OPEN"));
         }
         if which.closed {
             lists.extend([("issues", "CLOSED"), ("pullRequests", "CLOSED, MERGED")]);
@@ -326,52 +702,112 @@ impl Tracker {
             }
         }
         found.sort_by_key(|c| c.number);
-        let already: Vec<bool> = found.iter().map(|c| c.item.is_some()).collect();
-        let mut result = AddResult::default();
-        let missing: Vec<usize> = (0..found.len()).filter(|i| !already[*i]).collect();
-        let ids: Vec<String> = missing.iter().map(|i| found[*i].id.clone()).collect();
-        for (i, item) in missing.into_iter().zip(self.board_add(&ids).await) {
-            match item {
-                Ok(item) => found[i].item = Some(item),
-                Err(e) => result.problems.push(format!("#{}: {e:#}", found[i].number)),
+        Ok(found)
+    }
+}
+
+/// Add existing issues as it runs in the agent (#2814): one at a time, going on when the page
+/// that started it is left or reloaded, with its progress while it runs and its result once
+/// it ends, until the next one starts.
+#[derive(Default)]
+pub struct BoardAdds {
+    now: std::sync::Mutex<Option<BoardAdd>>,
+}
+
+/// An add of [`BoardAdds`], as the page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BoardAdd {
+    /// The repository whose issues it adds.
+    pub repo: String,
+    /// What it adds, in words (see [`AddItems::describe`]).
+    pub what: String,
+    /// `running`, `done`, `stopped` or `failed`.
+    pub state: &'static str,
+    pub started_ms: u64,
+    pub ended_ms: Option<u64>,
+    /// How many it has added, of how many: none while it reads what to add.
+    pub done: usize,
+    pub total: Option<usize>,
+    /// Stop was asked for: it stops before its next batch.
+    pub stopping: bool,
+    /// What it did, once it ended (see [`AddResult::summary`]).
+    pub summary: Option<String>,
+    /// What it couldn't do.
+    pub problems: Vec<String>,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+impl BoardAdds {
+    /// The add running now, else the last one.
+    pub fn get(&self) -> Option<BoardAdd> {
+        self.now.lock().unwrap().clone()
+    }
+
+    /// Starts an add of `which` to `repo`'s board at `now_ms`; refused while another runs.
+    pub fn begin(&self, repo: &str, which: &AddItems, now_ms: u64) -> Result<BoardAdd> {
+        let mut now = self.now.lock().unwrap();
+        if now.as_ref().is_some_and(|a| a.state == "running") {
+            bail!(
+                "issues are being put on the board already: wait for that add to end, or stop it"
+            );
+        }
+        let add = BoardAdd {
+            repo: repo.to_owned(),
+            what: which.describe(),
+            state: "running",
+            started_ms: now_ms,
+            ended_ms: None,
+            done: 0,
+            total: None,
+            stopping: false,
+            summary: None,
+            problems: Vec::new(),
+            error: None,
+        };
+        *now = Some(add.clone());
+        Ok(add)
+    }
+
+    /// Notes how far the running add is: whether it goes on (not once Stop was asked for).
+    pub fn progress(&self, done: usize, total: usize) -> bool {
+        let mut now = self.now.lock().unwrap();
+        let Some(add) = now.as_mut().filter(|a| a.state == "running") else {
+            return false;
+        };
+        add.done = done;
+        add.total = Some(total);
+        !add.stopping
+    }
+
+    /// Asks the running add to stop before its next batch; refused when none runs.
+    pub fn stop(&self) -> Result<BoardAdd> {
+        let mut now = self.now.lock().unwrap();
+        let Some(add) = now.as_mut().filter(|a| a.state == "running") else {
+            bail!("no issues are being put on the board now");
+        };
+        add.stopping = true;
+        Ok(add.clone())
+    }
+
+    /// Ends the running add at `now_ms` with what it did, or why it failed.
+    pub fn end(&self, result: Result<AddResult>, now_ms: u64) -> Option<BoardAdd> {
+        let mut now = self.now.lock().unwrap();
+        let add = now.as_mut().filter(|a| a.state == "running")?;
+        add.ended_ms = Some(now_ms);
+        add.stopping = false;
+        match result {
+            Ok(result) => {
+                add.state = if result.stopped { "stopped" } else { "done" };
+                add.summary = Some(result.summary());
+                add.problems = result.problems;
+            }
+            Err(e) => {
+                add.state = "failed";
+                add.error = Some(format!("{e:#}"));
             }
         }
-        let field = board.status.as_ref();
-        let mut ops = Vec::new();
-        for (i, c) in found.iter().enumerate() {
-            let Some(item) = &c.item else {
-                continue;
-            };
-            let mut status = c.status.clone();
-            if status.is_none() {
-                let wanted = match (c.kind, c.state.as_str()) {
-                    ("issue", "OPEN") => Status::Todo,
-                    ("pull_request", "OPEN") => Status::InReview,
-                    _ => Status::Done,
-                };
-                if let Some(op) = self.status_op(item, wanted) {
-                    ops.push((c.number, op));
-                    status = field.and_then(|f| f.option_name(wanted));
-                }
-            }
-            result.added.push(Added {
-                number: c.number,
-                kind: c.kind,
-                title: c.title.clone(),
-                status,
-                already: already[i],
-            });
-        }
-        let (numbers, ops): (Vec<u64>, Vec<Op>) = ops.into_iter().unzip();
-        for (n, r) in numbers
-            .into_iter()
-            .zip(self.run_ops("BoardStatuses", ops).await)
-        {
-            if let Err(e) = r {
-                result.problems.push(format!("#{n}'s status: {e:#}"));
-            }
-        }
-        Ok(result)
+        Some(add.clone())
     }
 }
 
@@ -549,18 +985,240 @@ mod tests {
         assert_eq!(statuses(&fake, 1..=7), ["Todo"; 7]);
         assert_eq!(*fake.add_requests.lock().unwrap(), [7, 5, 2]);
 
-        // Adds that keep failing are each a problem, once.
+        // Adds that keep failing are each a problem, once, and none counts as added.
         let fake = Fake::with(&[issue(1, true, None), issue(2, false, None)]);
         fake.add_failures
             .lock()
             .unwrap()
             .extend([false, false, false]);
         let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
-        let added = tracker.add_to_board(&every).await.unwrap();
+        let seen = Mutex::new(Vec::new());
+        let added = tracker
+            .add_to_board_with(&every, &|done, total| {
+                seen.lock().unwrap().push((done, total));
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(0, 2), (0, 2)]);
         assert_eq!(added.problems.len(), 2, "{:?}", added.problems);
         assert!(added.problems[0].starts_with("#1: ") && added.problems[0].contains("HTTP 502"));
         assert!(added.added.is_empty());
         assert_eq!(*fake.add_requests.lock().unwrap(), [2, 2]);
+    }
+
+    #[tokio::test]
+    async fn add_existing_issues_counts_first_and_adds_only_the_open_issues_or_numbers_chosen() {
+        let issue = |number, open| FakeIssue {
+            number,
+            open,
+            body: format!("Item {number}"),
+            ..FakeIssue::default()
+        };
+        let fake = Fake::with(&[
+            issue(1, true),
+            FakeIssue {
+                item: Some("PVTI2".into()),
+                status: Some("Todo".into()),
+                ..issue(2, true)
+            },
+            issue(3, false),
+            FakeIssue {
+                pr: true,
+                ..issue(4, true)
+            },
+            issue(2804, true),
+            issue(2805, false),
+            FakeIssue {
+                item: Some("PVTI6".into()),
+                ..issue(6, true)
+            },
+        ]);
+        let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        let adds = || fake.calls("addProjectV2ItemById").len();
+
+        // The default: the open issues not on the board, counted before anything is added.
+        let open_issues = AddItems {
+            open_issues: true,
+            ..AddItems::default()
+        };
+        assert_eq!(open_issues.describe(), "the open issues");
+        let preview = tracker.preview_board_add(&open_issues).await.unwrap();
+        assert_eq!(
+            preview,
+            AddPreview {
+                adding: 2,
+                on_board: 2,
+                text: "Adds 2 items: 2 open issues to Todo. 2 are on the board already.".into(),
+            }
+        );
+        assert_eq!(adds(), 0, "counting adds nothing");
+        let added = tracker.add_to_board(&open_issues).await.unwrap();
+        let numbers = |r: &AddResult| r.added.iter().map(|a| a.number).collect::<Vec<_>>();
+        assert_eq!(numbers(&added), [1, 2, 6, 2804]);
+        assert_eq!(
+            added.summary(),
+            "Added 2 items: 2 open issues to Todo. 2 are on the board already."
+        );
+        assert_eq!(adds(), 2);
+        // No closed issue and no pull request, and one on the board without a status keeps
+        // none, as counted.
+        assert_eq!((fake.status(3), fake.status(4)), (None, None));
+        assert_eq!(fake.status(6), None);
+
+        // Typed numbers: those only, each once.
+        let typed = AddItems {
+            numbers: vec![2805, 2804, 2805],
+            ..AddItems::default()
+        };
+        assert_eq!(typed.describe(), "#2804 and #2805");
+        assert_eq!(
+            tracker.preview_board_add(&typed).await.unwrap().text,
+            "Adds 1 item: 1 closed one to Done. 1 is on the board already."
+        );
+        let added = tracker.add_to_board(&typed).await.unwrap();
+        assert_eq!(numbers(&added), [2804, 2805]);
+        assert_eq!(fake.status(2805).as_deref(), Some("Done"));
+        assert_eq!(adds(), 3);
+        assert_eq!(
+            tracker.preview_board_add(&typed).await.unwrap().text,
+            "Nothing to add. 2 are on the board already."
+        );
+
+        // Nothing chosen, or more numbers than one add takes, is refused.
+        assert!(AddItems::default().check().is_err());
+        let many = AddItems {
+            numbers: (1..=101).collect(),
+            ..AddItems::default()
+        };
+        assert!(
+            many.check()
+                .unwrap_err()
+                .to_string()
+                .contains("at most 100")
+        );
+        assert!(typed.check().is_ok());
+    }
+
+    #[tokio::test]
+    async fn add_existing_issues_says_its_progress_by_batch_and_stops_when_asked() {
+        // 45 issues, every ninth closed.
+        let fake = Fake::with(
+            &(1..=45)
+                .map(|number| FakeIssue {
+                    number,
+                    open: number % 9 != 0,
+                    body: format!("Item {number}"),
+                    ..FakeIssue::default()
+                })
+                .collect::<Vec<_>>(),
+        );
+        let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        let every = AddItems {
+            open: true,
+            closed: true,
+            ..AddItems::default()
+        };
+        // Asked to stop once 20 are added: the next batch isn't added.
+        let seen = Mutex::new(Vec::new());
+        let stopped = tracker
+            .add_to_board_with(&every, &|done, total| {
+                seen.lock().unwrap().push((done, total));
+                done < 20
+            })
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(0, 45), (20, 45)]);
+        assert!(stopped.stopped);
+        assert_eq!(stopped.added.len(), 20);
+        assert_eq!(fake.calls("addProjectV2ItemById").len(), 20);
+        assert_eq!(fake.status(21), None);
+        assert_eq!(
+            stopped.summary(),
+            "Stopped after adding 20 items: 18 open issues to Todo, 2 closed ones to Done."
+        );
+
+        // Again: the rest, batch by batch, to the end.
+        assert_eq!(
+            tracker.preview_board_add(&every).await.unwrap().text,
+            "Adds 25 items: 22 open issues to Todo, 3 closed ones to Done. 20 are on the board \
+             already."
+        );
+        let seen = Mutex::new(Vec::new());
+        let rest = tracker
+            .add_to_board_with(&every, &|done, total| {
+                seen.lock().unwrap().push((done, total));
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(0, 25), (20, 25), (25, 25)]);
+        assert!(!rest.stopped);
+        assert_eq!(
+            rest.summary(),
+            "Added 25 items: 22 open issues to Todo, 3 closed ones to Done. 20 are on the board \
+             already."
+        );
+        assert_eq!(fake.status(45).as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn one_board_add_runs_at_a_time_and_keeps_its_result_once_it_ends() {
+        let adds = BoardAdds::default();
+        let every = AddItems {
+            open: true,
+            closed: true,
+            ..AddItems::default()
+        };
+        assert_eq!(adds.get(), None);
+        assert!(adds.stop().is_err(), "none runs");
+        let add = adds.begin("acme/app", &every, 1_000).unwrap();
+        assert_eq!(
+            (add.state, add.what.as_str(), add.total),
+            ("running", "every issue and pull request", None)
+        );
+        assert!(
+            adds.begin("acme/app", &every, 2_000).is_err(),
+            "one at a time"
+        );
+        assert!(adds.progress(20, 410));
+        assert_eq!(adds.get().map(|a| (a.done, a.total)), Some((20, Some(410))));
+        // Stop: the add hears it at its next batch, and ends stopped with what it did.
+        assert!(adds.stop().unwrap().stopping);
+        assert!(!adds.progress(40, 410));
+        let result = AddResult {
+            added: vec![Added {
+                number: 7,
+                kind: "issue",
+                title: "Seven".into(),
+                open: true,
+                status: Some("Todo".into()),
+                already: false,
+            }],
+            problems: vec!["#8: HTTP 502".into()],
+            stopped: true,
+        };
+        let ended = adds.end(Ok(result), 3_000).unwrap();
+        assert_eq!(
+            (ended.state, ended.ended_ms, ended.stopping),
+            ("stopped", Some(3_000), false)
+        );
+        assert_eq!(
+            ended.summary.as_deref(),
+            Some("Stopped after adding 1 item: 1 open issue to Todo. 1 problem.")
+        );
+        assert_eq!(ended.problems, ["#8: HTTP 502"]);
+        // Kept until the next one starts, which may start now.
+        assert_eq!(adds.get(), Some(ended));
+        assert!(adds.stop().is_err());
+        adds.begin("acme/app", &every, 4_000).unwrap();
+        let failed = adds
+            .end(Err(anyhow::anyhow!("GitHub is down")), 5_000)
+            .unwrap();
+        assert_eq!(
+            (failed.state, failed.error.as_deref()),
+            ("failed", Some("GitHub is down"))
+        );
     }
 
     #[tokio::test]

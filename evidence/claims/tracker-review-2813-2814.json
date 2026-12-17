@@ -1,0 +1,76 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-RUN-END-LEAVES-AN-ISSUE-ANOTHER-PLAN-STEP-WORKS-ON",
+      "area": "tracker",
+      "claim": "When a plan whose issue another running plan works on as a step's issue (issue=#N) ends, the issue stays as that plan has it: In Progress, its Agent field kept, and the end says nothing of no plan working on it (#2813).",
+      "tests": [
+        "lib::tracker::run::an_issue_another_plan_works_on_as_a_steps_issue_stays_as_that_plan_has_it"
+      ]
+    },
+    {
+      "id": "TRACKER-RUN-WAITING-FOR-PULL-REQUEST-WITHOUT-IN-REVIEW-LEAVES-IN-PROGRESS",
+      "area": "tracker",
+      "claim": "A run that passed with its steps' work waiting for a pull request goes In Review only on a board with an In Review status: on one without, its issue goes back where it was, with its Agent field cleared, not In Progress, and stays open until its sub-issues close (#2813).",
+      "tests": [
+        "lib::tracker::run::a_run_waiting_for_a_pull_request_on_a_board_without_in_review_leaves_in_progress"
+      ]
+    },
+    {
+      "id": "TRACKER-CLEANUP-LEAVES-ISSUES-ANOTHER-AGENT-TOOK-UP",
+      "area": "tracker",
+      "claim": "The #2813 tracker cleanup leaves an In Progress issue alone when its Agent field names someone other than whom this agent's last run on it left there, on the run's issue or a step's: on a shared board it may be another agent's plan running now.",
+      "tests": [
+        "lib::tracker::cleanup::the_cleanup_leaves_an_issue_another_agent_took_up_since_alone"
+      ]
+    },
+    {
+      "id": "TRACKER-CLEANUP-SAYS-WHAT-IS-LEFT-BEFORE-LETTING-GO",
+      "area": "tracker",
+      "claim": "The #2813 tracker cleanup comments on an issue before it clears its Agent field and moves it out of In Progress: an issue whose comment GitHub refuses stays In Progress with its Agent field, and the problem makes the next sync try again.",
+      "tests": [
+        "lib::tracker::cleanup::an_issue_whose_comment_github_refuses_stays_in_progress"
+      ]
+    },
+    {
+      "id": "TRACKER-CLEANUP-ONE-PROCESS-AT-A-TIME",
+      "area": "tracker",
+      "claim": "The #2813 tracker cleanup holds a lock beside the boss's state while it runs: a cleanup in another process waits for it, then finds the cleanup done and does nothing.",
+      "tests": [
+        "lib::tracker::cleanup::a_cleanup_waits_for_another_process_running_it_then_finds_it_done"
+      ]
+    },
+    {
+      "id": "TRACKER-SUPERSEDED-RUN-ISSUE-IN-ANOTHER-REPOSITORY-ISNT-SETTLED-HERE",
+      "area": "tracker",
+      "claim": "A superseded run's issue in another repository than the passing plan's tracker isn't kept among that tracker's run issues to settle, where its number names another issue: the plan says it is left for a person to close (#2813).",
+      "tests": [
+        "lib::tracker::superseding::an_earlier_runs_issue_in_another_repository_isnt_settled_in_this_one"
+      ]
+    },
+    {
+      "id": "TRACKER-SUPERSEDED-STEP-ISSUE-CLOSES-ONLY-AFTER-ITS-COMMENT",
+      "area": "tracker",
+      "claim": "A superseded run's step issue closes as not planned only once its comment naming the plan that did the work is made: one whose comment GitHub refuses stays open, the refusal among the problems, for the next try (#2813).",
+      "tests": [
+        "lib::tracker::superseding::a_step_issue_whose_comment_github_refuses_stays_open"
+      ]
+    },
+    {
+      "id": "TRACKER-NEW-ISSUES-START-AT-THE-LINK",
+      "area": "tracker",
+      "claim": "Linking a tracker notes the newest issue of its repository: an issue filed after the link, even before the first look, goes on the board as Ready at that look, and those filed before stay off it (#2814).",
+      "tests": [
+        "lib::tracker::new_issues::an_issue_filed_between_linking_and_the_first_look_goes_on_the_board"
+      ]
+    },
+    {
+      "id": "TRACKER-NEW-ISSUE-STATUS-REFUSED-IS-RETRIED",
+      "area": "tracker",
+      "claim": "A new issue put on the board whose Ready status GitHub refused is looked at again: the look keeps its checkpoint before it, and the next look gives it Ready, leaving the statuses of issues already on the board as they are (#2814).",
+      "tests": [
+        "lib::tracker::new_issues::a_new_issue_whose_status_github_refused_gets_it_at_the_next_look"
+      ]
+    }
+  ]
+}

@@ -285,6 +285,7 @@ pub(super) async fn tracker_state(State(s): State<AppState>) -> Result<Json<Valu
         state["waiting_error"] = json!(main.waiting_error);
         state["error"] = json!(main.error);
     }
+    state["board_add"] = json!(s.board_adds.get());
     Ok(Json(state))
 }
 
@@ -652,34 +653,104 @@ pub(super) async fn tracker_item_tree(
     Ok(Json(json!(tree)))
 }
 
-/// Puts the repository's issues and pull requests on the tracker's board.
-pub(super) async fn add_to_board(
+/// The linked tracker, for Add existing issues: refused when there is none or it has no board.
+async fn board_add_tracker(profile: &Profile, which: &tracker::AddItems) -> Result<Tracker> {
+    which.check()?;
+    let tracker = tracker::open(profile, Slot::Main)
+        .await?
+        .context("this agent has no tracker")?;
+    tracker.can_add_to_board()?;
+    Ok(tracker)
+}
+
+/// How many of the repository's issues and pull requests an add of the body would put on the
+/// tracker's board (#2814): it adds nothing.
+pub(super) async fn preview_board_add(
     State(s): State<AppState>,
-    Json(body): Json<crate::tracker::AddItems>,
+    Json(body): Json<tracker::AddItems>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(internal)?;
-    let tracker = tracker::open(&profile, Slot::Main)
-        .await
-        .map_err(|e| bad_request(format!("{e:#}")))?
-        .ok_or_else(|| bad_request("this agent has no tracker"))?;
-    let result = tracker
-        .add_to_board(&body)
+    let tracker = board_add_tracker(&profile, &body)
         .await
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    let new = result.added.iter().filter(|a| !a.already).count();
-    s.system(
-        "info",
-        format!(
-            "Put {new} issue{} and pull request{} on the board ({} on it already)",
-            if new == 1 { "" } else { "s" },
-            if new == 1 { "" } else { "s" },
-            result.added.len() - new
-        ),
-    );
-    for problem in &result.problems {
-        s.system("warn", format!("Tracker: {problem}"));
-    }
-    Ok(Json(json!(result)))
+    let preview = tracker
+        .preview_board_add(&body)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!(preview)))
+}
+
+/// Starts putting the repository's chosen issues and pull requests on the tracker's board
+/// (#2814). It runs on in the agent, in batches, until it ends or is stopped: GET says how far
+/// it is, DELETE stops it, and the feed says what it did.
+pub(super) async fn add_to_board(
+    State(s): State<AppState>,
+    Json(body): Json<tracker::AddItems>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.info.profile.reload().map_err(internal)?;
+    let tracker = board_add_tracker(&profile, &body)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let add = s
+        .board_adds
+        .begin(&tracker.config.repo, &body, now_ms() as u64)
+        .map_err(|e| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": format!("{e:#}") })),
+            )
+        })?;
+    let shared = s.clone();
+    tokio::spawn(async move {
+        let progress = shared.clone();
+        // Its own task, so that one that panics still ends the add, as failed.
+        let result = tokio::spawn(async move {
+            tracker
+                .add_to_board_with(&body, &|done, total| {
+                    progress.board_adds.progress(done, total)
+                })
+                .await
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("it stopped unexpectedly: {e}")));
+        let Some(add) = shared.board_adds.end(result, now_ms() as u64) else {
+            return;
+        };
+        match &add.error {
+            Some(err) => shared.system(
+                "warn",
+                format!("Adding {} to the board failed: {err}", add.what),
+            ),
+            None => shared.system(
+                "info",
+                format!(
+                    "Board of {}: {}",
+                    add.repo,
+                    add.summary.as_deref().unwrap_or_default()
+                ),
+            ),
+        }
+        for problem in &add.problems {
+            shared.system("warn", format!("Tracker: {problem}"));
+        }
+    });
+    Ok(Json(json!({ "add": add })))
+}
+
+/// The add of existing issues running now, else the last one since the agent started.
+pub(super) async fn board_add_state(State(s): State<AppState>) -> Json<Value> {
+    Json(json!({ "add": s.board_adds.get() }))
+}
+
+/// Stops the running add of existing issues before its next batch.
+pub(super) async fn stop_board_add(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let add = s.board_adds.stop().map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("{e:#}") })),
+        )
+    })?;
+    Ok(Json(json!({ "add": add })))
 }
 
 /// Closes the run issues whose sub-issues are all closed, and says what the rest wait for.
@@ -688,9 +759,22 @@ pub(super) async fn sync_tracker(State(s): State<AppState>) -> Result<Json<Value
     let synced = tracker::sync(&profile)
         .await
         .map_err(|err| bad_request(format!("{err:#}")))?;
+    if let Some(cleaned) = &synced.cleanup {
+        if let Some(summary) = cleaned.summary() {
+            s.system("info", summary);
+        }
+        for problem in &cleaned.problems {
+            s.system(
+                "warn",
+                format!("Tracker cleanup (tried again on the next sync): {problem}"),
+            );
+        }
+    }
     report_closed(&s, Slot::Main, &synced.main.closed);
+    report_new_issues(&s, Slot::Main, &synced.main.added, &synced.main.problems);
     if let Some(tasks) = &synced.tasks {
         report_closed(&s, Slot::Tasks, &tasks.closed);
+        report_new_issues(&s, Slot::Tasks, &tasks.added, &tasks.problems);
     }
     for repo in &synced.other {
         report_repository_runs(&s, repo);
@@ -713,6 +797,29 @@ fn report_closed(shared: &AppState, slot: Slot, numbers: &[u64]) {
     }
     if let Ok(Some(tracker)) = tracker::TrackerConfig::load(&slot.path(&shared.profile_now())) {
         develop::follow::issues_closed(shared, &tracker.repo, numbers, ": all its sub-issues are");
+    }
+}
+
+/// Says which new issues a look put on `slot`'s board, and what went wrong.
+fn report_new_issues(shared: &AppState, slot: Slot, added: &[tracker::Added], problems: &[String]) {
+    if !added.is_empty() {
+        let numbers: Vec<String> = added.iter().map(|a| format!("#{}", a.number)).collect();
+        shared.system(
+            "info",
+            format!(
+                "Put {} new issue{} on the {}'s board as to do: {}",
+                added.len(),
+                if added.len() == 1 { "" } else { "s" },
+                slot.label(),
+                numbers.join(", ")
+            ),
+        );
+    }
+    for problem in problems {
+        eprintln!(
+            "putting new issues on the {}'s board: {problem}",
+            slot.label()
+        );
     }
 }
 
@@ -922,7 +1029,8 @@ pub(super) async fn tracker_close(
 }
 
 /// Every 10 minutes (`PROOFKIN_TRACKER_SETTLE_SECS`; 0: never), closes the tracked run
-/// issues whose pull requests have all merged (see [`crate::tracker::settle`]).
+/// issues whose pull requests have all merged (see [`crate::tracker::settle`]), and puts the
+/// issues filed since on the trackers' boards (see [`crate::tracker::add_new_issues`]).
 pub(super) fn settle_tracked_runs(shared: &AppState) {
     let secs = crate::profile::env_setting("TRACKER_SETTLE_SECS")
         .and_then(|v| v.parse().ok())
@@ -938,12 +1046,24 @@ pub(super) fn settle_tracked_runs(shared: &AppState) {
             tick.tick().await;
             let Some(s) = weak.upgrade() else { break };
             let profile = s.profile_now();
-            let (linked, other) =
-                tokio::join!(tracker::settle(&profile), tracker::settle_other(&profile));
+            let (linked, other, new) = tokio::join!(
+                tracker::settle(&profile),
+                tracker::settle_other(&profile),
+                tracker::add_new_issues(&profile),
+            );
             for (slot, closed) in linked {
                 match closed {
                     Ok(closed) => report_closed(&s, slot, &closed),
                     Err(err) => eprintln!("settling the {}: {err:#}", slot.label()),
+                }
+            }
+            for (slot, new) in new {
+                match new {
+                    Ok(new) => report_new_issues(&s, slot, &new.added, &new.problems),
+                    Err(err) => eprintln!(
+                        "putting new issues on the {}'s board: {err:#}",
+                        slot.label()
+                    ),
                 }
             }
             match other {

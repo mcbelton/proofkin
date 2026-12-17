@@ -20844,6 +20844,113 @@ async fn a_repository_skill_goes_with_steps_in_its_folder_over_a_profile_skill_u
     assert!(!elsewhere.contains("**Repository skill**"), "{elsewhere}");
 }
 
+/// A skill's `text` outside its fenced code blocks.
+fn skill_prose(text: &str) -> String {
+    let mut fenced = false;
+    let prose: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            fenced ^= line.trim_start().starts_with("```");
+            !fenced && !line.trim_start().starts_with("```")
+        })
+        .collect();
+    prose.join("\n")
+}
+
+/// The targets of the Markdown links in a skill's `prose` (see [`skill_prose`]), outside its
+/// code spans, that go to no file: beside it in `.proofkin/skills/`, or on main.
+fn missing_links(root: &Path, prose: &str) -> Vec<String> {
+    let blob = "https://github.com/mcbelton/proofkin/blob/main/";
+    let mut missing = Vec::new();
+    for prose in outside_code(prose) {
+        for (_, after) in prose
+            .match_indices("](")
+            .map(|(at, _)| prose.split_at(at + 2))
+        {
+            let target = after.split(')').next().unwrap_or_default().trim();
+            let linked = target.split('#').next().unwrap_or_default();
+            let path = match linked.strip_prefix(blob) {
+                Some(file) => root.join(file),
+                None if linked.is_empty() || linked.starts_with("https://") => continue,
+                None => root.join(".proofkin/skills").join(linked),
+            };
+            if !path.exists() {
+                missing.push(target.to_owned());
+            }
+        }
+    }
+    missing
+}
+
+/// The parts of Markdown `text` outside its code spans, each a run of backticks to the next
+/// run as long.
+fn outside_code(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let run = |at: usize| bytes[at..].iter().take_while(|&&b| b == b'`').count();
+    let (mut parts, mut from, mut at) = (Vec::new(), 0, 0);
+    while at < bytes.len() {
+        if bytes[at] != b'`' {
+            at += 1;
+            continue;
+        }
+        let n = run(at);
+        match (at + n..bytes.len()).find(|&i| bytes[i - 1] != b'`' && run(i) == n) {
+            Some(close) => {
+                parts.push(&text[from..at]);
+                at = close + n;
+                from = at;
+            }
+            None => at += n,
+        }
+    }
+    parts.push(&text[from..]);
+    parts
+}
+
+/// A development lesson that quotes link, image and HTML syntax (#2810) is written into
+/// proofkin-dev's Lessons section with that syntax in code spans, so the skill holding it still
+/// passes the link check of the repository's skill test; as the model worded it, it wouldn't.
+#[test]
+fn a_written_lesson_quoting_markdown_keeps_the_proofkin_dev_skill_linking_only_to_what_exists() {
+    use proofkin::repo_lessons::{Cited, Lesson, line_of};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join(".proofkin/skills/proofkin-dev.md")).unwrap();
+    let last = text.lines().rfind(|line| line.starts_with("## "));
+    assert_eq!(last, Some("## Lessons"), "its lessons go at its end");
+    let said = "Treat Azure Repos' ![alt](url =WxH) as an image, [text](path) as a link, <img> \
+                as a tag, and [`code`](docs/x.md) as a link too.";
+    let lesson = Lesson {
+        id: "0".repeat(16),
+        text: said.into(),
+        evidence: vec![Cited {
+            pull_request: 2791,
+            round: "review-1".into(),
+            commit: "81fad43f40b5".repeat(3),
+        }],
+        run: "run-1".into(),
+        at_unix: 0,
+        review_trusted: None,
+    };
+    let with = |line: &str| skill_prose(&format!("{}\n{line}\n", text.trim_end()));
+
+    let written = line_of(&lesson);
+    for quoted in [
+        "`![alt](url =WxH)`",
+        "`[text](path)`",
+        "`<img>`",
+        "``[`code`](docs/x.md)``",
+    ] {
+        assert!(written.contains(quoted), "{written}");
+    }
+    assert!(written.ends_with("(evidence: #2791 review-1 81fad43f40b5)"));
+    assert_eq!(missing_links(root, &with(&written)), Vec::<String>::new());
+    let raw = format!("- {said} (evidence: #2791 review-1)");
+    assert_eq!(
+        missing_links(root, &with(&raw)),
+        ["url =WxH", "path", "docs/x.md"]
+    );
+}
+
 /// This repository's own skill, proofkin-dev (`.proofkin/skills/proofkin-dev.md`), loads from
 /// the repository with its front matter and goes with a step in its folder, in place of the
 /// boss's profile skill of that name, which it came from; every path it names and every file
@@ -20861,15 +20968,7 @@ async fn the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_w
     assert_eq!(fields["description"], [description]);
 
     // Every repository path in its inline code exists (outside its fenced examples).
-    let mut fenced = false;
-    let prose: Vec<&str> = text
-        .lines()
-        .filter(|line| {
-            fenced ^= line.trim_start().starts_with("```");
-            !fenced && !line.trim_start().starts_with("```")
-        })
-        .collect();
-    let prose = prose.join("\n");
+    let prose = skill_prose(&text);
     let tops = "src/ ui/ tests/ docs/ scripts/ evidence/ skills/ .github/ .proofkin/";
     let mut named = 0;
     for code in prose.split('`').skip(1).step_by(2) {
@@ -20882,23 +20981,12 @@ async fn the_repositorys_proofkin_dev_skill_goes_with_its_steps_and_names_only_w
         }
     }
     assert!(named > 10, "{named} paths");
-    // Its Markdown links, outside code, go to files that exist (beside it, or on main).
-    let blob = "https://github.com/mcbelton/proofkin/blob/main/";
-    for prose in prose.split('`').step_by(2) {
-        for (_, after) in prose
-            .match_indices("](")
-            .map(|(at, _)| prose.split_at(at + 2))
-        {
-            let target = after.split(')').next().unwrap_or_default().trim();
-            let linked = target.split('#').next().unwrap_or_default();
-            let path = match linked.strip_prefix(blob) {
-                Some(file) => root.join(file),
-                None if linked.is_empty() || linked.starts_with("https://") => continue,
-                None => root.join(".proofkin/skills").join(linked),
-            };
-            assert!(path.exists(), "{file} links to {target}: not found");
-        }
-    }
+    let missing = missing_links(root, &prose);
+    assert!(
+        missing.is_empty(),
+        "{file} links to {}: not found",
+        missing.join(", ")
+    );
     // It was written when models couldn't build in their sandbox (#1319/#1324 changed that).
     for stale in [
         "Don't run cargo or any other build or test in your shell",

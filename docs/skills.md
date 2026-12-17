@@ -265,6 +265,16 @@ skill, a lesson kept already or a rejected lesson says. The others wait on the b
 profile's `repo-lessons/<folder>.json` (the newest 50 of a repository). A profile with no
 model signed in gathers none.
 
+**A lesson line is plain text and code spans only**
+([#2810](https://github.com/mcbelton/proofkin/issues/2810)). The skill is Markdown that every
+model task in the folder reads, so a lesson that quotes syntax, such as an image's
+`![alt](url =WxH)`, a link's `[text](path)` or an HTML tag like `<img>`, would become a live
+link, image or tag once merged, and could break the repository's own skill checks. The model is
+asked to put code, paths and syntax in code spans. Before a line is written, any link, image or
+HTML syntax outside a code span is put in one; a lesson that can't be written that way fails
+its checks, with that reason. A lesson that already uses code spans is written as it is. The
+evidence stays as `(evidence: #N …)`; no lesson needs a live link.
+
 ### What never feeds them
 
 - **Microsoft 365 content.** A step whose work may hold some (a `workiq=` search, a `@workiq`
@@ -314,7 +324,12 @@ section (added at the end of the skill when it has none), keeping the file's lin
 ```
 
 It takes at most 20 lessons, as many as keep the skill within 64 KB; the others wait for the
-next one. A waiting lesson that the skill says already, that was rejected before or that an
+next one. A lesson's line renders as plain text and code spans only: link, image and HTML
+syntax a lesson quotes outside a code span (`[…](…)`, `![…](…)`, `<tag>`) goes in a code span
+before its line is written, so that a lesson about Markdown can't add a live link, image or tag
+to the skill. The model is asked to put code, paths and syntax in code spans itself, and a
+lesson whose syntax can't be put in one safely is refused, or left out of the next lessons pull
+request. A waiting lesson that the skill says already, that was rejected before or that an
 earlier one says is dropped first. A repository has one lessons pull request open at a time.
 The boss checks the open one, and opens the next once lessons are due, at the end of each plan
 run and, while its web UI runs, every hour (`PROOFKIN_REPO_LESSONS_SECS` sets how often, in
@@ -358,6 +373,13 @@ hourly) and merges it itself, as it merges a plan's pull request, once all of th
    default branch, or to reach secrets or the network. A line that fails is removed from the
    pull request in a commit that says why, and its lesson is remembered as rejected; the rest
    merge.
+
+**When its CI fails, you are told, and the boss doesn't merge it**
+([#2810](https://github.com/mcbelton/proofkin/issues/2810)). The feed tells you once for each
+head it fails on, with the pull request's link and the failing checks' names, each in a code
+span. A lessons pull request isn't a plan step, so no CI-fix round runs for it by itself;
+apart from the [repair](#the-boss-has-lessons-pull-requests-repaired) below, it waits until you
+or someone else edits the line.
 
 Who merges it is each repository's merge setting:
 

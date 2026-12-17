@@ -66,6 +66,9 @@
 //! - **Revert.** If no fix merged within the profile's limit (2 hours by default), the boss
 //!   proposes reverting the pull request the plan found broke main, and asks its owner first,
 //!   always (see [`revert`]).
+//! - **Resolved.** Once the boss's plan for a real issue has ended, a plan on it passed with its
+//!   pull requests merged and main is green again, the boss closes as not planned the step
+//!   issues earlier plans on it left open, then the issue (see [`resolved`]).
 //!
 //! The profile setting Fix main first (`proofkin plans fix-main-first on|off`,
 //! `PUT /api/plans/fix-main-first`) lets the boss act on its own for the triage and the plan;
@@ -90,6 +93,7 @@ pub(crate) mod evidence;
 mod github;
 pub mod hold;
 mod recovered;
+mod resolved;
 pub mod revert;
 mod takers;
 mod wakes;
@@ -289,6 +293,11 @@ pub struct Taken {
     /// request that broke main.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overdue_told: bool,
+    /// A plan that worked on it passed, its pull requests merged, and main is green again: the
+    /// step issues that ended runs on it left open are closed as not planned, and so is it, if
+    /// it was still open (see [`resolved`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolved: bool,
     /// Its take comment, whose marker names this agent (see [`takers`]): none before it is
     /// posted, and for an issue taken before the markers, until the next look marks its take.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -817,6 +826,7 @@ impl Intake<'_> {
             real_ms: None,
             revert: None,
             overdue_told: false,
+            resolved: false,
             comment: mine.as_ref().map(|mark| mark.comment),
             acted_ms: mine.as_ref().map(|mark| mark.updated_ms),
         };
@@ -861,6 +871,14 @@ impl Intake<'_> {
             return Ok(());
         };
         if taken.plan.is_some() {
+            // Its plan, or a later one, passed and main is green again: what is left of the
+            // runs on it closes, and so does it (see [`resolved`]).
+            if taken.verdict == Some(Verdict::Real)
+                && !taken.resolved
+                && self.resolve(repo, number, &taken).await?
+            {
+                return Ok(());
+            }
             // No fix merged within the limit: the boss proposes a revert, once its owner
             // approves it.
             if taken.open && taken.verdict == Some(Verdict::Real) {

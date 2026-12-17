@@ -1222,6 +1222,7 @@ mod tests {
             project: None,
             open_runs: Vec::new(),
             hide_plan_details: false,
+            new_issues: Default::default(),
         }
     }
 

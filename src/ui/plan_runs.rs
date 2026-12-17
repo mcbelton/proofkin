@@ -1012,6 +1012,7 @@ async fn run_plan_here(
         paused: pauses.now().pauses_only(),
         work: repos.one(),
         repos,
+        runs: Some(runs_dir.clone()),
     };
     let mut tracking_problem = None;
     // The privacy guard refused it as it started or resumed: none of its steps runs (#2197).

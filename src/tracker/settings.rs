@@ -165,6 +165,7 @@ impl Slot {
                 project,
                 open_runs: Vec::new(),
                 hide_plan_details,
+                new_issues: NewIssues::default(),
             },
         ))
     }
@@ -258,6 +259,7 @@ impl OpenRuns {
                         open_runs,
                         project: None,
                         hide_plan_details: false,
+                        new_issues: NewIssues::default(),
                     });
                 }
                 write_atomic(path, &serde_json::to_vec_pretty(&configs)?)?;
@@ -285,6 +287,10 @@ pub struct TrackerConfig {
     /// statuses.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_plan_details: bool,
+    /// Which issues filed in the repository go on the board as to do at each look, and how
+    /// far the last look got (`proofkin tracker link … --new-issues`).
+    #[serde(default, skip_serializing_if = "NewIssues::is_default")]
+    pub new_issues: NewIssues,
 }
 
 /// A GitHub Project (Projects v2) by its owner and number.

@@ -628,6 +628,7 @@ fn a_plans_tracker_or_the_tracker_link_names_the_azure_boards_project() {
         project: None,
         open_runs: vec![10],
         hide_plan_details: true,
+        new_issues: Default::default(),
     }
     .save(&profile.tracker_path())
     .unwrap();
@@ -771,6 +772,7 @@ fn track_names_an_existing_work_item_which_tracks_the_run_in_its_project() {
         project: None,
         open_runs: Vec::new(),
         hide_plan_details: false,
+        new_issues: Default::default(),
     }
     .save(&profile.tracker_path())
     .unwrap();

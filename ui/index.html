@@ -4071,6 +4071,34 @@
     </form>
   </dialog>
 
+  <dialog id="board-add-dialog" aria-labelledby="board-add-h" aria-describedby="board-add-desc">
+    <form method="dialog" id="board-add-form" novalidate>
+      <h2 id="board-add-h">Add existing issues</h2>
+      <p class="small" id="board-add-desc"></p>
+      <fieldset class="field">
+        <legend>Add</legend>
+        <div class="share-checks">
+          <label class="check"><input type="radio" name="board-add-which" value="open" checked><span>Open issues not on the board</span></label>
+          <label class="check"><input type="radio" name="board-add-which" value="numbers"><span>Issues by number</span></label>
+          <label class="check"><input type="radio" name="board-add-which" value="all"><span>Everything: every issue and pull request, open and closed</span></label>
+        </div>
+      </fieldset>
+      <div class="field" id="board-add-numbers-field" hidden>
+        <label for="board-add-numbers">Issue or pull request numbers</label>
+        <input id="board-add-numbers" type="text" placeholder="e.g. 2804, 2805…" spellcheck="false" autocomplete="off" inputmode="numeric" aria-describedby="board-add-numbers-hint board-add-numbers-error">
+        <span class="muted small" id="board-add-numbers-hint">Separate them with commas or spaces; up to 100.</span>
+        <p class="form-error field-error" id="board-add-numbers-error" role="alert"></p>
+      </div>
+      <p class="small" id="board-add-count" aria-live="polite"></p>
+      <p class="muted small">Open issues go to do, open pull requests in review, closed and merged ones done; statuses already set stay. It keeps going if you leave this page, and you can stop it.</p>
+      <p class="form-error" id="board-add-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="board-add-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="board-add-submit" data-icon="add">Add</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="repo-account-dialog" aria-labelledby="repo-account-h" aria-describedby="repo-account-desc">
     <form method="dialog" id="repo-account-form" novalidate>
       <h2 id="repo-account-h">Change the account</h2>
