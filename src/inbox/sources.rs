@@ -14,6 +14,9 @@
 //!   pull requests with the owner as a reviewer, in the connected repositories' projects.
 //!
 //! The Inbox looks only while a connected repository is on for it (see [`InboxRepos::on`]).
+//! After each GitHub or Azure Boards look, it reads what the requests from that source waiting
+//! for the owner are about, at most once an hour each, and moves those done elsewhere (see
+//! [`elsewhere`]).
 //! Each source looks every [`SourceSettings::every_mins`] minutes: twice as often while the
 //! owner is away, three times less often once it found nothing for [`QUIET_SECS`] (see
 //! [`pace`]). A look is one small call when nothing changed. A failed look waits longer each
@@ -53,6 +56,7 @@ use crate::workiq::client::{Class, Client, WorkIqError};
 use crate::workiq::document::number;
 
 pub mod azure;
+pub mod elsewhere;
 pub mod github;
 pub mod mail;
 pub mod teams;
@@ -569,6 +573,9 @@ pub struct Looker {
     subs: HashMap<String, Subscription>,
     /// Told when one of them hears an event, or connects.
     wake: Arc<Notify>,
+    /// Until when each query of what requests are about that failed waits, by its repository
+    /// or project (see [`elsewhere`]).
+    elsewhere: HashMap<String, u64>,
 }
 
 impl Looker {
@@ -615,6 +622,7 @@ impl Looker {
             hub: None,
             subs: HashMap::new(),
             wake: Arc::new(Notify::new()),
+            elsewhere: HashMap::new(),
         }
     }
 
@@ -794,7 +802,7 @@ impl Looker {
                         store: self.store.as_ref(),
                         audit: &self.audit,
                     };
-                    if source == Source::Github {
+                    let looks_calls = if source == Source::Github {
                         let looks = &mut state.github;
                         let mut meter =
                             Meter::new(&mut looks.calls, set.calls_per_day, &today, None);
@@ -804,6 +812,7 @@ impl Looker {
                         if let Some(at) = held_back.filter(|_| !failed) {
                             looks.next = Some(looks.next.map_or(at, |next| next.min(at)));
                         }
+                        &mut looks.calls
                     } else {
                         let looks = &mut state.azure_boards;
                         let mut meter =
@@ -817,6 +826,33 @@ impl Looker {
                         )
                         .await;
                         ctx.settle(looks, found);
+                        &mut looks.calls
+                    };
+                    // Then what the requests from it are about, on the same share of calls.
+                    let mut meter = Meter::new(looks_calls, set.calls_per_day, &today, None);
+                    let moved = elsewhere::look(
+                        &tools,
+                        &mut meter,
+                        &self.profile,
+                        &mut self.elsewhere,
+                        source,
+                        &on,
+                        now,
+                    )
+                    .await;
+                    match moved {
+                        Ok(0) => {}
+                        Ok(n) => (self.log)(&format!(
+                            "inbox: {n} request{} done elsewhere",
+                            if n == 1 { " was" } else { "s were" }
+                        )),
+                        Err(e) => {
+                            let line = format!("inbox: {e:#}");
+                            if self.said.as_deref() != Some(line.as_str()) {
+                                (self.log)(&line);
+                                self.said = Some(line);
+                            }
+                        }
                     }
                 }
             }

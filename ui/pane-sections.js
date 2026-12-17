@@ -67,6 +67,8 @@ function paneSectionInboxSpec() {
   ];
   return {
     id: "inbox", pane: "tasks", prefix: "inbox-", label: "the Inbox", chips,
+    // Done-elsewhere requests show, but count in no count (#2892).
+    counted: (r) => r.state !== "done_elsewhere",
     groups: [
       { param: "source", label: "Source" },
       { param: "state", label: "State" },

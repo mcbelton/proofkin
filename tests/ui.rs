@@ -36560,6 +36560,29 @@ fn the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_a
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2892: a request done elsewhere, in the Inbox panel. A request whose state is
+/// done_elsewhere shows a "Done elsewhere" chip and "Done elsewhere: {ref} {reason} {time}" from
+/// its done_elsewhere object ({reason, ref, at}, at in RFC 3339), for each reason; it counts in no
+/// badge or count (waiting, changes to sign off, Ignored, the counts the panel keeps); its actions
+/// are any request's, and Triage again brings it back to count again (tests/inbox.test.cjs's
+/// done-elsewhere section, run in node).
+#[test]
+fn a_request_done_elsewhere_says_why_counts_nowhere_and_can_be_brought_back() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("done-elsewhere")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: a request done elsewhere"),
+        "{stdout}"
+    );
+}
+
 /// Issue #2669: an ignored request that comes back, in the Inbox panel. A request back on a new
 /// direct ask says "Back: {who} asked you again", how (a new @mention, review request, 1:1
 /// message or assignment) and when, who asked shown as text, never markup; one never ignored, or

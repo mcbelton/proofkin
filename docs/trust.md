@@ -310,7 +310,11 @@ section is the source.
   Inbox's actions use the account a repository is connected with
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)),
   and a peer's GitHub account counts only once the peer proves it
-  ([proven GitHub accounts](../README.md#proven-github-accounts)).
+  ([proven GitHub accounts](../README.md#proven-github-accounts)). The Inbox also reads each
+  waiting or new request's pull request, issue or work item, read-only, with the account of the
+  repository it belongs to, in one batched query per repository and account and at most once an
+  hour per request, to move a request done elsewhere out of Waits for you; it asks no model
+  ([a request done elsewhere](inbox.md#a-request-done-elsewhere)).
 - **The audit log and the audit sink.** An agent records the tasks peers ask it to run, and
   each record can also be sent, as it's written, to a file share, a syslog server or an HTTPS
   endpoint ([audit log](../README.md#audit-log),
