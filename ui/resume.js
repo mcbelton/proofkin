@@ -462,7 +462,7 @@ function onQueueChoice(e) {
   if (e.target.id === "resume-queue-step") {
     queue.step = e.target.value;
     renderQueueSteps();
-    $("#resume-queue-step").focus();
+    document.getElementById("resume-queue-step")?.focus();
     return;
   }
   const s = queue.steps.find((x) => x.step === queue.step) ?? queue.steps[0];
