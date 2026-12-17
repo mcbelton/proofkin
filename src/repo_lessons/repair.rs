@@ -20,13 +20,22 @@
 //! while it changes nothing but the lines the boss proposed (a repair adds no lesson), and
 //! under `ask` its owner approves its merge at that head. A repair runs outside any plan run,
 //! so nothing is gathered from it.
+//!
+//! The repository's [`RepairMode`] (#2889) says whether the boss starts rounds by itself:
+//! under `automatic` it does, as above; under `ask` and `off` it starts none, and the pull
+//! request's row says what needs a repair (`ask`) or only why it waits (`off`). In every mode,
+//! while a repair is needed and none runs, its owner can ask for one round now
+//! ([`repair_now`](super::repair_now)), with the worker they pick or the first that may repair
+//! it. A peer that would be eligible but isn't marked theirs runs it only once they confirm it.
+//! That round counts as any other toward [`MAX_ROUNDS`], and the checks above stay as they
+//! are.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::Store;
 use super::merge::Followed;
 use super::proposals::LessonsPull;
+use super::{By, Store};
 use crate::Profile;
 use crate::github::Repo;
 
@@ -46,6 +55,108 @@ const REJOINED: &str = ", rejoined after the boss restarted";
 /// What a round's status says of its worker while the boss, back from a restart, waits for it
 /// to connect again (#2848).
 const WORKER_WAITS: &str = "it keeps the round running, waiting for the boss to come back";
+
+/// Whether the boss starts a repository's lessons pull request repairs by itself (#2889),
+/// kept with its merge setting ([`super::MergeMode`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepairMode {
+    /// The boss assigns a worker when checks fail or a review asks for changes (#2816).
+    #[default]
+    Automatic,
+    /// Nothing runs by itself: the row says what needs a repair, for its owner to ask for a
+    /// round ([`super::repair_now`]).
+    Ask,
+    /// Nothing runs by itself, and the row says only why it waits, as before #2816.
+    Off,
+}
+
+impl RepairMode {
+    /// Whether it is `automatic`, the default.
+    pub(super) fn is_automatic(&self) -> bool {
+        *self == Self::Automatic
+    }
+
+    /// Its name: `automatic`, `ask` or `off`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Ask => "ask",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// The repair setting of linked repository `repo` of `profile`: `automatic` unless its owner
+/// chose otherwise ([`set_repairs`]).
+pub fn repairs_of(profile: &Profile, repo: &Repo) -> Result<RepairMode> {
+    Ok(Store::read(&profile.dir, repo)?.repairs)
+}
+
+/// Sets whether the boss starts linked repository `repo`'s lessons pull request repairs by
+/// itself to `mode`, as `by` asked from `from` (the command line, the web UI), and audits it:
+/// whether it changed. A round that runs goes on.
+pub fn set_repairs(
+    profile: &Profile,
+    repo: &Repo,
+    mode: RepairMode,
+    by: &By,
+    from: &str,
+) -> Result<bool> {
+    let changed = Store::update(&profile.dir, repo, |store| {
+        let changed = store.repairs != mode;
+        store.repairs = mode;
+        changed
+    })?;
+    if changed {
+        super::proposals::audit(
+            profile,
+            repo,
+            by,
+            "",
+            format!(
+                "development lessons pull request repairs of {} set to {} by {} from {from}",
+                repo.slug,
+                mode.name(),
+                by.name
+            ),
+        );
+    }
+    Ok(changed)
+}
+
+/// Its owner's ask to repair a lessons pull request now, with one round (#2889, see
+/// [`super::repair_now`]).
+#[derive(Debug, Clone, Default)]
+pub struct RepairAsk {
+    /// The worker they picked, by name or endpoint id; none: the first that may repair it.
+    pub worker: Option<String>,
+    /// They confirmed their pick though it isn't theirs.
+    pub confirmed: bool,
+}
+
+/// What became of its owner's ask to repair a lessons pull request now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// Its round started: its worker's name, and which round it is.
+    Started { worker: String, round: u32 },
+    /// No round started, and why; `confirm`: the worker they picked isn't theirs, and runs
+    /// it once they confirm it.
+    Refused { why: String, confirm: bool },
+}
+
+impl Answer {
+    fn refused(why: impl Into<String>) -> Self {
+        Self::Refused {
+            why: why.into(),
+            confirm: false,
+        }
+    }
+}
+
+/// What a worker that isn't its owner's own does with a round they confirm it for (#2889).
+pub const NOT_YOURS_DOES: &str = "it pushes to the lessons pull request's branch with its own \
+     GitHub account, under the lessons-only scope checks and the merge gate";
 
 /// What a lessons pull request needs repaired, as GitHub says (see
 /// [`super::Readiness::Repair`]).
@@ -105,6 +216,10 @@ pub struct Repair {
     /// Since when (Unix seconds) its running round's worker isn't connected; 0 while it is.
     #[serde(default)]
     pub away_unix: u64,
+    /// Its owner confirmed its worker, which isn't theirs, for its round (#2889): it may go on
+    /// with that round after a restart, and gets no other by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmed: bool,
     /// When (Unix seconds) the boss, back from a restart, rejoined its running round on its
     /// worker (#2848); 0 if it hasn't.
     #[serde(default)]
@@ -120,17 +235,261 @@ pub struct Worker {
     pub id: String,
 }
 
+/// The first condition a peer misses to repair a repository's lessons pull request now
+/// (#2854), in the order they are checked: a peer that shares no folder linked to the
+/// repository is named for that first, as nothing else about it matters to the repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Misses {
+    /// The pull request's repair worker, which isn't connected now.
+    NotConnected,
+    /// It shares no folder linked to the repository.
+    NoFolder,
+    /// It isn't its owner's own: not marked theirs, not their digital worker, and it proved
+    /// none of their GitHub accounts ([`crate::trust::TrustStore::owns`]).
+    NotYours,
+    /// It doesn't say its release, or runs one older than
+    /// [`crate::pulls::LESSONS_REPAIR_SINCE`], which doesn't know the repair.
+    Older,
+    /// It is paused, or its owner stopped it taking new work.
+    Paused,
+    /// It doesn't serve Copilot, which runs every round.
+    NoCopilot,
+    /// Its linked folder has pull request steps off.
+    PullRequestsOff,
+    /// Its linked folder has no worktrees.
+    NoWorktrees,
+    /// Its linked folder is shared read-only.
+    ReadOnly,
+    /// Its slots are taken and its queue is full: it refuses a new task now.
+    NoFreeSlot,
+}
+
+/// How to make a peer the owner's own, and what that grants it, for a peer that isn't
+/// (#2854): the boss never changes it.
+const MAKE_YOURS: &str = "mark it yours in Settings › Peers and allowlist (proofkin peers \
+     allow <peer> --own), or have it prove one of your GitHub accounts (proofkin peers mine); \
+     that grants it what your own peers get, such as Microsoft 365 as you, knowledge topics and \
+     MCP servers, so the boss never does it by itself";
+
+/// A peer, and whether it may repair a repository's lessons pull request now (#2854).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Candidate {
+    /// Its name on the allowlist.
+    pub name: String,
+    /// Its endpoint id.
+    pub id: String,
+    /// The folder it shares linked to the repository that comes nearest to the repair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The first condition it misses; none when it may repair it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub misses: Option<Misses>,
+    /// For one that isn't its owner's own ([`Misses::NotYours`]), the first other condition it
+    /// misses: none when its owner may confirm it for a round they ask for (#2889).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otherwise: Option<Misses>,
+}
+
+impl Candidate {
+    fn worker(&self) -> Worker {
+        Worker {
+            name: self.name.clone(),
+            id: self.id.clone(),
+        }
+    }
+
+    /// Whether it misses only being its owner's own: they may confirm it for a round they ask
+    /// for (#2889).
+    pub fn confirmable(&self) -> bool {
+        self.misses == Some(Misses::NotYours) && self.otherwise.is_none()
+    }
+
+    /// Whether it may go on with a round it was sent before, which its owner `confirmed` it
+    /// for though it isn't theirs: a full queue holds that round already.
+    fn may_rejoin(&self, confirmed: bool) -> bool {
+        let free = |misses| matches!(misses, None | Some(Misses::NoFreeSlot));
+        free(self.misses)
+            || confirmed && self.misses == Some(Misses::NotYours) && free(self.otherwise)
+    }
+
+    /// What it misses, in words after its name: "may repair it" when it misses nothing.
+    pub fn said(&self) -> String {
+        let folder = self.folder.as_deref().unwrap_or("a folder linked to it");
+        match self.misses {
+            None => format!("may repair it, sharing {folder}"),
+            Some(Misses::NotYours) => format!("shares {folder} but isn't yours: {MAKE_YOURS}"),
+            Some(misses) => said(misses, false, folder),
+        }
+    }
+}
+
+/// What peers that miss `misses` do, after their names (`many`: more than one), with `folder`,
+/// the folder they share linked to the repository.
+fn said(misses: Misses, many: bool, folder: &str) -> String {
+    let (one, more) = match misses {
+        Misses::NotConnected => ("isn't connected", "aren't connected"),
+        Misses::NoFolder => (
+            "shares no folder linked to it",
+            "share no folder linked to it",
+        ),
+        Misses::NotYours => {
+            return format!(
+                "{} {folder} but {} yours",
+                if many { "share" } else { "shares" },
+                if many { "aren't" } else { "isn't" }
+            );
+        }
+        Misses::Older => {
+            return format!(
+                "{} older than {}",
+                if many {
+                    "run releases"
+                } else {
+                    "runs a release"
+                },
+                crate::pulls::LESSONS_REPAIR_SINCE
+            );
+        }
+        Misses::Paused => ("is paused", "are paused"),
+        Misses::NoCopilot => ("doesn't serve Copilot", "don't serve Copilot"),
+        Misses::PullRequestsOff | Misses::NoWorktrees | Misses::ReadOnly => {
+            let how = match misses {
+                Misses::PullRequestsOff => {
+                    "with pull request steps off (proofkin share pull-requests <folder>)"
+                }
+                Misses::NoWorktrees => "without worktrees",
+                _ => "read-only",
+            };
+            return format!("{} {folder} {how}", if many { "share" } else { "shares" });
+        }
+        Misses::NoFreeSlot => (
+            "has no free slot: its queue is full",
+            "have no free slot: their queues are full",
+        ),
+    };
+    (if many { more } else { one }).to_owned()
+}
+
+/// `list` in words: "a", "a and b", "a, b and c", or "a, b and 6 others".
+fn names(list: &[&str]) -> String {
+    match list {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first @ .., last] if list.len() <= 3 => format!("{} and {last}", first.join(", ")),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} others", rest.len()),
+    }
+}
+
+/// `peers`, the connected peers as [`Workers::peers`] says, with lessons pull request's repair
+/// `repair`'s worker as not connected when it isn't among them; those that may repair it
+/// first, then those nearest to it (#2854).
+fn candidates(mut peers: Vec<Candidate>, repair: Option<&Repair>) -> Vec<Candidate> {
+    if let Some(r) = repair
+        && !r.worker_id.is_empty()
+        && !peers.iter().any(|peer| peer.id == r.worker_id)
+    {
+        peers.push(Candidate {
+            name: r.worker.clone(),
+            id: r.worker_id.clone(),
+            folder: None,
+            misses: Some(Misses::NotConnected),
+            otherwise: None,
+        });
+    }
+    peers.sort_by_key(|peer| peer.misses.map(std::cmp::Reverse));
+    peers
+}
+
+/// Why no worker can repair a lessons pull request that `why`, with `peers` (see
+/// [`candidates`]): for each one that shares a folder linked to the repository, or is its
+/// repair's worker, the first condition it misses; with none, how to add one.
+fn no_worker(why: &str, peers: &[Candidate]) -> String {
+    let mut parts = Vec::new();
+    let mut others = 0;
+    let mut not_yours = false;
+    let mut kinds: Vec<Misses> = peers.iter().filter_map(|peer| peer.misses).collect();
+    kinds.sort();
+    kinds.dedup();
+    for misses in kinds {
+        let missing: Vec<&Candidate> = peers
+            .iter()
+            .filter(|peer| peer.misses == Some(misses))
+            .collect();
+        if misses == Misses::NoFolder {
+            others = missing.len();
+            continue;
+        }
+        not_yours |= misses == Misses::NotYours;
+        let folder = missing[0].folder.as_deref().filter(|first| {
+            missing
+                .iter()
+                .all(|peer| peer.folder.as_deref() == Some(first))
+        });
+        let named: Vec<&str> = missing.iter().map(|peer| peer.name.as_str()).collect();
+        parts.push(format!(
+            "{} {}",
+            names(&named),
+            said(
+                misses,
+                named.len() > 1,
+                folder.unwrap_or("a folder linked to it")
+            )
+        ));
+    }
+    if parts.is_empty() {
+        return format!(
+            "{why}; no worker can repair it: share a folder linked to it with pull request steps \
+             on (proofkin share pull-requests <folder>) from your own peer, at {} or later, and \
+             keep it connected",
+            crate::pulls::LESSONS_REPAIR_SINCE
+        );
+    }
+    if others > 0 {
+        parts.push(format!(
+            "{others} other connected {} no folder linked to it",
+            if others == 1 {
+                "peer shares"
+            } else {
+                "peers share"
+            }
+        ));
+    }
+    let mut text = format!("{why}; no worker can repair it: {}", parts.join("; "));
+    if not_yours {
+        text.push_str(&format!(". To make a peer yours, {MAKE_YOURS}"));
+    }
+    text
+}
+
+/// Every peer that might repair `repo`'s lessons pull request, whose repair is `repair`, and
+/// the first condition each misses (see [`candidates`]), as the Lessons pull requests rows
+/// show them (#2854).
+pub fn repair_candidates(
+    workers: &dyn Workers,
+    repo: &Repo,
+    repair: Option<&Repair>,
+) -> Vec<Candidate> {
+    candidates(workers.peers(repo), repair)
+}
+
 /// The boss's peers, for repairs. The web UI's are its agent's; tests fake them.
 pub trait Workers: Send + Sync {
-    /// Its owner's own connected peers that may repair `repo`'s pull requests now: each shares
-    /// a folder linked to it with pull request steps on, and runs [`crate::pulls::LESSONS_REPAIR_SINCE`]
-    /// or later.
-    fn eligible(&self, repo: &Repo) -> Vec<Worker>;
+    /// Every connected peer, and the first condition each misses to repair `repo`'s pull
+    /// requests now (see [`Misses`]). One that misses none is its owner's own, shares a folder
+    /// linked to it with pull request steps on, worktrees and edit access, serves Copilot,
+    /// isn't paused, has a free slot, and runs [`crate::pulls::LESSONS_REPAIR_SINCE`] or later.
+    fn peers(&self, repo: &Repo) -> Vec<Candidate>;
     /// Its owner's own connected peers that may go on with a round of `repo`'s repairs they
     /// already run, sent before this process restarted (#2848): one paused for new work, say,
-    /// still answers for the round it runs. Those [`Self::eligible`] unless said otherwise.
+    /// still answers for the round it runs. Those of [`Self::peers`] that may repair it, or
+    /// whose queue is full, unless said otherwise.
     fn rejoinable(&self, repo: &Repo) -> Vec<Worker> {
-        self.eligible(repo)
+        self.peers(repo)
+            .iter()
+            .filter(|peer| peer.may_rejoin(false))
+            .map(Candidate::worker)
+            .collect()
     }
     /// Whether repair task `task` runs, as this process sent or rejoined it.
     fn live(&self, task: u64) -> bool;
@@ -171,11 +530,23 @@ enum Next {
         head: String,
         task: Option<u64>,
     },
+    /// Refuses its owner's ask for a round, leaving its row as it is (see [`Answer`]).
+    Refused { why: String, confirm: bool },
+}
+
+impl Next {
+    fn refused(why: String) -> Self {
+        Self::Refused {
+            why,
+            confirm: false,
+        }
+    }
 }
 
 /// What a round sent before this process restarted, `r`, does at `now` with the workers that
-/// may go on with it, `rejoinable` (#2816): the same worker goes on with it, once it is
-/// connected again, and no other worker gets it meanwhile, up to [`AWAY`]; then it ends.
+/// may go on with it, `rejoinable`, and the connected `peers` (#2816): the same worker goes on
+/// with it, once it is connected again, and no other worker gets it meanwhile, up to [`AWAY`];
+/// then it ends.
 enum Kept {
     /// Its worker is connected: the boss rejoins it there.
     Rejoin(Worker),
@@ -185,12 +556,23 @@ enum Kept {
     Gone,
 }
 
-fn kept(r: &mut Repair, rejoinable: &[Worker], now: u64) -> Kept {
+fn kept(r: &mut Repair, rejoinable: &[Worker], peers: &[Candidate], now: u64) -> Kept {
     if r.task != 0 {
-        if let Some(worker) = rejoinable.iter().find(|w| w.id == r.worker_id) {
+        // One its owner confirmed though it isn't theirs goes on with it too (#2889).
+        let worker = rejoinable
+            .iter()
+            .find(|w| w.id == r.worker_id)
+            .cloned()
+            .or_else(|| {
+                peers
+                    .iter()
+                    .find(|peer| peer.id == r.worker_id && peer.may_rejoin(r.confirmed))
+                    .map(Candidate::worker)
+            });
+        if let Some(worker) = worker {
             r.away_unix = 0;
             r.rejoined_unix = now;
-            return Kept::Rejoin(worker.clone());
+            return Kept::Rejoin(worker);
         }
         if r.away_unix == 0 {
             r.away_unix = now;
@@ -207,19 +589,24 @@ fn kept(r: &mut Repair, rejoinable: &[Worker], now: u64) -> Kept {
 }
 
 /// What lessons pull request `pull` of `repo`, which `needs` repairs, does next, at `now`,
-/// with its repair assignment `repair`, which this edits, the workers `eligible` now, and those
-/// that may go on with a round they run, `rejoinable`.
+/// with its repair assignment `repair`, which this edits, the connected `peers` (see
+/// [`Workers::peers`]), and those that may go on with a round they run, `rejoinable`: as the
+/// repository's repair setting `mode` says, or the round its owner `asked` for now (#2889).
+#[allow(clippy::too_many_arguments)]
 fn decide(
     repair: &mut Option<Repair>,
     needs: &Needs,
-    eligible: &[Worker],
+    peers: &[Candidate],
     rejoinable: &[Worker],
     live: impl Fn(u64) -> bool,
     now: u64,
+    mode: RepairMode,
+    asked: Option<&RepairAsk>,
 ) -> Next {
     if let Some(r) = repair.as_mut() {
-        if r.state == RepairState::Blocked && r.head != needs.head && r.round < MAX_ROUNDS {
-            // Someone else pushed: the boss tries again.
+        let pushed = r.head != needs.head;
+        if r.state == RepairState::Blocked && (pushed || asked.is_some()) && r.round < MAX_ROUNDS {
+            // Someone else pushed, or its owner asks for a round: the boss tries again.
             *r = Repair {
                 head: needs.head.clone(),
                 tries: 0,
@@ -248,7 +635,7 @@ fn decide(
             }
             RepairState::Assigned | RepairState::Running => {
                 // Sent before this process restarted (see `kept`).
-                match kept(r, rejoinable, now) {
+                match kept(r, rejoinable, peers, now) {
                     Kept::Rejoin(worker) => {
                         // The same request as it was sent, from the head it was sent from:
                         // its worker answers a different one as a new task.
@@ -291,7 +678,7 @@ fn decide(
             r.state = RepairState::Waiting;
             r.head = needs.head.clone();
         }
-        let blocker = if r.tries >= MAX_TRIES {
+        let blocker = if r.tries >= MAX_TRIES && asked.is_none() {
             let last = r.progress.as_deref().unwrap_or("it changed nothing");
             Some(format!(
                 "{} repair rounds in a row left its head as it was ({last}): fix it yourself, \
@@ -312,7 +699,7 @@ fn decide(
             r.at_unix = now;
             return Next::Wait(format!("left to you: {blocker}"), Some(blocker));
         }
-        if now < r.retry_unix {
+        if now < r.retry_unix && asked.is_none() && mode.is_automatic() {
             return Next::Wait(
                 format!(
                     "{}: the last repair round left it as it was; the boss tries again in {} min",
@@ -323,21 +710,95 @@ fn decide(
             );
         }
     }
-    let prefer = repair.as_ref().map(|r| r.worker_id.as_str());
-    let Some(worker) = eligible
-        .iter()
-        .find(|w| Some(w.id.as_str()) == prefer)
-        .or(eligible.first())
-    else {
-        let why = format!(
-            "{}; no worker can repair it: share a folder linked to it with pull request steps \
-             on (proofkin share pull-requests <folder>) from your own peer, at {} or later, and \
-             keep it connected",
-            needs.why,
-            crate::pulls::LESSONS_REPAIR_SINCE
-        );
-        return Next::Wait(why.clone(), Some(why));
+    let Some(asked) = asked else {
+        return match mode {
+            RepairMode::Automatic => match first_eligible(peers, repair.as_ref()) {
+                Some(worker) => start(repair, worker, needs, now, false),
+                None => {
+                    let why = no_worker(&needs.why, &candidates(peers.to_vec(), repair.as_ref()));
+                    Next::Wait(why.clone(), Some(why))
+                }
+            },
+            RepairMode::Ask => {
+                let why = format!(
+                    "{}: the boss repairs it only when you ask (repairs: ask): Address now on its \
+                     row runs a round",
+                    needs.why
+                );
+                Next::Wait(why.clone(), Some(why))
+            }
+            // Only why it waits, as before #2816.
+            RepairMode::Off => Next::Wait(needs.why.clone(), None),
+        };
     };
+    let (worker, confirmed) = match &asked.worker {
+        None => match first_eligible(peers, repair.as_ref()) {
+            Some(worker) => (worker, false),
+            None => {
+                return Next::refused(no_worker(
+                    &needs.why,
+                    &candidates(peers.to_vec(), repair.as_ref()),
+                ));
+            }
+        },
+        Some(picked) => {
+            let Some(peer) = peers
+                .iter()
+                .find(|peer| peer.name == *picked || peer.id == *picked)
+            else {
+                return Next::refused(format!("{picked} isn't connected"));
+            };
+            if peer.misses.is_none() {
+                (peer.worker(), false)
+            } else if peer.confirmable() {
+                if !asked.confirmed {
+                    return Next::Refused {
+                        why: format!(
+                            "{} isn't yours: confirm it for this round, and {NOT_YOURS_DOES}. Or \
+                             {MAKE_YOURS}",
+                            peer.name
+                        ),
+                        confirm: true,
+                    };
+                }
+                (peer.worker(), true)
+            } else if let (Some(Misses::NotYours), Some(otherwise)) = (peer.misses, peer.otherwise)
+            {
+                let folder = peer.folder.as_deref().unwrap_or("a folder linked to it");
+                return Next::refused(format!(
+                    "{} isn't yours, and {}",
+                    peer.name,
+                    said(otherwise, false, folder)
+                ));
+            } else {
+                return Next::refused(format!("{} {}", peer.name, peer.said()));
+            }
+        }
+    };
+    start(repair, worker, needs, now, confirmed)
+}
+
+/// The first of `peers` that may repair a lessons pull request whose repair is `repair`: its
+/// last round's worker first.
+fn first_eligible(peers: &[Candidate], repair: Option<&Repair>) -> Option<Worker> {
+    let prefer = repair.map(|r| r.worker_id.as_str());
+    let mut eligible = peers.iter().filter(|peer| peer.misses.is_none());
+    eligible
+        .clone()
+        .find(|w| Some(w.id.as_str()) == prefer)
+        .or_else(|| eligible.next())
+        .map(Candidate::worker)
+}
+
+/// Starts `repair`'s next round, which `needs`, on `worker` at `now`; `confirmed`: its owner
+/// confirmed that worker, which isn't theirs.
+fn start(
+    repair: &mut Option<Repair>,
+    worker: Worker,
+    needs: &Needs,
+    now: u64,
+    confirmed: bool,
+) -> Next {
     let (round, tries) = repair.as_ref().map_or((0, 0), |r| (r.round, r.tries));
     *repair = Some(Repair {
         worker: worker.name.clone(),
@@ -351,11 +812,12 @@ fn decide(
         blocker: None,
         retry_unix: 0,
         away_unix: 0,
+        confirmed,
         rejoined_unix: 0,
         at_unix: now,
     });
     Next::Send {
-        worker: worker.clone(),
+        worker,
         round: round + 1,
         head: needs.head.clone(),
         task: None,
@@ -395,13 +857,16 @@ fn on_round(
 }
 
 /// Follows lessons pull request `pull` of `repo`, which `needs` repairs, at `now`, with
-/// `workers`, or none (it then waits for its owner, as before #2816): assigns it, waits for its
-/// worker, or stops (see the module's docs). What it said.
+/// `workers`, or none (it then waits for its owner, as before #2816): assigns it as the
+/// repository's repair setting says as it saves the assignment, or the round its owner `asked`
+/// for (#2889), waits for its worker, or stops (see the module's docs). What it said, and, when
+/// its owner asked, what became of their ask.
 pub(super) fn needed(
     profile: &Profile,
     repo: &Repo,
     pull: &LessonsPull,
     workers: Option<&dyn Workers>,
+    asked: Option<&RepairAsk>,
     needs: &Needs,
     now: u64,
 ) -> Result<Followed> {
@@ -409,11 +874,19 @@ pub(super) fn needed(
         edit(profile, repo, pull.number, |open| {
             wait(open, needs.why.clone());
         })?;
-        return Ok(Followed::default());
+        return Ok(Followed {
+            answer: asked.map(|_| Answer::refused("this boss has no workers to repair it")),
+            ..Followed::default()
+        });
     };
-    let eligible = workers.eligible(repo);
+    let peers = workers.peers(repo);
     let rejoinable = workers.rejoinable(repo);
-    let next = edit(profile, repo, pull.number, |open| {
+    let number = pull.number;
+    let next = Store::update(&profile.dir, repo, |store| {
+        // The setting as it is now: one its owner changed while the boss looked starts nothing.
+        let mode = store.repairs;
+        let open = store.pull.as_mut().filter(|open| open.number == number)?;
+        let before = open.repair.clone();
         // A round sent before a restart that its worker may still keep running (#2848).
         let waited = |repair: &Option<Repair>| {
             repair
@@ -422,30 +895,34 @@ pub(super) fn needed(
                 .map(|r| r.task)
                 .filter(|&task| task != 0 && !workers.live(task))
         };
-        let before = waited(&open.repair);
+        let kept_before = waited(&open.repair);
         let next = decide(
             &mut open.repair,
             needs,
-            &eligible,
+            &peers,
             &rejoinable,
             |t| workers.live(t),
             now,
+            mode,
+            asked,
         );
-        let after = open
-            .repair
-            .as_ref()
-            .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
-            .map(|r| r.task);
-        let released = before.filter(|&task| after != Some(task));
-        let (send, told) = match next {
+        let (send, told, answer) = match next {
+            Next::Refused { why, confirm } => {
+                // A refused ask changes nothing: not even a block it would have lifted, which
+                // would let the next look start a round by itself.
+                open.repair = before;
+                (None, None, Some(Answer::Refused { why, confirm }))
+            }
             Next::Wait(why, say) => {
+                // What its owner asked for can't start: why it waits says why.
+                let answer = asked.map(|_| Answer::refused(why.clone()));
                 wait(open, why);
                 let told = say
                     .filter(|say| open.following.tell(format!("repair: {say}")))
                     .map(|say| {
                         format!("Lessons pull request {} of {}: {say}", open.url, repo.slug)
                     });
-                (None, told)
+                (None, told, answer)
             }
             Next::Send {
                 worker,
@@ -462,11 +939,29 @@ pub(super) fn needed(
                         if task.is_some() { REJOINED } else { "" }
                     ),
                 );
+                let answer = asked.map(|_| match task {
+                    Some(_) => Answer::refused(format!(
+                        "{} goes on with round {round} of {MAX_ROUNDS}",
+                        worker.name
+                    )),
+                    None => Answer::Started {
+                        worker: worker.name.clone(),
+                        round,
+                    },
+                });
                 let told = task.is_none().then(|| {
                     format!(
-                        "Lessons pull request {} of {}: {}: the boss asked {} to repair it \
+                        "Lessons pull request {} of {}: {}: the boss asked {} to repair it{} \
                          (round {round} of {MAX_ROUNDS})",
-                        open.url, repo.slug, needs.why, worker.name
+                        open.url,
+                        repo.slug,
+                        needs.why,
+                        worker.name,
+                        if asked.is_some() {
+                            ", as you asked"
+                        } else {
+                            ""
+                        }
                     )
                 });
                 // A new round's task is saved with it before it is sent: a restart, even one
@@ -479,12 +974,20 @@ pub(super) fn needed(
                     }
                     id
                 });
-                (Some((worker, round, head, task, rejoin)), told)
+                (Some((worker, round, head, task, rejoin)), told, answer)
             }
         };
-        (send, told, released, open.clone())
+        // Computed after a refused ask put its repair back as it was, as it then lets go of
+        // nothing.
+        let after = open
+            .repair
+            .as_ref()
+            .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
+            .map(|r| r.task);
+        let released = kept_before.filter(|&task| after != Some(task));
+        Some((send, told, answer, released, open.clone()))
     })?;
-    let Some((send, told, released, open)) = next else {
+    let Some((send, told, mut answer, released, open)) = next else {
         return Ok(Followed::default());
     };
     if let Some(task) = released {
@@ -497,8 +1000,15 @@ pub(super) fn needed(
             workers.assign(profile, repo, &open, &worker, &head, round, task, rejoin)
     {
         let why = super::line(&format!("{error:#}"));
+        if answer.is_some() {
+            answer = Some(Answer::refused(format!(
+                "{} couldn't be sent round {round}: {why}",
+                worker.name
+            )));
+        }
         ended(profile, repo, pull.number, round, Err(why), now)?;
     }
+    followed.answer = answer;
     Ok(followed)
 }
 
@@ -529,13 +1039,14 @@ pub(super) fn recover(
         return Ok(());
     };
     let rejoinable = workers.rejoinable(repo);
+    let peers = workers.peers(repo);
     let next = edit(profile, repo, pull.number, |open| {
         // Another look may have gone on with it meanwhile.
         if kept_round(&open.repair) != Some((task, round)) {
             return None;
         }
         let r = open.repair.as_mut()?;
-        let kept = kept(r, &rejoinable, now);
+        let kept = kept(r, &rejoinable, &peers, now);
         let head = r.head.clone();
         Some((kept, head, open.clone()))
     })?
@@ -559,6 +1070,7 @@ pub(super) fn recover(
 /// It isn't ready to merge, because of `why`, as [`super::merge`] waits.
 fn wait(pull: &mut LessonsPull, why: String) {
     let following = &mut pull.following;
+    following.repairing = Some(why.clone());
     following.waiting = Some(why);
     following.ready = None;
     following.asking = None;
@@ -696,7 +1208,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::super::merge::{GRACE, MergeMode, approve, hold};
-    use super::super::proposals::{By, REMOVED, commit_file, tend_with};
+    use super::super::proposals::{By, REMOVED, TENDING, commit_file, repair_now_with, tend_with};
     use super::super::tests::{FakeGithub, Gathering, gathering, run_git};
     use super::super::{Cited, Lesson};
     use super::*;
@@ -743,11 +1255,12 @@ mod tests {
     /// An assignment a test's workers were sent: worker, round, task rejoined, head.
     type Sent = (String, u32, Option<u64>, String);
 
-    /// The boss's peers, as a test sets them: who may repair, which tasks run, each assignment
-    /// sent, and the task its round saved when each was sent.
+    /// The boss's peers, as a test sets them: who may repair, the others with what they miss,
+    /// which tasks run, each assignment sent, and the task its round saved when each was sent.
     #[derive(Default)]
     struct FakeWorkers {
         eligible: Mutex<Vec<Worker>>,
+        others: Mutex<Vec<Candidate>>,
         /// Those that may go on with a round they run, if not those eligible.
         rejoinable: Mutex<Option<Vec<Worker>>>,
         live: Mutex<HashSet<u64>>,
@@ -770,13 +1283,24 @@ mod tests {
     }
 
     impl Workers for FakeWorkers {
-        fn eligible(&self, _repo: &Repo) -> Vec<Worker> {
-            self.eligible.lock().unwrap().clone()
+        fn peers(&self, _repo: &Repo) -> Vec<Candidate> {
+            let eligible = self.eligible.lock().unwrap().clone();
+            eligible
+                .into_iter()
+                .map(|worker| Candidate {
+                    name: worker.name,
+                    id: worker.id,
+                    folder: Some("app".into()),
+                    misses: None,
+                    otherwise: None,
+                })
+                .chain(self.others.lock().unwrap().iter().cloned())
+                .collect()
         }
 
-        fn rejoinable(&self, repo: &Repo) -> Vec<Worker> {
+        fn rejoinable(&self, _repo: &Repo) -> Vec<Worker> {
             let rejoinable = self.rejoinable.lock().unwrap().clone();
-            rejoinable.unwrap_or_else(|| self.eligible(repo))
+            rejoinable.unwrap_or_else(|| self.eligible.lock().unwrap().clone())
         }
 
         fn live(&self, task: u64) -> bool {
@@ -1259,6 +1783,8 @@ mod tests {
         opened(&g, &github, now).await;
         github.ready(31, "failing");
         let workers = FakeWorkers::default();
+        // A connected peer that shares no folder linked to it changes nothing of what is said.
+        *workers.others.lock().unwrap() = vec![missing("desktop", None, Misses::NoFolder)];
         let said = tend(&g, &github, &workers, MergeMode::Ask, now).await;
         let why = format!(
             "failed GitHub checks need to be fixed; no worker can repair it: share a folder \
@@ -1283,6 +1809,640 @@ mod tests {
         *workers.eligible.lock().unwrap() = vec![worker("laptop")];
         tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
         assert_eq!(repair(&g).round, 1);
+    }
+
+    /// A peer named `name`, sharing `folder` linked to the repository, that misses `misses`.
+    fn missing(name: &str, folder: Option<&str>, misses: Misses) -> Candidate {
+        Candidate {
+            name: name.into(),
+            id: format!("{name}-id"),
+            folder: folder.map(str::to_owned),
+            misses: Some(misses),
+            otherwise: None,
+        }
+    }
+
+    /// Every connected peer meets every condition of the repair but one: none is marked as its
+    /// owner's own (#2854). The boss assigns nothing, and says once which peers aren't yours,
+    /// how to make one yours and what that grants it, rather than how to share a folder.
+    #[tokio::test]
+    async fn when_no_peer_is_yours_the_boss_names_them_and_says_how_to_mark_one() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::default();
+        *workers.others.lock().unwrap() =
+            vec![missing("belton-devbox", Some("proofkin"), Misses::NotYours)];
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let why = format!(
+            "an open review thread needs to be resolved; no worker can repair it: belton-devbox \
+             shares proofkin but isn't yours. To make a peer yours, {MAKE_YOURS}"
+        );
+        assert_eq!(
+            said,
+            [format!("Lessons pull request {URL} of acme/app: {why}")]
+        );
+        assert!(why.contains("Settings › Peers and allowlist"));
+        assert!(why.contains("Microsoft 365 as you, knowledge topics and MCP servers"));
+        let pull = open_pull(&g);
+        assert!(pull.repair.is_none());
+        assert!(workers.sent().is_empty());
+        assert_eq!(pull.following.waiting.as_deref(), Some(why.as_str()));
+    }
+
+    /// Its owner asks for a repair round now, with Address now on its row (#2889), as of
+    /// lessons pull request #31: what became of it.
+    async fn address_now(
+        g: &Gathering,
+        github: &FakeGithub,
+        workers: &FakeWorkers,
+        asked: RepairAsk,
+        now: u64,
+    ) -> (Vec<String>, Answer) {
+        repair_now_with(
+            github,
+            workers,
+            &g.profile,
+            &g.repo,
+            &boss(),
+            31,
+            &asked,
+            &owner(),
+            "the web UI",
+            now,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// With repairs set to ask (#2889), no repair starts by itself, however often the boss
+    /// looks: the row says once what needs a repair and how to ask for one. Address now runs
+    /// one round on the first worker that may, which counts toward its rounds; asked again
+    /// while it runs, nothing else starts; once it ended, the next ask is the next round.
+    #[tokio::test]
+    async fn in_ask_mode_no_repair_starts_by_itself_and_address_now_runs_one_counted_round() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let head = github.branch(&branch).unwrap();
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        assert!(set_repairs(&g.profile, &g.repo, RepairMode::Ask, &owner(), "the web UI").unwrap());
+        let why = "failed GitHub checks need to be fixed: the boss repairs it only when you ask \
+                   (repairs: ask): Address now on its row runs a round";
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert_eq!(
+            said,
+            [format!("Lessons pull request {URL} of acme/app: {why}")]
+        );
+        assert!(
+            tend(&g, &github, &workers, MergeMode::Ask, now + 3600)
+                .await
+                .is_empty()
+        );
+        assert!(workers.sent().is_empty());
+        let pull = open_pull(&g);
+        assert!(pull.repair.is_none());
+        assert_eq!(pull.following.waiting.as_deref(), Some(why));
+
+        let (said, answer) =
+            address_now(&g, &github, &workers, RepairAsk::default(), now + 3660).await;
+        assert_eq!(
+            answer,
+            Answer::Started {
+                worker: "laptop".into(),
+                round: 1
+            }
+        );
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app: failed GitHub checks need to be fixed: \
+                 the boss asked laptop to repair it, as you asked (round 1 of {MAX_ROUNDS})"
+            )]
+        );
+        assert_eq!(workers.sent(), [("laptop".into(), 1, None, head.clone())]);
+        assert_eq!(
+            open_pull(&g).following.waiting.as_deref(),
+            Some("failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5)")
+        );
+
+        // Asked again while it runs: refused, saying so, and nothing else is sent.
+        let (_, again) = address_now(&g, &github, &workers, RepairAsk::default(), now + 3700).await;
+        let Answer::Refused { why, confirm } = again else {
+            panic!("{again:?}")
+        };
+        assert!(why.contains("laptop repairs it (round 1 of 5)"), "{why}");
+        assert!(!confirm);
+        assert_eq!(workers.sent().len(), 1);
+
+        // It ended leaving its head as it was: in ask mode, no next round starts by itself, and
+        // the next ask is round 2, without the wait an automatic retry has.
+        ended(
+            &g.profile,
+            &g.repo,
+            31,
+            1,
+            Ok("Nothing to fix".into()),
+            now + 3800,
+        )
+        .unwrap();
+        tend(&g, &github, &workers, MergeMode::Ask, now + 7200).await;
+        assert_eq!(workers.sent().len(), 1);
+        assert_eq!(repair(&g).round, 1);
+        let (_, next) = address_now(&g, &github, &workers, RepairAsk::default(), now + 7260).await;
+        assert_eq!(
+            next,
+            Answer::Started {
+                worker: "laptop".into(),
+                round: 2
+            }
+        );
+        assert_eq!(workers.sent().len(), 2);
+        assert_eq!(repair(&g).round, 2);
+    }
+
+    /// Address now on a peer that isn't its owner's own, but misses nothing else (#2889), is
+    /// refused until they confirm it, saying what it then does; once confirmed, it runs the
+    /// round, which a restart rejoins on it. One that isn't theirs and misses something else
+    /// is refused, confirmed or not.
+    #[tokio::test]
+    async fn address_now_on_a_peer_that_isnt_yours_runs_only_once_confirmed() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let head = github.branch(&branch).unwrap();
+        github.ready(31, "threads");
+        let workers = FakeWorkers::default();
+        let paused = Candidate {
+            otherwise: Some(Misses::Paused),
+            ..missing("tablet", Some("app"), Misses::NotYours)
+        };
+        *workers.others.lock().unwrap() =
+            vec![missing("devbox", Some("app"), Misses::NotYours), paused];
+        // Automatic: neither is used by itself.
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert!(workers.sent().is_empty());
+
+        let pick = |worker: &str, confirmed| RepairAsk {
+            worker: Some(worker.into()),
+            confirmed,
+        };
+        let (_, refused) =
+            address_now(&g, &github, &workers, pick("devbox", false), now + 60).await;
+        let Answer::Refused { why, confirm } = refused else {
+            panic!("{refused:?}")
+        };
+        assert!(confirm);
+        assert!(why.starts_with("devbox isn't yours: confirm it"), "{why}");
+        assert!(why.contains(NOT_YOURS_DOES), "{why}");
+        assert!(why.contains(MAKE_YOURS), "{why}");
+        assert!(workers.sent().is_empty());
+        assert!(open_pull(&g).repair.is_none());
+
+        let (_, tablet) = address_now(&g, &github, &workers, pick("tablet", true), now + 90).await;
+        assert_eq!(
+            tablet,
+            Answer::Refused {
+                why: "tablet isn't yours, and is paused".into(),
+                confirm: false
+            }
+        );
+        let (_, gone) = address_now(&g, &github, &workers, pick("server", true), now + 100).await;
+        assert_eq!(
+            gone,
+            Answer::Refused {
+                why: "server isn't connected".into(),
+                confirm: false
+            }
+        );
+        assert!(workers.sent().is_empty());
+
+        let (_, started) =
+            address_now(&g, &github, &workers, pick("devbox", true), now + 120).await;
+        assert_eq!(
+            started,
+            Answer::Started {
+                worker: "devbox".into(),
+                round: 1
+            }
+        );
+        assert_eq!(workers.sent(), [("devbox".into(), 1, None, head.clone())]);
+        let confirmed = repair(&g);
+        assert!(confirmed.confirmed);
+        assert_eq!((confirmed.round, confirmed.worker.as_str()), (1, "devbox"));
+
+        // After a restart, its confirmed worker goes on with that round, still not yours.
+        let restarted = FakeWorkers::default();
+        *restarted.others.lock().unwrap() = vec![missing("devbox", Some("app"), Misses::NotYours)];
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 180).await;
+        assert_eq!(restarted.sent(), [("devbox".into(), 1, Some(100), head)]);
+    }
+
+    /// The audit of an Address now round says it was confirmed though not theirs only when
+    /// its worker isn't its owner's own: an ask that sends a confirmation for one of their
+    /// own peers is audited as it ran, unconfirmed.
+    #[tokio::test]
+    async fn address_now_audits_a_confirmation_only_for_a_worker_that_isnt_yours() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        *workers.others.lock().unwrap() = vec![missing("devbox", Some("app"), Misses::NotYours)];
+        assert!(set_repairs(&g.profile, &g.repo, RepairMode::Ask, &owner(), "the web UI").unwrap());
+        let pick = |worker: &str| RepairAsk {
+            worker: Some(worker.into()),
+            confirmed: true,
+        };
+        let last_round = |g: &Gathering| {
+            g.audit()
+                .into_iter()
+                .filter_map(|entry| entry.origin)
+                .rfind(|origin| origin.starts_with("repair round"))
+                .expect("the round is audited")
+        };
+
+        let (_, own) = address_now(&g, &github, &workers, pick("laptop"), now + 60).await;
+        assert!(matches!(own, Answer::Started { round: 1, .. }), "{own:?}");
+        assert!(!repair(&g).confirmed);
+        let audited = last_round(&g);
+        assert!(audited.contains("asked of laptop by"), "{audited}");
+        assert!(
+            !audited.contains("confirmed though not theirs"),
+            "{audited}"
+        );
+
+        ended(
+            &g.profile,
+            &g.repo,
+            31,
+            1,
+            Ok("Nothing to fix".into()),
+            now + 120,
+        )
+        .unwrap();
+        let (_, other) = address_now(&g, &github, &workers, pick("devbox"), now + 180).await;
+        assert!(
+            matches!(other, Answer::Started { round: 2, .. }),
+            "{other:?}"
+        );
+        let audited = last_round(&g);
+        assert!(
+            audited.contains("asked of devbox, confirmed though not theirs by"),
+            "{audited}"
+        );
+    }
+
+    /// A repair setting its owner saves while the boss reads GitHub (#2889) holds for the round
+    /// the boss would start: set to ask meanwhile, nothing starts by itself.
+    #[tokio::test]
+    async fn a_repair_setting_saved_while_the_boss_looks_holds_for_its_next_round() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        let (profile, repo) = (g.profile.clone(), g.repo.clone());
+        github.meanwhile(move || {
+            assert!(set_repairs(&profile, &repo, RepairMode::Ask, &owner(), "the web UI").unwrap());
+        });
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert!(workers.sent().is_empty());
+        let pull = open_pull(&g);
+        assert!(pull.repair.is_none());
+        assert!(
+            pull.following
+                .waiting
+                .as_deref()
+                .is_some_and(|why| why.contains("(repairs: ask)")),
+            "{:?}",
+            pull.following.waiting
+        );
+    }
+
+    /// Address now waiting for another tending, which replaces the lessons pull request it asks
+    /// about meanwhile (#2889), is refused for the one it asked about: it starts nothing on the
+    /// one that replaced it.
+    #[tokio::test]
+    async fn address_now_for_a_pull_request_replaced_while_it_waited_starts_nothing() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        github.ready(32, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        assert!(set_repairs(&g.profile, &g.repo, RepairMode::Ask, &owner(), "the web UI").unwrap());
+        let tending = TENDING.lock().await;
+        let gathered = &g;
+        let replacing = async move {
+            // The ask waits for the tending that holds the lock.
+            tokio::task::yield_now().await;
+            Store::update(&gathered.profile.dir, &gathered.repo, |store| {
+                let pull = store.pull.as_mut().unwrap();
+                pull.number = 32;
+                pull.url = "https://github.com/acme/app/pull/32".into();
+            })
+            .unwrap();
+            drop(tending);
+        };
+        let ((said, answer), ()) = tokio::join!(
+            address_now(&g, &github, &workers, RepairAsk::default(), now + 60),
+            replacing
+        );
+        assert_eq!(
+            answer,
+            Answer::Refused {
+                why: "#31 isn't acme/app's open lessons pull request".into(),
+                confirm: false
+            }
+        );
+        assert!(said.is_empty(), "{said:?}");
+        assert!(workers.sent().is_empty());
+        assert!(open_pull(&g).repair.is_none());
+    }
+
+    /// Address now on a lessons pull request that closed on GitHub (#2889) is refused, and
+    /// opens no other one for the lessons waiting: the boss's next look does.
+    #[tokio::test]
+    async fn address_now_on_a_closed_pull_request_opens_no_other() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        let texts = [
+            "Pin each toolchain version the build uses in its manifest.",
+            "Write a failing test before fixing a reported bug.",
+            "Mark generated files so that reviews skip their diffs.",
+            "Log the request id with every error the server returns.",
+            "Prefer small commits that each build on their own.",
+        ];
+        let more: Vec<Lesson> = (0..5u64)
+            .map(|n| Lesson {
+                id: format!("{:016x}", 10 + n),
+                text: texts[n as usize].to_owned(),
+                evidence: vec![Cited {
+                    pull_request: 40 + n,
+                    round: "ci-1".into(),
+                    commit: "e5".repeat(20),
+                }],
+                run: "run-1".into(),
+                at_unix: now,
+                review_trusted: None,
+            })
+            .collect();
+        Store::update(&g.profile.dir, &g.repo, |store| store.lessons = more).unwrap();
+        github.set(31, "CLOSED", "");
+        let workers = FakeWorkers::with(&["laptop"]);
+
+        let (_, answer) = address_now(&g, &github, &workers, RepairAsk::default(), now + 60).await;
+        assert_eq!(
+            answer,
+            Answer::Refused {
+                why: "#31 of acme/app is no longer open".into(),
+                confirm: false
+            }
+        );
+        assert_eq!(github.opened().len(), 1, "it opens no other");
+        assert!(workers.sent().is_empty());
+
+        tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(github.opened().len(), 2, "the next look proposes them");
+    }
+
+    /// An ask for a round on a stopped repair that is refused, here because its owner hasn't
+    /// confirmed a peer that isn't theirs (#2889), leaves the repair stopped: the boss's next
+    /// look doesn't start a round by itself on another worker.
+    #[tokio::test]
+    async fn a_refused_address_now_leaves_a_stopped_repair_stopped() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        *workers.others.lock().unwrap() = vec![missing("devbox", Some("app"), Misses::NotYours)];
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let why = format!(
+            "pull request step failed: {}its round changed files other than the development \
+             skill: `src/lib.rs`",
+            crate::pulls::LESSONS_BLOCKED
+        );
+        ended(&g.profile, &g.repo, 31, 1, Err(why), now).unwrap();
+        tend(&g, &github, &workers, MergeMode::Ask, now + 60).await;
+        let blocked = repair(&g);
+        assert_eq!(blocked.state, RepairState::Blocked);
+
+        let devbox = RepairAsk {
+            worker: Some("devbox".into()),
+            confirmed: false,
+        };
+        let (_, refused) = address_now(&g, &github, &workers, devbox, now + 120).await;
+        assert!(matches!(refused, Answer::Refused { confirm: true, .. }));
+        assert_eq!(repair(&g), blocked);
+        tend(&g, &github, &workers, MergeMode::Ask, now + 99 * BACKOFF).await;
+        assert_eq!(workers.sent().len(), 1);
+        assert_eq!(repair(&g).state, RepairState::Blocked);
+    }
+
+    /// With repairs off (#2889), no round starts by itself, however often the boss looks, and
+    /// its row says only why it waits, as before #2816; Address now still runs one round.
+    #[tokio::test]
+    async fn in_off_mode_no_round_starts_and_the_row_says_only_why_it_waits() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        set_repairs(&g.profile, &g.repo, RepairMode::Off, &owner(), "the web UI").unwrap();
+        for hour in 0..3 {
+            let said = tend(&g, &github, &workers, MergeMode::Ask, now + hour * 3600).await;
+            assert!(said.is_empty(), "{said:?}");
+        }
+        assert!(workers.sent().is_empty());
+        let pull = open_pull(&g);
+        assert!(pull.repair.is_none());
+        assert_eq!(
+            pull.following.waiting.as_deref(),
+            Some("failed GitHub checks need to be fixed")
+        );
+        // Its row still offers Address now: it needs a repair, though only why it waits shows.
+        // Held, it needs none its owner can ask for, until they release it.
+        let needed = || {
+            crate::repo_lessons::listing(&g.profile, &g.repo)
+                .unwrap()
+                .pull_request
+                .is_some_and(|pull| pull.repair_needed)
+        };
+        assert!(needed());
+        let hold = |held| {
+            crate::repo_lessons::merge::hold(&g.profile, &g.repo, held, &owner(), "the web UI")
+                .unwrap()
+        };
+        hold(true);
+        tend(&g, &github, &workers, MergeMode::Ask, now + 3 * 3600).await;
+        assert!(!needed());
+        hold(false);
+        tend(&g, &github, &workers, MergeMode::Ask, now + 3 * 3600 + 60).await;
+        assert!(needed());
+        let (_, answer) =
+            address_now(&g, &github, &workers, RepairAsk::default(), now + 4 * 3600).await;
+        assert_eq!(
+            answer,
+            Answer::Started {
+                worker: "laptop".into(),
+                round: 1
+            }
+        );
+        assert_eq!(workers.sent().len(), 1);
+    }
+
+    /// In automatic mode, the default (#2889), with no worker that may repair it, its row
+    /// names each peer with the first condition it misses, and Address now without a pick is
+    /// refused with the same words.
+    #[tokio::test]
+    async fn in_automatic_mode_without_an_eligible_worker_the_row_names_what_each_peer_misses() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        assert_eq!(
+            repairs_of(&g.profile, &g.repo).unwrap(),
+            RepairMode::Automatic
+        );
+        let workers = FakeWorkers::default();
+        *workers.others.lock().unwrap() = vec![
+            missing("busy", Some("app"), Misses::NoFreeSlot),
+            missing("old", Some("app"), Misses::Older),
+            missing("devbox", Some("app"), Misses::NotYours),
+        ];
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let why = format!(
+            "failed GitHub checks need to be fixed; no worker can repair it: devbox shares app \
+             but isn't yours; old runs a release older than {}; busy has no free slot: its queue \
+             is full. To make a peer yours, {MAKE_YOURS}",
+            crate::pulls::LESSONS_REPAIR_SINCE
+        );
+        let pull = open_pull(&g);
+        assert!(pull.repair.is_none());
+        assert_eq!(pull.following.waiting.as_deref(), Some(why.as_str()));
+        let (_, answer) = address_now(&g, &github, &workers, RepairAsk::default(), now + 60).await;
+        assert_eq!(
+            answer,
+            Answer::Refused {
+                why,
+                confirm: false
+            }
+        );
+        assert!(workers.sent().is_empty());
+    }
+
+    /// The reason no worker can repair it names each peer that shares a folder linked to the
+    /// repository with the first condition it misses, grouped, and counts the others (#2854);
+    /// eight that aren't yours are named as two and six others.
+    #[test]
+    fn no_worker_names_each_peer_with_the_first_condition_it_misses() {
+        let why = "failed GitHub checks need to be fixed";
+        let eight: Vec<Candidate> = (1..=8)
+            .map(|n| missing(&format!("belton-{n}"), Some("proofkin"), Misses::NotYours))
+            .collect();
+        assert_eq!(
+            no_worker(why, &eight),
+            format!(
+                "{why}; no worker can repair it: belton-1, belton-2 and 6 others share proofkin \
+                 but aren't yours. To make a peer yours, {MAKE_YOURS}"
+            )
+        );
+        let peers = [
+            missing("old", Some("app"), Misses::Older),
+            missing("resting", Some("app"), Misses::Paused),
+            missing("desktop", None, Misses::NoFolder),
+            missing("tablet", None, Misses::NoFolder),
+            missing("busy", Some("app"), Misses::NoFreeSlot),
+            missing("viewer", Some("app"), Misses::ReadOnly),
+        ];
+        assert_eq!(
+            no_worker(why, &peers),
+            format!(
+                "{why}; no worker can repair it: old runs a release older than {}; resting is \
+                 paused; viewer shares app read-only; busy has no free slot: its queue is full; \
+                 2 other connected peers share no folder linked to it",
+                crate::pulls::LESSONS_REPAIR_SINCE
+            )
+        );
+    }
+
+    /// The peers the Lessons pull requests rows show (#2854): those that may repair it first,
+    /// then the nearest to it, and the repair's worker as not connected while it isn't.
+    #[test]
+    fn repair_candidates_list_eligible_peers_first_and_an_away_worker_as_not_connected() {
+        let eligible = Candidate {
+            misses: None,
+            ..missing("laptop", Some("app"), Misses::NoFolder)
+        };
+        let peers = vec![
+            missing("desktop", None, Misses::NoFolder),
+            missing("devbox", Some("app"), Misses::NotYours),
+            eligible.clone(),
+            missing("busy", Some("app"), Misses::NoFreeSlot),
+        ];
+        let away = Repair {
+            worker: "server".into(),
+            worker_id: "server-id".into(),
+            task: 7,
+            head: "a1".repeat(20),
+            round: 1,
+            tries: 0,
+            state: RepairState::Running,
+            progress: None,
+            blocker: None,
+            retry_unix: 0,
+            away_unix: 0,
+            confirmed: false,
+            rejoined_unix: 0,
+            at_unix: 0,
+        };
+        let listed = candidates(peers.clone(), Some(&away));
+        let order: Vec<(&str, Option<Misses>)> = listed
+            .iter()
+            .map(|peer| (peer.name.as_str(), peer.misses))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("laptop", None),
+                ("busy", Some(Misses::NoFreeSlot)),
+                ("devbox", Some(Misses::NotYours)),
+                ("desktop", Some(Misses::NoFolder)),
+                ("server", Some(Misses::NotConnected)),
+            ]
+        );
+        assert_eq!(listed[0].said(), "may repair it, sharing app");
+        assert_eq!(listed[4].said(), "isn't connected");
+        // Once it is connected, it is listed as it is, once.
+        let back = Candidate {
+            name: "server".into(),
+            id: "server-id".into(),
+            ..eligible
+        };
+        let mut connected = peers;
+        connected.push(back);
+        let listed = candidates(connected, Some(&away));
+        assert_eq!(listed.len(), 5);
+        assert!(
+            listed
+                .iter()
+                .all(|peer| peer.misses != Some(Misses::NotConnected))
+        );
     }
 
     #[tokio::test]

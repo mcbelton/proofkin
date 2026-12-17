@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-WHY-NO-WORKER-2854",
+      "area": "repo-lessons",
+      "claim": "For every connected peer, the boss works out whether it may repair a lessons pull request or the first condition it misses, in this order: it shares no folder linked to the repository, isn't its owner's own, runs an older release (or doesn't say one), is paused, doesn't serve Copilot, its linked folder has pull request steps off, no worktrees or read-only access, or its queue is full. The repair's worker, while it isn't connected, is listed as not connected. When no worker can repair it, the boss's reason names each peer that shares a linked folder, grouped by what it misses, counts the others, and, for peers that aren't yours, says how to make one yours and what that grants; with none sharing a linked folder it says how to add one, as before.",
+      "tests": [
+        "lib::ui::repo_lessons::a_peer_that_meets_everything_but_isnt_yours_misses_only_that",
+        "lib::ui::repo_lessons::each_peer_is_named_with_the_first_repair_condition_it_misses",
+        "lib::repo_lessons::repair::when_no_peer_is_yours_the_boss_names_them_and_says_how_to_mark_one",
+        "lib::repo_lessons::repair::no_worker_names_each_peer_with_the_first_condition_it_misses"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-CANDIDATES-2854",
+      "area": "repo-lessons",
+      "claim": "The lessons pull requests data the Lessons pull requests rows read lists, for each pull request, the peers that might repair it with whether each may and what it misses in words: those that may first, then those nearest to it, and its repair's worker as not connected while it isn't.",
+      "tests": [
+        "lib::repo_lessons::repair::repair_candidates_list_eligible_peers_first_and_an_away_worker_as_not_connected"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-WORKERS-IN-LESSONS-DIALOG-2854",
+      "area": "web-ui",
+      "claim": "While a linked repository's open lessons pull request needs a repair, its Lessons dialog names each connected peer that shares a folder linked to the repository, with whether it may repair it or the first condition it misses, in the agent's words, leaving out peers that share no linked folder; with none, it says no connected peer shares one. It names none while the pull request needs no repair.",
+      "tests": [
+        "ui::a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch"
+      ]
+    },
+    {
+      "id": "LESSONS-REPAIR-NOT-YOURS-CONFIRM-UI-2854",
+      "area": "web-ui",
+      "claim": "Picking a peer that isn't yours in a lessons pull request's worker picker, or a pick the agent answers needs confirming, sends nothing and opens a confirmation first: for this round only, that peer pushes to the pull request's branch with its own GitHub account, under the lessons-only scope checks and the merge gate. It starts on Cancel, which goes back to the picker; Run this round on it sends the round confirmed; Mark yours… runs nothing and opens that peer's allowlist entry, where marking it yours says what that grants.",
+      "tests": [
+        "ui::address_now_on_a_lessons_pull_request_picks_its_worker_and_asks_before_one_that_isnt_yours"
+      ]
+    }
+  ]
+}

@@ -43,6 +43,17 @@ section is the source.
   never code, tests, checks or other skill text, and pushes only to that pull request's own
   verified branch
   ([the boss has lessons pull requests repaired](skills.md#the-boss-has-lessons-pull-requests-repaired)).
+- **A peer that isn't yours repairs only after you confirm**
+  ([#2889](https://github.com/mcbelton/proofkin/issues/2889),
+  [#2854](https://github.com/mcbelton/proofkin/issues/2854)). The boss assigns repairs only to
+  [your own peers](../README.md#your-own-peers). A peer that isn't marked yours may push one
+  repair round to a lessons pull request's branch, with its own GitHub account, only after you
+  confirm it for that round, and under the same lessons-only scope checks and the merge gate.
+  The confirmation says what the peer then does and offers **Mark yours…**, with what that
+  grants (account-backed MCP offers, and linked repositories' folders without a GitHub
+  check). Proofkin never marks a peer yours by itself, and a confirmation marks nothing
+  ([the repair mode and Address now](skills.md#the-repair-mode-and-address-now),
+  [what each peer misses](skills.md#what-each-peer-misses)).
 - **Thread and mail text is data** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).
   What an AI draft reads right before the model drafts, the Teams chat or thread before and
   after the question and the mail's conversation (each mail's new part), reaches the model in

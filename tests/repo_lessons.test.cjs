@@ -1,7 +1,7 @@
 // Cases for a linked repository's development lessons in the web UI (ui/repo-skill.js, #1550),
 // run by tests/ui.rs. The GitHub card (ui/app/55-github.js) offers Lessons on each linked
 // repository, which opens them: the switch that turns them on or off, who merges its lessons
-// pull requests (#2462), and the lessons waiting,
+// pull requests (#2462), whether the boss repairs them by itself (#2889), and the lessons waiting,
 // in the open lessons pull request and rejected, each with its evidence, as GET and PUT
 // /api/repos/{name}/lessons answer. The card and the dialog load from ui/index.html on the small
 // fake page of tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs) and an API
@@ -108,7 +108,7 @@ const rejected = [
 ];
 const all = [...waiting, ...proposed, ...rejected];
 const listing = (more = {}) => ({
-  name: "app", repository: "acme/app", on: true, merge: "ask", skills: true, pull_request: null, lessons: [], ...more,
+  name: "app", repository: "acme/app", on: true, merge: "ask", repairs: "automatic", skills: true, pull_request: null, lessons: [], ...more,
 });
 
 (async () => {
@@ -295,6 +295,81 @@ const listing = (more = {}) => ({
   assert.equal(words($("#repo-lessons-merge-error")), "");
   assert.match(note(groups()[0]), /Closing it without merging rejects them all\. Its merge: waiting for your approval\.$/);
 
+  // Whether the boss repairs its lessons pull requests by itself (#2889): Automatic (the
+  // default), Ask me or Off, labeled above, its hint below, as saved.
+  const repairs = $("#repo-lessons-repairs");
+  const repairsState = () => words($("#repo-lessons-repairs-state"));
+  const asked = listing({ pull_request: { ...pull, asking: true, waiting: "waiting for your approval" }, lessons: proposed });
+  assert.equal(repairs.localName, "select");
+  assert.equal(words(dialog.querySelector('label[for="repo-lessons-repairs"]')), "Repairs of its lessons pull requests");
+  assert.deepEqual(repairs.querySelectorAll("option").map((o) => [o.value, words(o)]), [
+    ["automatic", "Automatic"],
+    ["ask", "Ask me"],
+    ["off", "Off"],
+  ]);
+  for (const id of repairs.getAttribute("aria-describedby").split(" ")) {
+    assert.ok(dialog.contains(document.getElementById(id)), `#${id} is in the dialog`);
+  }
+  assert.match($("#repo-lessons-repairs-hint").className, /\bmuted\b.*\bsmall\b/);
+  assert.match(words($("#repo-lessons-repairs-hint")), /Ask me: nothing runs until you choose Address now on its row, on Settings › Merging, and pick the worker\./);
+  assert.equal($("#repo-lessons-repairs-error").getAttribute("role"), "alert");
+  assert.equal(repairs.disabled, false);
+  assert.equal(repairs.value, "automatic");
+  // Ask me: it sends it and says so meanwhile, disabled; then it shows what is saved.
+  release = deferred();
+  repairs.value = "ask";
+  const repairing = fire(repairs, "change");
+  await tick();
+  assert.deepEqual(requests.splice(0), ['PUT /api/repos/app/lessons {"repairs":"ask"}']);
+  assert.equal(repairsState(), "Saving…");
+  assert.equal(repairs.disabled, true);
+  assert.equal(merge.disabled, false, "who merges it doesn't wait for it");
+  release({ body: { ...asked, repairs: "ask" } });
+  await repairing;
+  assert.equal(repairs.value, "ask");
+  assert.equal(repairsState(), "");
+  assert.equal(repairs.disabled, false);
+  // A refusal shows under it in the server's words, and it goes back to what is saved.
+  answer = () => ({ status: 400, body: { error: "unknown variant `never`, expected one of `automatic`, `ask`, `off`" } });
+  repairs.value = "off";
+  await fire(repairs, "change");
+  assert.deepEqual(requests.splice(0), ['PUT /api/repos/app/lessons {"repairs":"off"}']);
+  assert.equal(words($("#repo-lessons-repairs-error")), "unknown variant `never`, expected one of `automatic`, `ask`, `off`");
+  assert.equal(repairs.value, "ask");
+  assert.equal(merge.value, "ask", "who merges it stays as it was");
+  assert.equal(words($("#repo-lessons-merge-error")), "");
+  // Off saves, and the refusal goes.
+  answer = () => ({ body: { ...asked, repairs: "off" } });
+  repairs.value = "off";
+  await fire(repairs, "change");
+  assert.deepEqual(requests.splice(0), ['PUT /api/repos/app/lessons {"repairs":"off"}']);
+  assert.equal(words($("#repo-lessons-repairs-error")), "");
+  assert.equal(repairs.value, "off");
+
+  // Who merges it and its repairs save at once, and their answers come back out of order: once
+  // both ended, it shows what is saved then, not the older answer that came last.
+  const pending = [];
+  answer = () => new Promise((resolve) => pending.push(resolve));
+  merge.value = "auto";
+  const savingMerge = fire(merge, "change");
+  repairs.value = "automatic";
+  const savingRepairs = fire(repairs, "change");
+  await tick();
+  assert.deepEqual(requests.splice(0), ['PUT /api/repos/app/lessons {"merge":"auto"}', 'PUT /api/repos/app/lessons {"repairs":"automatic"}']);
+  const [mergeSaved, repairsSaved] = pending.splice(0);
+  repairsSaved({ body: { ...asked, merge: "auto", repairs: "automatic" } });
+  await tick();
+  assert.deepEqual(requests.splice(0), [], "the merge setting still saves");
+  mergeSaved({ body: { ...asked, merge: "auto", repairs: "off" } });
+  await tick();
+  assert.deepEqual(requests.splice(0), ["GET /api/repos/app/lessons"]);
+  pending.shift()({ body: { ...asked, merge: "auto", repairs: "automatic" } });
+  await Promise.all([savingMerge, savingRepairs]);
+  assert.equal(merge.value, "auto");
+  assert.equal(repairs.value, "automatic");
+  assert.equal(repairsState(), "");
+  assert.equal(mergeState(), "");
+
   // Escape closes it, back to the button that opened it: drawn again meanwhile, found by its
   // repository.
   answer = () => ({ body: github });
@@ -313,6 +388,39 @@ const listing = (more = {}) => ({
   assert.deepEqual(requests.splice(0), ["GET /api/repos/app/lessons"]);
   assert.deepEqual(headings(), ["Waiting (5)"]);
   assert.equal(note(groups()[0]), "Enough wait: the boss proposes them in one pull request at its next check.");
+  dialog.close();
+
+  // While its open pull request needs a repair (#2854), the dialog names each connected peer
+  // that shares a folder linked to it, with whether it may or the first condition it misses, in
+  // the agent's words; peers sharing no linked folder are left out. With none, it says so.
+  const needing = { ...pull, repair_needed: true, waiting: "an open review thread needs to be resolved" };
+  const workers = [
+    { name: "laptop", misses: null, said: "may repair it, sharing app" },
+    { name: "belton-devbox", misses: "not_yours", said: "shares app but isn't yours: mark it yours in Settings › Peers and allowlist" },
+    { name: "old", misses: "older", said: "runs a release older than 0.56.22" },
+    { name: "desktop", misses: "no_folder", said: "shares no folder linked to it" },
+  ];
+  answer = () => ({ body: listing({ pull_request: needing, lessons: proposed, workers }) });
+  await fire(button(), "click");
+  requests.length = 0;
+  const peersOf = () => groups()[0].querySelector("[data-repo-lessons-workers]");
+  assert.deepEqual(peersOf().querySelectorAll("li").map(words), [
+    "laptop may repair it, sharing app",
+    "belton-devbox shares app but isn't yours: mark it yours in Settings › Peers and allowlist",
+    "old runs a release older than 0.56.22",
+  ]);
+  assert.equal(peersOf().querySelector("ul").getAttribute("aria-labelledby"), "repo-lessons-workers-h");
+  dialog.close();
+  answer = () => ({ body: listing({ pull_request: needing, lessons: proposed, workers: [workers[3]] }) });
+  await fire(button(), "click");
+  requests.length = 0;
+  assert.match(words(peersOf()), /^No connected peer shares a folder linked to it/);
+  dialog.close();
+  // Needing no repair, it names none.
+  answer = () => ({ body: listing({ pull_request: pull, lessons: proposed, workers }) });
+  await fire(button(), "click");
+  requests.length = 0;
+  assert.equal(peersOf(), null);
   dialog.close();
 
   // With nothing to list, it says what fills it, as the repository is: on, off, or keeping no
@@ -376,7 +484,7 @@ const listing = (more = {}) => ({
   await switched;
   assert.deepEqual(toasts.splice(0), [{ text: "the web UI's session ended", kind: "error" }]);
 
-  console.log("ok: a linked repository's Lessons show its development lessons by state, each with its evidence as plain text and the open lessons pull request linked, and the switch turns them on or off, and the merge setting sets who merges their pull requests, each saying so meanwhile and showing a refusal in the server's words");
+  console.log("ok: a linked repository's Lessons show its development lessons by state, each with its evidence as plain text and the open lessons pull request linked, and the switch turns them on or off, and the merge setting sets who merges their pull requests, and the repair setting whether the boss repairs them by itself, each saying so meanwhile and showing a refusal in the server's words");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

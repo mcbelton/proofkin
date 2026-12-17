@@ -1276,7 +1276,7 @@
             <p class="muted small" id="plan-merge-rules-hint">Your plans' pull requests whose merge waits for their base branch's rules, approvals or GitHub's merge queue, and how the boss merges each. The boss never bypasses the rules: to merge one anyway, bypass them on GitHub or Azure DevOps yourself.</p>
             <ul class="merge-holds" id="plan-merge-rules" aria-labelledby="plan-merge-rules-h" aria-describedby="plan-merge-rules-hint"></ul>
             <h4 class="merge-holds-h" id="lessons-pulls-h" tabindex="-1">Lessons pull requests</h4>
-            <p class="muted small" id="lessons-pulls-hint">Each linked repository's open pull request of development lessons, and why it waits. When its checks fail or a review asks for changes, one of your own peers repairs it on its branch: its row says which, the head the boss verified, its round, its retries and why the boss stopped. Who merges it is set in its repository's Lessons, on the GitHub card.</p>
+            <p class="muted small" id="lessons-pulls-hint">Each linked repository's open pull request of development lessons, and why it waits. When its checks fail or a review asks for changes, one of your own peers repairs it on its branch, as its repository's repair setting says: its row says which, the head the boss verified, its round, its retries and why the boss stopped. Address now runs a round on the worker you pick. Who merges it and whether the boss repairs it by itself are set in its repository's Lessons, on the GitHub card.</p>
             <ul class="merge-holds" id="lessons-pulls" aria-labelledby="lessons-pulls-h" aria-describedby="lessons-pulls-hint"></ul>
             <p class="form-error" id="lessons-pulls-error" role="alert"></p>
             <h4 class="merge-holds-h" id="deps-repos-h" tabindex="-1">Dependabot and Renovate pull requests</h4>
@@ -1965,6 +1965,40 @@
         </div>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="lessons-repair-dialog" aria-labelledby="lessons-repair-h" aria-describedby="lessons-repair-why">
+    <div class="lessons-repair-picker">
+      <form id="lessons-repair-form" novalidate>
+        <h2 id="lessons-repair-h">Address the lessons pull request now</h2>
+        <p class="small" id="lessons-repair-why"></p>
+        <fieldset class="field" aria-describedby="lessons-repair-hint lessons-repair-error">
+          <legend>Worker that repairs it</legend>
+          <div class="lessons-repair-workers" id="lessons-repair-workers"></div>
+          <p class="muted small" id="lessons-repair-hint">One round runs on the worker you pick, on the pull request's branch, and counts toward its rounds. Your workers that may repair it come first. A peer that isn't yours runs it only once you confirm; the others say what they miss.</p>
+        </fieldset>
+        <div class="dialog-footer">
+          <p class="form-error" id="lessons-repair-error" role="alert"></p>
+          <div class="dialog-actions">
+            <button type="button" class="btn" id="lessons-repair-cancel">Cancel</button>
+            <button type="submit" class="btn primary" id="lessons-repair-submit">Address now</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="lessons-repair-confirm-dialog" role="alertdialog" aria-labelledby="lessons-repair-confirm-h" aria-describedby="lessons-repair-confirm-body lessons-repair-confirm-own">
+    <div class="dialog-body">
+      <h2 id="lessons-repair-confirm-h">Run this round on a peer that isn't yours?</h2>
+      <p id="lessons-repair-confirm-body"></p>
+      <p class="muted small" id="lessons-repair-confirm-own">Or mark it yours, on its allowlist entry: then it repairs lessons pull requests as your other workers do, with no confirmation, and it also may use account-backed MCP offers without being named on each one, and gets your linked repositories' folders without a GitHub check.</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="lessons-repair-confirm-cancel">Cancel</button>
+        <button type="button" class="btn" id="lessons-repair-confirm-mark">Mark yours…</button>
+        <button type="button" class="btn primary" id="lessons-repair-confirm-ok">Run this round</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="tools-dialog" class="wide tall" aria-labelledby="tools-dialog-h">
@@ -3729,6 +3763,17 @@
         <p class="small merge-state" id="repo-lessons-merge-state" aria-live="polite"></p>
         <p class="muted small" id="repo-lessons-merge-hint">The boss merges a lessons pull request only once its checks pass, it can merge, no review asks for changes and nothing holds it, and only if it changes nothing but lessons: anything else is left to you. Once I approve: the boss asks you on Settings › Merging. After an hour ready: it merges unless you close it first; a lesson whose evidence is a review by someone you don't trust still asks you.</p>
         <p class="form-error" id="repo-lessons-merge-error" role="alert"></p>
+      </div>
+      <div class="field merge-part">
+        <label for="repo-lessons-repairs">Repairs of its lessons pull requests</label>
+        <select id="repo-lessons-repairs" aria-describedby="repo-lessons-repairs-state repo-lessons-repairs-hint repo-lessons-repairs-error" disabled>
+          <option value="automatic">Automatic</option>
+          <option value="ask">Ask me</option>
+          <option value="off">Off</option>
+        </select>
+        <p class="small merge-state" id="repo-lessons-repairs-state" aria-live="polite"></p>
+        <p class="muted small" id="repo-lessons-repairs-hint">When its checks fail or a review asks for changes. Automatic: one of your own workers repairs it on its branch by itself. Ask me: nothing runs until you choose Address now on its row, on Settings › Merging, and pick the worker. Off: the boss only says why it waits; Address now still runs a round when you ask.</p>
+        <p class="form-error" id="repo-lessons-repairs-error" role="alert"></p>
       </div>
       <div class="repo-lessons-body" id="repo-lessons-list" role="region" aria-label="Lessons" tabindex="0"></div>
     </div>
