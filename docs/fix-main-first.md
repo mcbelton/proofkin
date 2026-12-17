@@ -137,7 +137,12 @@ The plan's steps can't run `gh`, so the boss fetches the run's evidence with its
 account before the plan starts, and puts it in the text of the step that finds the merge (the
 step `find`, else the plan's first step that runs a model):
 
-- the names of the run's failing jobs (failed, timed out or failed to start), all of them;
+- the names of the run's failing jobs (failed, timed out or failed to start), all of them. A
+  job's name can come from a workflow a bot bumps or from an expression such as a pull
+  request's title, so each one is redacted, put on one line, stripped of hidden characters
+  and cut to 100 characters, and written as one code span whose fence is longer than any run
+  of backticks in it: no Markdown, link or HTML in a name renders, and none of it reads as the
+  plan's own words;
 - the end of each failing job's failed steps' log, as `gh run view --job ID --log-failed`
   gives it, redacted and cut to its errors as a CI-fix round cuts it, for the first 8 jobs.
   The logs share about 16 KB, so a short log stays whole and the longer ones keep their ends,

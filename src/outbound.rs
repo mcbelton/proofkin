@@ -177,6 +177,26 @@ pub fn filtered_inline(text: &str) -> String {
     with_note(text, removed)
 }
 
+/// `text`, which is on one line, as one Markdown code span that renders it as it is: its fence
+/// is a run of backticks longer than any in `text` and than `longer_than`, and a space pads it
+/// on both sides where `text` starts or ends with a backtick, starts and ends with a space, or
+/// is empty, since a code span drops one such space at each end. A `longer_than` the longest
+/// run of backticks in the text around the span keeps a lone backtick there from closing it.
+pub fn code_span(text: &str, longer_than: usize) -> String {
+    let longest = text
+        .split(|c: char| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat(longest.max(longer_than) + 1);
+    let pad = text.is_empty()
+        || text.starts_with('`')
+        || text.ends_with('`')
+        || (text.starts_with(' ') && text.ends_with(' '));
+    let pad = if pad { " " } else { "" };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
 /// `text` with each of `edits` (ranges of `text` shifted by `shift`, and what goes there) made.
 fn applied(text: &str, shift: usize, edits: &[(Range<usize>, String)]) -> String {
     let mut out = String::with_capacity(text.len());
