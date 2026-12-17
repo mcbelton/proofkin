@@ -594,8 +594,14 @@ pub(super) async fn repair_now_with(
         confirm: false,
     });
     if let Answer::Started { worker, round } = &answer {
-        let url = Store::read(&profile.dir, repo)?
-            .pull
+        let pull = Store::read(&profile.dir, repo)?.pull;
+        // Whether the round runs on a worker that isn't theirs, as it was started: not what
+        // the ask sent.
+        let confirmed = pull
+            .as_ref()
+            .and_then(|pull| pull.repair.as_ref())
+            .is_some_and(|repair| repair.confirmed && repair.round == *round);
+        let url = pull
             .map(|pull| pull.url)
             .unwrap_or_else(|| format!("#{number}"));
         audit(
@@ -607,7 +613,7 @@ pub(super) async fn repair_now_with(
                 "repair round {round} of development lessons pull request {url} of {} asked of \
                  {worker}{} by {} from {from}",
                 repo.slug,
-                if asked.confirmed {
+                if confirmed {
                     ", confirmed though not theirs"
                 } else {
                     ""

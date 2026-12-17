@@ -1820,6 +1820,62 @@ mod tests {
         assert_eq!(restarted.sent(), [("devbox".into(), 1, Some(100), head)]);
     }
 
+    /// The audit of an Address now round says it was confirmed though not theirs only when
+    /// its worker isn't its owner's own: an ask that sends a confirmation for one of their
+    /// own peers is audited as it ran, unconfirmed.
+    #[tokio::test]
+    async fn address_now_audits_a_confirmation_only_for_a_worker_that_isnt_yours() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        *workers.others.lock().unwrap() = vec![missing("devbox", Some("app"), Misses::NotYours)];
+        assert!(set_repairs(&g.profile, &g.repo, RepairMode::Ask, &owner(), "the web UI").unwrap());
+        let pick = |worker: &str| RepairAsk {
+            worker: Some(worker.into()),
+            confirmed: true,
+        };
+        let last_round = |g: &Gathering| {
+            g.audit()
+                .into_iter()
+                .filter_map(|entry| entry.origin)
+                .rfind(|origin| origin.starts_with("repair round"))
+                .expect("the round is audited")
+        };
+
+        let (_, own) = address_now(&g, &github, &workers, pick("laptop"), now + 60).await;
+        assert!(matches!(own, Answer::Started { round: 1, .. }), "{own:?}");
+        assert!(!repair(&g).confirmed);
+        let audited = last_round(&g);
+        assert!(audited.contains("asked of laptop by"), "{audited}");
+        assert!(
+            !audited.contains("confirmed though not theirs"),
+            "{audited}"
+        );
+
+        ended(
+            &g.profile,
+            &g.repo,
+            31,
+            1,
+            Ok("Nothing to fix".into()),
+            now + 120,
+        )
+        .unwrap();
+        let (_, other) = address_now(&g, &github, &workers, pick("devbox"), now + 180).await;
+        assert!(
+            matches!(other, Answer::Started { round: 2, .. }),
+            "{other:?}"
+        );
+        let audited = last_round(&g);
+        assert!(
+            audited.contains("asked of devbox, confirmed though not theirs by"),
+            "{audited}"
+        );
+    }
+
     /// An ask for a round on a stopped repair that is refused, here because its owner hasn't
     /// confirmed a peer that isn't theirs (#2889), leaves the repair stopped: the boss's next
     /// look doesn't start a round by itself on another worker.

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-CONFIRM-AUDIT-2889",
+      "area": "repo-lessons",
+      "claim": "The audit of an Address now repair round says it was confirmed though not its owner's only when the round runs on a worker that isn't theirs: an ask that sends a confirmation for one of their own peers is audited without it.",
+      "tests": [
+        "lib::repo_lessons::repair::address_now_audits_a_confirmation_only_for_a_worker_that_isnt_yours"
+      ]
+    }
+  ]
+}
