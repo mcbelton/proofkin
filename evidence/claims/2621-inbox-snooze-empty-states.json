@@ -1,7 +1,7 @@
 {
   "claims": [
     {
-      "id": "INBOX-SNOOZE",
+      "id": "INBOX-SNOOZE-UI",
       "area": "inbox",
       "claim": "In the Inbox panel (#2621), the reading pane's Snooze…, a group's Snooze all N… and the selection bar's Snooze N requests… open one dialog that asks until when: there's new activity, in an hour, tomorrow or Monday at 09:00 local time, or a time picked after now (a missing or past one is said under its field, and nothing is sent). Snooze sends the IDs and the time in one POST /api/inbox/bulk call (action snooze, until: a time in milliseconds since the Unix epoch, or \"activity\"), its button saying \"Snoozing…\" meanwhile, and a failure shows in the dialog, which keeps what was chosen. The requests GET /api/inbox lists apart under snoozed fold under Snoozed (N), over the Ignored ones and counted in no waiting count, each saying until when (until_ms, or until there's new activity when it is null); an inline Undo where their rows were names until when and those the agent refused, takes the focus, and sends them back (action unsnooze). A snoozed request offers Stop snoozing in Snooze…'s place, and one done elsewhere or ignored, which the agent doesn't snooze, offers no Snooze.",
       "tests": [
