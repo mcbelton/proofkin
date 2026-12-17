@@ -229,10 +229,28 @@ async fn the_slow_fixture_answers_reads_sent_together_out_of_order_and_records_t
         fast[0]["in_flight"].as_u64().unwrap() >= 2,
         "the fast read came while the slow one was still waiting: {calls:?}"
     );
+    // The two busy reads are answered at once, so their answers are recorded in either order:
+    // match each to its request by id.
+    let received_busy: Vec<u64> = events(&calls, "received", "busy")
+        .into_iter()
+        .map(|call| call["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        received_busy,
+        [4, 6],
+        "the busy reads came in the order sent"
+    );
     let busy: Vec<&Value> = events(&calls, "answered", "busy");
-    assert_eq!(busy[0]["outcome"], "throttled");
-    assert_eq!(busy[1]["outcome"], "ok");
-    assert_eq!(events(&calls, "answered", "broken")[0]["outcome"], "failed");
+    assert_eq!(busy.len(), 2, "each busy read is answered once: {calls:?}");
+    let outcome = |id: u64| {
+        let answered = busy.iter().find(|call| call["id"] == id);
+        answered.unwrap_or_else(|| panic!("no answer to #{id}: {calls:?}"))["outcome"].clone()
+    };
+    assert_eq!(outcome(4), "throttled", "the first busy read is throttled");
+    assert_eq!(outcome(6), "ok", "only the first busy read is throttled");
+    let broken = events(&calls, "answered", "broken");
+    assert_eq!(broken[0]["id"], 5);
+    assert_eq!(broken[0]["outcome"], "failed");
 }
 
 #[tokio::test]
