@@ -315,6 +315,30 @@ mod tests {
         assert!(check(hidden).unwrap().contains("hidden"));
     }
 
+    /// Issue #2810: a repair may reword a lesson whose line quotes link syntax in code spans,
+    /// single or multi-backtick, but not leave that syntax live.
+    #[test]
+    fn a_repair_keeping_link_syntax_in_code_spans_passes_and_one_making_it_live_is_refused() {
+        let all = vec![
+            lesson(1, "Write [text](path) links, never bare ones, in docs."),
+            lessons().remove(1),
+        ];
+        let line = line_of(&all[0]);
+        assert!(line.starts_with("- Write `[text](path)` links"), "{line}");
+        let before = skill(&[line.clone(), line_of(&all[1])]);
+        let check = |line: String| {
+            let after = skill(&[line, line_of(&all[1])]);
+            refusal(FILE, &only_file(), &before, &after, &all)
+        };
+        assert_eq!(check(line.replace("bare ones", "bare paths")), None);
+        let fenced = line.replace("`[text](path)`", "``[`text`](path)``");
+        assert_eq!(check(fenced), None);
+        for live in ["[text](path)", "[text][guide]", "[guide]"] {
+            let why = check(line.replace("`[text](path)`", live)).unwrap();
+            assert!(why.contains("link"), "{live}: {why}");
+        }
+    }
+
     #[test]
     fn only_the_boss_lessons_branches_and_skill_files_are_repaired() {
         assert!(lessons_branch("proofkin/lessons-1700000000"));

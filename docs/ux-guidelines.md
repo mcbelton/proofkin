@@ -20,8 +20,13 @@ Two labels mark a rule that isn't the whole story yet:
 
 - **Proposed**: the research disagrees with how Proofkin works today and the owner hasn't
   decided. The rule is written as proposed, the rule it would replace stays in force, and
-  nothing changes until the owner decides. They are gathered under
-  [Proposed rules](#proposed-rules).
+  nothing changes until the owner decides. No rule is proposed now: the three from
+  [#2565](https://github.com/mcbelton/proofkin/issues/2565) were adopted on 2026-12-14. A busy
+  button `aria-disabled` with its focus kept, and an incomplete form's primary action left
+  enabled (#2670), are in [Components](#components), [Live data](#live-data) and
+  [Forms](#forms); the plan editor as a routed page of its own, `#plan/edit` (#2671), is in
+  [Layout](#layout) and [Forms](#forms); friction tiered by recoverability (#2672) is
+  [Principle 3](#principles) and [Security-sensitive UX](#security-sensitive-ux).
 - **To follow**: the rule needs a control or a state the UI doesn't have yet (each is a
   follow-up issue). Build it to this rule when it lands, and until then don't describe it as
   there.
@@ -1192,23 +1197,6 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 
 A forgotten memory item and a deleted conversation have no confirm: they already have their
 inline **Restore** and **Undo**.
-
-## Proposed rules
-
-The research behind [#2565](https://github.com/mcbelton/proofkin/issues/2565) disagrees with
-current design in two places the owner hasn't decided yet. Each is written above as
-**proposed**, changes no behaviour, and leaves the rule it would replace in force until the
-owner decides:
-
-| Proposed | Rule that stays for now |
-| --- | --- |
-
-The owner adopted two proposals on 2026-12-14, and they are no longer here: a busy button
-`aria-disabled` with its focus kept, and an incomplete form's primary action left enabled
-(#2670, in [Buttons](#components), [Live data](#live-data) and [Forms](#forms)), and friction
-tiered by recoverability (#2672, Principle 3 and [Security-sensitive UX](#security-sensitive-ux)).
-The full-size plan editor as a routed page of its own (`#plan/edit`, in [Layout](#layout) and
-[Forms](#forms)) was adopted too, and is no longer here either.
 
 ## Theming
 

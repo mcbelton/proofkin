@@ -24,12 +24,13 @@
 //! each citing its evidence: the pull request, the round and the round's commit. It changes
 //! nothing. Code refuses a lesson that cites evidence missing from the facts, one that only
 //! repeats an instruction from a review thread, one longer than [`MAX_LESSON`] characters
-//! whose whole sentences that fit don't say it (see [`fitted`]), and one that says what the
-//! development skill, a lesson kept already or one its owner rejected says; the others are
-//! kept on the boss for the repository, with their evidence, until a lessons pull request
-//! proposes them to the repository (see [`proposals`]). Each gathering is audited: the pull
-//! request, the rounds and commits it used, and each lesson kept or refused with why, named by
-//! its id: never a secret, a thread's text or a lesson's.
+//! whose whole sentences that fit don't say it (see [`fitted`]), one quoting link, image or
+//! HTML syntax that can't be put in a code span (see [`proposals::spanned`]), and one that says
+//! what the development skill, a lesson kept already or one its owner rejected says; the
+//! others are kept on the boss for the repository, with their evidence, until a lessons pull
+//! request proposes them to the repository (see [`proposals`]). Each gathering is audited: the
+//! pull request, the rounds and commits it used, and each lesson kept or refused with why,
+//! named by its id: never a secret, a thread's text or a lesson's.
 //!
 //! Only the repository's own artifacts feed it: its CI logs, its pull requests' threads and
 //! its commits, and the checks of the plan's steps in its folder. A step that saw Microsoft 365
@@ -789,14 +790,28 @@ impl Github for Account {
             .await?;
         let data = crate::pulls::reviews::confirmed(state)?;
         let pr = &data["repository"]["pullRequest"];
-        if let Some(readiness) = Readiness::before_reviews(pr, &repo.branch) {
-            return Ok(readiness);
-        }
         let head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
+        let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+        let failing = matches!(
+            crate::pulls::rollup_state(rollup).as_deref(),
+            Some("FAILURE" | "ERROR")
+        )
+        .then(|| failing_checks(rollup));
+        match Readiness::before_reviews(pr, &repo.branch) {
+            // Its owner hears of its failed CI even though the boss updates its branch first.
+            Some(Readiness::Outdated(_)) => {
+                return Ok(Readiness::Outdated(
+                    failing.map(|checks| (head.clone(), checks)),
+                ));
+            }
+            Some(readiness) => return Ok(readiness),
+            None => {}
+        }
         let repair = |why: &str| {
             Readiness::Repair(repair::Needs {
                 head: head.clone(),
                 why: why.to_owned(),
+                failing: failing.clone(),
             })
         };
         if self
@@ -806,11 +821,7 @@ impl Github for Account {
         {
             return Ok(repair("a review asks for changes"));
         }
-        let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
-        if matches!(
-            crate::pulls::rollup_state(rollup).as_deref(),
-            Some("FAILURE" | "ERROR")
-        ) {
+        if failing.is_some() {
             return Ok(repair("failed GitHub checks need to be fixed"));
         }
         // Its head must hold the boss's last commit on it, as a plan's must hold the signed
@@ -898,6 +909,28 @@ impl Github for Account {
         self.creds.comment_on_pull_request(id, comment).await?;
         self.creds.close_pull_request(id).await
     }
+}
+
+/// The names of the checks that failed in a head's rollup (`statusCheckRollup`), each on one
+/// line without hidden characters, for its owner, who sees each in a code span: a check with
+/// several runs counts by its best (see [`crate::pulls::head_checks`]). None named when the
+/// rollup doesn't list them all.
+fn failing_checks(rollup: &Value) -> Vec<String> {
+    use crate::pulls::merge_rules::CheckState;
+    crate::pulls::head_checks(rollup)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|check| check.state == CheckState::Failed)
+        .map(|check| {
+            let name = name(&check.name);
+            crate::hidden::strip(&name)
+                .text
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        })
+        .filter(|name| !name.trim().is_empty())
+        .collect()
 }
 
 /// Gathers development lessons from each pull request of run `run` (of the prepared plan
@@ -1096,7 +1129,10 @@ fn task() -> String {
          Give at most {MAX_LESSONS} lessons, each one plain-text line of at most {MAX_LESSON} \
          characters that a model can follow when it changes this repository, and that would \
          have prevented one of these failures. A longer lesson is refused, or shortened to its \
-         first whole sentences that fit, so put what to do first. \
+         first whole sentences that fit, so put what to do first. Put code, file paths, \
+         commands and syntax such as Markdown or HTML in code spans, between backticks (as in \
+         `src/lib.rs` or `<img>`): the line goes in a Markdown file, where it must render as \
+         plain text and code spans only, never as a link, an image or an HTML tag. \
          Each cites its evidence from the facts: the pull request's number, the round's id \
          (such as ci-1) and that round's commit. Give no lesson the facts don't support, none \
          the repository's development skill below says already, and none about this pull \
@@ -1418,6 +1454,8 @@ fn judge(
         } else if repeats_thread(&text, &threads) {
             Some(REPEATS)
         } else if let Some(why) = merge::unsafe_instruction(&text) {
+            Some(why)
+        } else if let Err(why) = proposals::spanned(&text) {
             Some(why)
         } else if says(&skill.body, &text) {
             Some(IN_SKILL)
@@ -1906,6 +1944,9 @@ mod tests {
         opened: Mutex<Vec<Opened>>,
         /// How ready each pull request is: `ready`, `outdated`, or else waiting for checks.
         readiness: Mutex<BTreeMap<u64, &'static str>>,
+        /// The checks GitHub names failing on each pull request whose CI fails, `failing` or
+        /// `outdated`: one a test doesn't name them for has no CI failure told.
+        failing_checks: Mutex<BTreeMap<u64, Vec<String>>>,
         /// It refuses pushes on a pull request's branch.
         refuses_updates: Mutex<bool>,
         /// What happens, once, while it reads a pull request's readiness: what its owner does
@@ -1961,6 +2002,13 @@ mod tests {
         /// `outdated` (behind or in conflict with its base), else waiting for its checks.
         pub(super) fn ready(&self, number: u64, state: &'static str) {
             self.readiness.lock().unwrap().insert(number, state);
+        }
+
+        /// Pull request `number`'s CI fails on its branch's head, with checks `checks` failing.
+        pub(super) fn ci_fails(&self, number: u64, checks: &[&str]) {
+            self.ready(number, "failing");
+            let checks = checks.iter().map(|check| (*check).to_owned()).collect();
+            self.failing_checks.lock().unwrap().insert(number, checks);
         }
 
         /// The commit branch `branch` is at.
@@ -2059,7 +2107,14 @@ mod tests {
                     id: format!("PR_{}", pull.number),
                     head: self.branch(&pull.branch).unwrap_or_default(),
                 },
-                Some("outdated") => Readiness::Outdated,
+                Some("outdated") => {
+                    Readiness::Outdated(self.failing_checks.lock().unwrap().get(&pull.number).map(
+                        |checks| {
+                            let head = self.branch(&pull.branch).unwrap_or_default();
+                            (head, checks.clone())
+                        },
+                    ))
+                }
                 Some(why @ ("failing" | "threads")) => Readiness::Repair(super::repair::Needs {
                     head: self.branch(&pull.branch).unwrap_or_default(),
                     why: if why == "failing" {
@@ -2067,6 +2122,13 @@ mod tests {
                     } else {
                         "an open review thread needs to be resolved".into()
                     },
+                    failing: self
+                        .failing_checks
+                        .lock()
+                        .unwrap()
+                        .get(&pull.number)
+                        .filter(|_| why == "failing")
+                        .cloned(),
                 }),
                 _ => Readiness::Waiting("waiting for GitHub checks to finish".into()),
             })
@@ -2591,6 +2653,21 @@ mod tests {
 
     /// A fact goes to the boss's model, and its lessons to GitHub: as from what the tracker posts
     /// there, local paths (which name accounts) are taken out of it with its secrets.
+    #[test]
+    fn the_lessons_prompt_asks_for_code_spans_around_code_paths_and_syntax() {
+        let task = task();
+        assert!(
+            task.contains(
+                "Put code, file paths, commands and syntax such as Markdown or HTML in code spans"
+            ),
+            "{task}"
+        );
+        assert!(
+            task.contains("never as a link, an image or an HTML tag"),
+            "{task}"
+        );
+    }
+
     #[test]
     fn local_paths_are_taken_out_of_a_fact_as_for_github() {
         let output = "running 1 test\nthread 'tests::sums' panicked at \

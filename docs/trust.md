@@ -67,6 +67,21 @@ section is the source.
   the England, Scotland and Wales flags
   ([hidden characters in what the model reads](inbox.md#hidden-characters-in-what-the-model-reads),
   [what tasks may do](../README.md#what-tasks-may-do)).
+- **Lessons and CI job names are plain text, never live Markdown**
+  ([#2810](https://github.com/mcbelton/proofkin/issues/2810),
+  [#2792](https://github.com/mcbelton/proofkin/issues/2792)). Text a model wrote, and names
+  that come from a repository's workflows (which a dependency bot can bump), reach skills and
+  plans only as plain text and code spans, never as live links, images or HTML:
+  - a development lesson's line is plain text and code spans only: link, image and HTML syntax
+    in it is put in a code span, or the lesson fails its checks
+    ([development lessons](skills.md#what-feeds-them)). When CI fails on a lessons pull
+    request, the owner is told and the boss doesn't merge it
+    ([the boss merges lessons](skills.md#the-boss-merges-lessons));
+  - a failing CI job's name in a plan's CI evidence (a Fix main plan, or a plan that takes over
+    a dependency bot's failing pull request) stays inside one code span: its line breaks
+    become spaces, hidden characters are removed, the name is cut short, and the span's fence
+    is longer than any run of backticks in it. Its log stays inside the `<external_content>`
+    envelope.
 - **Secrets redacted, and length cuts.** Results, check output, error messages, knowledge
   topics and the proof added to pull requests are scanned for known secret formats before they
   are sent or saved ([what tasks may do](../README.md#what-tasks-may-do)). An Inbox item is
