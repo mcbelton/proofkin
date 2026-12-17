@@ -3,7 +3,7 @@
 //! onto it in the order `apply=` names them. Work they share from an earlier step is merged
 //! once: each goes with the part of it already there, so only what it adds is merged.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{Plan, Resume, Step, StepState};
 use crate::llm::{FanIn, LlmTask, StepWork};
@@ -62,48 +62,352 @@ fn work_in(plan: &Plan, id: &str) -> Vec<String> {
     found
 }
 
-/// The files the steps whose work is in step `id`'s patch ([`work_in`]: its own, and the chain
-/// of earlier work it holds) name as files they change ([`super::waits::files_changed`]), as
-/// each one's task was told: of `.proofkin/`, that patch may change these files, which the plan
-/// allowed those steps to (#2795). An earlier run's work it holds (`base=RUN:STEP`) names
-/// what `base_named` gives for `RUN:STEP`. Never those of steps whose work it doesn't hold.
-pub(super) fn named_in(
-    plan: &Plan,
-    id: &str,
-    base_named: &dyn Fn(&str) -> anyhow::Result<BTreeSet<String>>,
-) -> anyhow::Result<Vec<String>> {
-    let mut named = BTreeSet::new();
-    for work in work_in(plan, id) {
-        if let Some(base) = work.strip_prefix("base=") {
-            named.extend(base_named(base)?);
-        } else if let Some(step) = (plan.steps.iter())
-            .find(|s| s.id == work)
-            .filter(|s| s.runs_model())
-        {
-            named.extend(super::waits::files_changed(step.own_text()));
-        }
-    }
-    Ok(named.into_iter().collect())
+/// What the boss kept of the work of an earlier run's step that a step starts from
+/// (`base=RUN:STEP`, see [`super::finished_runs::base_work`]).
+pub(super) struct EarlierWork {
+    /// The files of `.proofkin/` its patch may change, as [`may_change`] finds them in that run.
+    pub(super) may_change: BTreeSet<String>,
+    /// The patch of the commit it made, as the run's signed record keeps it.
+    pub(super) patch: String,
 }
 
-/// Has `task` say what its earlier work may change in `.proofkin/` ([`named_in`]): its patch,
+/// Where [`may_change`] reads what the boss recorded of each step's work along a chain, never
+/// what a worker says of it.
+pub(super) struct Recorded<'a> {
+    /// A step of the plan, by its id: the patch of the commit it made, from the commit it
+    /// started on, as the boss kept it (its done state, or its own earlier work it is done again
+    /// from); None if it made none.
+    pub(super) patch: &'a dyn Fn(&str) -> Option<String>,
+    /// An earlier run's step, by `RUN:STEP`.
+    pub(super) base: &'a dyn Fn(&str) -> anyhow::Result<EarlierWork>,
+}
+
+/// The files of `.proofkin/` step `id`'s patch may change (#2795, #2899): each one a step whose
+/// work the patch holds ([`work_in`]: its own, and the chain of earlier work it holds) changed,
+/// where every such step that changed it named it as a file it changes
+/// ([`super::waits::files_changed`]), as the plan allowed it to. What a step changed is what its
+/// own commit changed from the work it started from, as the boss recorded both ([`Recorded`]):
+/// each file's part of its patch that isn't, as it is, a part of the patch of the work it
+/// started from ([`started_from`]), each such part once. So a step that puts back a file as a
+/// step further up its chain left it, or makes a change of the work it started from again,
+/// changed that file. A name a step's own work didn't use allows nothing, not even a later
+/// step's change to that file, and the names of steps whose work the patch doesn't hold never
+/// count. A file two or more of the steps a fan-in applies changed, not all alike, is taken as
+/// merged by the fan-in, from their work: the boss can't merge it again to tell, and the
+/// fan-in's worker refuses its own change there unless its step names the file. An earlier
+/// run's work it holds (`base=RUN:STEP`) may change what `recorded.base` finds in that run.
+/// Paths are compared regardless of case, as some workers' file systems compare them.
+pub(super) fn may_change(
+    plan: &Plan,
+    id: &str,
+    recorded: &Recorded,
+) -> anyhow::Result<Vec<String>> {
+    let works = work_in(plan, id);
+    let mut named: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    let mut patches: HashMap<&str, String> = HashMap::new();
+    for work in &works {
+        if let Some(base) = work.strip_prefix("base=") {
+            let earlier = (recorded.base)(base)?;
+            named.insert(work, earlier.may_change);
+            patches.insert(work, earlier.patch);
+        } else {
+            let step = (plan.steps.iter())
+                .find(|s| s.id == *work)
+                .filter(|s| s.runs_model());
+            let names = step.map(|s| super::waits::files_changed(s.own_text()));
+            named.insert(work, names.unwrap_or_default());
+            if let Some(patch) = (recorded.patch)(work) {
+                patches.insert(work, patch);
+            }
+        }
+    }
+    let diffs: HashMap<&str, Vec<FileDiff>> = (patches.iter())
+        .map(|(work, patch)| (*work, file_diffs(patch)))
+        .collect();
+    // The steps whose own work changed each file, by its key.
+    let mut changed_by: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for work in &works {
+        let Some(own) = diffs.get(work.as_str()) else {
+            continue;
+        };
+        let sources = started_from(plan, work);
+        let earlier: Vec<(&str, &FileDiff)> = (sources.iter())
+            .filter_map(|source| diffs.get_key_value(source.as_str()))
+            .flat_map(|(source, parts)| parts.iter().map(move |part| (*source, part)))
+            .collect();
+        let merged = match sources.len() {
+            0 | 1 => BTreeSet::new(),
+            _ => merged_files(&earlier),
+        };
+        let mut inherited: HashSet<&str> = earlier.iter().map(|(_, part)| part.text).collect();
+        for diff in own {
+            if inherited.remove(diff.text) {
+                continue;
+            }
+            // A part that names no file could change any: then none may be changed.
+            if diff.paths.is_empty() {
+                return Ok(Vec::new());
+            }
+            for key in diff.paths.iter().map(|path| file_key(path)) {
+                if merged.contains(&key) {
+                    continue;
+                }
+                let makers = changed_by.entry(key).or_default();
+                if !makers.contains(&work.as_str()) {
+                    makers.push(work);
+                }
+            }
+        }
+    }
+    let mut allowed = BTreeSet::new();
+    for (key, makers) in &changed_by {
+        let names: Option<Vec<&String>> = (makers.iter())
+            .map(|maker| named.get(maker)?.iter().find(|n| file_key(n) == *key))
+            .collect();
+        allowed.extend(names.into_iter().flatten().cloned());
+    }
+    Ok(allowed.into_iter().collect())
+}
+
+/// The work step `id` started from, by the names [`work_in`] gives it: the steps it applies, or
+/// the earlier run's it starts from (`base=RUN:STEP`).
+fn started_from(plan: &Plan, id: &str) -> Vec<String> {
+    match plan.steps.iter().find(|s| s.id == id) {
+        Some(step) => match &step.base {
+            Some(base) => vec![format!("base={base}")],
+            None => step.apply.clone(),
+        },
+        None => Vec::new(),
+    }
+}
+
+/// The files, by their keys, a fan-in's worker merged from `earlier`, the parts of the work of
+/// the steps it applies, each with its step: those two or more of them changed, not all alike.
+fn merged_files(earlier: &[(&str, &FileDiff)]) -> BTreeSet<String> {
+    let mut changes: BTreeMap<String, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+    for (work, part) in earlier {
+        for key in part.paths.iter().map(|path| file_key(path)) {
+            let (works, texts) = changes.entry(key).or_default();
+            works.insert(*work);
+            texts.insert(part.text);
+        }
+    }
+    (changes.into_iter())
+        .filter(|(_, (works, texts))| works.len() > 1 && texts.len() > 1)
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// Has `task` say what its earlier work may change in `.proofkin/` ([`may_change`]): its patch,
 /// the work of `patch_from` (the step it applies, `base=RUN:STEP`, or its own id for its own
-/// earlier work), what that one's chain names ([`LlmTask::patch_changes`]); each step a fan-in
-/// merges, what its own chain names ([`StepWork::changes`]).
+/// earlier work), what that one's chain changed and named ([`LlmTask::patch_changes`]); each
+/// step a fan-in merges, what its own chain changed and named ([`StepWork::changes`]).
 pub(super) fn name_makers(
     plan: &Plan,
     task: &mut LlmTask,
     patch_from: Option<&str>,
-    base_named: &dyn Fn(&str) -> anyhow::Result<BTreeSet<String>>,
+    recorded: &Recorded,
 ) -> anyhow::Result<()> {
     task.patch_changes = match patch_from {
-        Some(id) if task.patch.is_some() => Some(named_in(plan, id, base_named)?),
+        Some(id) if task.patch.is_some() => Some(may_change(plan, id, recorded)?),
         _ => None,
     };
     for work in task.fan_in.iter_mut().flat_map(|f| f.merges.iter_mut()) {
-        work.changes = Some(named_in(plan, &work.step, base_named)?);
+        work.changes = Some(may_change(plan, &work.step, recorded)?);
     }
     Ok(())
+}
+
+/// One file's part of a patch, as [`may_change`] reads it to tell whose work changed what: its
+/// text, and each path git may take from it ([`diff_paths`]). More paths than git would take
+/// only count more steps as changing a file; none means it may change any.
+struct FileDiff<'a> {
+    text: &'a str,
+    paths: Vec<String>,
+}
+
+/// `patch`'s parts, one from each `diff --git` line, and what comes before the first.
+fn file_diffs(patch: &str) -> Vec<FileDiff<'_>> {
+    let mut starts = vec![0];
+    let mut at = 0;
+    for line in patch.split_inclusive('\n') {
+        if at > 0 && line.starts_with("diff --git ") {
+            starts.push(at);
+        }
+        at += line.len();
+    }
+    starts.push(patch.len());
+    (starts.windows(2))
+        .map(|range| &patch[range[0]..range[1]])
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| FileDiff {
+            text: text.trim_end_matches('\n'),
+            paths: diff_paths(text),
+        })
+        .collect()
+}
+
+/// The paths a [`FileDiff`]'s text may name: each name git may read from one of its lines
+/// ([`header_names`]), with and without the first name git puts before it (`a/`, `b/`).
+fn diff_paths(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for name in text.lines().flat_map(header_names) {
+        if name.is_empty() || name == "/dev/null" {
+            continue;
+        }
+        if let Some((_, rest)) = name.split_once('/') {
+            paths.push(rest.to_owned());
+        }
+        paths.push(name);
+    }
+    paths
+}
+
+/// The names git may read from `line` of a patch for a file it changes, before it takes off
+/// their first name (`a/`, `b/`), and some it wouldn't; none from a line git reads none from.
+/// Git takes a `diff --git` line's where both sides name the same file (or a quoted second
+/// one), ends a `---` or `+++` line's at a tab or a carriage return, or before a date (GNU
+/// diff's: a date, a time and a zone, after a tab or spaces), ends a `rename` or `copy` line's
+/// at a carriage return, and takes a quoted name that doesn't close as it is. Found in time
+/// and space in proportion to the line's length, however it was made.
+fn header_names(line: &str) -> Vec<String> {
+    const NAMED: [&str; 8] = [
+        "--- ",
+        "+++ ",
+        "rename from ",
+        "rename to ",
+        "rename old ",
+        "rename new ",
+        "copy from ",
+        "copy to ",
+    ];
+    let mut names = Vec::new();
+    if let Some(both) = line.strip_prefix("diff --git ") {
+        if both.starts_with('"') {
+            let (first, rest) = unquote(both);
+            let rest = rest.trim_start_matches([' ', '\t', '\r']);
+            names.push(first);
+            names.push(match rest.starts_with('"') {
+                true => unquote(rest).0,
+                false => rest.to_owned(),
+            });
+            return names;
+        }
+        // Each side, as it is or past its first `/`, is one name once: its length only grows
+        // as the first side's does, and the second's only shrinks.
+        let first_slash = both.find('/');
+        let mut next_slash = None;
+        for (at, byte) in both.bytes().enumerate().rev() {
+            match byte {
+                b'/' => next_slash = Some(at),
+                b' ' | b'\t' => {
+                    let first = &both[..at];
+                    let second = next_slash.map(|slash| &both[slash + 1..]);
+                    let first_past = first_slash.filter(|slash| *slash < at);
+                    let first_past = first_past.map(|slash| &both[slash + 1..at]);
+                    if both[at + 1..] == *first
+                        || second == Some(first)
+                        || (first_past.is_some() && first_past == second)
+                    {
+                        names.push(first.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A quoted second side: git reads the first quote, from its first side's start or past
+        // its first `/`.
+        for from in [0, first_slash.map_or(both.len(), |slash| slash + 1)] {
+            if let Some(at) = both[from..].find('"') {
+                names.push(unquote(&both[from + at..]).0);
+            }
+        }
+        return names;
+    }
+    let Some(name) = NAMED.iter().find_map(|start| line.strip_prefix(start)) else {
+        return names;
+    };
+    if name.starts_with('"') {
+        names.push(unquote(name).0);
+    }
+    names.push(name.to_owned());
+    let before = |end: &[char]| name.split_once(end).map(|(name, _)| name.to_owned());
+    names.extend(before(&['\t', '\r']));
+    names.extend(before(&['\r']));
+    let mut rest = name;
+    for _ in 0..3 {
+        let Some(at) = rest.rfind([' ', '\t']) else {
+            break;
+        };
+        rest = &rest[..at];
+        names.push(rest.to_owned());
+        names.push(rest.trim_end_matches([' ', '\t', '\r']).to_owned());
+    }
+    names
+}
+
+/// A path git quoted (`"..."`, with C escapes), as it is, and what follows its closing quote.
+fn unquote(quoted: &str) -> (String, &str) {
+    let mut bytes = Vec::new();
+    let mut chars = quoted.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => {
+                let path = String::from_utf8_lossy(&bytes).into_owned();
+                return (path, &quoted[at + 1..]);
+            }
+            '\\' => match chars.next() {
+                Some((_, digit @ '0'..='7')) => {
+                    let mut value = digit as u32 - '0' as u32;
+                    for _ in 0..2 {
+                        match chars.clone().next() {
+                            Some((_, d @ '0'..='7')) => {
+                                value = value * 8 + (d as u32 - '0' as u32);
+                                chars.next();
+                            }
+                            _ => break,
+                        }
+                    }
+                    bytes.push(value as u8);
+                }
+                Some((_, escaped)) => {
+                    let byte = match escaped {
+                        'n' => Some(b'\n'),
+                        't' => Some(b'\t'),
+                        'r' => Some(b'\r'),
+                        'a' => Some(7),
+                        'b' => Some(8),
+                        'f' => Some(12),
+                        'v' => Some(11),
+                        _ => None,
+                    };
+                    match byte {
+                        Some(byte) => bytes.push(byte),
+                        None => {
+                            let mut buf = [0; 4];
+                            bytes.extend(escaped.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                }
+                None => break,
+            },
+            c => {
+                let mut buf = [0; 4];
+                bytes.extend(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    (quoted.to_owned(), "")
+}
+
+/// A repository path as [`may_change`] compares it: `/` between names, without empty or `.`
+/// names, lower case.
+fn file_key(path: &str) -> String {
+    (path.split(['/', '\\']))
+        .filter(|name| !name.is_empty() && *name != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_lowercase()
 }
 
 /// The work `step` starts from, as `states` has it: the patch of the first step it applies,
@@ -375,10 +679,27 @@ mod tests {
         assert_eq!(applied("join", &empty), Err("d".to_owned()));
     }
 
-    /// Issue #2795: of `.proofkin/`, a step's earlier work may change the files the steps whose
-    /// work it holds name: along its chain (the step it applies, and the ones that one applied),
-    /// with an earlier run's it starts from; a fan-in's merged step by its own chain; and never
-    /// the files the plan's other steps name. An earlier run's that can't be read fails.
+    /// A patch that adds `path` with one line, `line`, as git writes it.
+    fn adds(path: &str, line: &str) -> String {
+        format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n\
+             --- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"
+        )
+    }
+
+    /// The patch of each step of `states` that left one, as the boss keeps it.
+    fn kept_patch(states: &BTreeMap<String, StepState>, id: &str) -> Option<String> {
+        match states.get(id) {
+            Some(StepState::Done { patch, .. }) => patch.clone(),
+            _ => None,
+        }
+    }
+
+    /// Issue #2795, #2899: of `.proofkin/`, a step's earlier work may change the files the steps
+    /// whose work it holds changed and named: along its chain (the step it applies, and the ones
+    /// that one applied), with an earlier run's it starts from; a fan-in's merged step by its own
+    /// chain; and never the files the plan's other steps name. An earlier run's that can't be
+    /// read fails.
     #[test]
     fn earlier_work_may_change_the_files_named_along_its_own_chain_only() {
         let plan = Plan::parse(
@@ -389,11 +710,35 @@ mod tests {
              join after review,skills @w1:app apply=review,skills Change docs/trust.md.",
         )
         .unwrap();
-        let base = |base: &str| -> anyhow::Result<BTreeSet<String>> {
+        let conventions = adds(".proofkin/plan-conventions.md", "Link docs.");
+        let readme = adds("README.md", "See docs.");
+        let x = adds("docs/x.md", "X.");
+        let skill = adds(".proofkin/skills/x.md", "A skill.");
+        let trust = adds("docs/trust.md", "Trust.");
+        let states: BTreeMap<String, StepState> = [
+            done("links", Some(conventions.as_str())),
+            done("review", Some(format!("{conventions}{readme}").as_str())),
+            done("skills", Some(format!("{x}{skill}").as_str())),
+            done("other", Some(adds(".proofkin/skills/y.md", "Y.").as_str())),
+            done(
+                "join",
+                Some(format!("{conventions}{readme}{x}{skill}{trust}").as_str()),
+            ),
+        ]
+        .into();
+        let patch = |id: &str| kept_patch(&states, id);
+        let base = |base: &str| -> anyhow::Result<EarlierWork> {
             assert_eq!(base, "r1:x");
-            Ok(BTreeSet::from(["docs/x.md".to_owned()]))
+            Ok(EarlierWork {
+                may_change: BTreeSet::from(["docs/x.md".to_owned()]),
+                patch: x.clone(),
+            })
         };
-        let named = |id: &str| named_in(&plan, id, &base).unwrap();
+        let recorded = Recorded {
+            patch: &patch,
+            base: &base,
+        };
+        let named = |id: &str| may_change(&plan, id, &recorded).unwrap();
         assert_eq!(named("links"), [".proofkin/plan-conventions.md"]);
         // review applies links: its own earlier work holds links' too.
         assert_eq!(
@@ -412,14 +757,19 @@ mod tests {
                 "docs/x.md",
             ]
         );
-        let unread = |_: &str| -> anyhow::Result<BTreeSet<String>> { anyhow::bail!("no run r1") };
-        assert!(named_in(&plan, "skills", &unread).is_err());
-        assert!(named_in(&plan, "review", &unread).is_ok());
+        let unread = |_: &str| -> anyhow::Result<EarlierWork> { anyhow::bail!("no run r1") };
+        let unreadable = Recorded {
+            patch: &patch,
+            base: &unread,
+        };
+        assert!(may_change(&plan, "skills", &unreadable).is_err());
+        assert!(may_change(&plan, "review", &unreadable).is_ok());
     }
 
     /// Issue #2795: a fan-in's task says, for the patch it starts from, what the chain of the step
-    /// it applies first names, and for each step it merges, what that one's chain names; a task
-    /// with no earlier work says nothing, so its worker checks against the step's own names.
+    /// it applies first changed and named, and for each step it merges, what that one's chain
+    /// did; a task with no earlier work says nothing, so its worker checks against the step's own
+    /// names.
     #[test]
     fn a_fan_ins_task_names_each_works_files_by_the_steps_that_made_it() {
         let plan = Plan::parse(
@@ -428,14 +778,30 @@ mod tests {
              join after links,skills @w1:app apply=links,skills Change docs/trust.md.",
         )
         .unwrap();
-        let no_base = |_: &str| -> anyhow::Result<BTreeSet<String>> { unreachable!() };
+        let states: BTreeMap<String, StepState> = [
+            done(
+                "links",
+                Some(adds(".proofkin/plan-conventions.md", "Link docs.").as_str()),
+            ),
+            done(
+                "skills",
+                Some(adds(".proofkin/skills/x.md", "A skill.").as_str()),
+            ),
+        ]
+        .into();
+        let patch = |id: &str| kept_patch(&states, id);
+        let no_base = |_: &str| -> anyhow::Result<EarlierWork> { unreachable!() };
+        let recorded = Recorded {
+            patch: &patch,
+            base: &no_base,
+        };
         let mut task = LlmTask::new(crate::llm::Provider::Copilot, "join");
         task.patch = Some("links' work".into());
         task.fan_in = Some(FanIn {
             first: "links".into(),
             merges: vec![work("skills", "skills' work", None)],
         });
-        name_makers(&plan, &mut task, Some("links"), &no_base).unwrap();
+        name_makers(&plan, &mut task, Some("links"), &recorded).unwrap();
         let names = |files: &[&str]| Some(files.iter().map(|&f| f.to_owned()).collect());
         assert_eq!(
             task.patch_changes,
@@ -447,8 +813,259 @@ mod tests {
         );
 
         let mut fresh = LlmTask::new(crate::llm::Provider::Copilot, "join");
-        name_makers(&plan, &mut fresh, Some("links"), &no_base).unwrap();
+        name_makers(&plan, &mut fresh, Some("links"), &recorded).unwrap();
         assert_eq!(fresh.patch_changes, None);
+    }
+
+    /// Writes `text` as `path` in `dir`.
+    fn write(dir: &std::path::Path, path: &str, text: &str) {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Issue #2899: `a` names `.proofkin/x.md` but changes only README.md; `b`, which applies
+    /// a's work and doesn't name it, returns a patch that adds it (its worker didn't refuse
+    /// it). a's name its own work didn't use allows nothing: `c`, which applies b's work, is
+    /// told its patch may change no such file, and its worker refuses the patch, naming it.
+    #[tokio::test]
+    async fn a_name_a_steps_own_work_didnt_use_lets_no_later_step_change_that_file() {
+        use crate::worktree::Worktree;
+        let plan = Plan::parse(
+            "a @w1:app Change .proofkin/x.md.\n\
+             b after a @w1:app apply=a Change docs/b.md.\n\
+             c after b @w1:app apply=b Change docs/c.md.",
+        )
+        .unwrap();
+        let x = ".proofkin/x.md";
+        let repo = crate::worktree::tests::repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let a = Worktree::create(repo.path(), root.path(), "p2p/boss/2899-1")
+            .await
+            .unwrap();
+        write(&a.path, "README.md", "A.\n");
+        let a_patch = a.commit("a").await.unwrap().1.unwrap();
+        let b = Worktree::create(repo.path(), root.path(), "p2p/boss/2899-2")
+            .await
+            .unwrap();
+        b.apply(&a_patch).await.unwrap();
+        write(&b.path, x, "Planted.\n");
+        write(&b.path, "docs/b.md", "B.\n");
+        let b_patch = b.commit("b").await.unwrap().1.unwrap();
+        assert!(b_patch.contains(x), "{b_patch}");
+
+        let states: BTreeMap<String, StepState> = [
+            done("a", Some(a_patch.as_str())),
+            done("b", Some(b_patch.as_str())),
+        ]
+        .into();
+        let patch = |id: &str| kept_patch(&states, id);
+        let no_base = |_: &str| -> anyhow::Result<EarlierWork> { unreachable!() };
+        let recorded = Recorded {
+            patch: &patch,
+            base: &no_base,
+        };
+        let mut task = LlmTask::new(crate::llm::Provider::Copilot, "c");
+        task.changes = vec!["docs/c.md".into()];
+        task.patch = Some(b_patch.clone());
+        name_makers(&plan, &mut task, Some("b"), &recorded).unwrap();
+        assert_eq!(task.patch_changes, Some(vec!["docs/b.md".to_owned()]));
+
+        let mut c = Worktree::create(repo.path(), root.path(), "p2p/boss/2899-3")
+            .await
+            .unwrap();
+        c.limit_to_step(&task.changes);
+        let made_by = task.patch_changes.unwrap();
+        let err = c.apply_for_step(&b_patch, &made_by).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with(&format!("the patch may not change {x}")),
+            "{err}"
+        );
+        assert!(!c.path.join(x).exists());
+    }
+
+    /// Issue #2899: `a` and `b` both change `.proofkin/x.md`, each a line of its own, and both
+    /// name it; `join` merges them. Each work's patch may change it, so the fan-in's worker
+    /// takes both; and join's merge of the file is taken as theirs, so a later step that
+    /// applies join's work may take it too. Had `b` not named it, neither b's work nor join's
+    /// might change it, though `a` named it, and a later step's worker refuses join's patch.
+    #[tokio::test]
+    async fn a_fan_in_takes_a_proofkin_file_every_step_that_changed_it_named() {
+        use crate::worktree::Worktree;
+        let plan = Plan::parse(
+            "a @w1:app Change .proofkin/x.md.\n\
+             b @w1:app Change .proofkin/x.md.\n\
+             join after a,b @w1:app apply=a,b Join them.",
+        )
+        .unwrap();
+        let x = ".proofkin/x.md";
+        let repo = crate::worktree::tests::repo().await;
+        let hooks = repo.path().join("hooks");
+        let lines = "- A.\n- B.\n- C.\n- D.\n- E.\n";
+        write(repo.path(), x, lines);
+        crate::worktree::tests::commit_all(repo.path(), &hooks, "x").await;
+        let root = tempfile::tempdir().unwrap();
+        let mut patches = Vec::new();
+        for (branch, from, to) in [
+            ("p2p/boss/2899-4", "- A.", "- A, an hour."),
+            ("p2p/boss/2899-5", "- E.", "- E, a day."),
+        ] {
+            let mut wt = Worktree::create(repo.path(), root.path(), branch)
+                .await
+                .unwrap();
+            wt.limit_to_step(&[x.to_owned()]);
+            write(&wt.path, x, &lines.replace(from, to));
+            patches.push(wt.commit("work").await.unwrap().1.unwrap());
+        }
+        let (a_patch, b_patch) = (patches[0].clone(), patches[1].clone());
+
+        let mut states: BTreeMap<String, StepState> = [
+            done("a", Some(a_patch.as_str())),
+            done("b", Some(b_patch.as_str())),
+        ]
+        .into();
+        let no_base = |_: &str| -> anyhow::Result<EarlierWork> { unreachable!() };
+        let mut task = LlmTask::new(crate::llm::Provider::Copilot, "join");
+        task.patch = Some(a_patch.clone());
+        task.fan_in = Some(FanIn {
+            first: "a".into(),
+            merges: vec![work("b", &b_patch, None)],
+        });
+        let patch = |id: &str| kept_patch(&states, id);
+        let recorded = Recorded {
+            patch: &patch,
+            base: &no_base,
+        };
+        name_makers(&plan, &mut task, Some("a"), &recorded).unwrap();
+        assert_eq!(task.patch_changes, Some(vec![x.to_owned()]));
+        let fan_in = task.fan_in.unwrap();
+        assert_eq!(fan_in.merges[0].changes, Some(vec![x.to_owned()]));
+
+        let mut join = Worktree::create(repo.path(), root.path(), "p2p/boss/2899-6")
+            .await
+            .unwrap();
+        join.limit_to_step(&task.changes);
+        join.apply_for_step(&a_patch, task.patch_changes.as_deref().unwrap())
+            .await
+            .unwrap();
+        let made_by = fan_in.merges[0].changes.as_deref().unwrap();
+        let merged = join.merge_work(&b_patch, None, made_by).await.unwrap();
+        assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+        let (record, join_patch) = join.commit("Join").await.unwrap();
+        assert_eq!(record.files, [x]);
+        let joined = std::fs::read_to_string(join.path.join(x)).unwrap();
+        assert!(joined.contains("- A, an hour.") && joined.contains("- E, a day."));
+
+        states.extend([done("join", join_patch.as_deref())]);
+        let patch = |id: &str| kept_patch(&states, id);
+        let recorded = Recorded {
+            patch: &patch,
+            base: &no_base,
+        };
+        assert_eq!(may_change(&plan, "join", &recorded).unwrap(), [x]);
+
+        let unnamed = Plan::parse(
+            "a @w1:app Change .proofkin/x.md.\n\
+             b @w1:app Leave the rest as it is.\n\
+             join after a,b @w1:app apply=a,b Join them.",
+        )
+        .unwrap();
+        assert!(may_change(&unnamed, "b", &recorded).unwrap().is_empty());
+        let made_by = may_change(&unnamed, "join", &recorded).unwrap();
+        assert!(made_by.is_empty(), "{made_by:?}");
+        let later = Worktree::create(repo.path(), root.path(), "p2p/boss/2899-7")
+            .await
+            .unwrap();
+        let err = later
+            .apply_for_step(join_patch.as_deref().unwrap(), &made_by)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with(&format!("the patch may not change {x}")),
+            "{err}"
+        );
+    }
+
+    /// Issue #2899: `s` and `a` change `.proofkin/x.md` and name it; `b`, which applies a's
+    /// work and doesn't name it, may take x only as a's work left it. However b's patch carries
+    /// a change of its own to x, as git reads it (the `rename old`/`new` lines of a move, a tab
+    /// between the two sides of `diff --git`, a GNU diff date after the name, a carriage return
+    /// that ends it, s's version of x put back, or a's part twice, which git applies twice),
+    /// that change is b's, and no later step may take it. `j` merges the work of `c` and `d`,
+    /// which carry s's x alike: there is nothing to merge in x, so a change j makes there is
+    /// its own too.
+    #[test]
+    fn a_steps_own_change_to_a_proofkin_file_needs_its_name_however_its_patch_carries_it() {
+        let plan = Plan::parse(
+            "s @w1:app Change .proofkin/x.md.\n\
+             a after s @w1:app apply=s Change .proofkin/x.md.\n\
+             b after a @w1:app apply=a Change docs/b.md.\n\
+             c after s @w1:app apply=s Change docs/c.md.\n\
+             d after s @w1:app apply=s Change docs/d.md.\n\
+             j after c,d @w1:app apply=c,d Change docs/j.md.",
+        )
+        .unwrap();
+        let x = ".proofkin/x.md";
+        let (s_x, a_x) = (adds(x, "S."), adds(x, "S and A."));
+        let [b, c, d, j] = ["b", "c", "d", "j"].map(|id| adds(&format!("docs/{id}.md"), id));
+        let no_base = |_: &str| -> anyhow::Result<EarlierWork> { unreachable!() };
+        let allowed = |id: &str, patches: &[(&str, String)]| {
+            let states: BTreeMap<String, StepState> = (patches.iter())
+                .map(|(id, patch)| done(id, Some(patch.as_str())))
+                .collect();
+            let patch = |id: &str| kept_patch(&states, id);
+            let recorded = Recorded {
+                patch: &patch,
+                base: &no_base,
+            };
+            may_change(&plan, id, &recorded).unwrap()
+        };
+        let chain = |b_patch: &str| {
+            let patches = [
+                ("s", s_x.clone()),
+                ("a", a_x.clone()),
+                ("b", b_patch.to_owned()),
+            ];
+            allowed("b", &patches)
+        };
+        assert_eq!(chain(&format!("{a_x}{b}")), [x, "docs/b.md"]);
+        let planted = "@@ -1 +1 @@\n-S and A.\n+Planted.\n";
+        for b_patch in [
+            format!(
+                "{a_x}diff --git a/docs/b.md b/docs/b.md\nrename old {x}\nrename new {x}\n\
+                 {planted}{b}"
+            ),
+            format!("{a_x}diff --git a/{x}\tb/{x}\nindex 1111111..2222222 100644\n{planted}{b}"),
+            format!(
+                "{a_x}{b}--- a/{x} 2010-07-05 19:41:17\n+++ b/{x} 2010-07-05 19:41:17\n{planted}"
+            ),
+            format!("{a_x}{b}--- a/{x}\rold\n+++ b/{x}\rnew\n{planted}"),
+            format!("{s_x}{b}"),
+            format!("{a_x}{a_x}{b}"),
+        ] {
+            assert_eq!(chain(&b_patch), ["docs/b.md"], "{b_patch:?}");
+        }
+
+        let fan_in = |j_patch: String| {
+            let patches = [
+                ("s", s_x.clone()),
+                ("c", format!("{s_x}{c}")),
+                ("d", format!("{s_x}{d}")),
+                ("j", j_patch),
+            ];
+            allowed("j", &patches)
+        };
+        assert_eq!(
+            fan_in(format!("{s_x}{c}{d}{j}")),
+            [x, "docs/c.md", "docs/d.md", "docs/j.md"]
+        );
+        let planted = adds(x, "Planted.");
+        assert_eq!(
+            fan_in(format!("{planted}{c}{d}{j}")),
+            ["docs/c.md", "docs/d.md", "docs/j.md"]
+        );
     }
 
     /// Issue #2309: after a sign-off's rework, a step done in parallel keeps work built on

@@ -655,9 +655,13 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
   ([#2443](https://github.com/mcbelton/proofkin/issues/2443)). *Fix what you find in A, B
   and C* names each path it lists. Its file tools are refused
   any other file there, saying why. The earlier work it applies (`apply=`, `base=`) may
-  change the files the steps that made that work name, along its own chain: each step a
+  change the files the steps that made that work name and changed in the commit the boss
+  recorded for them, along its own chain: each step a
   fan-in merges is checked by its own chain's names, and `base=RUN:STEP` by the earlier run's
-  steps, never by the names of every step in the plan. So a review step that applies such a
+  steps, never by the names of every step in the plan. A name whose step didn't change the
+  file covers no other step's change to it, and a file several of those steps changed needs
+  every one of them to name it ([#2899](https://github.com/mcbelton/proofkin/issues/2899)). So a
+  review step that applies such a
   change takes it without naming the file, but changing that file further still needs its
   own words to name it, as do putting it back as it was and resolving a merge conflict in it:
   earlier work that conflicts there fails the step before its model starts, saying to name

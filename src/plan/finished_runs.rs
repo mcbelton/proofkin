@@ -1,7 +1,7 @@
 //! The work of earlier runs: a step's start from an earlier run's commit (`base=`), and what a
 //! finished run's work can open a pull request from.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -51,17 +51,18 @@ pub fn base_patch(runs_dir: &Path, base: &str) -> Result<String> {
         .with_context(|| format!("evidence run {run_id} kept no patch of step {step}"))
 }
 
-/// The files the steps whose work is in the patch `base=RUN:STEP` names ([`base_patch`]) name
-/// as files they change, as evidence run RUN in `runs_dir` keeps its steps: step STEP's own,
-/// and those of the chain of earlier work it holds, the earlier runs it started from too
-/// ([`super::fan_in::named_in`]). Of `.proofkin/`, that patch may change these (#2795).
-pub(super) fn base_changes(runs_dir: &Path, base: &str) -> Result<BTreeSet<String>> {
-    base_changes_after(runs_dir, base, &[])
+/// What the boss kept of the work `base=RUN:STEP` names, as evidence run RUN in `runs_dir` keeps
+/// its steps: its patch ([`base_patch`]), and the files of `.proofkin/` that patch may change,
+/// those that step STEP and the chain of earlier work it holds changed and named, the earlier
+/// runs it started from too ([`super::fan_in::may_change`], #2795, #2899). What each of the
+/// run's steps changed is its patch as the run keeps it, whose hash its signed record checks.
+pub(super) fn base_work(runs_dir: &Path, base: &str) -> Result<super::fan_in::EarlierWork> {
+    base_work_after(runs_dir, base, &[])
 }
 
-/// [`base_changes`], from the earlier work `on` names (`RUN:STEP`, each starting from the
+/// [`base_work`], from the earlier work `on` names (`RUN:STEP`, each starting from the
 /// next): a chain of records that comes back to one of them fails, as it never ends.
-fn base_changes_after(runs_dir: &Path, base: &str, on: &[&str]) -> Result<BTreeSet<String>> {
+fn base_work_after(runs_dir: &Path, base: &str, on: &[&str]) -> Result<super::fan_in::EarlierWork> {
     let (run_id, step) = base
         .split_once(':')
         .context("base= names an evidence run and its step: RUN:STEP")?;
@@ -74,12 +75,39 @@ fn base_changes_after(runs_dir: &Path, base: &str, on: &[&str]) -> Result<BTreeS
     if !plan.steps.iter().any(|s| s.id == step) {
         bail!("evidence run {run_id} has no step {step}");
     }
+    let (checked, _) = run.reverified(Some(&runs_dir.join(&run.id)));
     let mut on = on.to_vec();
     on.push(base);
-    let earlier = |base: &str| base_changes_after(runs_dir, base, &on);
-    Ok(super::fan_in::named_in(&plan, step, &earlier)?
-        .into_iter()
-        .collect())
+    let patch = |id: &str| kept_patch(runs_dir, &checked, id);
+    let earlier = |base: &str| base_work_after(runs_dir, base, &on);
+    let recorded = super::fan_in::Recorded {
+        patch: &patch,
+        base: &earlier,
+    };
+    let may_change = super::fan_in::may_change(&plan, step, &recorded)?;
+    Ok(super::fan_in::EarlierWork {
+        may_change: may_change.into_iter().collect(),
+        patch: base_patch(runs_dir, base)?,
+    })
+}
+
+/// The patch of the commit step `id` of `run` (checked again, [`RunRecord::reverified`]) made,
+/// as the run keeps it: none if its signed record has no commit or doesn't check out, so that
+/// its names allow nothing.
+///
+/// [`RunRecord::reverified`]: crate::runs::RunRecord::reverified
+fn kept_patch(runs_dir: &Path, run: &crate::runs::RunRecord, id: &str) -> Option<String> {
+    let record = run.steps.iter().find(|s| s.step.id == id)?;
+    match &record.state {
+        StepState::Done {
+            verified: true,
+            evidence: Some(e),
+            ..
+        } if e.git.as_ref().is_some_and(|g| g.commit.is_some()) => {
+            std::fs::read_to_string(runs_dir.join(&run.id).join(format!("{id}.patch"))).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Work of a finished run that a pull request can be opened from, as [`run_work`] finds it.
@@ -539,31 +567,77 @@ mod tests {
         assert_eq!(steps, ["docs"]);
     }
 
-    /// #2795: the files the work `base=RUN:STEP` names may change in `.proofkin/` are found
-    /// along its whole chain of earlier runs, however long, and a chain that comes back to
-    /// work it holds fails rather than going round.
+    /// #2795, #2899: the files the work `base=RUN:STEP` may change in `.proofkin/` are found
+    /// along its whole chain of earlier runs, however long, each by what its step changed and
+    /// named, and a chain that comes back to work it holds fails rather than going round.
     #[test]
     fn base_work_names_the_files_of_its_whole_chain_of_earlier_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let save = |id: &str, text: &str| {
+        let (bob, own) = (iroh::SecretKey::generate(), iroh::SecretKey::generate());
+        // Run `id`'s step s, its work `patch` signed by bob.
+        let save = |id: &str, text: &str, patch: Option<&str>| {
             let plan = Plan::parse(text).unwrap();
-            let mut run =
-                crate::runs::RunRecord::new("boss", "boss-id", text, &plan, &BTreeMap::new(), 0);
+            let states: BTreeMap<String, StepState> = patch
+                .map(|patch| {
+                    let mut e = Evidence::new(
+                        crate::evidence::EvidenceKind::Task,
+                        "bob",
+                        bob.public(),
+                        own.public(),
+                        1,
+                    );
+                    e.share = Some("app".into());
+                    e.git = Some(crate::evidence::GitCommit {
+                        branch: format!("p2p/boss/{id}"),
+                        base: "base".into(),
+                        commit: Some("c1".into()),
+                        files: Vec::new(),
+                        patch_sha256: Some(crate::evidence::sha256_hex(patch.as_bytes())),
+                        merged: None,
+                        left_out: Vec::new(),
+                    });
+                    let state = StepState::Done {
+                        peer: "bob".into(),
+                        output: "did it".into(),
+                        evidence: Some(e.sign("did it", &bob)),
+                        verified: true,
+                        patch: Some(patch.into()),
+                        model: None,
+                        note: None,
+                        pull: None,
+                        built_on: None,
+                    };
+                    ("s".to_owned(), state)
+                })
+                .into_iter()
+                .collect();
+            let boss = own.public().to_string();
+            let mut run = crate::runs::RunRecord::new("boss", &boss, text, &plan, &states, 0);
             run.id = id.into();
             run.save(dir.path()).unwrap();
         };
-        save("run-0", "s @bob:app Change docs/0.md.");
+        let adds = |k: usize| {
+            format!(
+                "diff --git a/docs/{k}.md b/docs/{k}.md\nnew file mode 100644\n\
+                 --- /dev/null\n+++ b/docs/{k}.md\n@@ -0,0 +1 @@\n+{k}\n"
+            )
+        };
+        let mut patch = adds(0);
+        save("run-0", "s @bob:app Change docs/0.md.", Some(&patch));
         for k in 1..20 {
+            patch += &adds(k);
             let text = format!("s @bob:app base=run-{}:s Change docs/{k}.md.", k - 1);
-            save(&format!("run-{k}"), &text);
+            save(&format!("run-{k}"), &text, Some(&patch));
         }
-        let named = base_changes(dir.path(), "run-19:s").unwrap();
+        let work = base_work(dir.path(), "run-19:s").unwrap();
+        assert_eq!(work.patch, patch);
+        let named = work.may_change;
         assert_eq!(named.len(), 20, "{named:?}");
         assert!(named.contains("docs/0.md") && named.contains("docs/19.md"));
 
-        save("loop-a", "s @bob:app base=loop-b:s Change docs/a.md.");
-        save("loop-b", "s @bob:app base=loop-a:s Change docs/b.md.");
-        let err = format!("{:#}", base_changes(dir.path(), "loop-a:s").unwrap_err());
+        save("loop-a", "s @bob:app base=loop-b:s Change docs/a.md.", None);
+        save("loop-b", "s @bob:app base=loop-a:s Change docs/b.md.", None);
+        let err = format!("{:#}", base_work(dir.path(), "loop-a:s").err().unwrap());
         assert!(
             err.contains("base=loop-a:s starts from work that starts from it"),
             "{err}"

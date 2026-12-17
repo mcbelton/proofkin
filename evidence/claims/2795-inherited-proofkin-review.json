@@ -27,7 +27,7 @@
     {
       "id": "PROOFKIN-BASE-CHAIN-NAMES-2795",
       "area": "plans",
-      "claim": "The files the work base=RUN:STEP may change in .proofkin/ are those named along its whole chain of earlier runs, however many runs long; a chain of run records that comes back to work it already holds fails rather than going round (issue #2795).",
+      "claim": "The files the work base=RUN:STEP may change in .proofkin/ are those named and changed, in the commits their signed records check, along its whole chain of earlier runs, however many runs long; a chain of run records that comes back to work it already holds fails rather than going round (issues #2795, #2899).",
       "tests": [
         "lib::plan::finished_runs::base_work_names_the_files_of_its_whole_chain_of_earlier_runs"
       ]
