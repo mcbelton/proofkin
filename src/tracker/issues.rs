@@ -154,8 +154,8 @@ impl Tracker {
 
     fn issue_fields(&self) -> String {
         let mut fields =
-            "id number title url state body labels(first: 20) { nodes { name } } parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
-                          subIssues(first: 100) { nodes { id number title url state body repository { nameWithOwner } } }"
+            "id number title url state stateReason body labels(first: 20) { nodes { name } } parent { number repository { nameWithOwner } } subIssuesSummary { total completed } \
+                          subIssues(first: 100) { nodes { id number title url state stateReason body repository { nameWithOwner } } }"
                 .to_owned();
         if let Some(board) = &self.board {
             let status = board
@@ -197,6 +197,7 @@ impl Tracker {
             title: text(v, "title"),
             url: text(v, "url"),
             open: text(v, "state") == "OPEN",
+            completed: text(v, "state") == "CLOSED" && text(v, "stateReason") == "COMPLETED",
             body: text(v, "body"),
             parent: v.pointer("/parent/number").and_then(Value::as_u64),
             parent_repo: v

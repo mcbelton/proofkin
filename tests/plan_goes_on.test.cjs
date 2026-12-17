@@ -4,7 +4,8 @@
 // first argument: "goes-on", a stopped plan that a later plan resumed or superseded leads with
 // that plan, and how it stopped is history under it; "nowhere", a stopped plan whose work goes
 // on nowhere says how it stopped, as before; "unneeded", a failed plan whose issue a later
-// plan fixed says it is no longer needed, leaves Needs you, and Resume… asks first.
+// plan fixed says it is no longer needed, leaves Needs you, and Resume… asks first, while one
+// with an issue still to do says which and stays in Needs you.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -161,6 +162,19 @@ async function unneededCases() {
   dialog.returnValue = "";
   dialog.close();
   await clicking;
+
+  // Plan 90 finished #2698 but not #2699, which run r80 also worked on (#2975): the card says
+  // which issue it finished and which is still to do, the run still needs its owner, and
+  // Resume… doesn't ask first.
+  const ISSUE2 = "https://github.com/acme/app/issues/2699";
+  const partly = [{ ...superseded[0], left: [{ number: 2699, url: ISSUE2 }] }];
+  show({ tasks: [...failed, ...fixed], runs: [{ id: "r80" }, { id: "r90" }], runSuperseded: partly });
+  const partial = lead(80);
+  assert.equal(lines(80)[0], partial, "it leads the card");
+  assert.equal(partial.textContent, "#2698 finished by plan 90 (#2707); still to do: #2699");
+  assert.deepEqual(partial.querySelectorAll("a").map((a) => a.getAttribute("href")), [ISSUE, "#plan-90", FIX, ISSUE2]);
+  assert.equal(sandbox.taskGroupOf(failed), "needs", "it still needs you");
+  assert.equal(sandbox.planSupersededBy("r80"), null, "Resume… doesn't ask first");
 }
 
 const section = process.argv[2];

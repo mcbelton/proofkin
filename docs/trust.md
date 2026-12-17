@@ -399,10 +399,17 @@ section is the source.
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
 - **What Proofkin closes and comments on the tracker, unasked**
   ([#2813](https://github.com/mcbelton/proofkin/issues/2813),
-  [#2814](https://github.com/mcbelton/proofkin/issues/2814)). On the tracker it keeps for a
-  run, it closes as not planned the step issues that earlier failed, skipped or superseded
-  runs left open once another plan finishes the issue's work, and those of a resolved *Fix
-  main first* incident. Each close has a comment naming the plan. When a plan ends and its
+  [#2814](https://github.com/mcbelton/proofkin/issues/2814),
+  [#2975](https://github.com/mcbelton/proofkin/issues/2975)). On the tracker it keeps for a
+  run, it closes as not planned a step issue that an earlier failed, skipped or superseded
+  run left open only once the issue it was made for (the run's `track: #N`, or every issue the
+  run worked on when it made its own issue) was closed as completed by a later plan whose pull
+  requests merged, and those of a resolved *Fix main first* incident. Step issues still needed
+  for another issue's work stay open, a plan that passes but leaves its issue open supersedes
+  nothing, and a resuming run still takes over its step issues. A failed run stays in *Needs
+  you* until every issue it worked on is finished that way, and its card says which of its
+  issues a later plan finished. Each close has a comment naming the plan. When a plan ends and
+  its
   issue stays open, it comments what merged and what is left, and sets the board status back
   to what it was (*Ready* when unknown) and clears the agent, unless another plan still works
   on it. It puts the tracked repository's new open issues on the board as *Ready*, but only

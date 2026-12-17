@@ -33,9 +33,12 @@
 //!   them, so the issues show the pull request. A run that passed once its pull request
 //!   steps' pull requests merged closes its own step issues they left open, even those its
 //!   saved state lost, which it finds by their step markers (see [`Run::close_merged`]). It
-//!   closes as not planned the step issues still open that earlier ended runs on its issues
-//!   left when they didn't pass, naming the plan that did their work (see [`superseded_runs`]
-//!   and [`close_superseded`]). The
+//!   closes as not planned the step issues still open that earlier ended runs left when they
+//!   didn't pass, once the issue each step was for (the run's `track: #N`, else every issue of
+//!   the run's work) was closed as completed, naming the plan that did their work; a plan that
+//!   leaves an issue open supersedes nothing on it (#2975, see [`superseded_runs`] and
+//!   [`close_superseded`]).
+//!   The
 //!   issue of a run that passed stays open while some of its sub-issues are (waiting for pull
 //!   requests, or other work) and is closed by [`Tracker::settle`] once all of them are. Only
 //!   an issue a run made is closed so (`track: <title>`, or no `track:`): one a person named
@@ -382,6 +385,8 @@ struct Issue {
     title: String,
     url: String,
     open: bool,
+    /// Closed as completed, not as not planned or a duplicate (#2975).
+    completed: bool,
     body: String,
     parent: Option<u64>,
     parent_repo: Option<String>,
@@ -766,6 +771,13 @@ pub struct TrackedRun {
     /// that is In progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_before: Option<String>,
+    /// The issues it worked on that were closed as completed when it passed with merged pull
+    /// requests: those it finished, which supersede what failed runs left open on them
+    /// (#2975). Empty if it finished none, as a plan that leaves its issue open, or if GitHub
+    /// couldn't tell. None if it didn't pass, or for a run saved before #2975, which counts as
+    /// having finished every issue of its work, as the tracker took it then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<Vec<IssueRef>>,
 }
 
 /// The step issues a tracked run still has to make once GitHub's limit for creating content
@@ -968,6 +980,9 @@ struct Run {
     /// both change as the step issues it makes late are made (see [`Run::share`]).
     refs: IssueRefs,
     kept: Kept,
+    /// The issues it worked on that it finished, as [`TrackedRun::completed`] says, once it
+    /// passed and read them.
+    completed: Option<Vec<IssueRef>>,
 }
 
 /// What a run's tracking does once GitHub's limit for creating content allows it (see
@@ -1313,6 +1328,7 @@ mod tests {
             title: "Spec".into(),
             url: "https://github.com/acme/app/issues/160".into(),
             open: true,
+            completed: false,
             body,
             parent: None,
             parent_repo: None,
@@ -1347,6 +1363,7 @@ mod tests {
             title: " Add the orders API ".into(),
             url: "https://github.com/acme/app/issues/13".into(),
             open: true,
+            completed: false,
             body: "GET /orders".into(),
             parent: None,
             parent_repo: None,

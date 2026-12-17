@@ -58,7 +58,8 @@ impl Intake<'_> {
         }];
         let runs_dir = self.profile.runs_dir();
         let (dir, at) = (runs_dir.clone(), on.clone());
-        let Some(by) = tokio::task::spawn_blocking(move || DoneBy::find(&dir, &at)).await? else {
+        let Some(mut by) = tokio::task::spawn_blocking(move || DoneBy::find(&dir, &at)).await?
+        else {
             if !taken.open {
                 self.change(repo, number, |t| t.resolved = true)?;
             }
@@ -88,9 +89,14 @@ impl Intake<'_> {
         if !self.still_holds(repo, number).await? {
             return Ok(false);
         }
+        // The issue is resolved: that plan finished it, whatever else it finished.
+        let resolved = &on[0];
+        if !by.done.iter().any(|done| done.url == resolved.url) {
+            by.done.push(resolved.clone());
+        }
         let (dir, doer) = (runs_dir, by.clone());
         let superseded =
-            tokio::task::spawn_blocking(move || tracker::superseded_runs(&dir, &on, &doer)).await?;
+            tokio::task::spawn_blocking(move || tracker::superseded_runs(&dir, &doer)).await?;
         let (mut closed, mut settle, mut problems) = (0, Vec::new(), Vec::new());
         for run in &superseded {
             let Some(tracked) = run.repo.as_deref() else {

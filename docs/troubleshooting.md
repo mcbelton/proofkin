@@ -1323,15 +1323,24 @@ it with `track: #N`: a run closes only an issue it made. These stay as they are:
 run that failed or was cancelled would keep the issue from closing. So when a run that passed
 ends and its pull requests merged, it also closes as not planned the step issues still open
 that earlier ended runs on its issue (its `track: #N`, or an issue a step names with
-`issue=#N`) made, when those runs didn't pass (#2813). It leaves alone the runs it resumes,
-other runs that passed, a running plan's step issues, closed issues and sub-issues a person
-made. Each gets a comment naming the plan that did the work:
+`issue=#N`) made, when those runs didn't pass (#2813). It works per issue (#2975): a plan
+finished only the issues of its work that are closed as completed once it passed, and a step
+issue closes only once the issue it was made for is finished so, by that plan or an earlier
+one. That issue is the earlier run's `track: #N`; for a run that made its own issue, it is
+every issue the run worked on (those its steps name with `issue=#N`), so its step issues wait
+until all of them are finished. A step with `issue=#N` works on #N itself, which stays as it
+is. A run with `track: #10` and a step on `issue=#20` loses its step issues once a later plan
+finishes #10, while the step issues of a run that made its own issue for #10 and #20 stay open
+until #20 is finished too. A plan that passes but leaves its issue open closes nothing. It
+leaves alone the runs it resumes, other runs that passed, a running plan's step issues, closed
+issues and sub-issues a person made. Each gets a comment naming the plan that did the work:
 
 ```text
 ⏭️ Plan 137 (run `20261206-101500-1a2b3`) passed and pull request #12 merged, doing the work plan 136 (run `20261205-235915-688d4`) was for. That run ended without finishing it, so its step `check` won't be done: this issue is closed as not planned.
 ```
 
-The earlier run's issue then closes as completed once nothing under it is open, as below.
+Once every issue the earlier run worked on is finished, its issue, if the run made it, closes
+as completed when nothing under it is open, as below.
 
 **Left over from before the fix.** Runs that ended before the release that fixes #2813 left
 such step issues open, and issues *In progress* on the board after their plan ended. The first
@@ -1358,12 +1367,17 @@ These rules keep the tracker true to the plans that ran
 [#2785](https://github.com/mcbelton/proofkin/issues/2785),
 [#2814](https://github.com/mcbelton/proofkin/issues/2814)).
 
-**A plan that finishes an issue's work closes the leftovers of earlier runs.** Earlier runs on
-the same issue can leave step issues open: a step that failed, one skipped after another step
-failed, or one a later run superseded. They stay "back to do" and would keep the parent open
-for ever. When a plan finishes the issue's work, those step issues of the earlier failed,
-skipped or superseded runs are closed **as not planned**. Each gets a comment naming the plan
-that did the work, and the parent issue then closes as above.
+**A plan that finishes an issue's work closes that issue's leftovers from earlier runs.**
+Earlier runs on the same issue can leave step issues open: a step that failed, one skipped
+after another step failed, or one a later run superseded. They stay "back to do" and would keep
+the parent open for ever. When a plan passes with its pull requests merged and the issue they
+were for is closed as completed, the step issues earlier failed, skipped or superseded runs
+left for that issue are closed **as not planned**: those of runs tracked on it (`track: #N`),
+and those of runs that made their own issue once every issue they worked on is finished. Step
+issues still needed for another issue's work stay open, and a plan that passes but leaves its
+issue open, having done only part of the work, closes none. Each close gets a comment naming
+the plan that did the work, and the parent issue then closes as above
+([#2975](https://github.com/mcbelton/proofkin/issues/2975)).
 
 **A resolved incident closes with its stale step issues.** When a *Fix main first* incident is
 resolved and main is green again, its open step issues from failed or skipped runs close the
@@ -1389,11 +1403,14 @@ plan, through a resume or a continuation (`base=`), its card's first line says s
 goes on in plan 2393 · ship runs there on belton-cpc3-peer2*). How it stopped (*Earlier, ship
 was cancelled by you at 11:08 PM.*) is history under it, and the step's chip reads *in plan
 2393*, goes to that plan, and has a ring instead of a coloured dot on the old card. A failed
-run is *No longer needed* when a later plan on its issue (its own, or one its steps name with
-`issue=#N`) passed with its pull requests merged: the plan the tracker names when it closes
-the run's leftover step issues. Its card says which issues and plan (*No longer needed: #2698
+run is *No longer needed* when later plans on its issues (its `track: #N`, and those its steps
+name with `issue=#N`) passed with their pull requests merged and closed every one of them as
+completed: the plans the tracker names when it closes the run's leftover step issues. Its card
+says which issues and plan (*No longer needed: #2698
 fixed by plan 2312 (#2707)*), keeps its evidence and leaves *Needs you*. **Resume…** then asks
-first. Nothing changes in what the runs did or keep.
+first. While some of its issues are still open, it stays in *Needs you*, **Resume…** doesn't
+ask first, and its card says which a later plan finished (*#10 finished by plan 2312 (#2707);
+still to do: #20*) (#2975). Nothing changes in what the runs did or keep.
 
 **Issues filed outside Proofkin reach the board.** Each time the tracker looks, the tracked
 repository's open issues filed since its last look, such as ones made with `gh issue create`,
