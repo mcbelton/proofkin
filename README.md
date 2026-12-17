@@ -4569,14 +4569,15 @@ lists those that make it wait first, then the shared docs, apart.
       session by hand and drops the earlier answers. It shows once a draft has asked you
       something or you have earlier answers.
 
-    Editing the goal's words keeps the earlier answers. When answers are dropped,
+    Editing the goal's words keeps the earlier answers, and so does an issue field that names
+    no issue or work item, such as a typo that **Draft plan** refuses. When answers are dropped,
     **Describe** says so in a status line: *Your answers to the draft for #N aren't sent
     with this one*, or *Your answers to the earlier draft aren't sent with this one* when
     there is no issue. The line stays until the next draft. So replacing the plan in the
     editor with a draft for another issue never sends the first issue's answers, and the new
-    plan carries none of them as `// decision:` lines. That holds too when you change the
-    issue while a draft is still being written: answers to the questions it comes back with
-    go only with a draft for its issue.
+    plan carries none of them as `// decision:` lines. That holds too for a break while a
+    draft is still being written: the questions it comes back with belong to the session
+    that ended, so the next draft sends none of their answers.
   - **Discard matches the editor as it opened.** After **Back to the conversation** ›
     **Discard changes**, the draft the browser keeps matches the plan editor as it opened,
     so **Describe** opens on the issue the editor opened with (from **Board items** or an

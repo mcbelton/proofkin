@@ -1134,14 +1134,16 @@ async function submitPlanDraft(e) {
     // The answers it got join the session's earlier ones, unless the editor closed or another
     // session started meanwhile, which ended that session; and its problems the editor's check
     // can't find stay with it, and the note that the answers before it went is done. The plan
-    // and questions it shows belong to the issue (or goal) this draft was for (#2894), even
-    // when a break started another session while it ran, so their answers go only with it.
+    // and questions it shows belong to the issue (or goal) this draft was for (#2894); when a
+    // break started another session while it ran, that session ended, so answers to them go
+    // with no later draft.
+    const ended = session !== planDraftEarlier();
     planDraftRemember(session, answers);
-    if (session === planDraftEarlier()) {
+    if (!ended) {
       planDraftFlag(drafted);
       planDraftSessionNote("");
     }
-    planDraftEarlier.owner = { issue: body.issue ?? "", goal };
+    planDraftEarlier.owner = { issue: body.issue ?? "", goal, ended };
     showPlanDraftEarlier();
     editor.value = drafted.plan;
     editor.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1250,6 +1252,7 @@ function showPlanDraftEarlier() {
 function endPlanDraftSession() {
   planDraftEarlier.list = [];
   planDraftEarlier.owner = null;
+  planDraftGoalTyped.had = false;
   planDraftFlag.kept = null;
   planDraftSessionNote("");
   showPlanDraftQuestions([]);
@@ -1258,20 +1261,23 @@ function endPlanDraftSession() {
   showPlanDraftEarlier();
 }
 
-/// What the drafting session's answers belong to (#2894): { issue, goal } of its last draft,
-/// `issue` as POST /api/plans/draft got it ("" for none); null before its first draft.
+/// What the drafting session's answers belong to (#2894): { issue, goal, ended } of its last
+/// draft, `issue` as POST /api/plans/draft got it ("" for none), `ended` when a break ended
+/// that draft's session while it ran, so answers to what it shows go with no later draft;
+/// null before its first draft.
 function planDraftOwner() {
   return planDraftEarlier.owner ?? null;
 }
 
 /// The issue or work item `typed` names, as a draft sends it ("#1", "owner/repo#1",
-/// "ado:organization/project#1"); what is typed, trimmed, when it names none.
+/// "ado:organization/project#1"); "" for nothing typed, null for what names none.
 function planDraftIssueKey(typed) {
   const text = String(typed ?? "").trim();
+  if (!text) return "";
   const item = planText.namedWorkItem(text);
   if (item) return planText.workItemRef(item);
   const reference = planText.namedIssue(text);
-  return reference ? planText.issueRef(reference) : text;
+  return reference ? planText.issueRef(reference) : null;
 }
 
 /// Starts a new drafting session in the open editor (#2894), on a clear break only: another
@@ -1298,16 +1304,23 @@ function planDraftSessionNote(text) {
 }
 
 /// Describe's issue field changed, or Draft plan was pressed: naming another issue than the
-/// session's drafts were for, or none when they named one, starts a new session.
+/// session's drafts were for, or none when they named one, starts a new session, as anything
+/// does once the last draft's session ended while it ran. What names no issue or work item,
+/// such as a typo Draft plan refuses, keeps the session.
 function planDraftIssueChanged() {
   const owner = planDraftOwner();
-  if (owner && planDraftIssueKey($("#plan-draft-issue")?.value) !== owner.issue) planDraftStartOver();
+  if (!owner) return;
+  const key = planDraftIssueKey($("#plan-draft-issue")?.value);
+  if (key !== null && (owner.ended || key !== owner.issue)) planDraftStartOver();
 }
 
-/// The goal was typed in: emptied, when the session's last draft had one, it starts a new
-/// session; changing its words keeps the session's answers.
+/// The goal was typed in: emptied, after the session's last draft had one or words were typed
+/// in it, it starts a new session; changing its words keeps the session's answers.
 function planDraftGoalTyped() {
-  if (planDraftOwner()?.goal && !$("#plan-draft-goal").value.trim()) planDraftStartOver();
+  const typed = Boolean($("#plan-draft-goal").value.trim());
+  const had = planDraftGoalTyped.had || Boolean(planDraftOwner()?.goal);
+  planDraftGoalTyped.had = typed;
+  if (had && !typed) planDraftStartOver();
 }
 
 /// Start over shows while the session has answers or questions to leave behind.

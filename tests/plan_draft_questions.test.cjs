@@ -22,8 +22,9 @@
 //   in, and Replace the plan in the editor? asked before a draft without a note replaces it.
 // - `restart` (#2894): a clear break starts a new drafting session, whose next draft sends none
 //   of the earlier answers, Describe saying so until it finishes: another issue named, or the
-//   issue cleared, the goal emptied before a new one is typed, or Start over; changing the
-//   goal's words keeps them;
+//   issue cleared, the goal emptied before a new one is typed (after a draft from the issue
+//   alone too), or Start over; a break while a draft runs leaves the questions it comes back
+//   with unsent; changing the goal's words, or an issue field naming no issue, keeps them;
 // - `discard` (#2894): drafted from Board items for an issue, with an older draft kept in the
 //   browser naming another, then Discard changes: Describe and the kept draft keep the Board
 //   item's issue, and the older one never comes back;
@@ -558,6 +559,66 @@ async function restartCases() {
   assert.deepEqual(requests.at(-1).body, { ...ask, goal: "Import the orders from CSV" });
   assert.equal(note().textContent, "");
   leave();
+
+  // An issue field that names no issue keeps the session: Draft plan refuses it, sending
+  // nothing, and once #1 is named again the next draft carries every answer.
+  await open("#1");
+  await answerTwice("#1");
+  const sentBefore = requests.length;
+  $("#plan-draft-issue").value = "#oops";
+  await fire($("#plan-draft-issue"), "change");
+  await draft();
+  assert.equal(requests.length, sentBefore);
+  assert.match($("#plan-draft-error").textContent, /^Name the issue as #N/);
+  assert.deepEqual([note().textContent, earlierShown()[0], questionsShown().length], ["", "Your earlier answers (1)", 1]);
+  $("#plan-draft-issue").value = "#1";
+  await fire($("#plan-draft-issue"), "change");
+  await draftSaying(drafted(PLAN, []));
+  assert.deepEqual([requests.at(-1).body.issue, requests.at(-1).body.answers.length, requests.at(-1).body.earlier_answers.length], ["#1", 1, 1]);
+  leave();
+
+  // Drafted from the issue alone, then a goal typed and emptied: a new session too.
+  await open("#1");
+  $("#plan-draft-goal").value = "";
+  await draftSaying(drafted(PLAN, QUESTIONS));
+  fields()[0].value = "w3";
+  $("#plan-draft-goal").value = "Export the orders";
+  await fire($("#plan-draft-goal"), "input");
+  assert.equal(note().textContent, "");
+  $("#plan-draft-goal").value = "";
+  await fire($("#plan-draft-goal"), "input");
+  assert.equal(note().textContent, "Your answers to the draft for #1 aren't sent with this one");
+  assert.deepEqual(questionsShown(), []);
+  leave();
+
+  // A break while a draft runs, with no issue (the goal emptied and a new one typed) or by
+  // Start over: the questions that draft comes back with belong to the ended session, so their
+  // answers, and the plan they would change, go with no later draft.
+  for (const breakWith of [
+    () => {
+      for (const goal of ["", "Import the orders from CSV"]) {
+        $("#plan-draft-goal").value = goal;
+        $("#plan-draft-goal").dispatchEvent(newEvent("input"));
+      }
+    },
+    () => restart().dispatchEvent(newEvent("click")),
+  ]) {
+    await open("");
+    await answerTwice(null);
+    page.answer = () => {
+      breakWith();
+      return { body: drafted(OPEN_ONLY, QUESTIONS) };
+    };
+    await draft();
+    assert.equal(note().textContent, "Your answers to the earlier draft aren't sent with this one");
+    assert.deepEqual([earlierShown(), questionsShown().length], [[], 2]);
+    fields()[0].value = "w2";
+    const goal = $("#plan-draft-goal").value;
+    assert.equal(await draftSaying(drafted(PLAN, [])), "Your answers to the earlier draft aren't sent with this one");
+    assert.deepEqual(requests.at(-1).body, { ...ask, goal });
+    assert.equal(note().textContent, "");
+    leave();
+  }
 }
 
 // ---------- Discard after a draft from Board items (#2894) ----------

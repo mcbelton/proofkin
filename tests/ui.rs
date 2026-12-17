@@ -8671,7 +8671,8 @@ fn plan_draft_with_no_questions_works_as_before() {
 /// typed, or Start over. The next Draft plan sends no `earlier_answers` and none of the answers
 /// on show, and Describe says so ("Your answers to the draft for #1 aren't sent with this
 /// one", or "… the earlier draft …" with no issue) until that draft finishes. Changing the
-/// goal's words keeps the earlier answers.
+/// goal's words, or an issue field naming no issue, keeps the earlier answers; a break while a
+/// draft runs leaves the answers to the questions it comes back with unsent.
 #[test]
 fn plan_draft_starts_a_new_session_when_the_issue_changes_the_goal_is_emptied_or_on_start_over() {
     plan_draft_questions_case("restart");
