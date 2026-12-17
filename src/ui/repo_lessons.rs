@@ -254,6 +254,8 @@ pub(super) fn watch(shared: &AppState) {
 }
 
 async fn tend(s: &AppState) {
+    // One tend at a time: two could both rejoin the same repair round (#2848).
+    let _tending = TENDING.lock().await;
     let by = By {
         name: s.agent.name().to_owned(),
         id: s.agent.id().to_string(),
@@ -280,6 +282,29 @@ async fn tend(s: &AppState) {
 /// The repair tasks of lessons pull requests this process sent or rejoined, while they run
 /// (#2816): one it doesn't have after a restart is rejoined.
 static REPAIRING: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
+
+/// Held while the lessons are tended (see [`tend`]).
+static TENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Once peer `id` connects, tends the lessons at once if a repair round sent before this
+/// process restarted waits for it (#2848): it rejoins the round its worker kept running, rather
+/// than wait for the next hourly look.
+pub(super) fn peer_connected(s: &AppState, id: iroh::EndpointId) {
+    let profile = s.profile_now();
+    let peer = id.to_string();
+    let waits = repo_lessons::waited_repairs(&profile, crate::runs::unix_now())
+        .into_iter()
+        .any(|(worker, task)| worker == peer && !REPAIRING.lock().unwrap().contains(&task));
+    if !waits {
+        return;
+    }
+    let weak = Arc::downgrade(s);
+    tokio::spawn(async move {
+        if let Some(s) = weak.upgrade() {
+            tend(&s).await;
+        }
+    });
+}
 
 /// This agent's peers, as the workers that repair its lessons pull requests (#2816).
 struct AgentWorkers {
@@ -343,6 +368,10 @@ impl repo_lessons::Workers for AgentWorkers {
 
     fn live(&self, task: u64) -> bool {
         REPAIRING.lock().unwrap().contains(&task)
+    }
+
+    fn release(&self, task: u64) {
+        self.agent.release_kept_repairs(&[task]);
     }
 
     fn reserve(&self) -> u64 {
@@ -419,10 +448,19 @@ impl repo_lessons::Workers for AgentWorkers {
         let mut llm = LlmTask::new(Provider::Copilot, prompt).in_share(folder);
         llm.title = Some(title);
         llm.pull_request = Some(Box::new(ask));
+        // Its worker keeps a repair round running while the boss restarts, for it to rejoin
+        // (#2848).
+        let origin = crate::protocol::Origin {
+            repair: Some(crate::protocol::RepairOrigin {
+                pull: pull.number,
+                round,
+            }),
+            ..crate::protocol::Origin::default()
+        };
         let delegation = if rejoin {
-            self.agent.rejoin_task(peer.id, task, llm, None)
+            self.agent.rejoin_task(peer.id, task, llm, Some(origin))
         } else {
-            self.agent.send_task_as(peer.id, task, llm, None)?
+            self.agent.send_task_as(peer.id, task, llm, Some(origin))?
         };
         let id = delegation.task_id();
         // A restart rejoins it rather than cancelling it.

@@ -2901,6 +2901,7 @@ pub(crate) async fn run_plan_reporting(
                         plan: ctx.plan,
                         step: Some(step.id.clone()),
                         task: None,
+                        repair: None,
                     };
                     // What its prompt takes of the owner's knowledge: its peer keeps that only as
                     // its own owner approves (#1551), and each share is audited once it is sent.

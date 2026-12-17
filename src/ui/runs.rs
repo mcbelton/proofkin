@@ -525,6 +525,7 @@ pub(super) async fn open_run_pull_request(
         plan: run.plan,
         step: None,
         task: Some(task_id),
+        repair: None,
     };
     let shared = s.clone();
     let handle = tokio::spawn(async move {

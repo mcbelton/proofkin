@@ -40,6 +40,12 @@ pub const BACKOFF: u64 = 30 * 60;
 /// How long, in seconds, the boss waits for a round's worker to connect again, as after the
 /// boss restarts, before it counts the round as ended: no other worker gets it meanwhile.
 pub const AWAY: u64 = 2 * 60 * 60;
+/// What a round's status says once the boss, back from a restart, rejoined it on its worker
+/// (#2848).
+const REJOINED: &str = ", rejoined after the boss restarted";
+/// What a round's status says of its worker while the boss, back from a restart, waits for it
+/// to connect again (#2848).
+const WORKER_WAITS: &str = "it keeps the round running, waiting for the boss to come back";
 
 /// What a lessons pull request needs repaired, as GitHub says (see
 /// [`super::Readiness::Repair`]).
@@ -99,6 +105,10 @@ pub struct Repair {
     /// Since when (Unix seconds) its running round's worker isn't connected; 0 while it is.
     #[serde(default)]
     pub away_unix: u64,
+    /// When (Unix seconds) the boss, back from a restart, rejoined its running round on its
+    /// worker (#2848); 0 if it hasn't.
+    #[serde(default)]
+    pub rejoined_unix: u64,
     /// When its state last changed (Unix seconds).
     pub at_unix: u64,
 }
@@ -137,6 +147,10 @@ pub trait Workers: Send + Sync {
         task: u64,
         rejoin: bool,
     ) -> Result<()>;
+    /// Lets go of repair task `task`, which this process named to its worker after a restart
+    /// for it to keep running (#2848), now that no round waits for it: its worker, if
+    /// connected, stops it.
+    fn release(&self, _task: u64) {}
 }
 
 /// What following a pull request that needs repairs does next.
@@ -182,9 +196,10 @@ fn decide(
             }
             RepairState::Assigned | RepairState::Running if live(r.task) => {
                 let doing = r.progress.as_deref().unwrap_or(&needs.why);
+                let rejoined = if r.rejoined_unix == 0 { "" } else { REJOINED };
                 return Next::Wait(
                     format!(
-                        "{}: {} repairs it (round {} of {MAX_ROUNDS}): {doing}",
+                        "{}: {} repairs it (round {} of {MAX_ROUNDS}){rejoined}: {doing}",
                         needs.why, r.worker, r.round
                     ),
                     None,
@@ -196,6 +211,7 @@ fn decide(
                 if r.task != 0 {
                     if let Some(worker) = eligible.iter().find(|w| w.id == r.worker_id) {
                         r.away_unix = 0;
+                        r.rejoined_unix = now;
                         // The same request as it was sent, from the head it was sent from:
                         // its worker answers a different one as a new task.
                         return Next::Send {
@@ -209,10 +225,11 @@ fn decide(
                         r.away_unix = now;
                     }
                     if now < r.away_unix + AWAY {
+                        // Its worker keeps the round running meanwhile (#2848).
                         return Next::Wait(
                             format!(
-                                "{}: {} repairs it (round {} of {MAX_ROUNDS}): waiting for it to \
-                                 connect again",
+                                "{}: {} repairs it (round {} of {MAX_ROUNDS}): {WORKER_WAITS}; \
+                                 waiting for it to connect again",
                                 needs.why, r.worker, r.round
                             ),
                             None,
@@ -303,6 +320,7 @@ fn decide(
         blocker: None,
         retry_unix: 0,
         away_unix: 0,
+        rejoined_unix: 0,
         at_unix: now,
     });
     Next::Send {
@@ -364,7 +382,22 @@ pub(super) fn needed(
     };
     let eligible = workers.eligible(repo);
     let next = edit(profile, repo, pull.number, |open| {
+        // A round sent before a restart that its worker may still keep running (#2848).
+        let waited = |repair: &Option<Repair>| {
+            repair
+                .as_ref()
+                .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
+                .map(|r| r.task)
+                .filter(|&task| task != 0 && !workers.live(task))
+        };
+        let before = waited(&open.repair);
         let next = decide(&mut open.repair, needs, &eligible, |t| workers.live(t), now);
+        let after = open
+            .repair
+            .as_ref()
+            .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
+            .map(|r| r.task);
+        let released = before.filter(|&task| after != Some(task));
         let (send, told) = match next {
             Next::Wait(why, say) => {
                 wait(open, why);
@@ -384,8 +417,10 @@ pub(super) fn needed(
                 wait(
                     open,
                     format!(
-                        "{}: {} repairs it (round {round} of {MAX_ROUNDS})",
-                        needs.why, worker.name
+                        "{}: {} repairs it (round {round} of {MAX_ROUNDS}){}",
+                        needs.why,
+                        worker.name,
+                        if task.is_some() { REJOINED } else { "" }
                     ),
                 );
                 let told = task.is_none().then(|| {
@@ -408,11 +443,14 @@ pub(super) fn needed(
                 (Some((worker, round, head, task, rejoin)), told)
             }
         };
-        (send, told, open.clone())
+        (send, told, released, open.clone())
     })?;
-    let Some((send, told, open)) = next else {
+    let Some((send, told, released, open)) = next else {
         return Ok(Followed::default());
     };
+    if let Some(task) = released {
+        workers.release(task);
+    }
     let mut followed = Followed::default();
     followed.said.extend(told);
     if let Some((worker, round, head, task, rejoin)) = send
@@ -513,6 +551,27 @@ pub(super) fn block(
     Ok(())
 }
 
+/// The repair rounds the lessons pull requests of the repositories linked to `profile` still
+/// wait for at `now` (#2848), by their worker's endpoint id: each sent before this process
+/// started, and not yet past [`AWAY`] without its worker. The boss names them to their worker
+/// as it connects, so it keeps each running until the boss rejoins it.
+pub fn waited(profile: &Profile, now: u64) -> Vec<(String, u64)> {
+    let Ok(repos) = crate::github::RepoStore::load(&profile.repos_path()) else {
+        return Vec::new();
+    };
+    repos
+        .repos
+        .iter()
+        .filter_map(|repo| Store::read(&profile.dir, repo).ok()?.pull?.repair)
+        .filter(|r| {
+            matches!(r.state, RepairState::Assigned | RepairState::Running)
+                && r.task != 0
+                && (r.away_unix == 0 || now < r.away_unix + AWAY)
+        })
+        .map(|r| (r.worker_id, r.task))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -575,6 +634,7 @@ mod tests {
         sent: Mutex<Vec<Sent>>,
         saved: Mutex<Vec<Option<u64>>>,
         reserved: std::sync::atomic::AtomicU64,
+        released: Mutex<Vec<u64>>,
     }
 
     impl FakeWorkers {
@@ -629,6 +689,10 @@ mod tests {
             ));
             self.live.lock().unwrap().insert(task);
             Ok(())
+        }
+
+        fn release(&self, task: u64) {
+            self.released.lock().unwrap().push(task);
         }
     }
 
@@ -825,10 +889,13 @@ mod tests {
         assert_eq!(
             open_pull(&g).following.waiting.as_deref(),
             Some(
-                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5): \
-                 waiting for it to connect again"
+                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5): it \
+                 keeps the round running, waiting for the boss to come back; waiting for it to \
+                 connect again"
             )
         );
+        // #2848: the boss names it to its worker as it connects, for the worker to keep it.
+        assert_eq!(waited(&g.profile, now + 150), [("laptop-id".into(), 100)]);
 
         // Once it is, the same task on the same worker is waited for again, even with another
         // worker listed first, and no round is used.
@@ -840,13 +907,31 @@ mod tests {
         );
         assert_eq!(restarted.sent(), [("laptop".into(), 1, Some(100), head)]);
         let rejoined = repair(&g);
-        assert_eq!((rejoined.round, rejoined.away_unix), (1, 0));
+        assert_eq!(
+            (rejoined.round, rejoined.away_unix, rejoined.rejoined_unix),
+            (1, 0, now + 180)
+        );
+        assert_eq!(
+            open_pull(&g).following.waiting.as_deref(),
+            Some(
+                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5), \
+                 rejoined after the boss restarted"
+            )
+        );
         assert!(
             tend(&g, &github, &restarted, MergeMode::Ask, now + 240)
                 .await
                 .is_empty()
         );
         assert_eq!(restarted.sent().len(), 1);
+        assert_eq!(
+            open_pull(&g).following.waiting.as_deref(),
+            Some(
+                "failed GitHub checks need to be fixed: laptop repairs it (round 1 of 5), \
+                 rejoined after the boss restarted: fixing the failed check docs-lint"
+            )
+        );
+        assert!(restarted.released.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1493,13 +1578,21 @@ mod tests {
         }
         assert!(restarted.sent().is_empty());
         assert_eq!(repair(&g).state, RepairState::Running);
+        assert_eq!(
+            waited(&g.profile, now + 30 + AWAY),
+            [("laptop-id".into(), 100)]
+        );
         let gone = now + 60 + AWAY;
+        // #2848: past AWAY it is no longer named to its worker for a restart.
+        assert!(waited(&g.profile, gone).is_empty());
         assert!(
             tend(&g, &github, &restarted, MergeMode::Ask, gone)
                 .await
                 .is_empty()
         );
         assert!(restarted.sent().is_empty());
+        // Its worker, if it connects, is told to stop the round the boss no longer waits for.
+        assert_eq!(*restarted.released.lock().unwrap(), [100]);
         let waiting = repair(&g);
         assert_eq!(
             (

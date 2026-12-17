@@ -123,6 +123,11 @@ pub const STEP_REPLAY_GRACE: Duration = Duration::from_secs(120);
 pub const STEP_NAMED_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How long a requester waits for a peer running its plan step, in awake time.
 pub(crate) const STEP_TASK_GRACE: Duration = Duration::from_secs(900);
+/// How long a worker keeps a lessons repair (#2848) while its requester is away, and its result
+/// for the requester to collect: as long as the boss waits for the worker to connect again
+/// (see [`crate::repo_lessons::REPAIR_AWAY`]). Once the requester is back, as long as it waits
+/// for the requester to send a repair it named again.
+const REPAIR_WAIT: Duration = Duration::from_secs(crate::repo_lessons::REPAIR_AWAY);
 
 /// Maximum number of recipients in a single private message.
 pub const MAX_PRIVATE_CHAT_PEERS: usize = 64;
@@ -238,6 +243,11 @@ pub struct AgentConfig {
     /// connects, so the peer keeps them until the runs send them again, however slow the
     /// restart.
     pub kept_steps: Vec<(EndpointId, u64)>,
+    /// The lessons repair rounds this agent's lessons pull requests still wait for, by the
+    /// peer each runs on, read from the lessons stores before it starts (#2848): it names
+    /// them to each peer as it connects, as [`AgentConfig::kept_steps`], so the peer keeps
+    /// them until the boss rejoins them, however slow the restart.
+    pub kept_repairs: Vec<(EndpointId, u64)>,
     /// How much awake time to wait for a peer running a plan step to come back.
     pub step_task_grace: Duration,
     /// How long its plans' placement skips a peer for a model the peer's provider refused
@@ -363,6 +373,7 @@ impl AgentConfig {
             step_replay_grace: STEP_REPLAY_GRACE,
             step_named_wait: STEP_NAMED_WAIT,
             kept_steps: Vec::new(),
+            kept_repairs: Vec::new(),
             step_task_grace: STEP_TASK_GRACE,
             model_refusal_wait: crate::model_refusals::DEFAULT_WAIT,
             task_ids: None,
@@ -994,6 +1005,18 @@ fn is_plan_step(origin: Option<&Origin>) -> bool {
     origin.is_some_and(|origin| origin.step.is_some())
 }
 
+/// Whether `task`, part of `origin`, is a round of its requester's lessons repair (#2848), which
+/// this agent keeps through its requester's restart: one its requester says is, that repairs a
+/// lessons pull request. A plan step never is.
+fn is_repair(task: &LlmTask, origin: Option<&Origin>) -> bool {
+    !is_plan_step(origin)
+        && origin.is_some_and(|origin| origin.repair.is_some())
+        && task
+            .pull_request
+            .as_ref()
+            .is_some_and(|ask| ask.lessons.is_some())
+}
+
 /// How long an ordinary task's result is kept to answer a re-sent request.
 const RECENT_RESULTS: Duration = Duration::from_secs(600);
 
@@ -1009,6 +1032,12 @@ struct RecentResult {
     message: Message,
     at: tokio::time::Instant,
     plan_step: bool,
+    /// A lessons repair's round (#2848): kept for its requester as long as [`REPAIR_WAIT`].
+    repair: bool,
+    /// For a repair's: the reconnect that started the wait for its requester to ask for it again
+    /// or name it, and the reconnect it was named on (see [`ServedTask::named`]).
+    awaiting_replay: Option<u64>,
+    named: Option<u64>,
     /// The model sessions it ran: their logs stay while it waits for its requester.
     sessions: crate::housekeeping::SessionIds,
 }
@@ -1017,6 +1046,8 @@ impl RecentResult {
     fn is_recent(&self, step_retention: Duration) -> bool {
         let retention = if self.plan_step {
             step_retention
+        } else if self.repair {
+            REPAIR_WAIT
         } else {
             RECENT_RESULTS
         };
@@ -1039,11 +1070,15 @@ struct ServedTask {
     /// Keep a stopping task (without its sender) until its result is ready.
     cancel: Option<oneshot::Sender<TaskStop>>,
     plan_step: bool,
+    /// A lessons repair's round (#2848): kept through its requester's restart as a plan step
+    /// is, for up to [`REPAIR_WAIT`], without being one.
+    repair: bool,
     label: Option<String>,
     /// The reconnect that started the wait for the requester to ask again.
     awaiting_replay: Option<u64>,
     /// The reconnect on which the requester named it as a step its kept runs still wait for
-    /// (#1991): it waits for it past the grace, up to [`STEP_NAMED_WAIT`].
+    /// (#1991), or as a repair it still waits for (#2848): it waits for it past the grace, up to
+    /// [`STEP_NAMED_WAIT`] ([`REPAIR_WAIT`] for a repair).
     named: Option<u64>,
     /// The branch it follows a pull request from, for a pull request step.
     branch: Option<String>,
@@ -1282,6 +1317,10 @@ struct Inner {
     /// connects until a run sends the step again or lets it go (see
     /// [`AgentConfig::kept_steps`]).
     named_steps: Mutex<HashMap<u64, EndpointId>>,
+    /// The lessons repair rounds its lessons pull requests still wait for at each peer, named
+    /// to the peer as it connects until the boss rejoins them or lets them go (see
+    /// [`AgentConfig::kept_repairs`]).
+    named_repairs: Mutex<HashMap<u64, EndpointId>>,
     /// When this agent started: a step a kept run sent again that its peer stopped soon after
     /// is sent again (see [`Agent::restarted_within`]).
     started: tokio::time::Instant,
@@ -1558,6 +1597,13 @@ impl Agent {
             named_steps: Mutex::new(
                 config
                     .kept_steps
+                    .iter()
+                    .map(|(peer, task_id)| (*task_id, *peer))
+                    .collect(),
+            ),
+            named_repairs: Mutex::new(
+                config
+                    .kept_repairs
                     .iter()
                     .map(|(peer, task_id)| (*task_id, *peer))
                     .collect(),
@@ -2345,8 +2391,20 @@ impl Agent {
     /// a run that doesn't go on after the restart: each one's peer, if connected, is told to
     /// stop it, rather than keep it until its wait runs out. Returns the ones it let go of.
     pub fn release_kept_steps(&self, task_ids: &[u64]) -> Vec<u64> {
+        self.release_named(&self.inner.named_steps, task_ids)
+    }
+
+    /// Lets go of lessons repair rounds this agent named to their workers (see
+    /// [`AgentConfig::kept_repairs`]) that its lessons pull requests no longer wait for
+    /// (#2848), such as a round that ended while its worker stayed away: each one's worker, if
+    /// connected, is told to stop it. Returns the ones it let go of.
+    pub fn release_kept_repairs(&self, task_ids: &[u64]) -> Vec<u64> {
+        self.release_named(&self.inner.named_repairs, task_ids)
+    }
+
+    fn release_named(&self, named: &Mutex<HashMap<u64, EndpointId>>, task_ids: &[u64]) -> Vec<u64> {
         let released: Vec<(u64, EndpointId)> = {
-            let mut named = self.inner.named_steps.lock().unwrap();
+            let mut named = named.lock().unwrap();
             task_ids
                 .iter()
                 .filter_map(|id| named.remove(id).map(|peer| (*id, peer)))
