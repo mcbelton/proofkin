@@ -4560,6 +4560,27 @@ lists those that make it wait first, then the shared docs, apart.
     answer. The drafter keeps each as your decision and writes it
     in the plan as a `// decision:` line, which every later redraft keeps ([Decisions the
     plan keeps](#draft-decisions)). So an answer from round 1 still holds in round 3.
+  - **A clear break starts a new session** (issue #2894). Answers belong to one piece of
+    work, so **Describe** drops the earlier ones, and sends no `earlier_answers`, only on a
+    clear break:
+    - the issue field names another issue, or is cleared;
+    - the goal is emptied before you type a new one;
+    - you press **Start over**, the button in **Describe** that starts a new drafting
+      session by hand and drops the earlier answers. It shows once a draft has asked you
+      something or you have earlier answers.
+
+    Editing the goal's words keeps the earlier answers. When answers are dropped,
+    **Describe** says so in a status line: *Your answers to the draft for #N aren't sent
+    with this one*, or *Your answers to the earlier draft aren't sent with this one* when
+    there is no issue. The line stays until the next draft. So replacing the plan in the
+    editor with a draft for another issue never sends the first issue's answers, and the new
+    plan carries none of them as `// decision:` lines. That holds too when you change the
+    issue while a draft is still being written: answers to the questions it comes back with
+    go only with a draft for its issue.
+  - **Discard matches the editor as it opened.** After **Back to the conversation** ›
+    **Discard changes**, the draft the browser keeps matches the plan editor as it opened,
+    so **Describe** opens on the issue the editor opened with (from **Board items** or an
+    issue), or with no issue. It never brings back an older kept issue.
   - **Closing the editor ends the session.** The answers live only in the open editor's
     memory: closing it clears them, and Proofkin keeps them nowhere else, not in the
     browser's storage or cookies and not on the agent. Opening it again starts a new session
@@ -10961,7 +10982,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   you changed hasn't run or been scheduled, the editor's footer says **Unsaved changes to
   this plan**, the browser asks before the tab closes or reloads, and leaving the editor
   (its **Back**, the browser's Back, another screen) asks **Discard your changes to the plan?**:
-  **Keep editing** stays, **Discard changes** puts the plan back as it opened. The kept plan
+  **Keep editing** stays, **Discard changes** puts the plan back as it opened, Describe's
+  fields too. A draft started from Board items opens on that item's issue, so Discard keeps
+  it, and never brings back the issue of an older kept draft (#2894). The kept plan
   is forgotten once it runs, is scheduled or is discarded; a run that fails keeps it, and the
   page stays, saying so.
   As you type a plan, in Plan mode and in the editor's Text view, each part has its color:

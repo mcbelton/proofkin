@@ -1049,6 +1049,9 @@ async function submitPlanDraft(e) {
   if (planDrafting || button.disabled) return;
   const error = $("#plan-draft-error");
   error.textContent = "";
+  // Another issue named, or none, since the session's last draft: a new session (#2894), so
+  // nothing below sends the other issue's answers.
+  planDraftIssueChanged();
   const editor = $("#plan-editor-text");
   const plan = editor.value.trim();
   const note = $("#plan-draft-note-field").hidden ? "" : $("#plan-draft-note").value.trim();
@@ -1128,10 +1131,17 @@ async function submitPlanDraft(e) {
     const drafted = await api("/api/plans/draft", { method: "POST", body: JSON.stringify(body) });
     // The model wrote this plan: it no longer comes from a playbook.
     state.playbook = null;
-    // The answers it got join the session's earlier ones, unless the editor closed meanwhile,
-    // which ended that session; and its problems the editor's check can't find stay with it.
+    // The answers it got join the session's earlier ones, unless the editor closed or another
+    // session started meanwhile, which ended that session; and its problems the editor's check
+    // can't find stay with it, and the note that the answers before it went is done. The plan
+    // and questions it shows belong to the issue (or goal) this draft was for (#2894), even
+    // when a break started another session while it ran, so their answers go only with it.
     planDraftRemember(session, answers);
-    if (session === planDraftEarlier()) planDraftFlag(drafted);
+    if (session === planDraftEarlier()) {
+      planDraftFlag(drafted);
+      planDraftSessionNote("");
+    }
+    planDraftEarlier.owner = { issue: body.issue ?? "", goal };
     showPlanDraftEarlier();
     editor.value = drafted.plan;
     editor.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1195,6 +1205,7 @@ function showPlanDraftQuestions(questions) {
       }));
   }));
   box.hidden = !questions.length || !$("#plan-editor-text").value.trim();
+  syncPlanDraftRestart();
 }
 
 /// The owner's answers to the questions Describe shows, as POST /api/plans/draft takes them
@@ -1210,8 +1221,9 @@ function planDraftAnswers() {
 /// The questions and answers of the drafting session's earlier rounds (#2728), oldest first, as
 /// POST /api/plans/draft takes them (`earlier_answers`, each {question, answer}): every draft
 /// sends them all again, with the answers on show, so the model keeps each decision. A session
-/// lasts while the plan editor shows: they live in this page's memory only, never in the
-/// browser's storage or on the agent, and go as it closes (endPlanDraftSession).
+/// lasts while the plan editor shows, until a clear break starts another (planDraftStartOver,
+/// #2894): they live in this page's memory only, never in the browser's storage or on the
+/// agent, and go as it ends (endPlanDraftSession).
 function planDraftEarlier() {
   planDraftEarlier.list ??= [];
   return planDraftEarlier.list;
@@ -1228,18 +1240,89 @@ function showPlanDraftEarlier() {
   $("#plan-draft-earlier-list").replaceChildren(...earlier.map(({ question, answer }) => el("li", {},
     el("p", { class: "draft-earlier-q" }, ...wholeWords(question)),
     el("p", { class: "draft-earlier-a", text: answer }))));
+  syncPlanDraftRestart();
 }
 
 /// The plan editor closed: its drafting session ends (#2728). The earlier answers, the
 /// questions on show with what was typed in them, and the last draft's problems are forgotten,
-/// so the editor opens next on a new session; the plan keeps its `// decision:` lines.
+/// so the editor opens next on a new session; the plan keeps its `// decision:` lines. A new
+/// session started in the open editor (planDraftStartOver) ends the old one here too.
 function endPlanDraftSession() {
   planDraftEarlier.list = [];
+  planDraftEarlier.owner = null;
   planDraftFlag.kept = null;
+  planDraftSessionNote("");
   showPlanDraftQuestions([]);
   const box = $("#plan-draft-earlier");
   if (box) box.open = false;
   showPlanDraftEarlier();
+}
+
+/// What the drafting session's answers belong to (#2894): { issue, goal } of its last draft,
+/// `issue` as POST /api/plans/draft got it ("" for none); null before its first draft.
+function planDraftOwner() {
+  return planDraftEarlier.owner ?? null;
+}
+
+/// The issue or work item `typed` names, as a draft sends it ("#1", "owner/repo#1",
+/// "ado:organization/project#1"); what is typed, trimmed, when it names none.
+function planDraftIssueKey(typed) {
+  const text = String(typed ?? "").trim();
+  const item = planText.namedWorkItem(text);
+  if (item) return planText.workItemRef(item);
+  const reference = planText.namedIssue(text);
+  return reference ? planText.issueRef(reference) : text;
+}
+
+/// Starts a new drafting session in the open editor (#2894), on a clear break only: another
+/// issue named, or none (planDraftIssueChanged), the goal emptied (planDraftGoalTyped), or
+/// Start over. The session ends (endPlanDraftSession), so the next draft sends none of its
+/// answers, and when it had any, Describe says so until the next draft finishes; a break that
+/// leaves none behind keeps what an earlier one said. Nothing to do before the session's first
+/// draft.
+function planDraftStartOver() {
+  const owner = planDraftOwner();
+  if (!owner) return;
+  const answered = planDraftEarlier().length > 0 || planDraftAnswers().length > 0;
+  const said = $("#plan-draft-session-note")?.textContent ?? "";
+  endPlanDraftSession();
+  planDraftSessionNote(!answered ? said : owner.issue
+    ? `Your answers to the draft for ${owner.issue} aren't sent with this one`
+    : "Your answers to the earlier draft aren't sent with this one");
+}
+
+/// Describe's line saying a new session left the earlier answers behind; "" empties it.
+function planDraftSessionNote(text) {
+  const line = $("#plan-draft-session-note");
+  if (line && line.textContent !== text) line.textContent = text;
+}
+
+/// Describe's issue field changed, or Draft plan was pressed: naming another issue than the
+/// session's drafts were for, or none when they named one, starts a new session.
+function planDraftIssueChanged() {
+  const owner = planDraftOwner();
+  if (owner && planDraftIssueKey($("#plan-draft-issue")?.value) !== owner.issue) planDraftStartOver();
+}
+
+/// The goal was typed in: emptied, when the session's last draft had one, it starts a new
+/// session; changing its words keeps the session's answers.
+function planDraftGoalTyped() {
+  if (planDraftOwner()?.goal && !$("#plan-draft-goal").value.trim()) planDraftStartOver();
+}
+
+/// Start over shows while the session has answers or questions to leave behind.
+function syncPlanDraftRestart() {
+  const button = $("#plan-draft-restart");
+  if (!button) return;
+  const asked = Boolean($("#plan-draft-questions-list")?.querySelector("textarea"));
+  const show = Boolean(planDraftOwner()) && (planDraftEarlier().length > 0 || asked);
+  if (button.hidden === show) button.hidden = !show;
+}
+
+/// Start over: a new session, the goal focused for what the next draft should do.
+function planDraftRestartClicked() {
+  planDraftStartOver();
+  $("#plan-draft-goal").focus();
 }
 
 /// Adds `answers`, the latest round's, to `session`, the drafting session's earlier answers, in

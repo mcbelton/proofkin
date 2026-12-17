@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-SESSION-BREAK-2894",
+      "area": "plans",
+      "claim": "Plan › Draft with a model… records which issue (or, with none, which goal) a drafting session's answers belong to, and starts a new session only on a clear break: the issue field names another issue or is cleared, the goal is emptied before a new one is typed, or the owner presses Start over in Describe. The next Draft plan then sends no earlier_answers and none of the answers on show, so replacing the plan never sends another issue's answers, even when the issue changes while a draft for the first one runs, and Describe says so in a status line until that draft finishes: \"Your answers to the draft for #N aren't sent with this one\", or \"Your answers to the earlier draft aren't sent with this one\" with no issue. Changing the goal's words, with the same issue or none, keeps the earlier answers.",
+      "tests": [
+        "ui::plan_draft_starts_a_new_session_when_the_issue_changes_the_goal_is_emptied_or_on_start_over"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-DISCARD-ISSUE-2894",
+      "area": "plans",
+      "claim": "A draft started from Board items names the item's issue in Describe as the plan editor opens, and the draft kept in the browser follows at once. After Back to the conversation › Discard changes, Describe and the kept draft are the editor as it opened, with that issue, and the editor opens again on it, never on an issue of an older kept draft.",
+      "tests": [
+        "ui::plan_draft_discard_after_a_board_item_draft_keeps_its_issue_not_an_older_kept_one"
+      ]
+    }
+  ]
+}
