@@ -414,6 +414,7 @@ pub(super) fn step_view(
         chat: None,
         asked_again: None,
         restart: None,
+        retry: None,
     }
 }
 

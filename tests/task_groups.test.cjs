@@ -150,6 +150,12 @@ function helperCases() {
     [[s("done")], "ended"],
     [[s("cancelled"), s("skipped")], "ended"],
     [[s("done", { paused: { step: true } })], "ended"],
+    // A failed step of a run still going that is tried again with no one asking leaves Needs
+    // you; one whose resume is only offered stays (#2961).
+    [[s("failed", { retry: { kind: "automatic" } }), s("running")], "running"],
+    [[s("failed", { retry: { kind: "queued" } }), s("waiting")], "waiting"],
+    [[s("failed", { retry: { kind: "offer" } }), s("running")], "needs"],
+    [[s("failed", { retry: { kind: "automatic" } }), s("failed"), s("running")], "needs"],
   ];
   for (const [steps, group] of cases) assert.equal(G.taskGroupOf(steps), group, JSON.stringify(steps));
 

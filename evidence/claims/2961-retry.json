@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "STEP-RETRY-2961",
+      "area": "plans",
+      "claim": "While a plan run goes on, each failed step's task carries a retry that says what happens next (issue #2961): kind automatic, queued or offer, the steps it waits_for, mode again or send_back, a time_factor (for queued, as the queued resume asks: 1 for work sent back or no timeout given; else 2 for a step its timeout cancelled and 1 otherwise), timeout_secs for a step its timeout cancelled, and for automatic the try (automatic_n of automatic_of). Automatic comes from the rules the boss applies to a stopped run, shared and not copied: the plan's resume: off, the owner's automatic resumes setting and the tries already used; a step its own timeout cancelled now counts like a machine stop, and the automatic resume runs it again with twice its timeout. A plan whose failed steps are all automatic or queued leaves Needs you; one with a step offered stays there. Turning automatic resumes off turns automatic into offer; queuing a resume makes it queued, with the mode and time it asks (send_back, or again with three times the timeout), and cancelling it makes it offer again. The retry goes once the run ends.",
+      "tests": [
+        "ui::timed_out_step_resumes_automatically_when_independent_step_ends",
+        "ui::retry_offers_queue_when_no_automatic_resume_follows",
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top",
+        "lib::resume::retries::retry_follows_the_rules_of_automatic_resumes",
+        "lib::resume::retries::a_queued_retry_says_the_mode_and_time_its_resume_asks"
+      ]
+    }
+  ]
+}

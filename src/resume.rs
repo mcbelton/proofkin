@@ -40,6 +40,8 @@ use crate::workiq::context::WorkContext;
 use crate::workiq::notice::Notifier;
 
 pub mod automatic;
+pub mod queued;
+pub mod retries;
 
 /// The longest note the owner may add for the steps a failed step's work goes back to, in
 /// characters.
@@ -182,20 +184,25 @@ pub struct Automatic {
 }
 
 impl Automatic {
-    /// Only runs whose failures are all machine stops can be resumed unattended. With the
-    /// resume, why the run stopped.
-    pub(crate) fn after(run: &RunRecord) -> Result<Option<(Self, String)>, String> {
+    /// Only runs whose failures are all machine stops or timeouts can be resumed unattended:
+    /// whether run `id`, whose steps ended as `ended` says, is, after the automatic resume
+    /// `earlier` (the one that made it, if one did); with the resume, why the run stopped. A
+    /// run still going passes only the steps that ended: the rest are taken to end well (#2961).
+    pub(crate) fn of_steps<'a>(
+        id: &str,
+        ended: impl IntoIterator<Item = (&'a Step, &'a StepState)>,
+        earlier: Option<&Self>,
+    ) -> Result<Option<(Self, String)>, String> {
         let mut first = None;
         let mut avoid = BTreeMap::new();
-        for record in &run.steps {
-            match &record.state {
+        for (step, state) in ended {
+            match state {
                 StepState::Done { .. } | StepState::Skipped { .. } => {}
                 StepState::Failed {
                     peer,
                     machine_stop: Some(why),
                     ..
                 } => {
-                    let step = &record.step;
                     if let (Target::Squad(_), Some(peer)) = (&step.target, peer) {
                         avoid.insert(step.id.clone(), peer.clone());
                     }
@@ -211,30 +218,56 @@ impl Automatic {
                         )
                     });
                 }
+                // Its timeout cancelled it: it runs again with twice the time (see
+                // [`Self::ask`]).
+                StepState::Failed { error, .. }
+                    if step.availability.is_none() && TimedOut::of_error(error).is_some() =>
+                {
+                    let timeout = TimedOut::of_error(error).map_or(0, |t| t.timeout);
+                    first.get_or_insert_with(|| {
+                        format!(
+                            "{} took longer than its timeout={}",
+                            step.id,
+                            plan::timeout_text(timeout)
+                        )
+                    });
+                }
                 _ => return Ok(None),
             }
         }
         let Some(reason) = first else { return Ok(None) };
         let max = AUTO_DELAYS.len();
-        let try_number = run
-            .automatic_resume
-            .as_ref()
-            .map_or(1, |a| a.try_number.saturating_add(1));
+        let try_number = earlier.map_or(1, |a| a.try_number.saturating_add(1));
         if try_number > max {
             return Err(format!(
-                "run {} needs the owner: {reason}; {max} automatic resumes already tried",
-                run.id
+                "run {id} needs the owner: {reason}; {max} automatic resumes already tried"
             ));
         }
         let automatic = Self {
             try_number,
-            message: format!(
-                "resumed run {} automatically: {reason}; try {try_number} of {max}",
-                run.id
-            ),
+            message: format!("resumed run {id} automatically: {reason}; try {try_number} of {max}"),
             avoid,
         };
         Ok(Some((automatic, reason)))
+    }
+
+    /// What the automatic resume of stopped run `run` asks: each step its timeout cancelled
+    /// runs again with twice the timeout it ran with, at most the 7 days a `timeout=` may be;
+    /// the rest run again where the plan put them.
+    pub(crate) fn ask(run: &RunRecord) -> Ask {
+        let steps = run
+            .steps
+            .iter()
+            .filter_map(|record| {
+                let StepState::Failed { error, .. } = &record.state else {
+                    return None;
+                };
+                let timed_out = TimedOut::of_error(error)?;
+                let timeout = Some(plan::timeout_text(timed_out.doubled()));
+                Some((record.step.id.clone(), GoOn::Again { on: None, timeout }))
+            })
+            .collect();
+        Ask { steps, note: None }
     }
 
     pub(crate) fn delay(&self) -> Duration {

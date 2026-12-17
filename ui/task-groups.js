@@ -2,7 +2,8 @@
 // resume it, ui/plan-family.js) and each task on its own is one item, in the group its newest
 // run says: Needs you (a failed or paused step, a held merge, a sign-off or question waiting for
 // the owner, a plan whose start waits for its owner or for an overlap; not a failed run a later
-// plan superseded by doing its work, #2785), Running, Waiting
+// plan superseded by doing its work, #2785, nor a failed step an automatic or queued resume
+// follows while its run goes on, #2961), Running, Waiting
 // (queued, or waiting for plans, pull requests or a slot), then Ended (done, cancelled or
 // resumed), whose work that ended before today is in "Ended before today". A group shows its
 // count ("2 of 5" while filters or the find hide some) and collapses; what is collapsed is kept
@@ -67,10 +68,18 @@ function taskGroupNoLongerNeeded(steps) {
   return Boolean(run && superseded?.some((x) => x.id === run));
 }
 
+/** Whether failed step `s` goes on by itself while its run goes on (#2961): an automatic
+ * resume follows it, or its owner queued one. */
+function taskGroupRetryFollows(s) {
+  return s.retry?.kind === "automatic" || s.retry?.kind === "queued";
+}
+
 /** The group of the work whose newest run is `steps` (a task: [it]): needs, running, waiting or
- * ended. */
+ * ended. A failed step that an automatic or queued resume follows doesn't need its owner. */
 function taskGroupOf(steps) {
-  const failed = steps.some((s) => s.status === "failed") && !taskGroupNoLongerNeeded(steps);
+  const going = steps.some(taskGroupGoing);
+  const failed = steps.some((s) => s.status === "failed" && !(going && taskGroupRetryFollows(s)))
+    && !taskGroupNoLongerNeeded(steps);
   if (failed || steps.some(taskGroupWaitsForYou)) return "needs";
   const shown = (s) => (typeof shownStatus === "function" ? shownStatus(s) : s.status);
   if (steps.some((s) => shown(s) === "running")) return "running";

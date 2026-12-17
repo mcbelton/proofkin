@@ -184,7 +184,9 @@ name or number that changes.
 
 While the boss runs, it resumes a run whose failed steps all stopped for the machine: a
 peer stopped or went offline, a model run or check stopped (such as a timeout or an
-out-of-memory error), or GitHub refused a pull request push after its retries.
+out-of-memory error), or GitHub refused a pull request push after its retries, or its own
+`timeout=` cancelled it (#2961). A step its timeout cancelled runs again with twice the
+timeout it ran with, at most 7 days (`timeout=1h` runs again with `timeout=2h`, then `4h`).
 
 - It waits **5 minutes** before the first resume and **20 minutes** before the second.
   After two, it tells the owner if the run stops again.
@@ -231,6 +233,11 @@ It never resumes on its own:
   `message`).
 - A resume that is scheduled but hasn't started is kept as `auto-resume.pending` in the
   run's folder. Nothing else shows it until it starts.
+- While the run still goes on, each of its failed steps says what comes next (`retry` on the
+  step's task in `GET /api/state`, #2961): `automatic` when the boss will resume it by these
+  rules once the steps in `waits_for` end (with `automatic_n` of `automatic_of`, the try),
+  `queued` when you queued its resume, or `offer` when it waits for you. A plan whose failed
+  steps are all `automatic` or `queued` isn't in **Needs you**.
 
 ### Resuming by hand
 
@@ -244,10 +251,32 @@ with its current one, or `{"how": "again", "timeout": "2h"}` for the step).
 A resume by hand takes over a pending automatic one: the boss's retry is dropped
 (`automatic resume of run <id> was turned off or taken over`).
 
+### A failed step while its run goes on
+
+A failed step can't be resumed until its run stops, but it needn't wait for you (#2961). Its
+card says what comes next:
+
+- Where an automatic resume will follow, it says so and names the step it waits for, for
+  example `Tries again when add ends (automatic resume 1 of 2), with twice the time` (a
+  step its timeout cancelled runs again with twice its timeout). The plan isn't under
+  **Needs you**.
+- Otherwise it offers **Try again when the run stops**. That queues a resume with the
+  choices of the **Resume…** dialog: the step, **Run it again** or **Send its work back**,
+  and a new timeout. Proofkin makes the resume once the run's last step ends; the card
+  names the step it waits for. The queued resume replaces the automatic one, is kept across
+  a restart of the boss, and can be cancelled on the card. A plan waiting on it isn't under
+  **Needs you** either.
+- In the API, `POST /api/runs/{id}/queued-resume` queues it (the body of
+  `POST /api/runs/{id}/resume`) and `DELETE /api/runs/{id}/queued-resume` cancels it. When
+  the boss makes it, the feed says `Made the resume queued for run <id>: run <next>`; if it
+  can't, `run <id> needs the owner: could not make its queued resume: <why>`. Cancelling the
+  run drops the queued resume too.
+
 A run is resumed once. A second resume is refused:
 
 - `run <id> was already resumed in run <next>`: resume the newer run instead.
-- `run <id> is still going: it can be resumed once it has stopped`
+- `run <id> is still going: it can be resumed once it has stopped` (queue the resume with
+  **Try again when the run stops** instead, [above](#a-failed-step-while-its-run-goes-on))
 - `run <id> is being resumed by run <next>, which is still going`
 - `every step of run <id> is done: there is nothing to resume`
 - `run <id> is another agent's: only the agent that ran it resumes it`
