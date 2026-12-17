@@ -6,7 +6,8 @@ use super::*;
 impl Tracker {
     /// Closes the run issues left open whose sub-issues are all closed now (see
     /// [`TrackerConfig::open_runs`]); returns those it closed. Keeps the rest in
-    /// `config.open_runs` (the caller saves it), but not those closed already, nor an issue
+    /// `config.open_runs` (the caller saves it), with those a run in this process still works
+    /// on (see [`WorkingIssues`] and [`IN_USE`]), but not those closed already, nor an issue
     /// a person named (see [`made_by_a_run`]) that an earlier version kept there: a run
     /// never closes one.
     pub async fn settle(&mut self) -> Result<Vec<u64>> {
@@ -35,6 +36,13 @@ impl Tracker {
                 continue;
             };
             if !issue.open || !made_by_a_run(issue) {
+                continue;
+            }
+            // A run still works on it: it closes when that run ends.
+            if self.api.working().runs(&self.config.host, &issue.repo, n) > 0
+                || step_in_use(&self.config.host, &issue.repo, n)
+            {
+                open.push(n);
                 continue;
             }
             let (completed, total) = issue.summary;
@@ -283,11 +291,17 @@ fn waiting_head(v: &Value) -> Option<(u64, String, String, bool)> {
     ))
 }
 
-/// The run issues a sync closed and what the open ones wait for.
+/// The run issues a sync closed, what the open ones wait for, and the new issues it put on
+/// the board (see [`Tracker::add_new_issues`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Synced {
     pub closed: Vec<u64>,
     pub waiting: Vec<WaitingRun>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<Added>,
+    /// What went wrong putting new issues on the board; the sync did the rest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -296,6 +310,9 @@ pub struct SyncResult {
     pub main: Synced,
     pub tasks: Option<Synced>,
     pub other: Vec<RepositoryRuns>,
+    /// What the one-time cleanup did on this sync, if it ran (see [`super::clean_up`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<super::Cleaned>,
 }
 
 #[derive(Debug, Serialize)]
@@ -307,8 +324,11 @@ pub struct RepositoryRuns {
     pub error: Option<String>,
 }
 
-/// Settles run issues and reads what the ones still open wait for in each repository.
+/// Settles run issues and reads what the ones still open wait for in each repository, after
+/// the one-time cleanup of what earlier releases left on the trackers, the first time (see
+/// [`super::clean_up`]).
 pub async fn sync(profile: &Profile) -> Result<SyncResult> {
+    let cleanup = super::clean_up(profile).await;
     let (main, tasks, other) = tokio::join!(
         sync_slot(profile, Slot::Main),
         sync_slot(profile, Slot::Tasks),
@@ -318,6 +338,7 @@ pub async fn sync(profile: &Profile) -> Result<SyncResult> {
         main: main.context("syncing the tracker")?.unwrap_or_default(),
         tasks: tasks.context("syncing the tasks tracker")?,
         other: other?,
+        cleanup,
     })
 }
 
@@ -327,7 +348,17 @@ async fn sync_slot(profile: &Profile, slot: Slot) -> Result<Option<Synced>> {
     };
     let closed = settle_tracker(&OpenRuns::Linked(slot.path(profile)), &mut tracker).await?;
     let waiting = tracker.waiting().await?;
-    Ok(Some(Synced { closed, waiting }))
+    let (added, problems) =
+        match add_new_to(&slot.path(profile), &tracker, chrono::Utc::now()).await {
+            Ok(new) => (new.added, new.problems),
+            Err(e) => (Vec::new(), vec![format!("{e:#}")]),
+        };
+    Ok(Some(Synced {
+        closed,
+        waiting,
+        added,
+        problems,
+    }))
 }
 
 pub async fn waiting_other(profile: &Profile) -> Result<Vec<RepositoryRuns>> {
@@ -587,6 +618,7 @@ mod tests {
                     pull_requests: vec![12],
                 }],
             }],
+            ..Synced::default()
         };
         assert_eq!(
             serde_json::to_value(&synced).unwrap(),

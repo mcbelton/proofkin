@@ -238,7 +238,8 @@ function resumeCardLine(r) {
 
 /** The Resume… button of a stopped run (`runId`); `details`, its run's details if known;
  * `continuedBy`, a plan going on that builds on the run's work (see planContinuedBy), which
- * it names and asks about first. */
+ * it names and asks about first. A run a later plan superseded (planSupersededBy, #2785) is no
+ * longer needed: it asks first too. */
 function resumeButton(runId, details = null, continuedBy = null) {
   return el("button", {
     "data-icon": "run",
@@ -246,7 +247,10 @@ function resumeButton(runId, details = null, continuedBy = null) {
     title: "A new run of the same plan: what finished is reused, the rest runs",
     onclick: async (e) => {
       const opener = e.currentTarget;
-      if (continuedBy != null && !await planContinuedConfirm(continuedBy, runId)) return;
+      const superseded = typeof planSupersededBy === "function" ? planSupersededBy(runId) : null;
+      if (continuedBy != null) {
+        if (!await planContinuedConfirm(continuedBy, runId)) return;
+      } else if (superseded && !await planSupersededConfirm(superseded, runId)) return;
       openResumeDialog(runId, opener, details);
     },
   }, "Resume…");

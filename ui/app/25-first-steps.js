@@ -1129,7 +1129,9 @@ function planNode(planId, steps, plans = null) {
         const status = resumedIn != null ? `Resumed in plan ${resumedIn}` : taskStatusText(s);
         const review = reviewText(s);
         const stepPause = s.paused?.step;
-        const chipText = [stepPause ? "Paused" : null, s.approval_wait ? status : null, review]
+        // A step that goes on in a later run says where, and goes there (#2785).
+        const goesOn = resumedIn != null ? `in plan ${resumedIn}` : null;
+        const chipText = [stepPause ? "Paused" : null, s.approval_wait ? status : null, goesOn, review]
           .filter(Boolean).join(" · ");
         const redo = s.approval_wait?.kind !== "redo" ? s.redo : null;
         const pausedBy = stepPause ? `paused by ${stepPause.by}` : null;
@@ -1138,12 +1140,13 @@ function planNode(planId, steps, plans = null) {
         // Its name starts with what it shows, its step, peer and review in words, then says
         // how it stands.
         const said = [s.approval_wait ? null : status, pausedBy, redo?.note, progress].filter(Boolean).join(", ");
+        const reveal = goesOn && typeof taskGroupsReveal === "function";
         const chip = el("button", {
           type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
           "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
-          "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. Show it`,
-          onclick: () => showStep(s.id),
+          "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
+          onclick: reveal ? () => taskGroupsReveal(`plan:${resumedIn}`) : () => showStep(s.id),
         }, el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "mono", text: s.step }),
         // Spaces keep its words apart for screen readers; the chip, a flex box, draws none.
         " ", el("span", { class: "chip-who", text: s.target }),
@@ -1154,7 +1157,7 @@ function planNode(planId, steps, plans = null) {
           : chip;
       }))));
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
-  const cancellation = !active && steps.find((s) => s.status === "cancelled" && s.output)?.output;
+  const stopStep = active ? null : steps.find((s) => s.status === "cancelled" && s.output);
   // Its owner paused it (#1035): every step's card carries who and when.
   const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
@@ -1164,6 +1167,10 @@ function planNode(planId, steps, plans = null) {
   // In a family, only the newest run offers Resume…: an earlier one links to where it goes on.
   const resume = resumeOffer(steps, state.tasks, state.runs);
   const resumeParts = planResumeParts(fam ?? { id: planId, steps, children: [] }, plans, resume);
+  // A stopped run whose work goes on in another plan leads with that plan, and how it stopped
+  // is history under it (#2785).
+  const goesOn = active || typeof planGoesOn !== "function" ? null
+    : planGoesOn(fam ?? { id: planId, steps, children: [] }, plans, resume, state.runSuperseded ?? []);
   const head = el("div", { class: "plan-head" },
     el("span", {
       class: "task-title",
@@ -1203,9 +1210,10 @@ function planNode(planId, steps, plans = null) {
     tabindex: "-1",
   },
     head, active && !lead ? planUrgentWaitLine(planId, steps) : null, priority.error ?? null,
+    goesOn ? planGoesOnLine(goesOn) : null,
     el("p", { class: "task-meta", text: lead ? `${summary}. Your team runs it; ${lead} sees each step as it goes.` : summary }),
     resumeParts.basis ?? null,
-    cancellation ? cancellationLine(cancellation) : null,
+    stopStep ? cancellationLine(goesOn ? planStopHistory(stopStep) : stopStep.output) : null,
     planPause && active ? pausedLine(planPause, "No step that hasn't started starts until you resume the plan; steps already running finish.") : null,
     ...(active && !lead ? planWaitParts(planId, steps) : []),
     fam && (child || fam.children.length) ? null : resumeCardLine(resume), resumeParts.line, bar, graph,

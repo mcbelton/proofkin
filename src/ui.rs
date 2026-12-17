@@ -118,10 +118,10 @@ use documents::{
     preview_root,
 };
 use github::{
-    GithubLoginBody, add_to_board, cancel_github_flow, github_copilot_review, github_flow,
-    github_grant, github_sign_in_new, github_state, link_tracker, settle_tracked_runs,
-    sync_tracker, tracker_close, tracker_issue, tracker_item_tree, tracker_items, tracker_repo,
-    tracker_state, tracker_suggest, unlink_tracker,
+    GithubLoginBody, add_to_board, board_add_state, cancel_github_flow, github_copilot_review,
+    github_flow, github_grant, github_sign_in_new, github_state, link_tracker, preview_board_add,
+    settle_tracked_runs, stop_board_add, sync_tracker, tracker_close, tracker_issue,
+    tracker_item_tree, tracker_items, tracker_repo, tracker_state, tracker_suggest, unlink_tracker,
 };
 use kept_tasks::{first_task_id, keep_tasks, load_tasks};
 use live::{events_stream, live_stream, page_keep_alive, page_stream, state};
@@ -766,6 +766,8 @@ struct Shared {
     /// The linked repositories' clones the feed was told this boss reads as they are (#1576,
     /// see [`tell_kept_clones`]).
     kept_clones: crate::github::clones::Notices,
+    /// Add existing issues running on the tracker's board, or the last one (#2814).
+    board_adds: crate::tracker::BoardAdds,
 }
 
 #[derive(Clone)]
@@ -859,6 +861,34 @@ struct ReadRunLists {
     links: Vec<crate::runs::RunLinks>,
     /// With automatic resumes on: the owner's setting is read on each answer.
     auto_resumes: Vec<crate::resume::automatic::PendingResume>,
+    /// The saved runs a later plan superseded, each with that plan (see [`superseded_list`]).
+    superseded: Vec<Value>,
+}
+
+/// Each saved run in `profile`'s runs that a later plan superseded (#2785), as the tracker
+/// finds them (see [`crate::tracker::superseded_by`]): `{ id, by: { run, plan, pulls },
+/// issues }`, `pulls` the pull requests that plan merged and `issues` those of its work the run
+/// was on, each `{ number, url }`. A stopped plan's card leads with the plan its work went on
+/// in, and a failed one says it is no longer needed.
+fn superseded_list(profile: &Profile) -> Vec<Value> {
+    fn refs<'a>(items: impl Iterator<Item = (u64, &'a str)>) -> Vec<Value> {
+        items
+            .map(|(number, url)| json!({ "number": number, "url": url }))
+            .collect()
+    }
+    crate::tracker::superseded_by(&profile.runs_dir())
+        .into_iter()
+        .map(|(id, found)| {
+            let by = &found.by;
+            let pulls = refs(by.pulls.iter().map(|(n, url)| (*n, url.as_str())));
+            let issues = refs(found.issues.iter().map(|i| (i.number, i.url.as_str())));
+            json!({
+                "id": id,
+                "by": { "run": by.run, "plan": by.plan, "pulls": pulls },
+                "issues": issues,
+            })
+        })
+        .collect()
 }
 
 impl RunLists {
@@ -877,6 +907,7 @@ impl RunLists {
         let lists = Arc::new(ReadRunLists {
             links,
             auto_resumes,
+            superseded: superseded_list(profile),
         });
         let mut kept = self.kept.lock().unwrap();
         if kept.changes == changes {
@@ -1373,16 +1404,16 @@ impl Shared {
         self.broadcast_peers();
     }
 
-    /// The run links and the pending automatic resumes (see [`RunLists`]), as `profile`'s
-    /// settings now leave them.
-    fn run_lists(&self, profile: &Profile) -> (Value, Value) {
+    /// The run links, the pending automatic resumes (see [`RunLists`]), as `profile`'s
+    /// settings now leave them, and the runs a later plan superseded (see [`superseded_list`]).
+    fn run_lists(&self, profile: &Profile) -> (Value, Value, Value) {
         let lists = self.run_lists.now(profile);
         let auto_resumes = if profile.config.auto_resume_off {
             json!([])
         } else {
             json!(lists.auto_resumes)
         };
-        (json!(lists.links), auto_resumes)
+        (json!(lists.links), auto_resumes, json!(lists.superseded))
     }
 
     fn publish_peers(&self, changed_only: bool) {
@@ -1772,6 +1803,7 @@ async fn start_inner(
         ideas,
         capacity: reviews,
         kept_clones: crate::github::clones::Notices::default(),
+        board_adds: crate::tracker::BoardAdds::default(),
     });
     let history = shared.agent.upgrade_activity();
     let last_upgrade_event = history.last().map_or(0, |event| event.sequence);
@@ -2560,7 +2592,13 @@ async fn start_inner(
         .route("/api/tracker/items/tree", get(tracker_item_tree))
         .route("/api/tracker/repo", get(tracker_repo))
         .route("/api/tracker/issues/{number}", get(tracker_issue))
-        .route("/api/tracker/add", post(add_to_board))
+        .route(
+            "/api/tracker/add",
+            get(board_add_state)
+                .post(add_to_board)
+                .delete(stop_board_add),
+        )
+        .route("/api/tracker/add/preview", post(preview_board_add))
         .route("/api/tracker/sync", post(sync_tracker))
         .route("/api/tracker/suggest", post(tracker_suggest))
         .route("/api/tracker/close", post(tracker_close))
@@ -3578,6 +3616,71 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2785: the run lists `GET /api/state` and `GET /api/runs` answer name the plan
+    /// that superseded a stopped run, as the tracker finds it when it closes that run's step
+    /// issues (see [`crate::tracker::superseded_by`]): plan 4's run, cancelled on issue #10,
+    /// with plan 7, which did #10's work and merged pull request #9. Plan 7's own run isn't
+    /// named, and neither is plan 5's, stopped on an issue no plan did.
+    #[test]
+    fn the_run_lists_name_the_plan_that_superseded_a_stopped_run() {
+        use crate::tracker::{IssueRef, TrackedRun};
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        let pull = "https://github.com/acme/app/pull/9";
+        let issue = |number: u64| IssueRef {
+            number,
+            url: format!("https://github.com/acme/app/issues/{number}"),
+        };
+        let text = "fix @worker:app issue=#10 Fix it\nship after fix pr @worker:app";
+        let cancelled = || StepState::Cancelled {
+            peer: None,
+            by: "boss".into(),
+            why: None,
+        };
+        let done = |output: String| StepState::Done {
+            peer: "worker".into(),
+            output,
+            evidence: None,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let save = |id: &str, plan: u64, work: u64, own: u64, states: Vec<(&str, StepState)>| {
+            let parsed = Plan::parse(text).unwrap();
+            let states: BTreeMap<String, StepState> = states
+                .into_iter()
+                .map(|(step, state)| (step.to_owned(), state))
+                .collect();
+            let mut record = RunRecord::new("boss", "id", text, &parsed, &states, 0);
+            record.id = id.into();
+            record.plan = Some(plan);
+            record.finished_unix = plan;
+            record.tracked = Some(TrackedRun {
+                repo: Some("acme/app".into()),
+                issue: Some(issue(own)),
+                steps: BTreeMap::from([("fix".to_owned(), issue(work))]),
+                ..TrackedRun::default()
+            });
+            record.save(&runs).unwrap();
+        };
+        save("r1", 4, 10, 11, vec![("fix", cancelled())]);
+        save("r3", 5, 20, 13, vec![("fix", cancelled())]);
+        let merged = format!("Pull request #9 was merged: {pull}");
+        let fixed = vec![("fix", done("Fixed.".into())), ("ship", done(merged))];
+        save("r2", 7, 10, 12, fixed);
+
+        let by = json!({ "run": "r2", "plan": 7, "pulls": [{ "number": 9, "url": pull }] });
+        let issues = json!([{ "number": 10, "url": issue(10).url }]);
+        assert_eq!(
+            superseded_list(&profile),
+            [json!({ "id": "r1", "by": by, "issues": issues })]
+        );
+    }
 
     /// A running run's checkpoint keeps each running step's peer and what it last said it
     /// does, written when that changes (not for the model's activity alone) and dropped once

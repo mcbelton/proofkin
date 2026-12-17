@@ -67,6 +67,8 @@ pub(super) struct FakeIssue {
     pub(super) parent_repo: Option<&'static str>,
     pub(super) item: Option<String>,
     pub(super) status: Option<String>,
+    /// Its item's Agent field.
+    pub(super) agent: Option<String>,
     /// A pull request (merged, if closed and `merged`).
     pub(super) pr: bool,
     pub(super) merged: bool,
@@ -82,6 +84,9 @@ pub(super) struct FakeIssue {
     /// (neither is in `comments`).
     pub(super) records: Vec<String>,
     pub(super) starts: Vec<String>,
+    /// Who filed it, and their association with the repository; none: the account, its
+    /// owner.
+    pub(super) author: Option<(&'static str, &'static str)>,
 }
 
 /// GitHub as far as tracking uses it: issues, sub-issues and a board, with every
@@ -92,6 +97,11 @@ pub(super) struct Fake {
     pub(super) calls: Mutex<Vec<(String, Value)>>,
     pub(super) no_project_scope: bool,
     pub(super) review_column: bool,
+    /// The board's statuses are Proofkin's: Backlog, Ready, In Progress, In review and Done
+    /// (else Todo, In progress, In review and Done).
+    pub(super) ready_board: bool,
+    /// The issues its runs work on now (runs in other tests have their own).
+    pub(super) working: WorkingIssues,
     /// The next requests that add to the board fail with a 502, having carried out
     /// their adds (true) or not (false).
     pub(super) add_failures: Mutex<std::collections::VecDeque<bool>>,
@@ -111,6 +121,10 @@ pub(super) struct Fake {
     pub(super) label_fails: bool,
     /// Creating an issue with a label or an issue type fails.
     pub(super) refuse_marks: bool,
+    /// Issues GitHub refuses comments on, by number.
+    pub(super) refuse_comments: Vec<u64>,
+    /// Issues whose board status GitHub refuses to set, by number.
+    pub(super) refuse_statuses: Mutex<Vec<u64>>,
     /// Issues GitHub refuses to make, by title: why, and it answers `issue: null`.
     pub(super) refuse_titles: Vec<(&'static str, &'static str)>,
     /// Issues GitHub makes, by title, but answers with an error of their own saying it failed
@@ -193,11 +207,38 @@ const STATUSES: &[(&str, &str)] = &[
     ("o-done", "Done"),
 ];
 
+/// Proofkin's board's statuses (see [`Fake::ready_board`]).
+const READY_STATUSES: &[(&str, &str)] = &[
+    ("o-backlog", "Backlog"),
+    ("o-ready", "Ready"),
+    ("o-prog", "In Progress"),
+    ("o-rev", "In review"),
+    ("o-done", "Done"),
+];
+
 impl Fake {
+    fn statuses(&self) -> &'static [(&'static str, &'static str)] {
+        if self.ready_board {
+            READY_STATUSES
+        } else {
+            STATUSES
+        }
+    }
+
     pub(super) fn with(issues: &[FakeIssue]) -> Arc<Fake> {
         Arc::new(Fake {
             issues: Mutex::new(issues.iter().map(|i| (i.number, i.clone())).collect()),
             review_column: true,
+            ..Fake::default()
+        })
+    }
+
+    /// [`Fake::with`], on a board with Proofkin's statuses (see [`Fake::ready_board`]).
+    pub(super) fn ready(issues: &[FakeIssue]) -> Arc<Fake> {
+        Arc::new(Fake {
+            issues: Mutex::new(issues.iter().map(|i| (i.number, i.clone())).collect()),
+            review_column: true,
+            ready_board: true,
             ..Fake::default()
         })
     }
@@ -399,6 +440,9 @@ impl Fake {
             }
             "addComment" => {
                 let n: u64 = s("subjectId").trim_start_matches('I').parse().unwrap_or(0);
+                if self.refuse_comments.contains(&n) {
+                    return json!({ "__error": "Something went wrong while executing your query" });
+                }
                 if let Some(issue) = issues.get_mut(&n) {
                     issue.comments.push((s("body"), true));
                 }
@@ -455,17 +499,32 @@ impl Fake {
                 json!({ "item": { "id": item } })
             }
             "updateProjectV2ItemFieldValue" => {
+                let n: u64 = s("itemId").trim_start_matches("PVTI").parse().unwrap();
                 if let Some(option) = input
                     .pointer("/value/singleSelectOptionId")
                     .and_then(Value::as_str)
                 {
-                    let n: u64 = s("itemId").trim_start_matches("PVTI").parse().unwrap();
-                    let name = STATUSES.iter().find(|(id, _)| *id == option).unwrap().1;
+                    if self.refuse_statuses.lock().unwrap().contains(&n) {
+                        return json!({ "__error": "Something went wrong while executing your query" });
+                    }
+                    let name = self.statuses().iter().find(|(id, _)| *id == option);
                     let issue = issues.get_mut(&n).unwrap();
-                    issue.status = Some(name.to_owned());
+                    issue.status = Some(name.unwrap().1.to_owned());
                     if self.auto_close_done && option == "o-done" {
                         issue.open = false;
                     }
+                }
+                if let Some(agent) = input.pointer("/value/text").and_then(Value::as_str)
+                    && let Some(issue) = issues.get_mut(&n)
+                {
+                    issue.agent = Some(agent.to_owned());
+                }
+                json!({ "clientMutationId": null })
+            }
+            "clearProjectV2ItemFieldValue" if input["fieldId"] == "F-agent" => {
+                let n: u64 = s("itemId").trim_start_matches("PVTI").parse().unwrap();
+                if let Some(issue) = issues.get_mut(&n) {
+                    issue.agent = None;
                 }
                 json!({ "clientMutationId": null })
             }
@@ -522,6 +581,17 @@ impl Fake {
         self.issues.lock().unwrap()[&n].status.clone()
     }
 
+    pub(super) fn agent(&self, n: u64) -> Option<String> {
+        self.issues.lock().unwrap()[&n].agent.clone()
+    }
+
+    /// When issue or pull request `n` was filed, as the `NewIssues` query answers: ten
+    /// minutes after the one before it.
+    pub(super) fn created(n: u64) -> chrono::DateTime<chrono::Utc> {
+        let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        start.with_timezone(&chrono::Utc) + chrono::TimeDelta::minutes(10 * n as i64)
+    }
+
     pub(super) fn open(&self, n: u64) -> bool {
         self.issues.lock().unwrap()[&n].open
     }
@@ -558,7 +628,8 @@ impl Api for Fake {
                 ));
             }
             "Board" => {
-                let options: Vec<Value> = STATUSES
+                let options: Vec<Value> = self
+                    .statuses()
                     .iter()
                     .filter(|(id, _)| self.review_column || *id != "o-rev")
                     .map(|(id, name)| json!({ "id": id, "name": name }))
@@ -721,6 +792,45 @@ impl Api for Fake {
                 let nodes: Vec<Value> = numbers.into_iter().map(|n| self.item_json(n)).collect();
                 json!({ "repository": { "list": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": nodes } } })
             }
+            "NewIssues" => {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(("NewIssues".into(), variables.clone()));
+                let first = variables["first"].as_u64().unwrap() as usize;
+                let start: usize = variables["after"]
+                    .as_str()
+                    .map_or(0, |cursor| cursor.parse().unwrap());
+                let labels = self.labels.lock().unwrap().clone();
+                let (_, login) = self.viewer.unwrap_or(("U1", "alice"));
+                let issues = self.issues.lock().unwrap();
+                let newest: Vec<&FakeIssue> = issues.values().rev().filter(|i| !i.pr).collect();
+                let nodes: Vec<Value> = newest
+                    .iter()
+                    .skip(start)
+                    .take(first)
+                    .map(|i| {
+                        let names: Vec<Value> = i
+                            .labels
+                            .iter()
+                            .map(|id| {
+                                let name = labels.iter().find(|(l, _)| l == id).map_or(id, |l| &l.1);
+                                json!({ "name": name })
+                            })
+                            .collect();
+                        let (author, association) = i.author.unwrap_or((login, "OWNER"));
+                        json!({ "id": format!("I{}", i.number), "number": i.number, "title": i.title,
+                                "state": if i.open { "OPEN" } else { "CLOSED" },
+                                "author": { "login": author }, "authorAssociation": association,
+                                "createdAt": Fake::created(i.number).to_rfc3339(),
+                                "labels": { "nodes": names },
+                                "projectItems": { "nodes": i.item.iter().map(|item| json!({ "id": item, "project": { "id": "P1" },
+                                    "status": i.status.as_ref().map(|name| json!({ "name": name })) })).collect::<Vec<_>>() } })
+                    })
+                    .collect();
+                let end = start + nodes.len();
+                json!({ "repository": { "issues": { "pageInfo": { "hasNextPage": end < newest.len(), "endCursor": end.to_string() }, "nodes": nodes } } })
+            }
             "BoardItems" => {
                 let issues = self.issues.lock().unwrap();
                 let nodes: Vec<Value> = variables["ids"]
@@ -736,6 +846,29 @@ impl Api for Fake {
                     })
                     .collect();
                 json!({ "nodes": nodes })
+            }
+            "CleanupItems" => {
+                let issues = self.issues.lock().unwrap();
+                let nodes: Vec<Value> = issues
+                    .values()
+                    .filter_map(|i| {
+                        let item = i.item.as_ref()?;
+                        let content = if i.pr {
+                            json!({ "__typename": "PullRequest" })
+                        } else {
+                            json!({ "__typename": "Issue", "id": format!("I{}", i.number),
+                                "number": i.number, "state": if i.open { "OPEN" } else { "CLOSED" },
+                                "url": format!("https://github.com/acme/app/issues/{}", i.number),
+                                "repository": { "nameWithOwner": "acme/app" } })
+                        };
+                        Some(json!({ "id": item, "isArchived": false,
+                            "status": i.status.as_ref().map(|s| json!({ "name": s })),
+                            "agent": i.agent.as_ref().map(|a| json!({ "text": a })),
+                            "content": content }))
+                    })
+                    .collect();
+                json!({ "node": { "items": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": nodes } } })
             }
             "MergeCommit" => {
                 let number = variables["number"].as_u64().unwrap();
@@ -865,6 +998,10 @@ impl Api for Fake {
     fn pacer(&self) -> Option<Arc<Pacer>> {
         self.pacer.clone()
     }
+
+    fn working(&self) -> &WorkingIssues {
+        &self.working
+    }
 }
 
 pub(super) fn config() -> TrackerConfig {
@@ -877,6 +1014,7 @@ pub(super) fn config() -> TrackerConfig {
         }),
         open_runs: Vec::new(),
         hide_plan_details: false,
+        new_issues: NewIssues::default(),
     }
 }
 

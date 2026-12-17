@@ -182,9 +182,10 @@ async function cardCases() {
   // The earlier run's failed step shows resumed, linking to the run that took it up.
   assert.match(chip(10, "b").className, /\bresumed\b/);
   assert.doesNotMatch(chip(10, "b").className, /\bfailed\b/);
-  // Named with what it shows first, its step and where it ran, then how it stands.
-  assert.equal(chip(10, "b").textContent, "b local");
-  assert.equal(chip(10, "b").getAttribute("aria-label"), "b, local: Resumed in plan 20. Show it");
+  // Named with what it shows first, its step, where it ran and the plan it goes on in, then
+  // how it stands; it goes to that plan (#2785).
+  assert.equal(chip(10, "b").textContent, "b local in plan 20");
+  assert.equal(chip(10, "b").getAttribute("aria-label"), "b, local, in plan 20: Resumed in plan 20. Go to plan 20");
   const stepCard = card(10).querySelector('[data-task="12"]');
   assert.equal(stepCard.querySelector(".status").className, "status resumed");
   const link = stepCard.querySelector('a[href="#plan-20"]');

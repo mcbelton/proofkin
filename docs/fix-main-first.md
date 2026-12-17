@@ -209,6 +209,24 @@ run on main.
 
 With Fix main first off, nothing is held.
 
+## When main is green again
+
+Each try at a fix is a plan on the issue, and a try that failed or was cancelled leaves its step
+issues open, which keeps its run's issue open (#2813). Once the plan the boss started for the
+issue has ended, a plan on the issue passed with its pull requests merged, and main's latest run
+of the workflow passed, the boss's next look resolves the issue:
+
+- it closes as not planned the step issues that earlier plans on the issue left open when they
+  didn't pass, each with a comment naming the plan that did the work (as a run that passes
+  does, see [Earlier runs that didn't pass](troubleshooting.md#a-tracked-runs-step-issues));
+- it comments **Resolved** on the issue, naming that plan, its pull requests and main's run
+  that passed, and closes it;
+- the earlier plans' run issues then close as completed once nothing under them is open.
+
+The feed and the audit log say so. While main still fails, or a plan on the issue still runs,
+nothing is closed. An issue that closed already (the fix's pull request or the workflow closed
+it) has its leftover step issues closed the same way.
+
 ## The revert
 
 If no fix merged within a limit after the boss found main really broken (the issue is still

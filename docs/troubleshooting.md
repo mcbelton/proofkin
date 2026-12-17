@@ -1246,10 +1246,103 @@ it with `track: #N`: a run closes only an issue it made. These stay as they are:
 - one whose step's work waits for a pull request the run didn't open;
 - one a person reopened after the run closed it.
 
+**Earlier runs that didn't pass.** Runs on the same issue, such as
+[Fix main first](fix-main-first.md)'s tries on a `P0` issue, each make step issues, and those of a
+run that failed or was cancelled would keep the issue from closing. So when a run that passed
+ends and its pull requests merged, it also closes as not planned the step issues still open
+that earlier ended runs on its issue (its `track: #N`, or an issue a step names with
+`issue=#N`) made, when those runs didn't pass (#2813). It leaves alone the runs it resumes,
+other runs that passed, a running plan's step issues, closed issues and sub-issues a person
+made. Each gets a comment naming the plan that did the work:
+
+```text
+⏭️ Plan 137 (run `20261206-101500-1a2b3`) passed and pull request #12 merged, doing the work plan 136 (run `20261205-235915-688d4`) was for. That run ended without finishing it, so its step `check` won't be done: this issue is closed as not planned.
+```
+
+The earlier run's issue then closes as completed once nothing under it is open, as below.
+
+**Left over from before the fix.** Runs that ended before the release that fixes #2813 left
+such step issues open, and issues *In progress* on the board after their plan ended. The first
+`proofkin tracker sync --profile boss` (or **Check now** on the **Tracker** card) after the
+upgrade cleans them up once: it closes those step issues as not planned, as above, and takes
+each open issue *In progress* that no running plan on this agent works on back to the status it
+had before its last plan (*Ready* if that isn't known), clearing its `Agent` field and, when
+its last plan is known, commenting what it merged and left. One that none of this agent's runs
+worked on but whose `Agent` names someone stays: it may be another agent's plan. It reports
+what it did in the feed
+(or the command's output). It is recorded in the profile's `tracker-cleanups.json` once it ran
+with no problem; after a problem, such as a run kept for a restart that can't be read (then it
+changes nothing), the next sync tries again. To run it again, remove `"2813"` from that file.
+
 A run's issue left open for its sub-issues is closed once they all are, checked every 10
 minutes by a running agent: the **Tracker** card lists it under *Left open until their
 sub-issues close*, and **Check now** (`proofkin tracker sync --profile boss`) closes what can
 be closed at once.
+
+### Leftover step issues, board status and new issues
+
+These rules keep the tracker true to the plans that ran
+([#2813](https://github.com/mcbelton/proofkin/issues/2813),
+[#2785](https://github.com/mcbelton/proofkin/issues/2785),
+[#2814](https://github.com/mcbelton/proofkin/issues/2814)).
+
+**A plan that finishes an issue's work closes the leftovers of earlier runs.** Earlier runs on
+the same issue can leave step issues open: a step that failed, one skipped after another step
+failed, or one a later run superseded. They stay "back to do" and would keep the parent open
+for ever. When a plan finishes the issue's work, those step issues of the earlier failed,
+skipped or superseded runs are closed **as not planned**. Each gets a comment naming the plan
+that did the work, and the parent issue then closes as above.
+
+**A resolved incident closes with its stale step issues.** When a *Fix main first* incident is
+resolved and main is green again, its open step issues from failed or skipped runs close the
+same way, as not planned, with a comment naming the plan, and the incident's issue closes
+with them.
+
+**"In progress" means a plan works on the issue now.** When a plan ends and its issue stays
+open, because only part of it merged, the issue goes back to the board status it had before
+the plan started (*Ready* when that isn't known) and its *Agent* is cleared. A comment says
+what merged and what is left. It no longer shows *In progress* with an agent's name when no
+plan works on it.
+
+**One-time cleanup after an upgrade.** The first tracker sync after upgrading runs a one-time
+cleanup of the issues already stuck this way: leftover step issues of work another plan
+finished, and issues still *In progress* with no plan working on them. It runs on
+`proofkin tracker sync --profile boss` or the **Tracker** card's **Check now**, not on the
+running agent's periodic check. An issue *In progress* that none of this agent's runs worked
+on, but whose *Agent* names someone, stays as it is: on a board several agents share, it may be
+another agent's plan, running now.
+
+**A stopped plan's card leads with where its work is.** When a stopped run goes on in another
+plan, through a resume or a continuation (`base=`), its card's first line says so (*Its work
+goes on in plan 2393 · ship runs there on belton-cpc3-peer2*). How it stopped (*Earlier, ship
+was cancelled by you at 11:08 PM.*) is history under it, and the step's chip reads *in plan
+2393*, goes to that plan, and has a ring instead of a coloured dot on the old card. A failed
+run is *No longer needed* when a later plan on its issue (its own, or one its steps name with
+`issue=#N`) passed with its pull requests merged: the plan the tracker names when it closes
+the run's leftover step issues. Its card says which issues and plan (*No longer needed: #2698
+fixed by plan 2312 (#2707)*), keeps its evidence and leaves *Needs you*. **Resume…** then asks
+first. Nothing changes in what the runs did or keep.
+
+**Issues filed outside Proofkin reach the board.** Each time the tracker looks, the tracked
+repository's open issues filed since its last look, such as ones made with `gh issue create`,
+go on the board as *Ready*, so **Board items** lists them. Only issues filed by the tracker's
+account or by someone who can push to the repository (its owner, members and collaborators)
+go on it: an issue anyone else files, as anyone can on a public repository, stays off the
+board, and **Add existing issues** with its number adds it. The first look after linking only
+notes where it is. `proofkin tracker link <owner/repo> --new-issues label:<name>` narrows this
+to issues with that label, and `--new-issues off` turns it off.
+
+**Add existing issues asks what to add.** It says first how many items it will add, and
+offers:
+
+- the open issues that aren't on the board (the default);
+- the issue numbers you type, such as `2804, 2805`, and only those (the `numbers` of
+  `POST /api/tracker/add`);
+- everything: every issue and pull request.
+
+While it runs, it shows its progress (*Added 182 of 410…*) and keeps going if you leave the
+page. When it ends, the result stays, and it says what was added: *Added 410 items: 7 open
+issues to Ready, 403 closed ones to Done.*
 
 ## Slow work and overload
 

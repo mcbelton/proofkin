@@ -67,6 +67,7 @@ impl Run {
             problems: self.problems.clone(),
             record: self.record.comment.clone(),
             late: self.late.kept(),
+            status_before: Some(self.previous.clone().unwrap_or_default()),
         }
     }
 
@@ -426,9 +427,16 @@ impl Run {
         let (plan_issues, comments) =
             texts::PlanIssues::of(&tracker, plan, &steps, &mut problems).await;
         let texts = IssueTexts::from(plan_issues.texts(&tracker.config, plan));
+        // Found In progress with no run here working on it, it had none (#2523).
+        let before = run_issue
+            .status
+            .clone()
+            .filter(|name| !tracker.status_is(name, Status::InProgress));
+        let (working, previous) = Working::hold(&tracker, &run_issue, before);
         let mut run = Run {
             issue: StepIssue::from(&run_issue),
-            previous: run_issue.status.clone(),
+            previous,
+            working,
             own_issue: made_by_a_run(&run_issue),
             continues,
             texts,
@@ -784,18 +792,19 @@ impl Run {
     }
 
     /// Ends the run on its issue: the verdict, then done (nothing left to merge), in
-    /// review (its steps' work waits for pull requests) or back where it was (to do if that
-    /// was Done and the issue is open: the board would close it). An issue a person named
-    /// (`track: #N`, see [`made_by_a_run`]), or one continuing it, always goes back where it
-    /// was, and stays open. A run that passed once the pull requests of its steps merged
-    /// first closes its own step issues they left open (see [`Run::close_merged`]).
+    /// review (its steps' work waits for pull requests, on a board with an In review status)
+    /// or back where it was before the run
+    /// set it In progress (to do if that was Done and the issue is open: the board would close
+    /// it), with its Agent field cleared and, if it stays open, a comment saying what merged
+    /// and what is left (see [`left_comment`]). While another run works on it, as its issue or
+    /// a step's, it stays open and In progress (#2813), and closes once settled (see
+    /// [`Tracker::settle`]). An issue a person named (`track: #N`, see [`made_by_a_run`]), or one
+    /// continuing it, always goes back where it was, and stays open. A run that passed once
+    /// the pull requests of its steps merged first closes its own step issues they left open
+    /// (see [`Run::close_merged`]), and the step issues that ended runs on its issues left
+    /// open, as not planned (see [`Run::close_superseded`]).
     pub(super) async fn finish(&mut self, run: &RunRecord) {
-        let succeeded = run.passed()
-            || (run.claims.is_empty()
-                && run
-                    .steps
-                    .iter()
-                    .all(|s| matches!(s.state, StepState::Done { .. })));
+        let succeeded = superseding::succeeded(run);
         self.record.verdict = Some((run.passed(), run.verdict_line()));
         self.record.ended = Some(crate::runs::unix_now());
         self.edit_record().await;
@@ -805,17 +814,6 @@ impl Run {
             &self.tracker.login,
             self.record.comment.as_ref().map(|c| c.url.as_str()),
         );
-        if succeeded && !self.own_issue {
-            let why = match self.continues {
-                Some(n) => format!("continues #{n}"),
-                None => format!("was named with `track: #{}`", self.issue.number),
-            };
-            comment += &format!(
-                "\n\nThis issue stays open: a run closes only an issue it made (`track: <title>`, \
-                 or no `track:`), and this one {why}, so it may hold other work."
-            );
-        }
-        let mut ops = vec![tracking_comment(&self.issue.id, &comment)];
         let now = match self.tracker.issues(&[self.issue.number]).await {
             Ok(mut now) => now.remove(&self.issue.number),
             Err(e) => {
@@ -833,6 +831,7 @@ impl Run {
             let own = self.own_step_issues(subs);
             ours.extend(own.iter().map(|(_, issue)| issue.id.clone()));
             closed = self.close_merged(run, &own, &pulls).await;
+            closed.extend(self.close_superseded(pulls).await);
         }
         let open_subs: Vec<String> = subs
             .iter()
@@ -840,35 +839,79 @@ impl Run {
             .map(|s| s.id.clone())
             .collect();
         // A run that passed leaves its own issue open only while some of its sub-issues
-        // are: in review if they are all its own steps' (waiting for pull requests), else
-        // back where it was (other work). Either way it is closed once they all are.
+        // are: in review if they are all its own steps' (waiting for pull requests) and the
+        // board has an In review status, else back where it was (other work). Either way it
+        // is closed once they all are. While another run works on it, as its issue or a
+        // step's, it stays open and In progress: In progress means a plan works on it now
+        // (#2813). The run gives up its hold first, so of runs that end at once only the last
+        // finds none.
+        let others =
+            self.working.release() || self.claim.others_use(&self.issue.repo, self.issue.number);
         let closes = succeeded && self.own_issue;
-        let keep_open = closes && !open_subs.is_empty();
-        let status = if closes && open_subs.is_empty() {
+        let keep_open = closes && (!open_subs.is_empty() || others);
+        let no_review = self
+            .tracker
+            .board
+            .as_ref()
+            .and_then(|b| b.status.as_ref())
+            .is_some_and(|f| f.exact(Status::InReview).is_none());
+        let mut ops = Vec::new();
+        let status = if others {
+            None
+        } else if closes && open_subs.is_empty() {
             ops.push(op(
                 "closeIssue",
                 "CloseIssueInput",
                 json!({ "issueId": self.issue.id, "stateReason": "COMPLETED" }),
             ));
             Some(Status::Done)
-        } else if closes && open_subs.iter().all(|n| ours.contains(n)) {
+        } else if closes && !no_review && open_subs.iter().all(|n| ours.contains(n)) {
             Some(Status::InReview)
         } else {
             None
         };
-        if let Some(item) = self.issue.item.clone() {
-            let set = match status {
-                Some(status) => self.tracker.status_op(&item, status),
-                // Back where it was, but to do instead of Done while the issue is open: the
-                // board's workflow would close it (#801).
-                None => self
-                    .previous
-                    .as_deref()
-                    .filter(|name| !(open && self.tracker.status_is(name, Status::Done)))
-                    .and_then(|name| self.tracker.status_named_op(&item, name))
-                    .or_else(|| self.tracker.status_op(&item, Status::Todo)),
+        // Back where it was, unless another run works on it too. One left open says what
+        // merged and what is left.
+        let back = status.is_none() && !others;
+        if back && open {
+            let to = self
+                .issue
+                .item
+                .as_ref()
+                .and_then(|_| self.tracker.earlier_status(self.previous.as_deref(), open));
+            comment += &format!(
+                "\n\n{}",
+                left_comment(
+                    run,
+                    &|step| self.steps.get(step).map(|i| i.number),
+                    &pulls_merged(run),
+                    to.as_deref()
+                )
+            );
+        }
+        if succeeded && !self.own_issue {
+            let why = match self.continues {
+                Some(n) => format!("continues #{n}"),
+                None => format!("was named with `track: #{}`", self.issue.number),
             };
-            ops.extend(set);
+            comment += &format!(
+                "\n\nThis issue stays open: a run closes only an issue it made (`track: <title>`, \
+                 or no `track:`), and this one {why}, so it may hold other work."
+            );
+        }
+        ops.insert(0, tracking_comment(&self.issue.id, &comment));
+        if let Some(item) = self.issue.item.clone() {
+            match status {
+                Some(status) => ops.extend(self.tracker.status_op(&item, status)),
+                // To do instead of Done while the issue is open: the board's workflow would
+                // close it (#801).
+                None if back => ops.extend(self.tracker.back_from_in_progress_ops(
+                    &item,
+                    self.previous.as_deref(),
+                    open,
+                )),
+                None => {}
+            }
         }
         self.apply_ops("RunEnd", ops, "ending the run's issue")
             .await;
@@ -901,6 +944,88 @@ impl Run {
                     self.problem(format!("settling earlier runs: {err:#}"));
                 }
             }
+        }
+    }
+
+    /// Closes as not planned the step issues that ended runs on its issues left open, the runs
+    /// this one superseded by passing with its pull requests (`pulls`) merged (see
+    /// [`superseded_runs`]): those on its own issue, or on an issue one of its steps names
+    /// (`issue=#N`). A superseded run's own issue goes to the run issues settled below, which
+    /// close once all their sub-issues are. Returns the ids of the step issues it closed.
+    async fn close_superseded(&mut self, pulls: Vec<Merged>) -> Vec<String> {
+        let Some(runs_dir) = self.record.info.runs.clone() else {
+            return Vec::new();
+        };
+        let named = self
+            .record
+            .plan
+            .steps
+            .iter()
+            .filter(|s| s.issue.is_some())
+            .filter_map(|s| self.steps.get(&s.id));
+        let on: Vec<IssueRef> = std::iter::once(&self.issue)
+            .chain(named)
+            .map(|i| IssueRef {
+                number: i.number,
+                url: i.url.clone(),
+            })
+            .collect();
+        let by = DoneBy {
+            run: self.run_id.clone(),
+            plan: self.record.info.plan,
+            resumes: self.record.info.resumes.as_ref().map(|r| r.run.clone()),
+            pulls: pulls.into_iter().map(|p| (p.number, p.url)).collect(),
+            finished: None,
+        };
+        let (on_runs, done_by) = (on.clone(), by.clone());
+        let found =
+            tokio::task::spawn_blocking(move || superseded_runs(&runs_dir, &on_runs, &done_by))
+                .await
+                .unwrap_or_default();
+        let mut ids = Vec::new();
+        for earlier in found {
+            match superseding::close_superseded(&self.tracker, &earlier, &by).await {
+                Ok(closed) => {
+                    ids.extend(closed.ids);
+                    for problem in closed.problems {
+                        self.problem(problem);
+                    }
+                    if let Some(n) = closed.run_issue.filter(|n| *n != self.issue.number) {
+                        // Run issues settle in their own repository's store: one in another
+                        // repository than this run's tracker can't be kept here.
+                        let repo = earlier
+                            .repo
+                            .as_deref()
+                            .or_else(|| Some(earlier.issue.as_ref()?.location()?.1))
+                            .unwrap_or_default();
+                        if repo.eq_ignore_ascii_case(&self.tracker.config.repo) {
+                            self.settle_later(n);
+                        } else {
+                            self.problem(format!(
+                                "{repo}#{n}, the issue of {}, is in another repository than this \
+                                 run's: close it once all its sub-issues are",
+                                run_name(earlier.plan, &earlier.run)
+                            ));
+                        }
+                    }
+                }
+                Err(err) => self.problem(format!(
+                    "closing the step issues of {} left open: {err:#}",
+                    run_name(earlier.plan, &earlier.run)
+                )),
+            }
+        }
+        ids
+    }
+
+    /// Adds run issue `number` to those settled once all their sub-issues are closed (see
+    /// [`settle_tracker`]).
+    fn settle_later(&mut self, number: u64) {
+        let Some(store) = self.open_runs.clone() else {
+            return;
+        };
+        if let Err(err) = superseding::keep_to_settle(&store, &self.tracker.config, number) {
+            self.problem(format!("saving the tracker: {err:#}"));
         }
     }
 
@@ -1486,6 +1611,74 @@ pub(super) fn merged_pulls(run: &RunRecord) -> Option<Vec<Merged>> {
         pulls.push(Merged { step, number, url });
     }
     (!pulls.is_empty()).then_some(pulls)
+}
+
+/// The pull requests of `run`'s pull request steps that merged, even when others didn't (see
+/// [`merged_pulls`], which wants them all).
+pub(super) fn pulls_merged(run: &RunRecord) -> Vec<Merged> {
+    run.steps
+        .iter()
+        .filter(|s| s.step.pr)
+        .filter_map(|ended| {
+            let StepState::Done { output, .. } = &ended.state else {
+                return None;
+            };
+            let (number, url, true) = pull_result(output)? else {
+                return None;
+            };
+            let step = ended.step.id.clone();
+            Some(Merged { step, number, url })
+        })
+        .collect()
+}
+
+/// What run `run` says on its issue as it ends, when it leaves the issue open and no other run
+/// works on it (#2813): that no plan works on it now and, if it is on the board, the status it
+/// is back to (`status`); what merged (`pulls`); and what is left: the claims not proven, and
+/// the steps that didn't end done (with their issues' numbers, by step, `steps`).
+pub(super) fn left_comment(
+    run: &RunRecord,
+    steps: &dyn Fn(&str) -> Option<u64>,
+    pulls: &[Merged],
+    status: Option<&str>,
+) -> String {
+    let mut md = match status {
+        Some(status) => format!("No plan works on this issue now: it is back to **{status}**."),
+        None => "No plan works on this issue now.".to_owned(),
+    };
+    let merged: Vec<String> = pulls
+        .iter()
+        .map(|pull| format!("[#{}]({}) (step `{}`)", pull.number, pull.url, pull.step))
+        .collect();
+    md += &match merged.as_slice() {
+        [] => "\n\n**What merged:** no pull request.".to_owned(),
+        _ => format!("\n\n**What merged:** {}.", merged.join(", ")),
+    };
+    let mut left: Vec<String> = run
+        .claim_results()
+        .iter()
+        .filter(|r| r.verdict != crate::runs::Verdict::Proven)
+        .map(|r| format!("- claim `{}`: {}", r.claim.id, r.verdict.label()))
+        .collect();
+    for s in &run.steps {
+        let state = match &s.state {
+            StepState::Done { .. } => continue,
+            StepState::Failed { .. } => "failed",
+            StepState::Skipped { .. } => "skipped",
+            StepState::Cancelled { .. } => "cancelled",
+            _ => "unfinished",
+        };
+        let issue = steps(&s.step.id)
+            .map(|number| format!(" (#{number})"))
+            .unwrap_or_default();
+        left.push(format!("- step `{}`{issue}: {state}", s.step.id));
+    }
+    if left.is_empty() {
+        md += "\n\n**What is left:** nothing of this plan's work.";
+    } else {
+        md += &format!("\n\n**What is left:**\n{}", left.join("\n"));
+    }
+    md
 }
 
 /// Those of `pulls` that have step `step`'s work: its own, or those of the pull request steps
@@ -2157,7 +2350,7 @@ mod tests {
     /// A named issue a run leaves open goes back to any status it had other than Done.
     #[tokio::test]
     async fn a_named_issue_goes_back_to_any_other_earlier_status() {
-        for status in ["Todo", "🏗 In progress", "👀 In review"] {
+        for status in ["Todo", "👀 In review"] {
             let fake = Fake::with(&[named_issue(status)]);
             pass_a_run_on_issue_10(&fake, "acme/earlier", || {}).await;
             assert!(fake.open(10), "{status}");
@@ -2174,6 +2367,214 @@ mod tests {
         pass_a_run_on_issue_10(&fake, "acme/closed", close).await;
         assert!(!fake.open(10));
         assert_eq!(fake.status(10).as_deref(), Some("Done"));
+    }
+
+    /// The comments the account posted on issue #`n` that end a run.
+    fn run_ends(fake: &Fake, n: u64) -> Vec<String> {
+        fake.calls("addComment")
+            .iter()
+            .filter(|c| c["subjectId"] == format!("I{n}").as_str())
+            .filter_map(|c| c["body"].as_str())
+            .filter(|body| body.contains(" ended: **"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// #2813: In Progress on the board means a plan works on the issue now. A plan that merges
+    /// part of an issue that was Ready (one pull request merged, a step failed, so a claim
+    /// isn't proven) leaves it open, back to Ready instead of In Progress, with its Agent field
+    /// cleared, and its one closing comment says what merged and what is left.
+    #[tokio::test]
+    async fn a_plan_that_merges_part_of_a_ready_issue_leaves_it_ready_with_no_agent_and_says_what_is_left()
+     {
+        let fake = Fake::ready(&[named_issue("Ready")]);
+        let tracker = TrackerConfig {
+            repo: "acme/partly".into(),
+            ..config()
+        };
+        let text = "claim: C-1 The parser is fixed\n\
+                    claim: C-2 The parser is documented\n\
+                    track: #10\n\
+                    fix @worker:app verify=test claims=C-1 Fix the parser\n\
+                    ship after fix pr @worker:app\n\
+                    docs @worker:app claims=C-2 Document the parser";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), tracker, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        assert_eq!(fake.status(10).as_deref(), Some("In Progress"));
+        assert_eq!(fake.agent(10).as_deref(), Some("boss"));
+        let url = "https://github.com/acme/partly/pull/9";
+        let fix = done("worker", Some(evidence(Some("0123456789abcdef"))));
+        let ship = StepState::Done {
+            peer: "worker".into(),
+            output: format!("Pull request #9 was merged: {url}"),
+            evidence: None,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let docs = StepState::Failed {
+            peer: Some("worker".into()),
+            error: "the build broke".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: None,
+        };
+        let mut states = BTreeMap::new();
+        for (id, state) in [("fix", fix), ("ship", ship), ("docs", docs)] {
+            tracking.update(id, &state);
+            states.insert(id.to_owned(), state);
+        }
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+        assert!(fake.open(10));
+        assert_eq!(fake.status(10).as_deref(), Some("Ready"));
+        assert_eq!(fake.agent(10), None);
+        let ends = run_ends(&fake, 10);
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        let docs_issue = tracked.steps["docs"].number;
+        for said in [
+            "No plan works on this issue now: it is back to **Ready**.".to_owned(),
+            format!("**What merged:** [#9]({url}) (step `ship`)."),
+            format!(
+                "**What is left:**\n- claim `C-2`: ❌ failed\n- step `docs` (#{docs_issue}): failed"
+            ),
+        ] {
+            assert!(ends[0].contains(&said), "{said}\n\n{}", ends[0]);
+        }
+        assert!(!ends[0].contains("claim `C-1`:"), "{}", ends[0]);
+    }
+
+    /// #2813: an issue with no earlier status recorded goes back to Ready when its plan ends
+    /// with it open: one on the board with no status, and one left In Progress though no plan
+    /// worked on it (#2523), which isn't where it was.
+    #[tokio::test]
+    async fn an_issue_with_no_recorded_earlier_status_goes_back_to_ready() {
+        for (status, repo) in [(None, "acme/unset"), (Some("In Progress"), "acme/stale")] {
+            let issue = FakeIssue {
+                status: status.map(str::to_owned),
+                ..named_issue("Ready")
+            };
+            let fake = Fake::ready(&[issue]);
+            pass_a_run_on_issue_10(&fake, repo, || {}).await;
+            assert!(fake.open(10), "{repo}");
+            assert_eq!(fake.status(10).as_deref(), Some("Ready"), "{repo}");
+            assert_eq!(fake.agent(10), None, "{repo}");
+        }
+    }
+
+    /// #2813: while another running plan still works on an issue, a plan that ends leaves it
+    /// In Progress with that plan's agent, says nothing of what is left, and the tracker's
+    /// return to its earlier status leaves it too. Once the last plan ends, the issue goes back
+    /// to the status the first found it in, not to the In Progress the second found.
+    #[tokio::test]
+    async fn an_issue_another_running_plan_works_on_stays_in_progress() {
+        let fake = Fake::ready(&[named_issue("Ready")]);
+        let config = || TrackerConfig {
+            repo: "acme/both".into(),
+            ..config()
+        };
+        let text = "track: #10\nnotes @worker Write the release notes";
+        let plan = Plan::parse(text).unwrap();
+        let first = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let second = start_with(fake.clone(), config(), &plan, "r2", "other", None)
+            .await
+            .unwrap();
+        assert_eq!(fake.status(10).as_deref(), Some("In Progress"));
+        assert_eq!(fake.agent(10).as_deref(), Some("other"));
+        let end = |tracking: Tracking, run: &'static str| {
+            let plan = plan.clone();
+            async move {
+                tracking.update("notes", &done("worker", None));
+                let states = BTreeMap::from([("notes".to_owned(), done("worker", None))]);
+                let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+                record.id = run.into();
+                let tracked = tracking.finish(&record).await;
+                assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+            }
+        };
+        end(first, "r1").await;
+        assert_eq!(fake.status(10).as_deref(), Some("In Progress"));
+        assert_eq!(fake.agent(10).as_deref(), Some("other"));
+        assert!(!run_ends(&fake, 10)[0].contains("No plan works on this issue now"));
+        let tracker = Tracker::connect(fake.clone(), config()).await.unwrap();
+        let back = tracker.return_to_earlier_status("acme/both", 10, "PVTI10", None, true, None);
+        assert!(!back.await.unwrap());
+        assert_eq!(fake.status(10).as_deref(), Some("In Progress"));
+
+        end(second, "r2").await;
+        assert!(fake.open(10));
+        assert_eq!(fake.status(10).as_deref(), Some("Ready"));
+        assert_eq!(fake.agent(10), None);
+        assert!(run_ends(&fake, 10)[1].contains("it is back to **Ready**"));
+    }
+
+    /// #2813: an issue another running plan works on as a step's issue (`issue=#10`), not as
+    /// its run's, stays as that plan has it when the plan whose issue it is ends: its Agent
+    /// field isn't cleared, and the end says nothing of no plan working on it.
+    #[tokio::test]
+    async fn an_issue_another_plan_works_on_as_a_steps_issue_stays_as_that_plan_has_it() {
+        let fake = Fake::ready(&[named_issue("Ready")]);
+        let config = || TrackerConfig {
+            repo: "acme/stepuse".into(),
+            ..config()
+        };
+        let text = "track: #10\nnotes @worker Write the release notes";
+        let plan = Plan::parse(text).unwrap();
+        let first = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let other = Plan::parse("fix @worker issue=#10 Fix it").unwrap();
+        let _second = start_with(fake.clone(), config(), &other, "r2", "boss", None)
+            .await
+            .unwrap();
+        assert_eq!(fake.agent(10).as_deref(), Some("worker"));
+        first.update("notes", &done("worker", None));
+        let states = BTreeMap::from([("notes".to_owned(), done("worker", None))]);
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = first.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+        assert_eq!(fake.agent(10).as_deref(), Some("worker"));
+        assert!(!run_ends(&fake, 10)[0].contains("No plan works on this issue now"));
+    }
+
+    /// A run that passed with its step's work waiting for a pull request goes in review only on
+    /// a board with an In review status: on one without, its issue goes back to where it was,
+    /// not In Progress (no plan works on it), and stays open until its sub-issues are closed.
+    #[tokio::test]
+    async fn a_run_waiting_for_a_pull_request_on_a_board_without_in_review_leaves_in_progress() {
+        let fake = Arc::new(Fake::default());
+        let repo = TrackerConfig {
+            repo: "acme/noreview".into(),
+            ..config()
+        };
+        let text = "api @worker:app Add the API";
+        let plan = Plan::parse(text).unwrap();
+        let tracking = start_with(fake.clone(), repo, &plan, "r1", "boss", None)
+            .await
+            .unwrap();
+        let api = done("worker", Some(evidence(Some("0123456789abcdef"))));
+        tracking.update("api", &api);
+        let states = BTreeMap::from([("api".to_owned(), api)]);
+        let mut record = RunRecord::new("boss", "id", text, &plan, &states, 0);
+        record.id = "r1".into();
+        let tracked = tracking.finish(&record).await;
+        assert!(tracked.problems.is_empty(), "{:?}", tracked.problems);
+        let (run, step) = (tracked.issue.unwrap().number, tracked.steps["api"].number);
+        assert!(fake.open(step) && fake.open(run));
+        assert_eq!(fake.status(run).as_deref(), Some("Todo"));
+        assert_eq!(fake.agent(run), None);
     }
 
     /// Issue #10, "The parser", open: one a person names with `track: #10`.

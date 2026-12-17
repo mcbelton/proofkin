@@ -154,9 +154,9 @@ pub(super) async fn list_runs(
     let runs = saved()?;
     resuming.retain(|active| !runs.iter().any(|r| r.id == active.id));
     let page = crate::runs::search::page(runs, &filter, query.before.as_deref(), limit);
-    // With the links and the pending automatic resumes `GET /api/state` has, so the page
-    // keeps them as runs change.
-    let (links, auto_resumes) = s.run_lists(&s.profile_now());
+    // With the links, the pending automatic resumes and the superseded runs `GET /api/state`
+    // has, so the page keeps them as runs change.
+    let (links, auto_resumes, superseded) = s.run_lists(&s.profile_now());
     Ok(Json(json!({
         "runs": page.runs,
         "total": page.total,
@@ -164,6 +164,7 @@ pub(super) async fn list_runs(
         "resuming": resuming,
         "run_links": links,
         "auto_resumes": auto_resumes,
+        "run_superseded": superseded,
     })))
 }
 

@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-CLEANUP-2813",
+      "area": "tracker",
+      "claim": "The first tracker sync after the upgrade that fixes #2813 cleans up once what earlier releases left: it closes as not planned the open step issues of ended runs that a later plan superseded, with a comment naming the plan that did the work, and takes each open issue left In Progress on the board with no plan on it back to the status kept before its last plan (Ready if none is known), clearing its Agent field and saying what that plan merged and left when it is known. Closed issues stay as they are, and so does an issue In Progress that none of this agent's runs worked on but whose Agent field names an agent: on a shared board it may be another agent's running plan.",
+      "tests": [
+        "lib::tracker::cleanup::the_first_sync_closes_superseded_step_issues_and_moves_stale_in_progress_issues_back"
+      ]
+    },
+    {
+      "id": "TRACKER-CLEANUP-ONCE",
+      "area": "tracker",
+      "claim": "The #2813 cleanup is recorded in the boss's state (tracker-cleanups.json) once it ran with no problem, and later syncs don't run it again. When it can't read the plans still running it changes nothing, isn't recorded, and the next sync tries again.",
+      "tests": [
+        "lib::tracker::cleanup::the_cleanup_runs_once_and_again_only_after_a_problem"
+      ]
+    },
+    {
+      "id": "TRACKER-CLEANUP-SPARES-RUNNING-PLANS",
+      "area": "tracker",
+      "claim": "The #2813 cleanup never touches the issues of a plan still running: those of the runs kept for a restart and of the runs they resume stay In Progress with their agent, and their step issues stay open even when a later plan did their work.",
+      "tests": [
+        "lib::tracker::cleanup::the_cleanup_leaves_the_issues_of_a_running_plan_alone"
+      ]
+    }
+  ]
+}

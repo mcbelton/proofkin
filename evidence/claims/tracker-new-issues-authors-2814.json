@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-NEW-ISSUES-ONLY-FROM-THOSE-WHO-CAN-PUSH",
+      "area": "tracker",
+      "claim": "A tracker look (#2814) puts on the board as Ready only new issues filed by the tracker's account or by the repository's owner, members and collaborators: an issue anyone else files, as anyone can on a public repository, stays off the board and isn't looked at again, so Plan it and Suggest next don't work from it until the owner adds it by number.",
+      "tests": [
+        "lib::tracker::new_issues::a_new_issue_from_someone_who_cant_push_stays_off_the_board"
+      ]
+    }
+  ]
+}

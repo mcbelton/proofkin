@@ -928,12 +928,14 @@ async function loadRuns() {
   const list = $("#runs-list");
   // Keep active resumptions for their step links, but only list saved evidence runs here.
   const runs = [...res.runs, ...(res.resuming ?? [])];
-  // How runs resume each other, and the automatic resumes still to come: the plan cards show them.
+  // How runs resume each other, the automatic resumes still to come and the runs later plans
+  // superseded: the plan cards show them.
   const links = res.run_links ?? [];
   const pending = res.auto_resumes ?? [];
-  const changed = JSON.stringify([runs, links, pending])
-    !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? []]);
-  Object.assign(state, { runs, runLinks: links, autoResumes: pending });
+  const superseded = res.run_superseded ?? [];
+  const changed = JSON.stringify([runs, links, pending, superseded])
+    !== JSON.stringify([state.runs, state.runLinks ?? [], state.autoResumes ?? [], state.runSuperseded ?? []]);
+  Object.assign(state, { runs, runLinks: links, autoResumes: pending, runSuperseded: superseded });
   if (changed) renderTasks();
   // The section asks for its own page of runs, as its toolbar and the find ask (#2499).
   const pages = typeof panePagesSection === "function" ? panePagesSection("runs") : null;
