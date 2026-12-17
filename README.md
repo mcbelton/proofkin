@@ -7000,6 +7000,15 @@ ship after ok pr @alice:shop
   step like `join`. Its result says how the work came together: "It started from the work
   of step `core`, with the work of step `docs` merged onto it (1 file had conflicts for its
   model to resolve: `README.md`)."
+- Its checks can still fail after a clean merge, such as when one side adds a struct field
+  and the other writes a literal of that struct without it (#2974). A fan-in with no
+  `attempts=` then gets a second attempt (an explicit `attempts=N` keeps its count), told the
+  failing check's output. That attempt, and any after it, runs on the plan's code model: the
+  model of the first step it applies that names one, in `apply=` order, else the worker's
+  default. It may change what the failure names, such as a missing field or a renamed
+  function, and nothing unrelated. A fan-in whose checks pass makes one attempt, on its own
+  light model. Its result names the checks run on the joined work, by attempt, or says none
+  ran, and its model is told not to say a target compiles unless a check it ran built it.
 - Its commit has all the work. A step after it applies it (`apply=join`, here a review), and a
   [pull request step](#pull-request-steps-opening-the-pull-request-from-the-plan) after it
   opens one pull request with all of it. Where a pull request step has work on separate

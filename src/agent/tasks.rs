@@ -618,6 +618,7 @@ impl Inner {
                 || task.attempts.is_some()
                 || task.patch.is_some()
                 || task.fan_in.is_some()
+                || task.join_retry.is_some()
                 || task.pull_request.is_some()
                 || !task.context.is_empty()
                 || !task.m365.is_empty()
@@ -1782,6 +1783,8 @@ impl Inner {
         let merged_steps: Vec<&str> = fan_in
             .map(|fan_in| fan_in.merges.iter().map(|w| w.step.as_str()).collect())
             .unwrap_or_default();
+        // A fan-in's join, from a requester that says so or by the work it merges (#2974).
+        let joins = task.join_retry.is_some() || fan_in.is_some();
         let task_prompt = if applied.conflicts.is_empty() && joined.is_empty() {
             own_prompt
         } else if task.kept_work {
@@ -1812,7 +1815,16 @@ impl Inner {
         };
         let task_prompt = if checks.is_empty() || origin.is_none_or(|origin| origin.step.is_none())
         {
-            task_prompt
+            // A fan-in's report names the checks its model ran, and no more (#2974), also when
+            // the worker runs none.
+            if joins {
+                let own = task_prompt
+                    .strip_prefix(crate::boundary::DIRECTIVE)
+                    .unwrap_or(&task_prompt);
+                crate::boundary::guard(&format!("{}\n\n{own}", crate::evidence::JOIN_REPORT))
+            } else {
+                task_prompt
+            }
         } else {
             let own = task_prompt
                 .strip_prefix(crate::boundary::DIRECTIVE)
@@ -1822,9 +1834,15 @@ impl Inner {
             let tool = tool_guidance
                 .map(|note| format!("\n{note}"))
                 .unwrap_or_default();
+            // A fan-in's report names the checks its model ran, and no more (#2974).
+            let join = if joins {
+                format!("\n{}", crate::evidence::JOIN_REPORT)
+            } else {
+                String::new()
+            };
             crate::boundary::guard(&format!(
                 "The worker runs these checks after you finish: {}.
-{WORKER_CHECK_GUIDANCE}{tool}
+{WORKER_CHECK_GUIDANCE}{tool}{join}
 
 Your task:
 {own}",
@@ -1926,6 +1944,8 @@ Your task:
         let (mut going_past, mut went_past) = (false, false);
         // What each attempt's model runs spent their time on, for the run ledger (#2470).
         let mut timings = crate::llm::timing::Attempts::default();
+        // A fan-in's checks on the work it joins, by attempt, for its result (#2974).
+        let mut join_checks = Vec::<(u32, Vec<(String, bool)>)>::new();
         while used < attempts || resolving_update || fallback_progress.is_some() || going_past {
             let resolving = std::mem::take(&mut resolving_update);
             let switching = fallback_progress.take();
@@ -2367,6 +2387,11 @@ Your task:
                 .await;
             results = checked;
             timings.checked(used, &results);
+            if joins {
+                join_checks.retain(|(attempt, _)| *attempt != used);
+                let ran = results.iter().map(|r| (r.name.clone(), r.passed));
+                join_checks.push((used, ran.collect()));
+            }
             for note in notes {
                 if !updates.contains(&note) {
                     updates.push(note);
@@ -2439,14 +2464,37 @@ Your task:
                 break;
             }
             stopped_before = false;
+            // A fan-in's next attempt runs on the plan's code model, not the light one it was
+            // written with, and may change what the failures name (#2974). One this agent's
+            // owner doesn't allow gives way to its default.
+            let mut on = String::new();
+            if let Some(join) = task.join_retry.as_ref().filter(|_| used < attempts) {
+                let choice = crate::models::choice(&self.models.lock().unwrap(), prompt.provider);
+                prompt.model =
+                    (choice.pick(join.model.as_deref())).or_else(|_| choice.pick(None))?;
+                prompt.effort = (choice.pick_effort(join.effort.as_deref()))
+                    .or_else(|_| choice.pick_effort(None))?;
+                on = format!(
+                    ", on the plan's code model ({})",
+                    prompt.model.as_deref().unwrap_or("this worker's default")
+                );
+            }
             if used < attempts {
                 reports.push(format!(
-                    "Attempt {} of {attempts}, after these checks failed: {}",
+                    "Attempt {} of {attempts}, after these checks failed: {}{on}",
                     used + 1,
                     failed_before.join(", ")
                 ));
             }
-            prompt.prompt = retry_prompt_with_ci(&asked, &results, defer_to_ci);
+            prompt.prompt = if joins {
+                crate::evidence::join_retry_prompt(&asked, &results, defer_to_ci)
+            } else {
+                retry_prompt_with_ci(&asked, &results, defer_to_ci)
+            };
+        }
+        // A fan-in's result names the checks run on the work it joins (#2974).
+        if joins {
+            updates.push(crate::evidence::join_checks_note(&join_checks));
         }
         // Checks verified it: what it did is a lesson, with the labels of what it was given.
         // Kept work, done in an earlier run, teaches nothing new.

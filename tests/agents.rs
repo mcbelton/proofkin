@@ -7980,7 +7980,8 @@ async fn a_fan_in_step_waits_for_each_step_it_applies_and_merges_their_work_in_o
 
 /// Issue #2309: when the work of the steps a fan-in applies conflicts (both changed the same
 /// line), the conflict is left in its worktree for its model, whose prompt names the file and
-/// how the work came together; resolved, its commit has both sides' lines.
+/// how the work came together; resolved, its commit has both sides' lines. With no check on the
+/// folder, its result says no check ran on the joined work (#2974).
 #[tokio::test]
 async fn a_conflict_between_the_work_a_fan_in_applies_is_left_for_its_model() {
     let (repo, _worker, (boss, _be)) = fan_in_worker(Arc::default()).await;
@@ -8019,6 +8020,14 @@ async fn a_conflict_between_the_work_a_fan_in_applies_is_left_for_its_model() {
         "{output}"
     );
     assert_eq!(shown(repo.path(), branch, "README.md"), "alpha\nbeta\n");
+    // Issue #2974: with no check on the folder, its model is still told to name the checks it
+    // ran, and its result says none ran on the joined work.
+    for said in [
+        proofkin::evidence::JOIN_REPORT,
+        "No check ran on the joined work, so nothing here shows that it builds.",
+    ] {
+        assert!(output.contains(said), "{said}: {output}");
+    }
 }
 
 /// Issue #2309: a pull request step after a fan-in opens one pull request with all the work
@@ -8079,6 +8088,198 @@ async fn a_pull_request_step_after_a_fan_in_opens_one_pull_request_with_all_the_
         );
     }
     assert_eq!(issues, &["acme/app#13", "acme/app#11", "acme/app#12"]);
+}
+
+/// A model for fan-ins whose work fits together only once one side follows the other's change
+/// (#2974): "add the repair field" writes struct `Origin` with field `repair`, and "add a
+/// literal of Origin" a literal of it, without that field unless its step says "with repair". A
+/// join's attempt changes nothing unless it is told a check found the field missing: then it
+/// adds the field to the literal. It keeps the model, effort and prompt of each join attempt.
+#[derive(Default)]
+struct JoinModel {
+    joins: Mutex<Vec<JoinAsked>>,
+}
+
+/// The model, effort and prompt a join's attempt was given.
+type JoinAsked = (Option<String>, Option<String>, String);
+
+#[async_trait]
+impl Executor for JoinModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let write = |file: &str, text: &str| std::fs::write(ctx.workspace.join(file), text);
+        let prompt = task.prompt.as_str();
+        let said = if prompt.contains("Go on after the join") {
+            "went on"
+        } else if prompt.contains("Join the work of field and literal") {
+            let asked = (task.model.clone(), task.effort.clone(), task.prompt.clone());
+            self.joins.lock().unwrap().push(asked);
+            if prompt.contains("missing field repair") {
+                write("uses.rs", "Origin { run: 1, repair: false }\n")?;
+                "added the missing field to the literal"
+            } else {
+                "joined them"
+            }
+        } else if prompt.contains("add the repair field") {
+            write("origin.rs", "struct Origin { run: u32, repair: bool }\n")?;
+            "wrote origin.rs"
+        } else if prompt.contains("add a literal of Origin with repair") {
+            write("uses.rs", "Origin { run: 1, repair: false }\n")?;
+            "wrote uses.rs"
+        } else if prompt.contains("add a literal of Origin") {
+            write("uses.rs", "Origin { run: 1 }\n")?;
+            "wrote uses.rs"
+        } else {
+            anyhow::bail!("not a task of this test: {prompt}");
+        };
+        Ok(Ran::new(said, task.model.clone()).with_effort(task.effort.clone()))
+    }
+}
+
+/// Plan steps `field` (on the code model) and `literal` (`literal` its task), joined by a
+/// fan-in on the light model checked with "clippy", then a step after it, run by a boss on a
+/// worker whose model is a [`JoinModel`] and whose check "clippy" fails with a compiler's error
+/// while the literal in `uses.rs` lacks field `repair`: the folder, the model and the states.
+async fn run_join(
+    literal: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<JoinModel>,
+    std::collections::BTreeMap<String, StepState>,
+) {
+    let repo = git_repo();
+    let model = Arc::new(JoinModel::default());
+    let mut worker = Node::new("worker");
+    worker.executor = Some(model.clone());
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let clippy = if cfg!(windows) {
+        "findstr repair uses.rs >nul || (echo error[E0063]: missing field repair in initializer \
+         of Origin& exit 101)"
+    } else {
+        "grep -q repair uses.rs || { echo 'error[E0063]: missing field repair in initializer of \
+         Origin'; exit 101; }"
+    };
+    let checks = parse_checks(&[format!("clippy={clippy}")]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan = Plan::parse(&format!(
+        "field @worker:app model=code-model effort=high add the repair field\n\
+         literal @worker:app {literal}\n\
+         join after field,literal @worker:app apply=field,literal model=light-model effort=low \
+         verify=clippy Join the work of field and literal: resolve any conflict, and change \
+         nothing else\n\
+         next after join @worker:app apply=join Go on after the join"
+    ))
+    .unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .unwrap();
+    (repo, model, states)
+}
+
+/// The attempts the signed result of done step `id` in `states` says it made.
+fn attempts_made(states: &std::collections::BTreeMap<String, StepState>, id: &str) -> u32 {
+    match &states[id] {
+        StepState::Done {
+            evidence: Some(e), ..
+        } => e.attempts,
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// Issue #2974: one branch adds a struct field and the other a literal of that struct without
+/// it. They merge with no conflict, and the join's first attempt, on its light model, fails
+/// clippy. Its second runs on the plan's code model (the first applied step's), told the
+/// compiler's error and that it may change what the failure names, adds the field and passes;
+/// its report names the checks it ran, and the plan goes on without a person.
+#[tokio::test]
+async fn a_fan_in_that_fails_clippy_on_a_field_one_side_added_retries_on_the_code_model() {
+    let (repo, model, states) = run_join("add a literal of Origin").await;
+    for step in ["field", "literal", "join", "next"] {
+        assert!(
+            matches!(states[step], StepState::Done { verified: true, .. }),
+            "{step}: {:?}",
+            states[step]
+        );
+    }
+    let joins = model.joins.lock().unwrap().clone();
+    let on: Vec<_> = (joins.iter())
+        .map(|(model, effort, _)| (model.as_deref(), effort.as_deref()))
+        .collect();
+    assert_eq!(
+        on,
+        [
+            (Some("light-model"), Some("low")),
+            (Some("code-model"), Some("high"))
+        ]
+    );
+    let (first, retry) = (&joins[0].2, &joins[1].2);
+    assert!(first.contains(proofkin::evidence::JOIN_REPORT), "{first}");
+    assert!(!first.contains("missing field repair"), "{first}");
+    for told in [
+        "## The work this step joins failed its checks\n",
+        "error[E0063]: missing field repair in initializer of Origin",
+        "Join the work of field and literal: resolve any conflict, and change only what the \
+         failed checks name, and nothing unrelated",
+    ] {
+        assert!(retry.contains(told), "{told}: {retry}");
+    }
+    assert_eq!(attempts_made(&states, "join"), 2);
+    let (output, branch) = done_work(&states, "join");
+    for said in [
+        "joined them\n\nAttempt 2 of 2, after these checks failed: clippy, on the plan's code \
+         model (code-model)\n\nadded the missing field to the literal",
+        "The checks run on the joined work: attempt 1: `clippy` failed; attempt 2: `clippy` \
+         passed.",
+    ] {
+        assert!(output.contains(said), "{said}: {output}");
+    }
+    assert_eq!(
+        shown(repo.path(), branch, "uses.rs"),
+        "Origin { run: 1, repair: false }\n"
+    );
+    assert_eq!(
+        shown(repo.path(), branch, "origin.rs"),
+        "struct Origin { run: u32, repair: bool }\n"
+    );
+}
+
+/// Issue #2974: a fan-in whose merged work passes its checks makes one attempt, on the light
+/// model it names, and its report names the checks it ran.
+#[tokio::test]
+async fn a_fan_in_whose_merge_passes_its_checks_runs_once_on_its_light_model() {
+    let (_repo, model, states) = run_join("add a literal of Origin with repair").await;
+    assert!(
+        matches!(states["next"], StepState::Done { verified: true, .. }),
+        "{:?}",
+        states["next"]
+    );
+    let joins = model.joins.lock().unwrap().clone();
+    let on: Vec<_> = (joins.iter())
+        .map(|(model, effort, _)| (model.as_deref(), effort.as_deref()))
+        .collect();
+    assert_eq!(on, [(Some("light-model"), Some("low"))]);
+    assert_eq!(attempts_made(&states, "join"), 1);
+    let (output, _) = done_work(&states, "join");
+    assert!(output.starts_with("joined them"), "{output}");
+    assert!(
+        output.contains("The checks run on the joined work: `clippy` passed."),
+        "{output}"
+    );
 }
 
 /// A call [`FakePulls`] answered: the folder, the ask as it came (with the sign-offs that
