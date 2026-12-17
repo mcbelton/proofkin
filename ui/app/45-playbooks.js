@@ -1283,15 +1283,18 @@ function planDraftIssueKey(typed) {
 /// Starts a new drafting session in the open editor (#2894), on a clear break only: another
 /// issue named, or none (planDraftIssueChanged), the goal emptied (planDraftGoalTyped), or
 /// Start over. The session ends (endPlanDraftSession), so the next draft sends none of its
-/// answers, and when it had any, Describe says so until the next draft finishes; a break that
-/// leaves none behind keeps what an earlier one said. Nothing to do before the session's first
-/// draft.
+/// answers, nor What should change? with the plan it would change, and when it had any,
+/// Describe says so until the next draft finishes; a break that leaves none behind keeps what
+/// an earlier one said. Nothing to do before the session's first draft.
 function planDraftStartOver() {
   const owner = planDraftOwner();
   if (!owner) return;
   const answered = planDraftEarlier().length > 0 || planDraftAnswers().length > 0;
   const said = $("#plan-draft-session-note")?.textContent ?? "";
   endPlanDraftSession();
+  // The note asked to change the old session's plan: a new session drafts anew, so the next
+  // draft sends neither that plan nor its `// decision:` lines (#2894).
+  $("#plan-draft-note").value = "";
   planDraftSessionNote(!answered ? said : owner.issue
     ? `Your answers to the draft for ${owner.issue} aren't sent with this one`
     : "Your answers to the earlier draft aren't sent with this one");

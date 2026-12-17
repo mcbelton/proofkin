@@ -24,7 +24,9 @@
 //   of the earlier answers, Describe saying so until it finishes: another issue named, or the
 //   issue cleared, the goal emptied before a new one is typed (after a draft from the issue
 //   alone too), or Start over; a break while a draft runs leaves the questions it comes back
-//   with unsent; changing the goal's words, or an issue field naming no issue, keeps them;
+//   with unsent; a What should change? note left from before a break goes with the old session,
+//   so the next draft sends neither it nor the old plan; changing the goal's words, or an issue
+//   field naming no issue, keeps them;
 // - `discard` (#2894): drafted from Board items for an issue, with an older draft kept in the
 //   browser naming another, then Discard changes: Describe and the kept draft keep the Board
 //   item's issue, and the older one never comes back;
@@ -483,6 +485,19 @@ async function restartCases() {
   assert.equal(note().textContent, "", "until the next draft finishes");
   assert.deepEqual(earlierShown(), []);
   assert.deepEqual(questionsShown(), QUESTIONS.map((q) => [q, ""]));
+  leave();
+
+  // A note in What should change? after a draft for #1, then #2 named and Draft plan pressed:
+  // the note asked to change #1's plan, so it goes with the old session, and the request carries
+  // neither the note nor #1's plan with its `// decision:` lines; replacing it is asked first.
+  await open("#1");
+  await answerTwice("#1");
+  $("#plan-draft-note").value = "Add a review by #qa";
+  $("#plan-draft-issue").value = "#2";
+  const askedBefore = asked.length;
+  await draftSaying(drafted(PLAN, []));
+  assert.deepEqual(requests.at(-1).body, { ...ask, issue: "#2" });
+  assert.deepEqual(asked.slice(askedBefore), ["Replace the plan in the editor?"]);
   leave();
 
   // #2 named while the draft for #1 runs: the plan and questions it comes back with are #1's,
