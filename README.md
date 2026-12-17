@@ -6612,8 +6612,10 @@ CI passes needs no plan: the boss reviews its diff and merges it.
   plan of a pull request whose CI fails starts, the boss reads the failed steps' log of each
   of its failing GitHub Actions jobs with its own account, and puts the jobs' names and the
   ends of their logs under the text of the plan's first step that runs a model, as CI's
-  output rather than instructions. A log it couldn't read, or a failing check of another CI
-  app, the step's text names as missing. A pull request whose CI passes gets no logs.
+  output rather than instructions. Each job's name stays in one code span, whatever
+  backticks, links, HTML or line breaks it holds (see [Fix main first](docs/fix-main-first.md)).
+  A log it couldn't read, or a failing check of another CI app, the step's text names as
+  missing. A pull request whose CI passes gets no logs.
 - **The bot's words stay out.** The plan's goal names only the update's packages and
   versions, read from the bot's title and description, the pull request and its failing
   checks: the bot's text, which repeats the release notes of what it updates, never reaches

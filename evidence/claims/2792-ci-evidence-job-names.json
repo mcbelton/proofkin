@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CI-EVIDENCE-JOB-NAMES",
+      "area": "fix main first",
+      "claim": "Issue #2792: in the CI evidence the boss puts in a plan (a Fix main plan, or a plan that takes over a dependency bot's failing pull request), each failing job's or check's name is redacted, put on one line, stripped of hidden characters and envelope tags, cut short, and written as one Markdown code span whose backtick fence is longer than any run of backticks in it, padded where the name starts or ends with a backtick. A name holding backticks, a [text](url) link, <img> HTML or a line break parses as Proofkin's own words around one code span holding the name, its log stays inside its envelope, and a plain name is written as before.",
+      "tests": [
+        "lib::fix_main::evidence::a_failing_jobs_name_stays_inside_one_code_span"
+      ]
+    }
+  ]
+}

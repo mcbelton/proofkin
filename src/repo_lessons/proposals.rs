@@ -287,11 +287,180 @@ fn keeps_skills(root: &Path) -> bool {
     })
 }
 
-/// The line `lesson` adds to the development skill's Lessons section: its text, then its
-/// evidence, each piece its pull request, round and commit.
+/// The line `lesson` adds to the development skill's Lessons section: its text, with its
+/// link, image and HTML syntax in code spans ([`spanned`]), then its evidence, each piece its
+/// pull request, round and commit.
 pub fn line_of(lesson: &Lesson) -> String {
     let evidence: Vec<String> = lesson.evidence.iter().map(piece).collect();
-    format!("- {} (evidence: {})", lesson.text, evidence.join(", "))
+    let text = spanned(&lesson.text).unwrap_or_else(|_| lesson.text.clone());
+    format!("- {text} (evidence: {})", evidence.join(", "))
+}
+
+/// Lesson `text` as its line renders it in the skill: plain text and code spans only (#2810).
+/// The link, image and HTML syntax it has outside code spans (`[…](…)`, `![…](…)`, `<tag>`)
+/// goes in code spans, each with a fence of more backticks than any run in `text` and taking
+/// in the backticks and code spans right beside it, which would otherwise run into its fence.
+/// Text without such syntax, and the code spans it has, stay as they are. [`LIVE`] when it
+/// can't be put in a code span safely.
+pub(super) fn spanned(text: &str) -> Result<String, &'static str> {
+    let ranges = live(text);
+    if ranges.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let bytes = text.as_bytes();
+    let longest = (0..bytes.len()).map(|at| run(bytes, at)).max();
+    let mut out = String::with_capacity(text.len() + 8 * ranges.len());
+    let mut at = 0;
+    for (start, end) in ranges {
+        let quoted = &text[start..end];
+        if quoted.contains(['\n', '\r']) {
+            return Err(LIVE);
+        }
+        out.push_str(&text[at..start]);
+        out += &crate::outbound::code_span(quoted, longest.unwrap_or(0));
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    // What it renders as again: nothing live is left outside a code span.
+    if live(&out).is_empty() {
+        Ok(out)
+    } else {
+        Err(LIVE)
+    }
+}
+
+/// Why a lesson whose text quotes link, image or HTML syntax that can't be put in a code span
+/// is refused.
+pub(super) const LIVE: &str =
+    "it quotes link, image or HTML syntax that can't be put in a code span safely";
+
+/// The byte ranges of `text` that hold link, image or HTML syntax outside its code spans, as
+/// CommonMark reads them, each widened over the code spans, backticks and backslashes right
+/// beside it: in order, none overlapping or touching.
+fn live(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let (spans, escaped) = code_spans(bytes);
+    let prose = |at: usize| !escaped[at] && !spans.iter().any(|&(s, e)| (s..e).contains(&at));
+    let word_end = |at: usize| {
+        (at..bytes.len())
+            .find(|&end| bytes[end].is_ascii_whitespace())
+            .unwrap_or(bytes.len())
+    };
+    let mut found = Vec::new();
+    for at in (0..bytes.len()).filter(|&at| prose(at)) {
+        match bytes[at] {
+            // A tag, a comment or an autolink: up to the first `>`, which ends it in a code
+            // span too.
+            b'<' if bytes
+                .get(at + 1)
+                .is_some_and(|&next| next.is_ascii_alphabetic() || b"/!?".contains(&next)) =>
+            {
+                let end = (at + 1..bytes.len()).find(|&end| bytes[end] == b'>');
+                found.push((at, end.map_or_else(|| word_end(at), |end| end + 1)));
+            }
+            // A link or an image: from its `[` (and `!`) to the `)` that closes its `(`.
+            b']' if bytes.get(at + 1) == Some(&b'(') => {
+                let mut start = opening(bytes, at, &prose).unwrap_or(at);
+                if start > 0 && bytes[start - 1] == b'!' && prose(start - 1) {
+                    start -= 1;
+                }
+                let end = closing(bytes, at + 1, &prose);
+                found.push((start, end.map_or_else(|| word_end(at), |end| end + 1)));
+            }
+            _ => {}
+        }
+    }
+    found.sort_unstable();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (mut start, mut end) in found {
+        loop {
+            let (was_start, was_end) = (start, end);
+            for &(s, e) in &spans {
+                if s <= end && e >= start {
+                    start = start.min(s);
+                    end = end.max(e);
+                }
+            }
+            if start > 0 && matches!(bytes[start - 1], b'`' | b'\\') {
+                start -= 1;
+            }
+            if bytes.get(end) == Some(&b'`') {
+                end += 1;
+            }
+            if (start, end) == (was_start, was_end) {
+                break;
+            }
+        }
+        match ranges.last_mut() {
+            Some(last) if start <= last.1 => {
+                last.0 = last.0.min(start);
+                last.1 = last.1.max(end);
+            }
+            _ => ranges.push((start, end)),
+        }
+    }
+    ranges
+}
+
+/// The `[` in `bytes`' prose that the `]` at `at` closes, if one does.
+fn opening(bytes: &[u8], at: usize, prose: &impl Fn(usize) -> bool) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..at).rev().filter(|&i| prose(i)) {
+        match bytes[i] {
+            b']' => depth += 1,
+            b'[' if depth == 0 => return Some(i),
+            b'[' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The `)` in `bytes`' prose that closes the `(` at `at`, if one does.
+fn closing(bytes: &[u8], at: usize, prose: &impl Fn(usize) -> bool) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (at..bytes.len()).filter(|&i| prose(i)) {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' if depth <= 1 => return Some(i),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The code spans of `bytes`, a line of Markdown, as CommonMark finds them: each a run of
+/// backticks to the next run as long; and which bytes a backslash outside them escapes.
+fn code_spans(bytes: &[u8]) -> (Vec<(usize, usize)>, Vec<bool>) {
+    let mut spans = Vec::new();
+    let mut escaped = vec![false; bytes.len()];
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => {
+                escaped[at + 1] = true;
+                at += 2;
+            }
+            b'`' => {
+                let n = run(bytes, at);
+                let close = (at + n..bytes.len())
+                    .find(|&i| bytes[i - 1] != b'`' && run(bytes, i) == n)
+                    .map(|close| close + n);
+                if let Some(close) = close {
+                    spans.push((at, close));
+                }
+                at = close.unwrap_or(at + n);
+            }
+            _ => at += 1,
+        }
+    }
+    (spans, escaped)
+}
+
+/// How many backticks `bytes` has in a row from `at`.
+fn run(bytes: &[u8], at: usize) -> usize {
+    bytes[at..].iter().take_while(|&&b| b == b'`').count()
 }
 
 /// A piece of evidence as a lesson's line cites it: `#12 ci-1 c1c1c1c1c1c1`.
@@ -771,7 +940,9 @@ fn deduplicated(
     let mut fresh: Vec<Lesson> = Vec::new();
     let mut left_out = Vec::new();
     for lesson in waiting {
-        let why = if says(text, &lesson.text) {
+        let why = if let Err(why) = spanned(&lesson.text) {
+            Some(why)
+        } else if says(text, &lesson.text) {
             Some(SAID)
         } else if rejected
             .iter()
@@ -1587,5 +1758,108 @@ mod tests {
             with_lessons("## lessons\n## Layout\n", &lines),
             "## lessons\n\n- One. (evidence: #1 ci-1)\n\n## Layout\n"
         );
+    }
+
+    /// What `markdown` renders, as CommonMark reads it: its links' and images' destinations
+    /// and its HTML; its code spans; and its plain text.
+    fn rendered(markdown: &str) -> (Vec<String>, Vec<String>, String) {
+        use pulldown_cmark::{Event, Parser, Tag};
+        let (mut live, mut code, mut text) = (Vec::new(), Vec::new(), String::new());
+        for event in Parser::new(markdown) {
+            match event {
+                Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                    live.push(dest_url.to_string())
+                }
+                Event::Html(html) | Event::InlineHtml(html) => live.push(html.to_string()),
+                Event::Code(quoted) => code.push(quoted.to_string()),
+                Event::Text(plain) => text.push_str(&plain),
+                _ => {}
+            }
+        }
+        (live, code, text)
+    }
+
+    #[test]
+    fn a_lesson_quoting_link_image_or_html_syntax_is_written_with_it_in_code_spans() {
+        let cases = [
+            (
+                "Treat Azure Repos' ![alt](url =WxH) as an image.",
+                "Treat Azure Repos' `![alt](url =WxH)` as an image.",
+                vec!["![alt](url =WxH)"],
+            ),
+            (
+                "Link docs as [text](path), never bare (see #12).",
+                "Link docs as `[text](path)`, never bare (see #12).",
+                vec!["[text](path)"],
+            ),
+            (
+                "Treat <img> as <image>, since parsers turn one into the other.",
+                "Treat `<img>` as `<image>`, since parsers turn one into the other.",
+                vec!["<img>", "<image>"],
+            ),
+            // The fence is longer than any run of backticks in the lesson, and takes in a code
+            // span right beside the syntax, which would otherwise run into it.
+            (
+                "Escape [`x`](y(z)) and `a`<b> alike.",
+                "Escape ``[`x`](y(z))`` and `` `a`<b> `` alike.",
+                vec!["[`x`](y(z))", "`a`<b>"],
+            ),
+            // At the line's start, and nested brackets.
+            (
+                "![a [b] c](d) and [![x](y)](z) nest.",
+                "`![a [b] c](d)` and `[![x](y)](z)` nest.",
+                vec!["![a [b] c](d)", "[![x](y)](z)"],
+            ),
+            // At its end, next to the evidence, whose `)` would otherwise close the link.
+            (
+                "Never end a line with <br> or [x](",
+                "Never end a line with `<br>` or `[x](`",
+                vec!["<br>", "[x]("],
+            ),
+            // A longer run of backticks elsewhere in the text makes the fence longer.
+            (
+                "Run ``a`b`` before [x](y).",
+                "Run ``a`b`` before ```[x](y)```.",
+                vec!["a`b", "[x](y)"],
+            ),
+        ];
+        for (n, (text, written, quoted)) in cases.into_iter().enumerate() {
+            let lesson = waiting(n as u64, text, 0);
+            let line = line_of(&lesson);
+            let evidence = format!("(evidence: #{} ci-1 {})", 20 + n, "d4".repeat(6));
+            assert_eq!(line, format!("- {written} {evidence}"));
+            let skill = with_lessons("# Dev\n\nRun it.\n", &[line]);
+            let (live, code, plain) = rendered(&skill);
+            assert!(live.is_empty(), "{live:?} in {skill}");
+            assert_eq!(code, quoted, "{skill}");
+            assert!(!plain.contains("](") && !plain.contains('<'), "{plain}");
+            assert!(plain.contains(&evidence), "{plain}");
+        }
+        // As it was, the lesson made a link and a tag.
+        let (live, _, _) = rendered("- Link [text](path) and <img>.");
+        assert_eq!(live, ["path", "<img>"]);
+    }
+
+    #[test]
+    fn a_lesson_already_in_code_spans_or_without_syntax_is_written_unchanged() {
+        for text in [
+            "Quote `![alt](url =WxH)`, `[text](path)` and ``<img alt=`x`>`` in code spans.",
+            "Run `cargo fmt` before pushing: CI checks it (a < b, c > d, [x] and (y)).",
+            "Keep \\<img> and \\[text\\](path) escaped.",
+        ] {
+            assert_eq!(spanned(text).as_deref(), Ok(text));
+            let lesson = waiting(1, text, 0);
+            assert!(line_of(&lesson).starts_with(&format!("- {text} (evidence: ")));
+        }
+    }
+
+    #[test]
+    fn a_lesson_whose_syntax_cant_be_put_in_a_code_span_fails_its_checks() {
+        let text = "Close each tag <img\nsrc> on its line.";
+        assert_eq!(spanned(text), Err(LIVE));
+        let ok = waiting(2, "Quote <img> in a code span.", 0);
+        let (fresh, left_out) = deduplicated(&[waiting(1, text, 0), ok.clone()], "", &[]);
+        assert_eq!(fresh, [ok]);
+        assert_eq!(left_out, [(format!("{:016x}", 1), LIVE)]);
     }
 }

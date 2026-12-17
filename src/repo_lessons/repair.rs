@@ -49,6 +49,9 @@ pub(crate) struct Needs {
     pub(crate) head: String,
     /// Why it isn't ready, in words.
     pub(crate) why: String,
+    /// When its CI failed on its head: the names of its failing checks, each on one line (none
+    /// when GitHub named none). Its owner is told once per head (#2810).
+    pub(crate) failing: Option<Vec<String>>,
 }
 
 /// Where a repair assignment is.

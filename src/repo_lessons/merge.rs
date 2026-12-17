@@ -27,7 +27,8 @@
 //! its lines; when its branch can't be, the same lessons go in a new lessons pull request and
 //! the old one closes, which rejects none of them. Each merge, line removal and pull request
 //! left to its owner goes to the feed once, and is audited by lesson id with the SHA-256 of the
-//! text it is about.
+//! text it is about. Its CI failing goes to the feed too (#2810): once per head, with the
+//! failing checks' names and its link; the boss doesn't merge it while they fail.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -48,6 +49,8 @@ use crate::worktree::Worktree;
 /// How long, in seconds, a lessons pull request stays ready before the boss merges it under
 /// [`MergeMode::Auto`]: its owner can hold or close it meanwhile.
 pub const GRACE: u64 = 60 * 60;
+/// The most failing checks the notice of a lessons pull request's failed CI names (#2810).
+const MAX_FAILING: usize = 5;
 
 /// Why a line fails the lesson checks when it doesn't cite its lesson's evidence.
 const UNCITED: &str = "it doesn't cite its evidence";
@@ -229,6 +232,10 @@ pub struct Following {
     /// What the boss last told of it, so that it tells each once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told: Option<String>,
+    /// The last head whose failed CI the boss told its owner of, so that it tells each head
+    /// once (#2810).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_failed: Option<String>,
 }
 
 impl Following {
@@ -375,90 +382,156 @@ pub(super) async fn follow(
         return Ok(Followed::default());
     }
     let readiness = github.readiness(repo, &pull).await?;
-    if let Readiness::Waiting(why) = readiness {
-        follow.wait(why)?;
-        return Ok(Followed::default());
+    // Its owner hears of a failed CI whatever the boss does with it next (#2810), once the
+    // boss followed it on without an error, which would lose what it said.
+    let failed = follow.ci_failed(&readiness);
+    let mut followed = follow
+        .after_readiness(workers, stored, mode, readiness)
+        .await?;
+    if let Some((head, told)) = failed {
+        follow.following(|following| following.ci_failed = Some(head))?;
+        followed.said.insert(0, told);
     }
-    let base = github.fetch(repo).await?;
-    let head = github.fetch_branch(repo, &pull.branch).await?;
-    let lines = match follow.gate(&base, &head).await? {
-        Gate::Left(reason) => {
-            if matches!(readiness, Readiness::Repair(_)) {
-                // A repair that changed more than lessons stops here (#2816).
-                super::repair::block(profile, repo, pull.number, &reason, now)?;
+    Ok(followed)
+}
+
+impl Follow<'_> {
+    /// Follows it on, once GitHub said how ready it is: `readiness`, with `workers` to repair
+    /// it, under merge setting `mode`, which was `stored` when the boss started to follow it.
+    async fn after_readiness(
+        &self,
+        workers: Option<&dyn super::repair::Workers>,
+        stored: MergeMode,
+        mode: MergeMode,
+        readiness: Readiness,
+    ) -> Result<Followed> {
+        let (github, profile, repo, pull, now) =
+            (self.github, self.profile, self.repo, self.pull, self.now);
+        let follow = self;
+        if let Readiness::Waiting(why) = readiness {
+            follow.wait(why)?;
+            return Ok(Followed::default());
+        }
+        let base = github.fetch(repo).await?;
+        let head = github.fetch_branch(repo, &pull.branch).await?;
+        let lines = match follow.gate(&base, &head).await? {
+            Gate::Left(reason) => {
+                if matches!(readiness, Readiness::Repair(_)) {
+                    // A repair that changed more than lessons stops here (#2816).
+                    super::repair::block(profile, repo, pull.number, &reason, now)?;
+                }
+                return follow.leave(&head, &reason).await;
             }
-            return follow.leave(&head, &reason).await;
+            Gate::Lines(lines) => lines,
+        };
+        let failing: Vec<(usize, &'static str)> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (lesson, line))| {
+                fails(line, &pull.lessons[*lesson]).map(|why| (at, why))
+            })
+            .collect();
+        if !failing.is_empty() {
+            return follow.remove(&head, &lines, &failing).await;
         }
-        Gate::Lines(lines) => lines,
-    };
-    let failing: Vec<(usize, &'static str)> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(at, (lesson, line))| fails(line, &pull.lessons[*lesson]).map(|why| (at, why)))
-        .collect();
-    if !failing.is_empty() {
-        return follow.remove(&head, &lines, &failing).await;
-    }
-    let (id, ready) = match readiness {
-        Readiness::Ready { id, head } => (id, head),
-        Readiness::Outdated => return follow.update(&base, &head, &lines).await,
-        Readiness::Repair(needs) if needs.head == head => {
-            return super::repair::needed(profile, repo, &pull, workers, &needs, now);
-        }
-        Readiness::Repair(_) => {
+        let (id, ready) = match readiness {
+            Readiness::Ready { id, head } => (id, head),
+            Readiness::Outdated => return follow.update(&base, &head, &lines).await,
+            Readiness::Repair(needs) if needs.head == head => {
+                return super::repair::needed(profile, repo, pull, workers, &needs, now);
+            }
+            Readiness::Repair(_) => {
+                follow.wait("its branch moved: waiting for GitHub to check it".into())?;
+                return Ok(Followed::default());
+            }
+            Readiness::Waiting(_) => unreachable!("it returned above"),
+        };
+        if ready != head {
             follow.wait("its branch moved: waiting for GitHub to check it".into())?;
             return Ok(Followed::default());
         }
-        Readiness::Waiting(_) => unreachable!("it returned above"),
-    };
-    if ready != head {
-        follow.wait("its branch moved: waiting for GitHub to check it".into())?;
-        return Ok(Followed::default());
-    }
-    if let Some(why) = merge_hold(profile, repo)? {
-        follow.wait(format!("ready to merge; {why}"))?;
-        return Ok(Followed::default());
-    }
-    let since = Store::update(&profile.dir, repo, |store| {
-        let changed = store.merge != stored;
-        let open = store
-            .pull
-            .as_mut()
-            .filter(|open| open.number == pull.number)?;
-        let following = &mut open.following;
-        // Held, or its merge setting changed, while the boss looked: it doesn't merge it now.
-        if changed || following.held.is_some() {
-            return Some(None);
+        if let Some(why) = merge_hold(profile, repo)? {
+            follow.wait(format!("ready to merge; {why}"))?;
+            return Ok(Followed::default());
         }
-        Some(Some(match &following.ready {
-            Some((at, since)) if *at == head => *since,
-            _ => {
-                following.ready = Some((head.clone(), now));
-                now
+        let since = Store::update(&profile.dir, repo, |store| {
+            let changed = store.merge != stored;
+            let open = store
+                .pull
+                .as_mut()
+                .filter(|open| open.number == pull.number)?;
+            let following = &mut open.following;
+            // Held, or its merge setting changed, while the boss looked: it doesn't merge it
+            // now.
+            if changed || following.held.is_some() {
+                return Some(None);
             }
-        }))
-    })?;
-    let since = match since {
-        Some(Some(since)) => since,
-        Some(None) => return Ok(Followed::default()),
-        None => now,
-    };
-    let untrusted = lines
-        .iter()
-        .any(|(lesson, _)| pull.lessons[*lesson].from_untrusted_review());
-    let asks = mode == MergeMode::Ask || untrusted;
-    let why = if asks {
-        if pull.following.approved.as_deref() != Some(head.as_str()) {
-            return follow.ask(&head, mode == MergeMode::Auto);
+            Some(Some(match &following.ready {
+                Some((at, since)) if *at == head => *since,
+                _ => {
+                    following.ready = Some((head.clone(), now));
+                    now
+                }
+            }))
+        })?;
+        let since = match since {
+            Some(Some(since)) => since,
+            Some(None) => return Ok(Followed::default()),
+            None => now,
+        };
+        let untrusted = lines
+            .iter()
+            .any(|(lesson, _)| pull.lessons[*lesson].from_untrusted_review());
+        let asks = mode == MergeMode::Ask || untrusted;
+        let why = if asks {
+            if pull.following.approved.as_deref() != Some(head.as_str()) {
+                return follow.ask(&head, mode == MergeMode::Auto);
+            }
+            "its owner approved its merge"
+        } else if now < since + GRACE {
+            follow.ready_waiting(GRACING)?;
+            return Ok(Followed::default());
+        } else {
+            "it was ready for an hour"
+        };
+        follow.merge(&id, &head, &lines, why).await
+    }
+
+    /// What to tell its owner of its CI failing on its head, as `readiness` says, once per
+    /// head (#2810): the head, and the failing checks by name, and that the boss doesn't merge
+    /// it while they fail. None when its CI doesn't fail, or its owner was told of this head
+    /// already.
+    fn ci_failed(&self, readiness: &Readiness) -> Option<(String, String)> {
+        let Readiness::Repair(needs) = readiness else {
+            return None;
+        };
+        let failing = needs.failing.as_ref()?;
+        let head = &needs.head;
+        if self.pull.following.ci_failed.as_ref() == Some(head) {
+            return None;
         }
-        "its owner approved its merge"
-    } else if now < since + GRACE {
-        follow.ready_waiting(GRACING)?;
-        return Ok(Followed::default());
-    } else {
-        "it was ready for an hour"
-    };
-    follow.merge(&id, &head, &lines, why).await
+        let mut named: Vec<String> = failing
+            .iter()
+            .take(MAX_FAILING)
+            .map(|check| crate::outbound::code_span(check, 0))
+            .collect();
+        if failing.len() > MAX_FAILING {
+            named.push(format!("{} more", failing.len() - MAX_FAILING));
+        }
+        let checks = match failing.len() {
+            0 => "GitHub named no failing check".to_owned(),
+            1 => format!("failing check {}", named[0]),
+            _ => format!("failing checks {}", named.join(", ")),
+        };
+        let told = format!(
+            "Lessons pull request {} of {}: its CI failed at {} ({checks}): the boss doesn't \
+             merge it while its checks fail",
+            self.pull.url,
+            self.repo.slug,
+            short(head)
+        );
+        Some((head.clone(), told))
+    }
 }
 
 /// A merge freeze or failing-main hold that holds `repo`'s merges now, in words, as plan pull
@@ -1349,6 +1422,88 @@ mod tests {
     }
 
     const URL: &str = "https://github.com/acme/app/pull/31";
+
+    /// Issue #2810: a lessons pull request whose CI fails tells its owner once per failing
+    /// head, naming the failing check and linking the pull request, and the boss doesn't merge
+    /// it, even past its grace period under `auto`. A new head that fails is told again.
+    #[tokio::test]
+    async fn a_lessons_pull_request_whose_ci_fails_tells_its_owner_once_per_head_and_never_merges()
+    {
+        // The names come from GitHub's rollup: only failed checks, on one line, without hidden
+        // characters.
+        let rollup = serde_json::json!({ "state": "FAILURE", "contexts": {
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [
+                { "name": "skill-links", "status": "COMPLETED", "conclusion": "FAILURE" },
+                { "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" },
+                { "context": "`lint`\u{200B}\nnow", "state": "ERROR" },
+            ],
+        } });
+        assert_eq!(
+            super::super::failing_checks(&rollup),
+            ["skill-links", "`lint` now"]
+        );
+
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        let head = github.branch(&branch).unwrap();
+        github.ci_fails(31, &["skill-links"]);
+        let told = |head: &str, checks: &str| {
+            format!(
+                "Lessons pull request {URL} of acme/app: its CI failed at {} ({checks}): the \
+                 boss doesn't merge it while its checks fail",
+                &head[..12]
+            )
+        };
+        let first = "failing check `skill-links`";
+        assert_eq!(
+            tend(&g, &github, MergeMode::Auto, now).await,
+            [told(&head, first)]
+        );
+        // Told once for its head, however often the boss looks, and never merged.
+        assert!(
+            tend(&g, &github, MergeMode::Auto, now + 60)
+                .await
+                .is_empty()
+        );
+        assert!(
+            tend(&g, &github, MergeMode::Auto, now + 2 * GRACE)
+                .await
+                .is_empty()
+        );
+        assert!(open_pull(&g).is_some());
+        assert!(
+            !github.calls().iter().any(|call| call.starts_with("merged")),
+            "{:?}",
+            github.calls()
+        );
+
+        // Someone pushes a new head, whose CI fails too: told once more, each check's name in
+        // one code span whatever it holds.
+        let tree = format!("{head}^{{tree}}");
+        let pushed = run_git(
+            &g.repo.path,
+            &["commit-tree", &tree, "-p", &head, "-m", "Retry"],
+        )
+        .await;
+        github.pushed_by_other(&branch, &pushed);
+        github.ci_fails(31, &["skill-links", "`lint` [x](y) <b>"]);
+        assert_eq!(
+            tend(&g, &github, MergeMode::Auto, now + 3 * GRACE).await,
+            [told(
+                &pushed,
+                "failing checks `skill-links`, `` `lint` [x](y) <b> ``"
+            )]
+        );
+        assert!(
+            tend(&g, &github, MergeMode::Auto, now + 4 * GRACE)
+                .await
+                .is_empty()
+        );
+        assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
+    }
 
     #[tokio::test]
     async fn a_ready_lessons_pull_request_merges_after_the_grace_period_and_its_lessons_are_absorbed()
