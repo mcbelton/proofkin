@@ -1575,7 +1575,10 @@ reconnects and sends the same request, the worker sends the latest progress or t
 kept result without starting over. If the requester reconnects but doesn't ask again
 within two minutes, the worker stops the step with **stopped: boss no longer waits for
 it**. A step the requester names as one its kept runs still wait for after a restart waits
-up to 30 minutes instead ([a plan run goes on after its agent restarts](#plan-resume)). If
+up to 30 minutes instead ([a plan run goes on after its agent restarts](#plan-resume)). A
+[lessons repair round](docs/skills.md#a-repair-round-outlives-a-boss-restart) the boss names as
+it connects is kept the same way, for up to the boss's 2-hour wait, and ends once on rejoin
+(#2848). If
 the requester stays away for 24 hours, it says **stopped: boss was gone for 24 h**.
 
 An agent that stops on purpose (Ctrl+C, or **Stop** on a digital worker) says so first:
@@ -3934,7 +3937,9 @@ do under them, and the pull requests held one by one.
   verified, the rounds in a row that left it as it was and when the next starts, and a warning
   with why the boss stopped. The worker changes only the pull request's lesson lines: a round
   that would change code, tests or checks is never pushed, and stops the repair. Under `ask`,
-  it says the repaired head still waits for your approval.
+  it says the repaired head still waits for your approval. A round survives the boss's restart
+  (#2848): the card says the worker keeps it running, waiting for the boss to come back, and
+  once the boss rejoins it, that it rejoined after the boss restarted.
 - **Dependabot and Renovate pull requests** (#2529): a switch for each linked GitHub
   repository that lets the boss [take over](#dependency-bots-pull-requests) its dependency
   bots' pull requests whose CI fails, and merge those whose CI passes once their diff passes
@@ -14504,7 +14509,11 @@ them in the web UI's **Tasks** pane and with `proofkin inbox list`, those that n
 first. You can ignore a request, have it triaged again, open it where it was asked, and grade
 its triage. An ignored request comes back, to be triaged again, when someone asks you directly
 again (a new @mention, review request, one-on-one message or assignment), but not on ordinary
-chatter; `proofkin inbox unignore <id>` stops ignoring it. It looks only while a connected
+chatter; `proofkin inbox unignore <id>` stops ignoring it. A request whose pull request merged
+or closed, whose review is no longer requested of you, or whose issue or work item closed or is
+no longer assigned to you is done elsewhere: it leaves what waits for you and every count, says
+why and when, and stays listed until retention
+([a request done elsewhere](docs/inbox.md#a-request-done-elsewhere)). The Inbox looks only while a connected
 repository is on for it
 (`proofkin inbox repo set <repo> --on`, or **Inbox settings** on the repository's row under
 **Settings › GitHub and the tracker**). A request that isn't triaged says why (the Inbox is

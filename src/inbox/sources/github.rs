@@ -398,12 +398,12 @@ fn notification(thread: &Value, login: &Login<'_>, updated: u64) -> Option<Arriv
     if id.is_empty() {
         return None;
     }
-    let ask = match reason {
+    let standing_ask = match reason {
         "assign" => Some(Ask::Assignment),
         "review_requested" => Some(Ask::ReviewRequest),
         _ => None,
-    }
-    .filter(|_| !commented(subject));
+    };
+    let ask = standing_ask.filter(|_| !commented(subject));
     Some(Arrived {
         id: format!("{}/{id}@{updated}", login.host),
         at: updated,
@@ -424,6 +424,7 @@ fn notification(thread: &Value, login: &Login<'_>, updated: u64) -> Option<Arriv
         cc_only: false,
         answered: false,
         ask,
+        standing_ask,
         conversation: None,
     })
 }

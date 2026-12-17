@@ -3252,6 +3252,7 @@ fn step_origin(step: &str) -> Option<Origin> {
         plan: None,
         step: Some(step.into()),
         task: None,
+        repair: None,
     })
 }
 
@@ -9716,6 +9717,7 @@ async fn a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merg
         plan: None,
         step: Some("ship".into()),
         task: None,
+        repair: None,
     };
     let reopened = boss
         .send_task(worker.id(), again, Some(step))
@@ -9853,6 +9855,7 @@ async fn a_folder_owner_approves_each_pull_request_and_a_run_card_asks_for_one()
         plan: None,
         task: Some(1),
         step: None,
+        repair: None,
     };
     let yes = answer(true, "fine");
     let done = timeout(

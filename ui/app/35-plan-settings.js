@@ -453,7 +453,9 @@ function lessonsCommit(sha) {
  * it is doing now (its worker and round, what the worker last said, and since when), or a
  * warning with why the boss stopped and what to do; the head the boss verified, the rounds in
  * a row that left it as it was and when the next one starts; and, where its owner approves the
- * merge, that the repaired head still needs their approval. None without a repair. */
+ * merge, that the repaired head still needs their approval; and, after the boss restarted
+ * (#2848), that its worker keeps the round running, waiting for the boss to come back, or that
+ * the boss rejoined it. None without a repair. */
 function lessonsRepairNodes(p) {
   const r = p.pull_request.repair;
   if (!r) return [];
@@ -462,14 +464,21 @@ function lessonsRepairNodes(p) {
   const since = stamp(r.at_unix * 1000);
   const said = r.progress ? `: ${r.progress}` : "";
   const blocked = r.state === "blocked";
+  const active = r.state === "assigned" || r.state === "running";
+  // After the boss's restart (#2848): its worker keeps the round running until the boss
+  // rejoins it there.
+  const restart = !active ? ""
+    : r.away_unix ? ` · ${r.worker} keeps it running, waiting for the boss to come back (since ${stamp(r.away_unix * 1000)})`
+    : r.rejoined_unix ? ` · rejoined after the boss restarted, ${stamp(r.rejoined_unix * 1000)}`
+    : "";
   const status = blocked
     ? [el("strong", { text: "Warning: " }), `left to you after ${round.toLowerCase()} by ${r.worker}: ${r.blocker ?? "the boss stopped repairing it"}`]
-    : [{
+    : [({
       assigned: `${round}: sent to ${r.worker}, since ${since}`,
       running: `${round}: ${r.worker} repairing it${said}`,
       ended: `${round} by ${r.worker} ended${said} · the boss checks its head when it next looks`,
       waiting: `${round} by ${r.worker} ended${said}`,
-    }[r.state] ?? `${round} by ${r.worker}: ${r.state}`];
+    }[r.state] ?? `${round} by ${r.worker}: ${r.state}`) + restart];
   const head = ["Verified head ", lessonsCommit(r.head)];
   if (r.tries) {
     const most = limits ? ` of ${limits.tries}` : "";

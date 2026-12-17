@@ -376,6 +376,8 @@ pub(super) async fn follow(
     let Some(pull) = store.pull else {
         return Ok(Followed::default());
     };
+    // A round sent before a restart goes on, whether or not a repair is still needed (#2848).
+    super::repair::recover(profile, repo, &pull, workers, now)?;
     let follow = Follow {
         github,
         profile,
@@ -429,7 +431,7 @@ impl Follow<'_> {
             Gate::Left(reason) => {
                 if matches!(readiness, Readiness::Repair(_)) {
                     // A repair that changed more than lessons stops here (#2816).
-                    super::repair::block(profile, repo, pull.number, &reason, now)?;
+                    super::repair::block(profile, repo, pull.number, &reason, now, workers)?;
                 }
                 return follow.leave(&head, &reason).await;
             }

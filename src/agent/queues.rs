@@ -187,6 +187,7 @@ mod tests {
                     plan: Some(1),
                     step: Some(step.into()),
                     task: None,
+                    repair: None,
                 };
                 let rank = Rank {
                     priority: Priority::Normal,

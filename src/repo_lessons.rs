@@ -80,8 +80,8 @@ pub use proposals::{
     line_of, listing, set_on, tend_all,
 };
 pub use repair::{
-    BACKOFF, MAX_ROUNDS, MAX_TRIES, Repair, RepairState, Worker, Workers, ended as repair_ended,
-    progress as repair_progress,
+    AWAY as REPAIR_AWAY, BACKOFF, MAX_ROUNDS, MAX_TRIES, Repair, RepairState, Worker, Workers,
+    ended as repair_ended, progress as repair_progress, waited as waited_repairs,
 };
 pub use scope::{lessons_branch, refusal as repair_refusal, skill_file};
 

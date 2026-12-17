@@ -421,7 +421,9 @@ stopped. **Lessons pull requests** in the Merging card shows it under the pull r
 updated as the worker reports:
 
 - *Repair round 2 of 5: bob repairing it: …*, with what the worker last said, or since when it
-  was sent; its tooltip says since when.
+  was sent; its tooltip says since when. After the boss restarted and rejoined the round:
+  *…, rejoined after the boss restarted, …*; while it waits for the worker to connect again:
+  *bob keeps it running, waiting for the boss to come back*.
 - *Verified head 1a2b3c4d5e6f*, the head the boss checked (whole in its tooltip), with the
   rounds in a row that left it as it was and when the next round starts.
 - Once the boss stops: *Warning: left to you after repair round 5 of 5 by bob: …*, with why
@@ -432,6 +434,17 @@ updated as the worker reports:
 - **One worker at a time.** The assignment is saved before its task is sent. After the boss
   restarts, it waits for the same task on the same worker again rather than sending another:
   for up to 2 hours for that worker to connect again, before it counts the round as ended.
+  The round survives a restart longer than the worker's task grace, as a plan step does
+  (#2848): the boss sends it as a repair round, and the worker keeps it running while the boss
+  is away. Back, the boss names the rounds it still waits for to each worker as it connects,
+  so the worker keeps them, and rejoins the same task there: the round ends once and its model
+  runs once. A worker before this release stops the round after its grace, as before (see
+  [A repair round outlives a boss restart](#a-repair-round-outlives-a-boss-restart)). The boss
+  rejoins it whatever GitHub says of the pull request meanwhile (waiting for its checks, or
+  ready), on a worker since paused for new work too, and lets go of it, for the worker to stop
+  it, once the pull request closes or the repair is left to you. A worker that drops while the
+  boss runs is waited for as long: the round doesn't end, and no next round starts, while the
+  worker may still run it.
 - **Bounded.** At most 5 rounds for each pull request. After a round that leaves its head as it
   was, the boss waits 30 minutes before the next; a second such round in a row stops it until
   someone else pushes to it. Then the feed says once why the boss stopped, and leaves it to you.
@@ -472,6 +485,32 @@ ones that are right, reply with reasons, and resolve only the threads they fixed
   thread the worker declined with its reason or a check it couldn't fix, the worker ends its
   round at that head, and the boss leaves the pull request to you with the worker's reason
   until someone pushes to it.
+
+#### A repair round outlives a boss restart
+
+A repair round outlives a boss restart as a plan step does ([a plan run goes on after its agent
+restarts](../README.md#plan-resume), #2848). An upgrade at each release, a restart of the boss's
+machine or a crash doesn't repeat the round:
+
+- **The worker keeps it.** An ordinary task stops once its requester has been gone for the task
+  grace (60 s by default). A repair round doesn't: while the boss is away, the worker keeps it
+  running past the grace for as long as the boss's wait for it, up to 2 hours, and keeps its
+  result for the boss to collect.
+- **The boss names its repairs as it connects,** as it names the steps its kept runs still wait
+  for, and rejoins each one on the same worker. The round ends once, with its one result, and
+  the model isn't run a second time.
+- **A repair the boss no longer names stops after the grace,** as an ordinary task does, and
+  its result is dropped. Once the boss stops waiting for a round's worker (after 2 hours), it
+  tells the worker, if connected, to stop the round. An ordinary task that isn't a repair still
+  stops after the grace as before.
+- **Not a plan step.** A repair doesn't count as a plan's step for admission, quota or the run
+  journal. An upgrade or restart that waits for work still counts it: the boss as a step on a
+  peer, the worker as a task for a peer.
+
+The Merging card's **Lessons pull requests** show where it is. While the boss, back, waits for
+the worker to connect again, the round's row says *bob keeps it running, waiting for the boss
+to come back*; once the boss has found the round again on its worker, *rejoined after the boss
+restarted*.
 
 #### Rechecking the head, and what is reported
 

@@ -186,7 +186,7 @@ impl Digest {
         let mut waiting: Vec<Waiting> = Vec::new();
         let (mut arrived, mut fyi, mut untriaged) = (0, 0, 0);
         for request in &requests.requests {
-            if request.state == State::Ignored {
+            if request.put_away() {
                 continue;
             }
             let came = request.items.iter().any(|item| item.seen > since);

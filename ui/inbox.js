@@ -10,7 +10,9 @@
 // (right or wrong kind, right or wrong repository), and sees how often triage was right, per
 // kind: those four are all a request offers itself. An ignored one offers Stop ignoring in the
 // Ignored fold, and the row it brings back offers Undo in Ignore's place (#2669). One that came
-// back on its own, when someone asked the owner directly again, says who, how and when. Each
+// back on its own, when someone asked the owner directly again, says who, how and when. One done
+// elsewhere (its pull request merged or closed, its review or assignment gone, #2892) says why
+// and when under its Done elsewhere chip, and counts nowhere. Each
 // connected repository's row (Settings › GitHub and the tracker) shows its Inbox settings, and Inbox
 // settings changes them (PUT /api/inbox/repos); a connected repository with no linked folder
 // here gets a row of its own there. A digital worker has no Inbox: the agent refuses it (403),
@@ -144,7 +146,18 @@ const INBOX_STATES = {
   waiting: { rank: 0, chip: "waiting", text: "Waits for you" },
   new: { rank: 1, chip: "waiting", text: "Not triaged yet" },
   triaged: { rank: 2, chip: "done", text: "Triaged" },
-  ignored: { rank: 3, chip: "skipped", text: "Ignored" },
+  done_elsewhere: { rank: 3, chip: "done", text: "Done elsewhere" },
+  ignored: { rank: 4, chip: "skipped", text: "Ignored" },
+};
+
+/** Why a request is done elsewhere (#2892), by its done_elsewhere.reason. */
+const INBOX_DONE_REASONS = {
+  merged: "merged",
+  closed: "closed",
+  review_not_requested: "review no longer requested of you",
+  issue_closed: "issue closed",
+  work_item_closed: "work item closed",
+  unassigned: "no longer assigned to you",
 };
 
 /** What each verdict says a request needs. */
@@ -194,7 +207,8 @@ async function loadInbox() {
 }
 
 /** The requests in the order the agent lists them: those waiting first, then those not triaged
- * yet, then the rest, then those ignored; each group asked last first. */
+ * yet, then the rest, then those done elsewhere, then those ignored; each group asked last
+ * first. */
 function inboxSorted(requests) {
   return [...requests].sort(inboxTriageOrder);
 }
@@ -205,11 +219,13 @@ function inboxTriageOrder(a, b) {
 }
 
 /** How many of the handlers' proposals wait for the owner: changes to sign off, and practice
- * drafts not graded yet. */
+ * drafts not graded yet. Those of a request done elsewhere don't count. */
 function inboxWaitingAnswers() {
   let signOffs = 0;
   let drafts = 0;
+  const done = new Set((inboxState.info?.requests ?? []).filter((r) => r.state === "done_elsewhere").map((r) => r.id));
   for (const run of inboxState.runs) {
+    if (done.has(run.request)) continue;
     for (const p of run.proposals ?? []) {
       if (p.acted?.status === "asking") signOffs += 1;
       else if (p.acted?.status === "practice" && !p.acted.graded) drafts += 1;
@@ -257,8 +273,13 @@ function renderInbox() {
     drafts ? `${drafts} ${drafts === 1 ? "draft" : "drafts"} to grade` : null,
   ].filter(Boolean).join(" · ") : "";
   const list = $("#inbox-list");
-  // Each row carries what the pane's find bar (ui/pane-find.js) reads of it.
-  const found = (r) => (typeof paneFindTag === "function" ? paneFindTag(inboxRow(r), paneFindInboxRecord(r)) : inboxRow(r));
+  // Each row carries what the pane's find bar (ui/pane-find.js) reads of it; a done-elsewhere
+  // one counts in none of its counts (#2892).
+  const found = (r) => {
+    const row = typeof paneFindTag === "function" ? paneFindTag(inboxRow(r), paneFindInboxRecord(r)) : inboxRow(r);
+    if (r.state === "done_elsewhere") row.setAttribute("data-find-uncounted", "");
+    return row;
+  };
   list.replaceChildren(...open.map(found));
   if (requests.length && !sorted.length) list.append(paneSectionNone());
   $("#inbox-empty").hidden = !info || requests.length > 0;
@@ -322,6 +343,15 @@ function inboxBackWords(back) {
   return `Back: ${back.by || "Someone"} asked you again${how ? ` ${how}` : ""}${when}`;
 }
 
+/** Why a request is done elsewhere, in a line: what became of what it is about, and when
+ * ("Done elsewhere: github.com/acme/app#8 merged 14:02"), from its done_elsewhere
+ * { reason, ref, at }, `at` in RFC 3339. */
+function inboxDoneElsewhereWords(done) {
+  const reason = INBOX_DONE_REASONS[done.reason] ?? String(done.reason ?? "").replaceAll("_", " ");
+  const at = typeof done.at === "string" ? Date.parse(done.at) : NaN;
+  return `Done elsewhere: ${[done.ref, reason, Number.isFinite(at) ? stamp(at) : null].filter(Boolean).join(" ")}`;
+}
+
 /** The owner's grade `g` of a triage in a line, with the kind they said was right. */
 function inboxGradeWords(g) {
   if (!g) return "Not graded yet.";
@@ -344,8 +374,9 @@ function inboxHold(button, held, busy = false) {
 
 /** Request `r`'s row: what it is about and its state; who sent its newest message and what
  * Proofkin checked of them, apart from what they wrote; where and when it was asked, and why it
- * came back from the ignored ones; what they wrote, folded; its triage and why, and the owner's
- * grade; then Open, Ignore (Stop ignoring once ignored, Undo once the owner stopped ignoring it),
+ * came back from the ignored ones, or why it is done elsewhere; what they wrote, folded; its
+ * triage and why, and the owner's grade; then Open, Ignore (Stop ignoring once ignored, Undo once
+ * the owner stopped ignoring it),
  * Triage again and Grade…, all it offers itself; then what its handlers did with it. */
 function inboxRow(r) {
   const id = `inbox-${r.id}`;
@@ -372,6 +403,9 @@ function inboxRow(r) {
   ] : [el("p", { class: "muted small", text: untriaged ?? "Not triaged yet: the agent triages it at its next look." })];
   // Why an ignored request is back: someone asked the owner directly again (#2669).
   const back = r.back && r.state !== "ignored" ? el("p", { class: "small inbox-back" }, ...wholeWords(inboxBackWords(r.back))) : null;
+  // Why it no longer waits: its pull request, issue or work item was done elsewhere (#2892).
+  const doneElsewhere = r.state === "done_elsewhere" && r.done_elsewhere
+    ? el("p", { class: "small" }, ...wholeWords(inboxDoneElsewhereWords(r.done_elsewhere))) : null;
   const places = r.places.length > 1 ? el("details", { class: "inbox-places" },
     el("summary", { text: `Asked in ${r.places.length} places` }),
     el("ul", {}, ...r.places.map((p) => el("li", {},
@@ -387,6 +421,7 @@ function inboxRow(r) {
     inboxOrigin(r),
     el("p", { class: "task-meta" }, ...wholeWords(meta)),
     back,
+    doneElsewhere,
     inboxBody(r),
     ...lines,
     places,
@@ -471,7 +506,9 @@ function inboxKeep(answer) {
   info.requests = info.requests.map((x) => (x.id === r.id ? listed : x));
   info.tallies = answer.tallies;
   const counts = {};
-  for (const state of Object.keys(INBOX_STATES)) counts[state] = info.requests.filter((x) => x.state === state).length;
+  for (const state of Object.keys(INBOX_STATES)) {
+    if (state !== "done_elsewhere") counts[state] = info.requests.filter((x) => x.state === state).length;
+  }
   info.counts = counts;
   inboxState.shown = inboxShown();
 }

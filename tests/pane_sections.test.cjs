@@ -360,6 +360,31 @@ async function inboxCases() {
   assert.equal(chip("inbox", "grade", "wrong").getAttribute("aria-pressed"), "true");
 }
 
+// Requests done elsewhere (#2892) are listed and found, but count in neither the toolbar's count
+// nor the find bar's.
+async function inboxDoneElsewhereCases() {
+  const find = pane(fakeWindow(), fakeStorage());
+  const done = [1, 2, 3, 4, 5, 6].map((n) => request(`d${n}`, "done_elsewhere", "github", NOW - n * HOUR, {
+    done_elsewhere: { reason: "merged", ref: `github.com/acme/app#${n}`, at: "2025-01-31T11:00:00Z" },
+  }));
+  drawInbox([REQUESTS[0], ...done]);
+  assert.equal(host("inbox").hidden, false);
+  assert.equal($("#inbox-filter-count").textContent, "1");
+  assert.equal(ids("#inbox-list").length, 7);
+  const input = $("#pane-find-input");
+  input.value = "Request";
+  await fire(input, "input");
+  find.refresh();
+  assert.equal(ids("#inbox-list").length, 7);
+  assert.match(entry("inbox").textContent, / 1 of 1$/);
+  input.value = "Request d1";
+  await fire(input, "input");
+  find.refresh();
+  assert.deepEqual(ids("#inbox-list"), ["d1"]);
+  assert.match(entry("inbox").textContent, / 0 of 1$/);
+  assert.equal(Boolean(entry("inbox").querySelector("a")), true);
+}
+
 async function otherSectionsCases() {
   const win = fakeWindow();
   const find = pane(win, fakeStorage());
@@ -597,6 +622,7 @@ async function libraryFindCases() {
   specCases();
   librarySpecCases();
   await inboxCases();
+  await inboxDoneElsewhereCases();
   await otherSectionsCases();
   await libraryCases();
   await libraryFindCases();

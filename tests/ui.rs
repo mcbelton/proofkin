@@ -21212,7 +21212,9 @@ fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
 /// the agent's words; Hold holds one at once and Release… asks first; the empty list says none
 /// is open. Issue #2816: a repair shows its worker, round, progress, verified head, retries and
 /// next round, a warning with its blocker once the boss stops, and, under ask, that the repaired
-/// head still needs its owner's approval (tests/settings.test.cjs lessons).
+/// head still needs its owner's approval. Issue #2848: after the boss restarts, a running round
+/// says its worker keeps it running, waiting for the boss to come back, then that the boss
+/// rejoined it (tests/settings.test.cjs lessons).
 #[test]
 fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for() {
     settings_cases("lessons");
@@ -36556,6 +36558,29 @@ fn the_inbox_panel_lists_triaged_requests_and_offers_only_ignore_retriage_open_a
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #2892: a request done elsewhere, in the Inbox panel. A request whose state is
+/// done_elsewhere shows a "Done elsewhere" chip and "Done elsewhere: {ref} {reason} {time}" from
+/// its done_elsewhere object ({reason, ref, at}, at in RFC 3339), for each reason; it counts in no
+/// badge or count (waiting, changes to sign off, Ignored, the counts the panel keeps); its actions
+/// are any request's, and Triage again brings it back to count again (tests/inbox.test.cjs's
+/// done-elsewhere section, run in node).
+#[test]
+fn a_request_done_elsewhere_says_why_counts_nowhere_and_can_be_brought_back() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg("done-elsewhere")
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with("ok: a request done elsewhere"),
+        "{stdout}"
+    );
 }
 
 /// Issue #2669: an ignored request that comes back, in the Inbox panel. A request back on a new

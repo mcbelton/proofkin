@@ -314,6 +314,12 @@ pub enum Message {
     /// keep the grace.
     KeptSteps {
         task_ids: Vec<u64>,
+        /// The lessons repairs (#2848) the requester still waits for at this worker, by task:
+        /// the worker keeps each of them running, past the usual grace, until the requester
+        /// sends it again or stops it, as it keeps a named step. A repair it doesn't name stops
+        /// after the grace. Older peers ignore it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repairs: Vec<u64>,
     },
     /// The requester's new rank for its task `task_id` (#1839): its plan's priority changed,
     /// its owner moved it in line by hand, or it moved up for waiting past the limit. The
@@ -1650,18 +1656,41 @@ pub struct Origin {
     /// Its number in the requester's task list (`#N` in its web UI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u64>,
+    /// The round of the requester's lessons repair (#2848) it is: the worker keeps it past its
+    /// requester's restart, as it keeps a plan step, without it being one. Older peers ignore
+    /// it, and serve it as an ordinary task.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "readable"
+    )]
+    pub repair: Option<RepairOrigin>,
 }
 
 impl Origin {
     /// How the worker names it, e.g. "step fix of run 20261121-…" or "task #4".
     pub fn describe(&self) -> Option<String> {
-        match (&self.step, &self.run, self.task) {
-            (Some(step), Some(run), _) => Some(format!("step {step} of run {run}")),
-            (Some(step), None, _) => Some(format!("step {step}")),
-            (None, _, Some(task)) => Some(format!("task #{task}")),
+        match (&self.step, &self.run, self.task, &self.repair) {
+            (Some(step), Some(run), _, _) => Some(format!("step {step} of run {run}")),
+            (Some(step), None, _, _) => Some(format!("step {step}")),
+            (None, _, _, Some(repair)) => Some(format!(
+                "lessons repair of pull request #{}, round {}",
+                repair.pull, repair.round
+            )),
+            (None, _, Some(task), None) => Some(format!("task #{task}")),
             _ => None,
         }
     }
+}
+
+/// Which lessons repair round (#2848) a task is: the requester's lessons pull request and the
+/// round it repairs it in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairOrigin {
+    /// The lessons pull request's number.
+    pub pull: u64,
+    /// The repair's round.
+    pub round: u32,
 }
 
 /// Where a task comes in its worker's queue for a slot (#1839). The worker starts the higher
@@ -3071,6 +3100,7 @@ mod tests {
 
         let message = Message::KeptSteps {
             task_ids: vec![1285, 1301],
+            repairs: Vec::new(),
         };
         let wire = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), message);
@@ -3078,6 +3108,53 @@ mod tests {
             serde_json::from_str::<Older>(&wire).unwrap(),
             Older::Unknown
         );
+    }
+
+    #[test]
+    fn named_repairs_and_a_repairs_origin_round_trip_and_older_workers_ignore_them() {
+        // A worker that knows kept steps but not repairs (#1991).
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Older {
+            KeptSteps {
+                task_ids: Vec<u64>,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+
+        let message = Message::KeptSteps {
+            task_ids: vec![3],
+            repairs: vec![7],
+        };
+        let wire = serde_json::to_string(&message).unwrap();
+        assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), message);
+        assert_eq!(
+            serde_json::from_str::<Older>(&wire).unwrap(),
+            Older::KeptSteps { task_ids: vec![3] }
+        );
+        // From an older boss, no repair is named.
+        assert_eq!(
+            serde_json::from_str::<Message>(r#"{"type":"kept_steps","task_ids":[3]}"#).unwrap(),
+            Message::KeptSteps {
+                task_ids: vec![3],
+                repairs: Vec::new(),
+            }
+        );
+
+        let origin = Origin {
+            repair: Some(RepairOrigin { pull: 42, round: 2 }),
+            ..Origin::default()
+        };
+        let wire = serde_json::to_string(&origin).unwrap();
+        assert_eq!(serde_json::from_str::<Origin>(&wire).unwrap(), origin);
+        assert_eq!(
+            origin.describe().as_deref(),
+            Some("lessons repair of pull request #42, round 2")
+        );
+        // One a newer boss words otherwise reads as no repair, and the task still reads.
+        let newer: Origin = serde_json::from_str(r#"{"task":4,"repair":"lessons-42"}"#).unwrap();
+        assert_eq!((newer.task, newer.repair), (Some(4), None));
     }
 
     #[test]

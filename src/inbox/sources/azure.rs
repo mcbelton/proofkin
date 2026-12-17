@@ -283,6 +283,7 @@ async fn work_items(
             cc_only: false,
             answered: false,
             ask: None,
+            standing_ask: None,
             conversation: None,
         });
     }
@@ -603,6 +604,7 @@ async fn pull_requests(
             cc_only: false,
             answered: false,
             ask: Some(Ask::ReviewRequest),
+            standing_ask: None,
             conversation: None,
         });
     }
