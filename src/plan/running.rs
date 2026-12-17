@@ -2484,7 +2484,7 @@ pub(crate) async fn run_plan_reporting(
                         }
                     };
                     let mut task = LlmTask::new(step.provider, prompt.clone())
-                        .with_checks(step.checks.clone(), step.attempts);
+                        .with_checks(step.checks.clone(), fan_in::attempts(step));
                     if step.runs_model() {
                         // The files its step names as files it changes: of a repository's
                         // `.proofkin/`, its model may change those and no other (#2300).
@@ -2540,6 +2540,9 @@ pub(crate) async fn run_plan_reporting(
                     task.mcp = step.mcp.clone();
                     task.model = step.model.clone();
                     task.effort = step.effort.clone();
+                    // A fan-in whose checks fail on the joined work tries again on the plan's
+                    // code model (#2974).
+                    task.join_retry = fan_in::join_retry(plan, step);
                     task.context_window = step.context_window.clone();
                     task.title = Some(crate::llm::title_of(step.own_text()));
                     // A step working on an issue commits with the issue's title.

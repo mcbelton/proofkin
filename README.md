@@ -7041,6 +7041,15 @@ ship after ok pr @alice:shop
   step like `join`. Its result says how the work came together: "It started from the work
   of step `core`, with the work of step `docs` merged onto it (1 file had conflicts for its
   model to resolve: `README.md`)."
+- Its checks can still fail after a clean merge, such as when one side adds a struct field
+  and the other writes a literal of that struct without it (#2974). A fan-in with no
+  `attempts=` then gets a second attempt (an explicit `attempts=N` keeps its count), told the
+  failing check's output. That attempt, and any after it, runs on the plan's code model: the
+  model of the first step it applies that names one, in `apply=` order, else the worker's
+  default. It may change what the failure names, such as a missing field or a renamed
+  function, and nothing unrelated. A fan-in whose checks pass makes one attempt, on its own
+  light model. Its result names the checks run on the joined work, by attempt, or says none
+  ran, and its model is told not to say a target compiles unless a check it ran built it.
 - Its commit has all the work. A step after it applies it (`apply=join`, here a review), and a
   [pull request step](#pull-request-steps-opening-the-pull-request-from-the-plan) after it
   opens one pull request with all of it. Where a pull request step has work on separate
@@ -8992,10 +9001,15 @@ When a run is tracked:
   doesn't wait for them (#1695): one a pull request missed, or one its saved state lost,
   which it finds by its step's marker among the run issue's sub-issues. A failed step's
   issue, and one whose work waits for a pull request the run didn't open, stay as they are. It
-  also closes as not planned the step issues still open that earlier ended runs on its issue
-  made when they didn't pass, such as failed tries at a fix, each with a comment naming the
-  plan that did the work, so their run issues can close too (#2813; a running plan's, a run's
-  it resumes and those a person made stay). The
+  also closes as not planned the step issues still open that earlier ended runs made when
+  they didn't pass, such as failed tries at a fix, each with a comment naming the plan that
+  did the work, so their run issues can close too (#2813; a running plan's, a run's it
+  resumes and those a person made stay). It does so per issue (#2975): a step issue closes
+  only once the issue it was made for (the run's `track: #N`, or every issue the run worked on
+  when it made its own issue) was closed as completed by a later plan whose pull requests
+  merged. A plan that passes but leaves its issue open supersedes nothing, and a run that made
+  its own issue for #10 and #20 keeps its step issues after a later plan finishes #10, until
+  #20 is finished too. The
   **Tracker** card lists run issues waiting for sub-issues under *Left open until their
   sub-issues close*: how many are closed, and the open ones with the pull request that
   will close them, or *no pull request yet*. Runs outside the linked trackers are listed
@@ -11362,7 +11376,10 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   request #9* for a later plan on its issue that passed with its pull requests merged, the
   same plan the tracker names when it closes the stopped run's leftover step issues as not
   planned. A failed run superseded so says *No longer needed: #2698 fixed by plan 74 (#9)*,
-  leaves *Needs you*, and its **Resume…** asks first. A resumed step's chip on the old card
+  leaves *Needs you*, and its **Resume…** asks first; only once later plans finished every
+  issue it worked on (#2975). Until then it stays in *Needs you* and says which they finished:
+  *#10 finished by plan 74 (#9); still to do: #20*, each issue with the plan that finished it
+  (*#15 by another plan*). A resumed step's chip on the old card
   says *in plan 71* and goes there. How it stopped is history under it (*Earlier, ship was
   cancelled by you at 11:08 PM.*); only a stopped run whose work goes on nowhere still says
   *Cancelled by you.* A stopped run the boss will resume by

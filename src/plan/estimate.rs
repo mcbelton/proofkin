@@ -11,7 +11,7 @@ use super::parsing::with_agent;
 use super::{Plan, SquadStore, Step, Target};
 use crate::agent::PeerInfo;
 use crate::evidence::MAX_ATTEMPTS;
-use crate::llm::Provider;
+use crate::llm::{JoinRetry, Provider};
 use crate::models::policy::Menu;
 use crate::skills::Skills;
 
@@ -33,7 +33,11 @@ pub struct StepEstimate {
     /// price.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub premium_requests: Option<f64>,
-    /// The sessions it may run, one an attempt (`attempts=`).
+    /// Its premium requests with every attempt it may make: a fan-in's after the first on the
+    /// plan's code model (#2974). None where that isn't known.
+    #[serde(skip)]
+    pub most_premium_requests: Option<f64>,
+    /// The sessions it may run, one an attempt (`attempts=`, else a fan-in's 2).
     pub attempts: u32,
     /// All of it, in words.
     pub text: String,
@@ -55,22 +59,29 @@ pub struct Estimate {
 /// of `skills`.
 pub fn estimate(plan: &Plan, peers: &[PeerInfo], squads: &SquadStore, skills: &Skills) -> Estimate {
     let mut estimate = Estimate::default();
-    for own in plan.steps.iter().filter(|s| s.runs_model()) {
+    // Each step as it resolves, so a fan-in's retries are priced on the model they run on.
+    let mut resolved = plan.clone();
+    for step in resolved.steps.iter_mut().filter(|s| s.runs_model()) {
         // An agent that doesn't exist is the check's error: its plan's choices still hold.
-        let step = with_agent(own, plan, skills).unwrap_or_else(|_| {
-            let mut step = own.clone();
+        *step = with_agent(step, plan, skills).unwrap_or_else(|_| {
+            let mut step = step.clone();
             plan.apply_model_defaults(&mut step);
             step
         });
-        let on = members(&step, peers, squads);
-        estimate.steps.push(step_estimate(&step, &on));
+    }
+    for step in resolved.steps.iter().filter(|s| s.runs_model()) {
+        let on = members(step, peers, squads);
+        let retry = super::fan_in::join_retry(&resolved, step);
+        estimate
+            .steps
+            .push(step_estimate(step, &on, retry.as_ref()));
     }
     if estimate.steps.is_empty() {
         return estimate;
     }
     let known = estimate.steps.iter().filter_map(|s| {
         let one = s.premium_requests?;
-        Some((one, one * f64::from(s.attempts)))
+        Some((one, s.most_premium_requests.unwrap_or(one)))
     });
     let (one, most) = known.fold((0.0, 0.0), |(a, b), (one, most)| (a + one, b + most));
     estimate.premium_requests = rounded(one);
@@ -85,39 +96,51 @@ pub fn estimate(plan: &Plan, peers: &[PeerInfo], squads: &SquadStore, skills: &S
         estimate.text = "In all: premium requests not known".to_owned();
         return estimate;
     }
+    // Fan-ins whose retries run on a model whose cost isn't known (#2974).
+    let retries: Vec<String> = estimate
+        .steps
+        .iter()
+        .filter(|s| s.premium_requests.is_some() && s.most_premium_requests.is_none())
+        .map(|s| s.step.clone())
+        .collect();
     let total = requests(estimate.premium_requests);
-    let mut text = if number(estimate.premium_requests) == "0" {
-        format!("In all: {total}")
-    } else if estimate.most_premium_requests > estimate.premium_requests {
-        let most = number(estimate.most_premium_requests);
-        format!("In all: about {total}, up to {most} with every attempt")
-    } else {
-        format!("In all: about {total}")
+    let most = (estimate.most_premium_requests > estimate.premium_requests)
+        .then(|| number(estimate.most_premium_requests));
+    let mut text = match (number(estimate.premium_requests) == "0", most) {
+        (true, None) => format!("In all: {total}"),
+        (true, Some(most)) => format!("In all: {total}, up to {most} with every attempt"),
+        (false, Some(most)) => format!("In all: about {total}, up to {most} with every attempt"),
+        (false, None) => format!("In all: about {total}"),
     };
+    let steps = |ids: &[String]| {
+        let steps = if ids.len() == 1 { "step" } else { "steps" };
+        format!("{steps} {}", super::waits::listed(ids))
+    };
+    let mut not_counted = Vec::new();
     if !uncounted.is_empty() {
-        let steps = if uncounted.len() == 1 {
-            "step"
-        } else {
-            "steps"
-        };
-        let listed = super::waits::listed(&uncounted);
-        text += &format!(", not counting {steps} {listed}");
+        not_counted.push(steps(&uncounted));
+    }
+    if !retries.is_empty() {
+        not_counted.push(format!(
+            "the retries of {} on the plan's code model",
+            steps(&retries)
+        ));
     }
     if plan.steps.iter().any(|s| s.pr) {
-        let not = if uncounted.is_empty() {
-            "not counting"
-        } else {
-            "nor"
-        };
-        text += &format!(", {not} its pull request steps' rounds");
+        not_counted.push("its pull request steps' rounds".to_owned());
+    }
+    for (i, part) in not_counted.iter().enumerate() {
+        text += if i == 0 { ", not counting " } else { ", nor " };
+        text += part;
     }
     estimate.text = text;
     estimate
 }
 
 /// `step`'s estimate, on the `members` it may go to. A step that names no model or effort
-/// takes a member's: its owner's default, else for the effort its model's own.
-fn step_estimate(step: &Step, members: &[&PeerInfo]) -> StepEstimate {
+/// takes a member's: its owner's default, else for the effort its model's own. A fan-in's
+/// attempts after the first run on `retry`'s model, the plan's code model (#2974).
+fn step_estimate(step: &Step, members: &[&PeerInfo], retry: Option<&JoinRetry>) -> StepEstimate {
     let choice = |peer: &PeerInfo| crate::models::choice(&peer.models, step.provider);
     let model_of = |peer: &PeerInfo| choice(peer).pick(None).ok().flatten();
     let model = step.model.clone().or_else(|| agreed(members, model_of));
@@ -127,10 +150,24 @@ fn step_estimate(step: &Step, members: &[&PeerInfo]) -> StepEstimate {
     };
     let effort = step.effort.clone().or_else(|| agreed(members, effort_of));
     let menu = Menu::of_peers(step.provider, members.iter().copied());
-    let listed = model.as_deref().and_then(|model| menu.find(model));
     let copilot = step.provider == Provider::Copilot;
-    let premium_requests = listed.filter(|_| copilot).and_then(|item| item.multiplier);
-    let attempts = step.attempts.unwrap_or(1).clamp(1, MAX_ATTEMPTS);
+    let price = |model: Option<&str>| {
+        let listed = model.and_then(|model| menu.find(model));
+        listed.filter(|_| copilot).and_then(|item| item.multiplier)
+    };
+    let premium_requests = price(model.as_deref());
+    let attempts = step.task_attempts().unwrap_or(1).clamp(1, MAX_ATTEMPTS);
+    // The model a fan-in's retries run on, where it isn't the model of its first attempt.
+    let retried = (retry.filter(|_| attempts > 1))
+        .map(|retry| retry.model.clone().or_else(|| agreed(members, model_of)))
+        .filter(|retried| *retried != model);
+    let retry_price = retried.as_ref().map(|retried| price(retried.as_deref()));
+    let more = f64::from(attempts - 1);
+    let most_premium_requests = match (premium_requests, retry_price) {
+        (Some(x), None) => Some(x * f64::from(attempts)),
+        (Some(x), Some(Some(r))) => Some(x + r * more),
+        _ => None,
+    };
     let mut on = match &model {
         Some(model) => model.clone(),
         None => "its member's default model".to_owned(),
@@ -141,11 +178,26 @@ fn step_estimate(step: &Step, members: &[&PeerInfo]) -> StepEstimate {
     if let Some(effort) = &effort {
         on += &format!(", {effort} reasoning");
     }
-    let cost = match premium_requests {
+    let retried_on = retried.as_ref().map(|retried| {
+        let model = retried.as_deref().unwrap_or("its member's default model");
+        format!("those after the first on {model}")
+    });
+    let cost = match (premium_requests, retried_on) {
         _ if !copilot => format!("{}'s own price", step.provider),
-        None => "premium requests not known".to_owned(),
-        Some(x) if attempts == 1 || number(x) == "0" => requests(x),
-        Some(x) => {
+        (None, _) => "premium requests not known".to_owned(),
+        (Some(x), Some(retried_on)) => match most_premium_requests {
+            Some(most) => format!(
+                "{}, up to {} in {attempts} attempts, {retried_on}",
+                requests(x),
+                number(most)
+            ),
+            None => format!(
+                "{}, more in {attempts} attempts, {retried_on}: premium requests not known",
+                requests(x)
+            ),
+        },
+        (Some(x), None) if attempts == 1 || number(x) == "0" => requests(x),
+        (Some(x), None) => {
             let most = number(x * f64::from(attempts));
             format!("{}, up to {most} in {attempts} attempts", requests(x))
         }
@@ -157,6 +209,7 @@ fn step_estimate(step: &Step, members: &[&PeerInfo]) -> StepEstimate {
         model,
         effort,
         premium_requests,
+        most_premium_requests,
         attempts,
     }
 }
@@ -338,5 +391,60 @@ mod tests {
         let signoff = Plan::parse("ok approve @me Approve it").unwrap();
         let none = estimate(&signoff, &peers, &squads, &skills);
         assert_eq!(none, Estimate::default());
+    }
+
+    /// Issue #2974: a fan-in makes 2 attempts unless it names its own, the second on the plan's
+    /// code model, so its estimate prices that attempt on the code model, also where its light
+    /// model costs nothing, and the plan's total counts it. A code model with no known cost
+    /// leaves the fan-in's retries out of the total, and says so.
+    #[test]
+    fn a_fan_ins_estimate_prices_its_retries_on_the_plans_code_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let mut w1 = any_peer("w1", vec![Provider::Copilot], &["app"]);
+        let listed = vec![offered("claude-opus-5.5", "15"), offered("gpt-5-mini", "0")];
+        w1.offers = BTreeMap::from([(Provider::Copilot, listed)]);
+        let peers = [w1];
+        let squads = SquadStore::default();
+        let plan = Plan::parse(
+            "a @w1:app model=claude-opus-5.5 Write a\n\
+             b @w1:app model=gpt-5-mini Write b\n\
+             join after a,b @w1:app apply=a,b model=gpt-5-mini verify=clippy Join them",
+        )
+        .unwrap();
+        let planned = estimate(&plan, &peers, &squads, &skills);
+        let join = &planned.steps[2];
+        assert_eq!(join.attempts, 2);
+        assert_eq!(
+            join.text,
+            "join: gpt-5-mini, medium reasoning: no premium requests, up to 15 in 2 attempts, \
+             those after the first on claude-opus-5.5"
+        );
+        assert_eq!(
+            (planned.premium_requests, planned.most_premium_requests),
+            (15.0, 30.0)
+        );
+        assert_eq!(
+            planned.text,
+            "In all: about 15 premium requests, up to 30 with every attempt"
+        );
+
+        let unpriced = Plan::parse(
+            "a @w1:app model=o9 Write a\n\
+             b @w1:app model=gpt-5-mini Write b\n\
+             join after a,b @w1:app apply=a,b model=gpt-5-mini Join them",
+        )
+        .unwrap();
+        let planned = estimate(&unpriced, &peers, &squads, &skills);
+        assert_eq!(
+            planned.steps[2].text,
+            "join: gpt-5-mini, medium reasoning: no premium requests, more in 2 attempts, those \
+             after the first on o9: premium requests not known"
+        );
+        assert_eq!(
+            planned.text,
+            "In all: no premium requests, not counting step a, nor the retries of step join on \
+             the plan's code model"
+        );
     }
 }

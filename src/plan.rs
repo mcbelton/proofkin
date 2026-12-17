@@ -613,6 +613,12 @@ impl Step {
             && !self.is_workiq()
     }
 
+    /// The attempts its task makes: those its `attempts=` names, else a fan-in's default
+    /// (#2974). None: one.
+    pub(crate) fn task_attempts(&self) -> Option<u32> {
+        fan_in::attempts(self)
+    }
+
     /// Whether this is a `@workiq` step.
     pub fn is_workiq(&self) -> bool {
         self.target == Target::Workiq

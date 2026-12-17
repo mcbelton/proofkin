@@ -1299,6 +1299,11 @@ fn a_resolved_issue_closes_with_the_step_issues_earlier_runs_left_open() {
                 30,
                 &[("fix", 7)],
             );
+            // Plan 42 ended while #7 was open: its record says it finished nothing.
+            let runs = profile.runs_dir();
+            let mut fixer = RunRecord::load(&runs, "run-42").unwrap();
+            fixer.tracked.as_mut().unwrap().completed = Some(Vec::new());
+            fixer.save(&runs).unwrap();
 
             // Main still fails: nothing closes.
             fix_main::look(&profile, &fake).await.unwrap();
@@ -1377,6 +1382,13 @@ fn a_resolved_issue_closes_with_the_step_issues_earlier_runs_left_open() {
             );
             assert!(fake.said("Fix main first: acme/app#7 is resolved, plan 42 (run `run-42`)"));
             assert_eq!(holding(&profile, "acme/app", &[]), None);
+            // Plan 42's record keeps that it finished #7, so plan 41 stays superseded by it.
+            let fixer = RunRecord::load(&runs, "run-42").unwrap();
+            let done = fixer.tracked.unwrap().completed.unwrap();
+            assert_eq!(done.iter().map(|i| i.number).collect::<Vec<_>>(), [7]);
+            let found = proofkin::tracker::superseded_by(&runs);
+            assert_eq!(found["run-41"].by.run, "run-42");
+            assert!(found["run-41"].left.is_empty());
 
             // Once: the next look closes and says nothing more.
             let said = state(gh)["comments"].as_array().unwrap().len();

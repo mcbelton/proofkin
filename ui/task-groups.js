@@ -59,13 +59,13 @@ function taskGroupWaitsForYou(s) {
   return (s.paused?.waits ?? []).some((w) => w.blocked || w.files?.length);
 }
 
-/** Whether the run of `steps` is one a later plan superseded by doing its work (GET
- * /api/state's `run_superseded`, #2785): a failed run that is no longer needed leaves Needs
- * you. */
+/** Whether the run of `steps` is one later plans superseded by finishing every issue it worked
+ * on (GET /api/state's `run_superseded` with nothing `left`, #2785, #2975): a failed run that
+ * is no longer needed leaves Needs you. One with issues still to do stays. */
 function taskGroupNoLongerNeeded(steps) {
   const superseded = typeof state === "object" && state ? state.runSuperseded : null;
   const run = steps.find((s) => s.run)?.run;
-  return Boolean(run && superseded?.some((x) => x.id === run));
+  return Boolean(run && superseded?.some((x) => x.id === run && !x.left?.length));
 }
 
 /** Whether failed step `s` goes on by itself while its run goes on (#2961): an automatic

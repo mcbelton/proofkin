@@ -250,7 +250,7 @@ impl StepCard {
             model: own(&step.model),
             effort: own(&step.effort),
             attempts: runs_model.then(|| {
-                step.attempts
+                step.task_attempts()
                     .unwrap_or(1)
                     .clamp(1, crate::evidence::MAX_ATTEMPTS)
             }),

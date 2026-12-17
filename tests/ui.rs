@@ -17829,7 +17829,9 @@ fn a_stopped_plan_with_no_successor_still_says_it_was_cancelled() {
 
 /// Issue #2785: a failed plan whose issue a later plan's pull request fixed leads its card with
 /// "No longer needed: #2698 fixed by plan 90 (#2707)", each linked, isn't counted in Needs you,
-/// and its Resume… asks first, naming the plan that did the work.
+/// and its Resume… asks first, naming the plan that did the work. Issue #2975: one with an
+/// issue still to do says "#2698 finished by plan 90 (#2707); still to do: #2699", stays in
+/// Needs you, and its Resume… doesn't ask.
 #[test]
 fn a_failed_plan_another_plan_fixed_is_no_longer_needed_and_leaves_needs_you() {
     plan_goes_on_cases("unneeded");
