@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CI-WAIT-REDACTED-REASON-2968",
+      "area": "pull-requests",
+      "claim": "While a failed GitHub Actions job's run goes on (issue #2968), a pull request step's CI-fix round redacts the job's own log before it reads anything from it: the reason its progress gives for a failure for GitHub's reasons, such as a failed download from a URL with a password, never shows a secret the log had.",
+      "tests": [
+        "lib::pulls::ci::waiting::the_reason_for_a_failure_of_githubs_is_read_from_the_redacted_own_log"
+      ]
+    }
+  ]
+}

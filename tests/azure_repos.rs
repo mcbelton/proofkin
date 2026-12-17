@@ -184,8 +184,13 @@ impl PullRequests for FastPulls {
         self.0.failed_check(share, number, head, labels).await
     }
 
-    async fn ci_log(&self, share: &str, check: &FailedCheck) -> Result<CiLog> {
-        self.0.ci_log(share, check).await
+    async fn ci_log(
+        &self,
+        share: &str,
+        check: &FailedCheck,
+        report: &(dyn for<'n> Fn(&'n str) + Sync),
+    ) -> Result<CiLog> {
+        self.0.ci_log(share, check, report).await
     }
 
     async fn cancel_ci(&self, share: &str, number: u64, head: &str) -> Result<usize> {

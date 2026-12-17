@@ -1531,8 +1531,10 @@ impl Inner {
             {
                 None
             } else {
-                // Read the log before taking a model slot: it can wait up to 10 minutes for it.
-                let mut log = pulls.ci_log(&share.name, check).await?;
+                // Read the log before taking a model slot: it can wait for the failed job's run
+                // to go on (#2968).
+                let waits = |note: &str| report(&format!("{round}: {note}"));
+                let mut log = pulls.ci_log(&share.name, check, &waits).await?;
                 report(&format!("{round}: {} for failed check `{job}`", log.source));
                 // No change fixes a failure of GitHub's: its jobs run again once instead.
                 if rerun_of(job).is_none()
@@ -1562,45 +1564,77 @@ impl Inner {
                 log.read_artifacts(check, &repo, &creds).await;
                 Some(log)
             };
-            let _slot = self.take_round_slot(id, task_id, &share.name, round).await;
-            // CI may have changed while the round waited for its slot (#2086).
-            let at_slot = ci_at_slot(
-                pulls,
-                &share.name,
-                opened.number,
-                tip,
-                labels,
-                reruns,
-                round,
-            );
-            let failing = match at_slot.await? {
-                AtSlot::Failing(failing) => failing,
-                AtSlot::Dropped(note, same_head) => {
-                    return Ok(CiWork::Dropped(note, same_head));
+            let sorted = |names: &[String]| {
+                let mut names = names.to_vec();
+                names.sort();
+                names
+            };
+            // The logs of checks found failing once the round had its slot, read since, with
+            // the attempts they are of: as the first check's, without the slot, since reading
+            // one can wait for its job's run to go on (#2968).
+            let mut waited: Vec<(FailedCheck, CiLog)> = Vec::new();
+            let (_slot, failing) = loop {
+                let slot = self.take_round_slot(id, task_id, &share.name, round).await;
+                // CI may have changed while the round waited for its slot (#2086).
+                let at_slot = ci_at_slot(
+                    pulls,
+                    &share.name,
+                    opened.number,
+                    tip,
+                    labels,
+                    reruns,
+                    round,
+                );
+                let failing = match at_slot.await? {
+                    AtSlot::Failing(failing) => failing,
+                    AtSlot::Dropped(note, same_head) => {
+                        return Ok(CiWork::Dropped(note, same_head));
+                    }
+                };
+                let names: Vec<String> = failing.iter().map(|failed| failed.name.clone()).collect();
+                if sorted(&names) != sorted(&fixing) {
+                    report(&format!(
+                        "{round}: CI changed while the round waited for its slot: {}",
+                        fixing_words(&names)
+                    ));
+                    statuses
+                        .set(
+                            &tip.commit,
+                            CommitStatus::Pending,
+                            &format!("Fixing CI: {}", names.join(", ")),
+                        )
+                        .await;
+                }
+                fixing.clone_from(&names);
+                let kept = retry
+                    .kept
+                    .as_mut()
+                    .is_some_and(|kept| kept.fixes(&names.join(", "), &tip.commit));
+                let unread = |failed: &FailedCheck| {
+                    !kept
+                        && !(queued_log.is_some() && failed.same_attempt(check))
+                        && !waited.iter().any(|(read, _)| read.same_attempt(failed))
+                };
+                if !failing.iter().any(unread) {
+                    break (slot, failing);
+                }
+                // It gives up its slot while it reads them, and takes one again after.
+                drop(slot);
+                let unread: Vec<FailedCheck> = failing.into_iter().filter(unread).collect();
+                for failed in unread {
+                    let waits = |note: &str| report(&format!("{round}: {note}"));
+                    let log = pulls.ci_log(&share.name, &failed, &waits).await?;
+                    report(&format!(
+                        "{round}: {} for failed check `{}`",
+                        log.source, failed.name
+                    ));
+                    waited.push((failed, log));
                 }
             };
             let names: Vec<String> = failing.iter().map(|failed| failed.name.clone()).collect();
             // The round's work, kept for its next try and handed on when its step moves, is
             // that of these checks.
             let checks = names.join(", ");
-            let sorted = |names: &[String]| {
-                let mut names = names.to_vec();
-                names.sort();
-                names
-            };
-            if sorted(&names) != sorted(&fixing) {
-                report(&format!(
-                    "{round}: CI changed while the round waited for its slot: {}",
-                    fixing_words(&names)
-                ));
-                statuses
-                    .set(
-                        &tip.commit,
-                        CommitStatus::Pending,
-                        &format!("Fixing CI: {checks}"),
-                    )
-                    .await;
-            }
             // What it says of re-runs is of the checks it fixes now.
             reran.retain(|(name, _)| names.contains(name));
             for name in &names {
@@ -1610,7 +1644,6 @@ impl Inner {
                     reran.push((name.clone(), rerun.tried(name)));
                 }
             }
-            fixing.clone_from(&names);
             if retry
                 .kept
                 .as_mut()
@@ -1627,7 +1660,7 @@ impl Inner {
                 None
             } else {
                 let mut failures = Vec::new();
-                // Whether the round read each one's log now, not before it waited.
+                // Whether the round read each one's log once it had had its slot, not before.
                 let mut read_now = Vec::new();
                 let mut queued_log = queued_log;
                 for failed in failing {
@@ -1635,13 +1668,14 @@ impl Inner {
                     let log = match queued_log.take_if(|_| failed.same_attempt(check)) {
                         Some(log) => log,
                         None => {
-                            let log = pulls.ci_log(&share.name, &failed).await?;
-                            report(&format!(
-                                "{round}: {} for failed check `{}`",
-                                log.source, failed.name
-                            ));
+                            let Some(at) = waited
+                                .iter()
+                                .position(|(read, _)| read.same_attempt(&failed))
+                            else {
+                                bail!("the round read no log of failed check `{}`", failed.name);
+                            };
                             read_now.push(failures.len());
-                            log
+                            waited.swap_remove(at).1
                         }
                     };
                     failures.push((failed, log));
