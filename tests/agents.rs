@@ -8095,9 +8095,13 @@ async fn a_pull_request_step_after_a_fan_in_opens_one_pull_request_with_all_the_
 /// literal of Origin" a literal of it, without that field unless its step says "with repair". A
 /// join's attempt changes nothing unless it is told a check found the field missing: then it
 /// adds the field to the literal. It keeps the model, effort and prompt of each join attempt.
+/// With `stop_repair`, its first run told the field is missing stops, as when its provider
+/// fails; with `quiet_repair`, a run that adds the field doesn't say what model ran it.
 #[derive(Default)]
 struct JoinModel {
     joins: Mutex<Vec<JoinAsked>>,
+    stop_repair: AtomicBool,
+    quiet_repair: bool,
 }
 
 /// The model, effort and prompt a join's attempt was given.
@@ -8118,7 +8122,13 @@ impl Executor for JoinModel {
             let asked = (task.model.clone(), task.effort.clone(), task.prompt.clone());
             self.joins.lock().unwrap().push(asked);
             if prompt.contains("missing field repair") {
+                if self.stop_repair.swap(false, Ordering::SeqCst) {
+                    anyhow::bail!("the provider's connection dropped");
+                }
                 write("uses.rs", "Origin { run: 1, repair: false }\n")?;
+                if self.quiet_repair {
+                    return Ok(Ran::new("added the missing field to the literal", None));
+                }
                 "added the missing field to the literal"
             } else {
                 "joined them"
@@ -8150,8 +8160,22 @@ async fn run_join(
     Arc<JoinModel>,
     std::collections::BTreeMap<String, StepState>,
 ) {
+    run_join_with(literal, "", JoinModel::default()).await
+}
+
+/// [`run_join`] with `model`, its join step also naming `named` before its text (such as
+/// `"attempts=3 "`).
+async fn run_join_with(
+    literal: &str,
+    named: &str,
+    model: JoinModel,
+) -> (
+    tempfile::TempDir,
+    Arc<JoinModel>,
+    std::collections::BTreeMap<String, StepState>,
+) {
     let repo = git_repo();
-    let model = Arc::new(JoinModel::default());
+    let model = Arc::new(model);
     let mut worker = Node::new("worker");
     worker.executor = Some(model.clone());
     let mut boss = Node::new("boss");
@@ -8177,8 +8201,8 @@ async fn run_join(
         "field @worker:app model=code-model effort=high add the repair field\n\
          literal @worker:app {literal}\n\
          join after field,literal @worker:app apply=field,literal model=light-model effort=low \
-         verify=clippy Join the work of field and literal: resolve any conflict, and change \
-         nothing else\n\
+         verify=clippy {named}Join the work of field and literal: resolve any conflict, and \
+         change nothing else\n\
          next after join @worker:app apply=join Go on after the join"
     ))
     .unwrap();
@@ -8279,6 +8303,55 @@ async fn a_fan_in_whose_merge_passes_its_checks_runs_once_on_its_light_model() {
     assert!(
         output.contains("The checks run on the joined work: `clippy` passed."),
         "{output}"
+    );
+}
+
+/// Issue #2974: a join's repair on the plan's code model whose run stops goes on from the
+/// repair, told the failing check's output and that it may change what it names, not from the
+/// task's "change nothing else". Its answer, which names no model, isn't signed as the light
+/// model's.
+#[tokio::test]
+async fn a_joins_repair_that_stops_goes_on_from_the_repair_on_the_code_model() {
+    let model = JoinModel {
+        stop_repair: AtomicBool::new(true),
+        quiet_repair: true,
+        ..Default::default()
+    };
+    let (repo, model, states) =
+        run_join_with("add a literal of Origin", "attempts=3 ", model).await;
+    assert!(
+        matches!(states["next"], StepState::Done { verified: true, .. }),
+        "{:?}",
+        states["next"]
+    );
+    let joins = model.joins.lock().unwrap().clone();
+    let on: Vec<_> = (joins.iter())
+        .map(|(model, effort, _)| (model.as_deref(), effort.as_deref()))
+        .collect();
+    assert_eq!(
+        on,
+        [
+            (Some("light-model"), Some("low")),
+            (Some("code-model"), Some("high")),
+            (Some("code-model"), Some("high"))
+        ]
+    );
+    let resumed = &joins[2].2;
+    for told in [
+        "Your previous attempt at this task stopped before you finished",
+        "## The work this step joins failed its checks\n",
+        "error[E0063]: missing field repair in initializer of Origin",
+        "resolve any conflict, and change only what the failed checks name, and nothing \
+         unrelated",
+    ] {
+        assert!(resumed.contains(told), "{told}: {resumed}");
+    }
+    assert_eq!(attempts_made(&states, "join"), 3);
+    let (output, branch) = done_work(&states, "join");
+    assert!(!output.contains("`light-model`"), "{output}");
+    assert_eq!(
+        shown(repo.path(), branch, "uses.rs"),
+        "Origin { run: 1, repair: false }\n"
     );
 }
 

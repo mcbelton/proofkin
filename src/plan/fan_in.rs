@@ -230,16 +230,17 @@ pub(super) fn attempts(step: &Step) -> Option<u32> {
 }
 
 /// For a fan-in `step` (#2974), the plan's code model its attempts after one whose checks failed
-/// run on: the model the first step it applies that names one names, in `apply=` order, with
-/// that step's reasoning effort; if none names one, the worker's default. Never the model the
-/// fan-in itself names, which is light for the common case of a merge with nothing to fix.
+/// run on: the model the first step it applies that names one on the fan-in's own provider names,
+/// in `apply=` order, with that step's reasoning effort; if none names one, the worker's default.
+/// Never the model the fan-in itself names, which is light for the common case of a merge with
+/// nothing to fix, nor another provider's model, which the fan-in's provider can't run.
 pub(super) fn join_retry(plan: &Plan, step: &Step) -> Option<JoinRetry> {
     if !joins(step) {
         return None;
     }
     let coded = (step.apply.iter())
         .filter_map(|id| plan.steps.iter().find(|s| s.id == *id))
-        .find(|s| s.model.is_some());
+        .find(|s| s.model.is_some() && s.provider == step.provider);
     Some(JoinRetry {
         model: coded.and_then(|s| s.model.clone()),
         effort: coded.and_then(|s| s.effort.clone()),
@@ -740,8 +741,9 @@ mod tests {
     /// Issue #2974: a fan-in's attempts after one whose checks failed run on the model the
     /// first step it applies that names one names, in `apply=` order, with that step's effort,
     /// also when a later one names another; with none naming one, on the worker's default.
-    /// Never on the light model the fan-in names. A fan-in with no `attempts=` makes 2, one
-    /// that names them keeps them, and a step that applies one step's work is as before.
+    /// Never on the light model the fan-in names, nor on a model of a step that runs on another
+    /// provider. A fan-in with no `attempts=` makes 2, one that names them keeps them, and a
+    /// step that applies one step's work is as before.
     #[test]
     fn a_joins_retry_runs_on_the_first_applied_steps_model_else_the_peers_default() {
         let plan = Plan::parse(
@@ -749,11 +751,14 @@ mod tests {
              more @w1:app Write more\n\
              code @w1:app model=code-model effort=high Write the core\n\
              other @w1:app model=other-model Write the docs\n\
+             codex @w1:app using codex model=codex-model effort=high Write the tests\n\
              join after plain,code,other @w1:app apply=plain,code,other model=light-model \
              effort=low verify=clippy Join them\n\
              back after code,other @w1:app apply=other,code model=light-model verify=clippy \
              attempts=3 Join them the other way\n\
              bare after plain,more @w1:app apply=plain,more model=light-model Join the two\n\
+             mixed after codex,other @w1:app apply=codex,other model=light-model Join those\n\
+             apart after codex,plain @w1:app apply=codex,plain model=light-model Join these\n\
              one after code @w1:app apply=code verify=clippy Build on it",
         )
         .unwrap();
@@ -768,6 +773,8 @@ mod tests {
         assert_eq!(retry("join"), on(Some("code-model"), Some("high")));
         assert_eq!(retry("back"), on(Some("other-model"), None));
         assert_eq!(retry("bare"), on(None, None));
+        assert_eq!(retry("mixed"), on(Some("other-model"), None));
+        assert_eq!(retry("apart"), on(None, None));
         assert_eq!(retry("one"), None);
         assert_eq!(step("join").model.as_deref(), Some("light-model"));
         let tries = |id: &str| attempts(step(id));

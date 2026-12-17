@@ -304,8 +304,9 @@ pub struct FanIn {
 }
 
 /// The model and reasoning effort a fan-in's attempts after one whose checks failed run on
-/// ([`LlmTask::join_retry`], #2974): the plan's code model, never the light one the join was
-/// written with. None: the worker's default for the task's provider.
+/// ([`LlmTask::join_retry`], #2974): the plan's code model, one of the task's own provider,
+/// never the light one the join was written with. None: the worker's default for the task's
+/// provider, which its result names as such.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct JoinRetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
