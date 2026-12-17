@@ -10077,6 +10077,84 @@ fn a_check_that_fails_while_a_ci_fix_waits_for_a_slot_joins_the_queued_check_in_
     );
 }
 
+/// Issue #2086, with #2968: while a CI fix of the failed `checks / formatting` waits for a slot,
+/// `ux` fails too, while its run goes on and GitHub has no log of it yet. Once the round has
+/// its slot, it finds `ux` failing and gives the slot up while it waits for `ux`'s log: every
+/// one of the worker's slots can be taken meanwhile. Once the run completed, it takes a slot
+/// again and fixes both checks, with `ux`'s log.
+#[test]
+fn a_check_whose_run_goes_on_found_at_slot_time_leaves_the_slot_free_while_the_round_waits() {
+    with_fake_gh(
+        "a_check_whose_run_goes_on_found_at_slot_time_leaves_the_slot_free_while_the_round_waits",
+        async |gh| {
+            let (mut f, run, held) = ci_fix_waiting_for_a_slot(gh, &[]).await;
+            f.state["checks"] = json!([
+                actions_check(JOB, 42, 713, true, Some("FAILURE")),
+                actions_check("ux", 42, 801, true, Some("FAILURE")),
+            ]);
+            f.state["failedJob"] = json!("801");
+            f.state["jobLog"] = job_log_with(&f, &["axe: label-content-name-mismatch on #kb-list"]);
+            // The queued check's run had completed; `ux`'s goes on, without its own log yet,
+            // until the test says it completed.
+            let mut statuses = vec!["completed"];
+            statuses.extend(vec!["in_progress"; 2000]);
+            f.state["runStatuses"] = json!(statuses);
+            f.save();
+            drop(held);
+            let waiting = "CI fix 1 of 2: waiting for the log of failed check `ux` while its \
+                           run's other jobs go on";
+            wait_for("the round to wait for `ux`'s log", || {
+                f.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.text.contains(waiting))
+            })
+            .await;
+            // It holds no slot while it waits: each of the worker's is taken by a task that
+            // holds it, and none waits for one.
+            let held = f.hold_slots().await;
+            wait_for("every task that holds a slot to have one", || {
+                f.boss
+                    .peers()
+                    .into_iter()
+                    .find(|peer| peer.name == "worker")
+                    .and_then(|peer| peer.load)
+                    .is_some_and(|load| load.running == load.slots && load.queued == 0)
+            })
+            .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0, "no model ran");
+            f.state.as_object_mut().unwrap().remove("runStatuses");
+            f.save();
+            drop(held);
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            assert_eq!(
+                f.calls("FailedJobLog"),
+                [
+                    json!({"head": f.signed}),
+                    json!({"head": f.signed, "job": "801"})
+                ]
+            );
+            let logs = f.reviewer.ci_logs.lock().unwrap().clone();
+            let [_, ux_log] = logs.as_slice() else {
+                panic!("a log of each check: {logs:?}");
+            };
+            assert!(
+                ux_log.contains("axe: label-content-name-mismatch on #kb-list"),
+                "{ux_log}"
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("Fixed CI: `{JOB}`, `ux`. Changed files: ")),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #2086, with #1680: on a step whose rounds are used up, the CI fix a person's Retry
 /// started waits for a slot, and the failed check passes when someone runs it again. Once it
 /// has its slot, it doesn't run, but it stays asked for on that head: when the check fails

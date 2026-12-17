@@ -96,6 +96,11 @@ So once the round has its slot, it reads the pull request's head and its checks 
   attempt: a check that failed while it waited is in its brief, and one that passed since is
   left out. When they aren't the checks it was queued for, its card says so:
   `` CI fix 1 of 2: CI changed while the round waited for its slot: fixing failed check `ux` ``.
+  It reads the log of a check it hasn't read without its slot: it gives the slot up while it
+  reads it, which can wait for the check's run to go on
+  ([when the failed job's run is still going](#when-the-failed-jobs-run-is-still-going)), then
+  takes a slot again and reads the head and its checks again. It never waits for a run while
+  it holds a slot.
 
 A round that doesn't run uses none of the pull request's rounds: the next CI fix is still
 `CI fix 1 of 2`. A CI fix a person's **Retry** started stays asked for on its head when it
