@@ -76,11 +76,13 @@ pub(crate) use merge::{Readiness, merge_hold};
 pub(crate) use proposals::audit as audit_repo;
 pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK, is_on,
-    line_of, listing, set_on, tend_all,
+    line_of, listing, repair_now, set_on, tend_all,
 };
 pub use repair::{
-    AWAY as REPAIR_AWAY, BACKOFF, MAX_ROUNDS, MAX_TRIES, Repair, RepairState, Worker, Workers,
-    ended as repair_ended, progress as repair_progress, waited as waited_repairs,
+    AWAY as REPAIR_AWAY, Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES,
+    Repair, RepairAsk, RepairMode, RepairState, Worker, Workers, ended as repair_ended,
+    progress as repair_progress, repair_candidates, repairs_of, set_repairs,
+    waited as waited_repairs,
 };
 pub use scope::{lessons_branch, refusal as repair_refusal, skill_file};
 
@@ -1786,6 +1788,10 @@ struct Store {
     /// Who merges its lessons pull requests (#2462): `ask` unless its owner chose otherwise.
     #[serde(skip_serializing_if = "MergeMode::is_ask")]
     merge: MergeMode,
+    /// Whether the boss starts its lessons pull request repairs by itself (#2889):
+    /// `automatic` unless its owner chose otherwise.
+    #[serde(skip_serializing_if = "RepairMode::is_automatic")]
+    repairs: RepairMode,
     /// Its owner let the boss take over its Dependabot and Renovate pull requests (#2529, see
     /// [`crate::repo_deps`]): off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

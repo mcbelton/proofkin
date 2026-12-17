@@ -55,6 +55,15 @@
 //   linked, with who merges it and why it waits; Approve merge… shows only where the boss asks,
 //   asks first, says "Approving…" meanwhile, and shows a refusal under the list in the agent's
 //   words; Hold holds one at once and Release… asks first; the empty list says none is open.
+// lessons-repair: a lessons pull request's Address now… (#2854, #2889), shown only while the boss
+//   found it needs a repair, nothing holds it, no round is sent or running and the boss hasn't
+//   stopped after its most rounds; it opens a worker picker: the workers that may repair it
+//   first, the first picked, then each other peer with what it misses, those that miss more
+//   than being yours disabled. A picked worker of yours starts a round at once, "Starting…"
+//   meanwhile, and the row follows it; a peer that isn't yours asks first, saying it pushes with
+//   its own GitHub account under the lessons-only scope checks and the merge gate, and Mark
+//   yours… opens its allowlist entry on the "my own" box instead; a refusal shows in the picker
+//   in the agent's words, and one that asks to confirm the peer opens the confirmation.
 // deps:     the Merging card's Dependabot and Renovate pull requests (#2529): a switch for each
 //   linked GitHub repository (none for Azure Repos), off unless the agent says it is on, that
 //   turns it on or off through PUT /api/repos/{name}/deps, busy while it saves and keeping the
@@ -86,7 +95,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "deps", "dialogs", "busy", "workers", "events"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "dialogs", "busy", "workers", "events"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -128,7 +137,7 @@ mount(index, "div", 'class="layout"');
 mount(index, "section", 'class="settings-page"');
 const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog", "standin-setup-dialog",
   "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog",
-  "cancel-plan-dialog", "inbox-handler-dialog"];
+  "cancel-plan-dialog", "inbox-handler-dialog", "lessons-repair-dialog", "lessons-repair-confirm-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
@@ -2095,6 +2104,257 @@ async function lessonsCases() {
   confirmWith(true);
 }
 
+// ---------- lessons pull requests' repairs ----------
+async function lessonsRepairCases() {
+  S.initSettings(win);
+  await loadAll();
+  sandbox.initLessonsRepair();
+  go("#settings/github");
+  const list = $("#lessons-pulls");
+  const picker = $("#lessons-repair-dialog");
+  const confirm = $("#lessons-repair-confirm-dialog");
+  const submit = $("#lessons-repair-submit");
+  // The page sets the dialogs up as it starts.
+  assert.match(app, /initRepoLessons\(\);\s+initLessonsRepair\(\);/, "app.js sets the dialogs up");
+
+  const workers = [
+    { name: "laptop", id: "l1", folder: "app", eligible: true, said: "may repair it, sharing app" },
+    { name: "devbox", id: "d1", folder: "app", eligible: true, said: "may repair it, sharing app" },
+    { name: "alice", id: "a1", folder: "app", eligible: false, misses: "not_yours", confirm: true, said: "shares app but isn't yours: mark it yours in Settings › Peers and allowlist" },
+    { name: "old", id: "o1", folder: "app", eligible: false, misses: "older", confirm: false, said: "runs a release older than 0.9.0" },
+  ];
+  const base = {
+    number: 31, url: "https://github.com/ada/app/pull/31", branch: "proofkin/lessons-31", file: ".proofkin/skills/dev.md",
+    at_unix: 1000, asking: false, repair_needed: true,
+    waiting: "failed GitHub checks need to be fixed: the boss repairs it only when you ask (repairs: ask): Address now on its row runs a round",
+  };
+  const at = Date.UTC(2026, 11, 15, 9, 30) / 1000;
+  const repair = (more) => ({ worker: "laptop", worker_id: "l1", task: 9, head: "b2".repeat(20), round: 1, tries: 0, retry_unix: 0, at_unix: at, ...more });
+  let pull = base;
+  answer("GET /api/lessons/pulls", () => ({
+    pulls: [{ name: "app", repository: "ada/app", merge: "ask", repairs: "ask", pull_request: pull, workers }],
+    repair: { rounds: 5, tries: 2 },
+  }));
+  await S.loadLessonsPulls();
+  const address = () => list.querySelector('[data-repair-lessons="app"]');
+  assert.equal(words(address()), "Address now…");
+  // Its name holds what it shows (axe's label-content-name-mismatch).
+  assert.equal(address().getAttribute("aria-label"), "Address now… lessons pull request #31 of ada/app");
+
+  // Only while the boss found it needs a repair, nothing holds it, no round is sent or running,
+  // and the boss hasn't stopped after its most rounds.
+  const offered = async (more, repaired) => {
+    pull = { ...base, ...more, repair: repaired };
+    await S.loadLessonsPulls();
+    return Boolean(address());
+  };
+  assert.equal(await offered({ repair_needed: false }), false, "it needs no repair");
+  assert.equal(await offered({ held: "you" }), false, "held");
+  for (const state of ["assigned", "running"]) assert.equal(await offered({}, repair({ state })), false, state);
+  assert.equal(await offered({}, repair({ state: "blocked", round: 5, blocker: "the boss stopped repairing it after 5 rounds" })), false, "after its most rounds");
+  assert.equal(await offered({}, repair({ state: "blocked", round: 2, tries: 2, blocker: "2 repair rounds in a row left its head as it was" })), true, "stopped after its tries");
+  for (const state of ["ended", "waiting"]) assert.equal(await offered({}, repair({ state })), true, state);
+  // Its last round ended or counted: none other may start, whatever state it is in.
+  for (const state of ["ended", "waiting"]) assert.equal(await offered({}, repair({ state, round: 5 })), false, `${state} after its most rounds`);
+  pull = base;
+  await S.loadLessonsPulls();
+
+  // It opens the picker: why it waits, the workers that may repair it first, the first picked,
+  // then the peer that isn't yours, which you confirm, and one that misses more, disabled.
+  address().focus();
+  await fire(address(), "click");
+  assert.ok(picker.open, "the picker opens");
+  assert.equal(words($("#lessons-repair-h")), "Address lessons pull request #31 of ada/app now");
+  assert.equal(words($("#lessons-repair-why")), `It waits: ${base.waiting}`);
+  const choices = () => $("#lessons-repair-workers").querySelectorAll("label.check");
+  const radios = () => $("#lessons-repair-workers").querySelectorAll('input[type="radio"]');
+  assert.deepEqual(choices().map(words), [
+    "laptop may repair it, sharing app",
+    "devbox may repair it, sharing app",
+    "alice shares app but isn't yours: you confirm it for this round first",
+    "old runs a release older than 0.9.0",
+  ]);
+  assert.deepEqual(radios().map((r) => [r.value, r.checked, r.disabled]),
+    [["laptop", true, false], ["devbox", false, false], ["alice", false, false], ["old", false, true]]);
+  assert.ok(radios().every((r) => r.getAttribute("name") === "lessons-repair-worker"));
+  assert.equal(document.activeElement, radios()[0]);
+  assert.equal(words(picker.querySelector("legend")), "Worker that repairs it");
+  assert.match($("#lessons-repair-hint").className, /\bmuted\b.*\bsmall\b/);
+  assert.equal($("#lessons-repair-error").getAttribute("role"), "alert");
+  assert.deepEqual(picker.querySelectorAll(".dialog-actions button").map(words), ["Cancel", "Address now"]);
+  // Cancel starts nothing, and goes back to Address now….
+  assert.deepEqual(await writes(() => fire($("#lessons-repair-cancel"), "click")), []);
+  assert.ok(!picker.open);
+  assert.equal(document.activeElement, address());
+  // So does Escape.
+  await fire(address(), "click");
+  await fire(picker, "keydown", { key: "Escape" });
+  assert.ok(!picker.open, "Escape closes it");
+  assert.equal(document.activeElement, address());
+
+  // A worker of yours starts a round at once, "Starting…" meanwhile; started, the picker closes
+  // and the row follows the round as an automatic one, without Address now….
+  const pick = (name) => {
+    for (const r of radios()) r.checked = r.value === name;
+  };
+  await fire(address(), "click");
+  pick("devbox");
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  sandbox.api = async (p, options) => {
+    if (options?.method === "POST") await gate;
+    return api(p, options);
+  };
+  answer("POST /api/lessons/pulls/31/repair", (body) => {
+    pull = { ...base, waiting: undefined, repair: repair({ worker: body.worker, worker_id: "d1", state: "running", progress: "reading the failed checks" }) };
+    return { name: "app", started: { worker: body.worker, round: 1 } };
+  });
+  const started = writes(() => fire($("#lessons-repair-form"), "submit"));
+  await tick();
+  assert.equal(words(submit), "Starting…");
+  assert.ok(busy(submit), "busy: aria-disabled, not disabled");
+  release();
+  assert.deepEqual(await started, [{ method: "POST", path: "/api/lessons/pulls/31/repair", body: { repository: "app", worker: "devbox" } }]);
+  sandbox.api = api;
+  assert.equal(words(submit), "Address now");
+  assert.ok(!picker.open, "started, the picker closes");
+  assert.equal(toasts.at(-1).text, "Repair round 1 of lessons pull request #31 of ada/app started on devbox");
+  assert.equal(address(), null, "a round runs: nothing to address");
+  assert.equal(words(list.querySelector('[data-lessons-repair="app"]')), "Repair round 1 of 5: devbox repairing it: reading the failed checks");
+  assert.equal(document.activeElement, $("#lessons-pulls-h"));
+
+  // A refusal shows in the picker in the agent's words, which stays open on what was picked.
+  pull = base;
+  await S.loadLessonsPulls();
+  await fire(address(), "click");
+  answer("POST /api/lessons/pulls/31/repair", () => {
+    throw Object.assign(new Error("old runs a release older than 0.9.0"), { status: 409, body: { error: "old runs a release older than 0.9.0", confirm: false } });
+  });
+  assert.equal((await writes(() => fire($("#lessons-repair-form"), "submit"))).length, 1);
+  assert.ok(picker.open);
+  assert.equal(words($("#lessons-repair-error")), "old runs a release older than 0.9.0");
+  assert.equal(radios()[0].checked, true, "what was picked stays");
+  assert.equal(document.activeElement, submit);
+  assert.ok(!confirm.open, "nothing to confirm");
+
+  // A peer that isn't yours asks first, sending nothing: what it does with the round, and what
+  // marking it yours would grant instead. It starts on Cancel, which goes back to the picker.
+  pick("alice");
+  assert.deepEqual(await writes(() => fire($("#lessons-repair-form"), "submit")), []);
+  assert.ok(confirm.open, "the confirmation opens");
+  assert.equal(confirm.getAttribute("role"), "alertdialog");
+  assert.equal(words($("#lessons-repair-confirm-h")), "Let alice repair #31 of ada/app though it isn't yours?");
+  assert.equal(words($("#lessons-repair-confirm-body")), "alice isn't yours. For this round only, it pushes to the lessons pull request's branch with its own GitHub account, under the lessons-only scope checks and the merge gate. It gets no other round by itself.");
+  assert.match(words($("#lessons-repair-confirm-own")), /^Or mark it yours, on its allowlist entry: .* may use account-backed MCP offers without being named on each one, and gets your linked repositories' folders without a GitHub check\.$/);
+  assert.deepEqual(confirm.querySelectorAll(".dialog-actions button").map(words), ["Cancel", "Mark yours…", "Run this round on alice"]);
+  assert.equal(confirm.querySelector(".dialog-actions .primary"), $("#lessons-repair-confirm-ok"));
+  assert.equal(document.activeElement, $("#lessons-repair-confirm-cancel"));
+  assert.deepEqual(await writes(() => fire($("#lessons-repair-confirm-cancel"), "click")), []);
+  assert.ok(!confirm.open && picker.open, "Cancel goes back to the picker");
+  assert.equal(document.activeElement, submit);
+
+  // Confirmed, it runs the round on it, saying "Starting…" meanwhile, and both close.
+  await fire($("#lessons-repair-form"), "submit");
+  const ok = $("#lessons-repair-confirm-ok");
+  const gate2 = new Promise((resolve) => { release = resolve; });
+  sandbox.api = async (p, options) => {
+    if (options?.method === "POST") await gate2;
+    return api(p, options);
+  };
+  answer("POST /api/lessons/pulls/31/repair", (body) => {
+    pull = { ...base, waiting: undefined, repair: repair({ worker: body.worker, worker_id: "a1", round: 2, state: "assigned", confirmed: true }) };
+    return { name: "app", started: { worker: body.worker, round: 2 } };
+  });
+  const confirmed = writes(() => fire(ok, "click"));
+  await tick();
+  assert.equal(words(ok), "Starting…");
+  assert.ok(busy(ok));
+  release();
+  assert.deepEqual(await confirmed, [{ method: "POST", path: "/api/lessons/pulls/31/repair", body: { repository: "app", worker: "alice", confirm: true } }]);
+  sandbox.api = api;
+  assert.ok(!confirm.open && !picker.open, "started, both close");
+  assert.equal(toasts.at(-1).text, "Repair round 2 of lessons pull request #31 of ada/app started on alice");
+  assert.equal(words(list.querySelector('[data-lessons-repair="app"]')), `Repair round 2 of 5: sent to alice, since ${new Date(at * 1000).toISOString()}`);
+
+  // An answer to a picker since closed and opened again leaves the dialogs alone: started, its
+  // row follows the round, and a refusal shows as a toast, not a confirmation.
+  const later = () => {
+    const gated = new Promise((resolve) => { release = resolve; });
+    sandbox.api = async (p, options) => {
+      if (options?.method === "POST") await gated;
+      return api(p, options);
+    };
+  };
+  const reopened = async (work) => {
+    pull = base;
+    await S.loadLessonsPulls();
+    await fire(address(), "click");
+    later();
+    const sent = writes(() => fire($("#lessons-repair-form"), "submit"));
+    await tick();
+    await fire($("#lessons-repair-cancel"), "click");
+    await fire(address(), "click");
+    assert.ok(picker.open, "the picker opened again");
+    release();
+    await work(await sent);
+    sandbox.api = api;
+  };
+  answer("POST /api/lessons/pulls/31/repair", (body) => {
+    pull = { ...base, waiting: undefined, repair: repair({ worker: body.worker, state: "running", progress: "reading the failed checks" }) };
+    return { name: "app", started: { worker: body.worker, round: 1 } };
+  });
+  await reopened((sent) => {
+    assert.deepEqual(sent, [{ method: "POST", path: "/api/lessons/pulls/31/repair", body: { repository: "app", worker: "laptop" } }]);
+    assert.ok(picker.open, "the picker opened again stays open");
+    assert.equal(toasts.at(-1).text, "Repair round 1 of lessons pull request #31 of ada/app started on laptop");
+    assert.equal(words(list.querySelector('[data-lessons-repair="app"]')), "Repair round 1 of 5: laptop repairing it: reading the failed checks");
+  });
+  await fire($("#lessons-repair-cancel"), "click");
+  answer("POST /api/lessons/pulls/31/repair", () => {
+    throw Object.assign(new Error("laptop isn't yours: confirm it for this round"), { status: 409, body: { error: "laptop isn't yours: confirm it for this round", confirm: true } });
+  });
+  await reopened(() => {
+    assert.ok(picker.open && !confirm.open, "no confirmation over the picker opened again");
+    assert.equal(words($("#lessons-repair-error")), "");
+    assert.deepEqual(toasts.at(-1), { text: "laptop isn't yours: confirm it for this round", kind: "error" });
+  });
+  await fire($("#lessons-repair-cancel"), "click");
+
+  // When the agent asks to confirm a worker the list had as yours, the confirmation opens.
+  pull = base;
+  await S.loadLessonsPulls();
+  await fire(address(), "click");
+  answer("POST /api/lessons/pulls/31/repair", () => {
+    throw Object.assign(new Error("laptop isn't yours: confirm it for this round"), { status: 409, body: { error: "laptop isn't yours: confirm it for this round", confirm: true } });
+  });
+  assert.deepEqual(await writes(() => fire($("#lessons-repair-form"), "submit")),
+    [{ method: "POST", path: "/api/lessons/pulls/31/repair", body: { repository: "app", worker: "laptop" } }]);
+  assert.ok(confirm.open);
+  assert.equal(words($("#lessons-repair-confirm-h")), "Let laptop repair #31 of ada/app though it isn't yours?");
+  // A refusal of the confirmed round shows in the picker, the confirmation closed.
+  answer("POST /api/lessons/pulls/31/repair", () => {
+    throw Object.assign(new Error("laptop isn't connected"), { status: 409, body: { error: "laptop isn't connected", confirm: false } });
+  });
+  assert.deepEqual(await writes(() => fire($("#lessons-repair-confirm-ok"), "click")),
+    [{ method: "POST", path: "/api/lessons/pulls/31/repair", body: { repository: "app", worker: "laptop", confirm: true } }]);
+  assert.ok(!confirm.open && picker.open);
+  assert.equal(words($("#lessons-repair-error")), "laptop isn't connected");
+
+  // Mark yours… runs nothing: it opens the peer's allowlist entry on "This is one of my own
+  // machines or agents", and back to Address now… once that closes.
+  pick("alice");
+  await fire($("#lessons-repair-form"), "submit");
+  assert.deepEqual(await writes(() => fire($("#lessons-repair-confirm-mark"), "click")), []);
+  assert.ok(!confirm.open && !picker.open, "both close");
+  assert.ok($("#add-dialog").open, "the allowlist entry opens");
+  assert.equal(words($("#add-h")), "Change what alice may do");
+  assert.equal(document.activeElement, $("#add-own"));
+  assert.equal($("#add-own").checked, false, "the boss never marks it by itself");
+  await fire($("#add-cancel"), "click");
+  assert.ok(!$("#add-dialog").open);
+  assert.equal(document.activeElement, address());
+}
+
 // ---------- dependency bots' pull requests ----------
 async function depsCases() {
   S.initSettings(win);
@@ -2628,7 +2888,7 @@ const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
-  lessons: lessonsCases, deps: depsCases, dialogs: dialogsCases, busy: busyCases, workers: workersCases, events: eventsCases,
+  lessons: lessonsCases, "lessons-repair": lessonsRepairCases, deps: depsCases, dialogs: dialogsCases, busy: busyCases, workers: workersCases, events: eventsCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),
