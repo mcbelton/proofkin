@@ -37668,6 +37668,7 @@ async fn a_linked_repositorys_development_lessons_are_listed_and_switched_throug
             "repository": "acme/app",
             "on": on,
             "merge": "ask",
+            "repairs": "automatic",
             "skills": false,
             "pull_request": null,
             "lessons": [],
