@@ -21212,7 +21212,9 @@ fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
 /// the agent's words; Hold holds one at once and Release… asks first; the empty list says none
 /// is open. Issue #2816: a repair shows its worker, round, progress, verified head, retries and
 /// next round, a warning with its blocker once the boss stops, and, under ask, that the repaired
-/// head still needs its owner's approval (tests/settings.test.cjs lessons).
+/// head still needs its owner's approval. Issue #2848: after the boss restarts, a running round
+/// says its worker keeps it running, waiting for the boss to come back, then that the boss
+/// rejoined it (tests/settings.test.cjs lessons).
 #[test]
 fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for() {
     settings_cases("lessons");

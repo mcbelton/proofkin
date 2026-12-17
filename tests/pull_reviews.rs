@@ -24,7 +24,8 @@ use proofkin::plan::{
 };
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::protocol::{
-    ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Phase, Progress, Waiting,
+    ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Origin, Phase, Progress, RepairOrigin,
+    Waiting,
 };
 use proofkin::pulls::approvals::{
     LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
@@ -48,7 +49,7 @@ use proofkin::{
     Ran, SecretKey, TaskContext, TrustedPeer,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -11769,6 +11770,8 @@ struct LessonsModel {
     /// How it answers each review thread.
     answer: &'static str,
     prompts: Mutex<Vec<String>>,
+    /// Each run waits for a permit from it, if it has one, before it changes anything.
+    gate: Option<Arc<Semaphore>>,
 }
 
 impl LessonsModel {
@@ -11778,6 +11781,18 @@ impl LessonsModel {
             others,
             answer: "fixed",
             prompts: Mutex::default(),
+            gate: None,
+        })
+    }
+
+    /// As [`LessonsModel::new`], each run waiting for a permit from `gate` first.
+    fn gated(edits: Vec<(String, String)>, gate: Arc<Semaphore>) -> Arc<Self> {
+        Arc::new(Self {
+            edits,
+            others: Vec::new(),
+            answer: "fixed",
+            prompts: Mutex::default(),
+            gate: Some(gate),
         })
     }
 
@@ -11788,6 +11803,7 @@ impl LessonsModel {
             others: Vec::new(),
             answer: "declined",
             prompts: Mutex::default(),
+            gate: None,
         })
     }
 
@@ -11804,6 +11820,9 @@ impl Executor for LessonsModel {
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
         self.prompts.lock().unwrap().push(task.prompt.clone());
+        if let Some(gate) = &self.gate {
+            gate.acquire().await?.forget();
+        }
         // Its sandbox lets it change the development skill, in `.proofkin/skills/`, alone.
         assert_eq!(task.changes, [LESSONS_SKILL]);
         let path = ctx.workspace.join(LESSONS_SKILL);
@@ -11850,6 +11869,16 @@ impl Fixture {
     /// A fixture whose folder's agent repairs lessons pull requests for the boss, its owner's
     /// own peer, with `model`; GitHub reports review threads `threads`.
     async fn for_lessons(gh: &Path, threads: Vec<Value>, model: Arc<LessonsModel>) -> Self {
+        Self::for_lessons_with(gh, threads, model, |_| {}).await
+    }
+
+    /// As [`Fixture::for_lessons`], its folder's agent set up further by `setup`.
+    async fn for_lessons_with(
+        gh: &Path,
+        threads: Vec<Value>,
+        model: Arc<LessonsModel>,
+        setup: impl FnOnce(&mut AgentConfig),
+    ) -> Self {
         Self::build(
             gh,
             Mode::NoModel,
@@ -11859,6 +11888,7 @@ impl Fixture {
             None,
             move |worker, boss| {
                 worker.executor = Some(model);
+                setup(worker);
                 worker.trust.allow(TrustedPeer {
                     name: "boss".into(),
                     id: boss,
@@ -11975,42 +12005,50 @@ impl Fixture {
     /// The boss asks the worker to repair its lessons pull request, round 1, at the head it
     /// verified, `head`.
     fn repair_lessons(&self, head: &str) -> Run {
-        let mut task =
-            LlmTask::new(Provider::Copilot, "Repair the lessons pull request").in_share("app");
-        task.pull_request = Some(Box::new(PullRequestAsk {
-            branch: LESSONS_BRANCH.into(),
-            commit: head.to_owned(),
-            title: "Development lessons".into(),
-            signoffs: Vec::new(),
-            reviewers: Vec::new(),
-            update_off: true,
-            comments_off: false,
-            ci_off: false,
-            ci_cancel_off: false,
-            draft: false,
-            labels: Vec::new(),
-            retry_profile: None,
-            takeover: None,
-            boss_merges: false,
-            people: Default::default(),
-            requester_github: Some("boss".into()),
-            copilot_review: false,
-            work_item: None,
-            supersedes: Vec::new(),
-            lessons: Some(Box::new(LessonsRepair {
-                pull: PullRef {
-                    number: 7,
-                    url: "https://github.com/acme/app/pull/7".into(),
-                },
-                file: LESSONS_SKILL.into(),
-                head: head.to_owned(),
-                round: 1,
-                lessons: proposed_lessons(),
-            })),
-        }));
-        self.send(task)
+        self.send(lessons_repair_task(head))
     }
+}
 
+/// The task with which the boss asks the worker to repair its lessons pull request, round 1,
+/// at the head it verified, `head`.
+fn lessons_repair_task(head: &str) -> LlmTask {
+    let mut task =
+        LlmTask::new(Provider::Copilot, "Repair the lessons pull request").in_share("app");
+    task.pull_request = Some(Box::new(PullRequestAsk {
+        branch: LESSONS_BRANCH.into(),
+        commit: head.to_owned(),
+        title: "Development lessons".into(),
+        signoffs: Vec::new(),
+        reviewers: Vec::new(),
+        update_off: true,
+        comments_off: false,
+        ci_off: false,
+        ci_cancel_off: false,
+        draft: false,
+        labels: Vec::new(),
+        retry_profile: None,
+        takeover: None,
+        boss_merges: false,
+        people: Default::default(),
+        requester_github: Some("boss".into()),
+        copilot_review: false,
+        work_item: None,
+        supersedes: Vec::new(),
+        lessons: Some(Box::new(LessonsRepair {
+            pull: PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+            },
+            file: LESSONS_SKILL.into(),
+            head: head.to_owned(),
+            round: 1,
+            lessons: proposed_lessons(),
+        })),
+    }));
+    task
+}
+
+impl Fixture {
     /// GitHub reports the skill-links check failed on the lessons branch's head.
     fn fail_skill_links(&mut self) {
         self.state["mergeStateStatus"] = json!("BLOCKED");
@@ -12185,6 +12223,85 @@ fn a_lessons_repair_rewords_the_line_a_failing_skill_links_check_names() {
             let skill = f.skill_at(&head);
             assert!(skill.contains(&reworded_line()), "{skill}");
             assert!(skill.contains(&proposed_line(WRONG_LESSON)), "{skill}");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #2848: a lessons repair round outlives a boss restart that lasts longer than its worker's
+/// task grace. The boss sends it with its repair origin and keeps it on exit; while it is away
+/// its worker keeps the round running; back, the boss names the round to its worker as it
+/// connects, so the worker keeps it past the grace it gives an unnamed one, and rejoins the same
+/// task there: the round ends once, ready, and its model ran once.
+#[test]
+fn a_lessons_repair_round_outlives_a_boss_restart_longer_than_the_task_grace_and_runs_once() {
+    with_fake_gh(
+        "a_lessons_repair_round_outlives_a_boss_restart_longer_than_the_task_grace_and_runs_once",
+        async |gh| {
+            let gate = Arc::new(Semaphore::new(0));
+            let model =
+                LessonsModel::gated(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], gate.clone());
+            let grace = Duration::from_secs(1);
+            let mut f = Fixture::for_lessons_with(gh, Vec::new(), model.clone(), |worker| {
+                worker.task_grace = grace;
+                worker.step_replay_grace = grace;
+            })
+            .await;
+            let verified = f.open_lessons_pull();
+            f.fail_skill_links();
+            let origin = Origin {
+                repair: Some(RepairOrigin { pull: 7, round: 1 }),
+                ..Origin::default()
+            };
+            let worker = f.worker.id();
+            let task_id = f.boss.new_task_id();
+            let sent = f
+                .boss
+                .send_task_as(
+                    worker,
+                    task_id,
+                    lessons_repair_task(&verified),
+                    Some(origin.clone()),
+                )
+                .unwrap();
+            f.boss.keep_on_exit(task_id);
+            wait_for("the round's model runs", || model.prompts().len() == 1).await;
+
+            // The boss stops, and stays away longer than its worker's task grace.
+            let id = f.boss.id();
+            f.boss.shutdown().await;
+            drop(sent);
+            wait_for("the worker sees the boss gone", || {
+                f.worker.peers().iter().all(|peer| peer.id != id)
+            })
+            .await;
+            // Past the worker's disconnect grace (2 s) and its task grace, with room to spare:
+            // an ordinary task would have stopped by now.
+            sleep(Duration::from_secs(2) + grace * 3).await;
+
+            // Back, it names the round to its worker as it connects, and the worker keeps it
+            // past the grace an unnamed round gets.
+            let mut config = boss_config(f.boss_key.clone(), worker, None);
+            config.kept_repairs = vec![(worker, task_id)];
+            f.rebind_boss_config(config).await;
+            sleep(grace * 3).await;
+            let rejoined = f.boss.rejoin_task(
+                worker,
+                task_id,
+                lessons_repair_task(&verified),
+                Some(origin),
+            );
+            gate.add_permits(1);
+            let run = tokio::spawn(async move { rejoined.finish(|_| {}).await.unwrap() });
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let done = timeout(TEST_WAIT, run)
+                .await
+                .expect("the rejoined round didn't end")
+                .unwrap();
+            assert!(done.ok, "{}", done.output);
+            assert!(done.output.contains("is ready to merge"), "{}", done.output);
+            assert_eq!(f.lessons_head(), head);
+            assert_eq!(model.prompts().len(), 1, "its model ran once");
             f.shutdown().await;
         },
     );
