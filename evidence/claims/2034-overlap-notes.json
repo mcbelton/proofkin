@@ -3,7 +3,7 @@
     {
       "id": "PLAN-OVERLAP-WAIT-FILES-2034",
       "area": "plans",
-      "claim": "With wait: overlapping, the plan check's warning about an overlap that makes a plan wait names only the files that make it wait, then the shared docs it changes besides, apart: \"This plan changes ui/app/70-live.js (README.md too, which makes no wait), like plan 1381 (...)\". It keeps its Run after it fix.",
+      "claim": "With wait: overlapping, the plan check's warning about an overlap that makes a plan wait counts the files it shares and how many are shared docs, \"Shares 2 files with plan 1381 (...), 1 of them a shared doc, which makes no wait\", and its details list the files that make it wait first, then the shared docs it changes besides, apart (#2739). It keeps its Run after it fix.",
       "tests": [
         "lib::plan::conventions::an_overlap_that_makes_a_plan_wait_names_only_its_files_and_the_shared_docs_apart",
         "lib::plan::conventions::an_overlap_in_source_with_a_started_plan_still_waits_for_that_plan"

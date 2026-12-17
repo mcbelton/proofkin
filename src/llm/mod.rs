@@ -152,6 +152,15 @@ pub struct LlmTask {
     /// send them, and older workers change nothing there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<String>,
+    /// The files the steps whose work [`LlmTask::patch`] is name as files they change, along
+    /// the chain of earlier work it holds (the step it applies and those that one applied, or
+    /// this step's own and those it applied, for its own earlier work): of `.proofkin/`, the
+    /// patch may change these files and no other, as the plan allowed those steps to (#2795).
+    /// What the model changes itself is still checked against [`LlmTask::changes`]. Older
+    /// requesters don't send them (None): then the patch is checked against
+    /// [`LlmTask::changes`], as older workers do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_changes: Option<Vec<String>>,
     /// Of the folder's checks its pull requests' CI also runs, those the requester leaves to
     /// that CI instead of [`LlmTask::checks`]: the worker doesn't run them, and its signed
     /// evidence says so (see [`crate::evidence::Evidence::left_to_ci`]). Only peers whose
@@ -299,6 +308,12 @@ pub struct StepWork {
     /// adds to it is merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<String>,
+    /// The files this step and the chain of earlier work in `patch` name as files they change:
+    /// of `.proofkin/`, `patch` may change these and no other (as
+    /// [`LlmTask::patch_changes`] for the first's). None from older requesters: then it is
+    /// checked against [`LlmTask::changes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<String>>,
 }
 
 /// Where checks run on demand run: the folder's default branch, or a branch (a pull
@@ -373,6 +388,7 @@ impl LlmTask {
             work_required_by: None,
             for_pull_request: false,
             changes: Vec::new(),
+            patch_changes: None,
             left_to_ci: Vec::new(),
             timeouts_to_ci: false,
             patch: None,

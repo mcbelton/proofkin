@@ -21029,6 +21029,45 @@ async fn a_tasks_work_with_a_proofkin_file_its_step_doesnt_name_fails_and_commit
     );
 }
 
+/// #2795: a plan step that starts from earlier work (`review apply=links`) which changed a file
+/// in `.proofkin/` the earlier step names, but that it doesn't name itself, takes that work and
+/// commits it with its own: its task carries the files the steps that made the work name.
+#[tokio::test]
+async fn a_step_takes_earlier_work_on_a_proofkin_file_the_step_that_made_it_named() {
+    let (repo, (_worker, _we), (boss, _be)) = worktree_worker().await;
+    let conventions = ".proofkin/plan-conventions.md";
+    std::fs::create_dir_all(repo.path().join(".proofkin")).unwrap();
+    commit_file(repo.path(), conventions, "kept\n");
+    let plan = Plan::parse(
+        "links @worker:app change .proofkin: add a line to .proofkin/plan-conventions.md\n\
+         review after links @worker:app apply=links create review.txt",
+    )
+    .unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan finished");
+    let (output, _) = done_work(&states, "links");
+    assert!(
+        output.starts_with(&format!(
+            "changed {conventions}; refused .proofkin/skills/x.md"
+        )),
+        "{output}"
+    );
+    let (output, branch) = done_work(&states, "review");
+    assert!(output.starts_with("wrote review.txt"), "{output}");
+    assert_eq!(
+        shown(repo.path(), branch, conventions),
+        "changed by the model\n"
+    );
+    assert_eq!(
+        shown(repo.path(), branch, "review.txt"),
+        "made by the model\n"
+    );
+}
+
 /// #2426: while its task has attempts left, an attempt whose work changes a file the task may
 /// not change, here a skill of `.proofkin/` its step doesn't name, doesn't fail the task: the
 /// next attempt is told each such file and why, to put it back and keep the rest of its work,

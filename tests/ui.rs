@@ -7194,9 +7194,10 @@ async fn a_plan_that_waits_for_another_starts_once_it_is_done() {
     assert_eq!(overlaps[0]["error"], false);
     let message = overlaps[0]["message"].as_str().unwrap();
     assert!(
-        message.starts_with(&format!("This plan changes ui/app.js, like plan {first} (")),
+        message.starts_with(&format!("Shares 1 file with plan {first} (")),
         "{message}"
     );
+    assert_eq!(overlaps[0]["details"], json!(["ui/app.js"]));
     assert_eq!(overlaps[0]["fixes"][0]["label"], "Run after it");
     assert_eq!(
         overlaps[0]["fixes"][0]["edits"],
@@ -8419,7 +8420,8 @@ fn not_a_real_overlap_on_the_plan_card_clears_only_that_wait_and_start_without_w
 
 /// Issue #2034: the plan check's overlaps only in shared docs, folded into one info note at the
 /// end, show in its check list as an info line after the warnings, collapsed until opened, and
-/// a check with only info notes says the plan is ready to run; a wait's text, which names the
+/// a check with only info notes says the plan is ready to run; an overlap warning's files fold
+/// under it, collapsed, as Shared files (#2739); a wait's text, which names the
 /// files that make the plan wait, is what its card says and its wait: line's tooltip
 /// (tests/plan_check_notes.test.cjs, run in node).
 #[test]
@@ -8475,9 +8477,11 @@ fn plan_card_case(case: &str) {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// Issue #1171: several overlaps show on a plan card as one warning line, files changed for
-/// sure first, saying both plans run; its Details say what Run after it does and list each
-/// overlap with its Run after it button.
+/// Issue #1171: several overlaps show on a plan card as one warning line, saying both plans
+/// run; its Details say what Run after it does and list each overlap with its Run after it
+/// button. Issue #2739: with eleven plans and two pull requests, long paths and files shared
+/// with several, the line only counts them and names no file, and View shared files lists each
+/// plan or pull request with its files as code, those changed for sure first.
 #[test]
 fn several_overlaps_show_as_one_line_and_details_list_each_with_run_after_it() {
     plan_card_case("overlaps");

@@ -2640,11 +2640,15 @@ pub(crate) async fn run_plan_reporting(
                     let earlier_run =
                         |base: &str| runs_dir.and_then(|dir| base_patch(dir, base).ok());
                     let mut started_from = None;
+                    // Whose work its patch is, by the id [`fan_in::named_in`] takes: the step it
+                    // applies, the earlier run's it starts from, or its own earlier work.
+                    let mut patch_from = None;
                     match fan_in::applied_work(plan, step, &states, earlier_run) {
                         Ok((patch, fan_in, from)) => {
                             task.patch = patch;
                             task.fan_in = fan_in;
                             started_from = Some(from);
+                            patch_from = step.apply.first().cloned();
                         }
                         Err(missing) if kept_work.is_none() => {
                             let state = fail(format!(
@@ -2664,7 +2668,10 @@ pub(crate) async fn run_plan_reporting(
                             None => Err(anyhow!("this run has no evidence runs to start from")),
                         };
                         match patch {
-                            Ok(patch) => task.patch = Some(patch),
+                            Ok(patch) => {
+                                task.patch = Some(patch);
+                                patch_from = Some(format!("base={base}"));
+                            }
                             Err(e) => {
                                 let state = fail(format!("base={base}: {e:#}"));
                                 on_update(&step.id, &state, None);
@@ -2681,6 +2688,7 @@ pub(crate) async fn run_plan_reporting(
                         if rework.patch.is_some() {
                             task.fan_in = None;
                             started_from = None;
+                            patch_from = Some(step.id.clone());
                         }
                         task.patch = rework.patch.clone().or(task.patch.take());
                         task.prompt = format!("{}\n\n{}", task.prompt, rework_text(rework));
@@ -2695,6 +2703,7 @@ pub(crate) async fn run_plan_reporting(
                         task.fan_in = None;
                         task.kept_work = true;
                         started_from = None;
+                        patch_from = Some(step.id.clone());
                         again = Some(card);
                     }
                     let route = routes.get(&step.id);
@@ -2711,8 +2720,26 @@ pub(crate) async fn run_plan_reporting(
                         if kept.patch.is_some() {
                             task.fan_in = None;
                             started_from = None;
+                            patch_from = Some(step.id.clone());
                         }
                         task.patch = kept.patch.clone().or(task.patch.take());
+                    }
+                    // Of `.proofkin/`, the earlier work it starts from may change the files the
+                    // steps that made it name, as the plan allowed them to (#2795): never those
+                    // of the plan's other steps.
+                    let earlier_named = |base: &str| match runs_dir {
+                        Some(dir) => super::finished_runs::base_changes(dir, base),
+                        None => Ok(BTreeSet::new()),
+                    };
+                    let named =
+                        fan_in::name_makers(plan, &mut task, patch_from.as_deref(), &earlier_named);
+                    if let Err(e) = named {
+                        let why = format!("the files the work it starts from may change: {e:#}");
+                        let state = fail(why);
+                        on_update(&step.id, &state, None);
+                        states.insert(step.id.clone(), state);
+                        changed = true;
+                        continue;
                     }
                     // Work it goes on with from an earlier task keeps what that one's started
                     // from.
