@@ -1431,7 +1431,12 @@ already has an upgrade request**). The boss's request keeps the time of the firs
 the peer's card says how long it has waited (**upgrading to v0.53.0 when idle · waited
 1 h 5 min**).
 
-A busy peer may never be idle. Once its request has waited an hour, the boss **drains**
+A busy peer may never be idle. A pull request step it follows doesn't keep it busy, though:
+between its looks at its open pull request it holds no work, so the peer upgrades then
+rather than once the pull request merges, days later. As it restarts, the step answers that
+the peer is installing an upgrade, the boss waits for it to come back and sends the step
+again, and the new release goes on following the same pull request from the same branch,
+its rounds where they were (#2782). Once its request has waited an hour, the boss **drains**
 it: no new squad, `#any` or fallback steps go to it, so its accepted work ends and it
 can upgrade. Steps named for it (`@worker`) and the work it already has go on. So does
 work that follows its own and only it can run: the pull request step for a branch it
@@ -7220,6 +7225,12 @@ review @alice:app verify=test Check the change:
   (see **Updating Rust dependencies**). These runs help the model find mistakes before it
   finishes; they aren't evidence. The runtime runs the checks again after the model, and only
   those runs count.
+  The worker starts the tool from a binary of its own release. Where another agent of a
+  shared install upgraded the install's binary, it uses the binary it runs from while that
+  binary can still be started, on Linux and Windows. Otherwise the install's binary refuses to
+  serve it, with a message such as **task-checks v0.56.18 refuses agent v0.56.17: restart
+  the agent after the upgrade**. It never serves another release's agent without saying so
+  (#2781).
   While a runtime check is queued, the step says, for example, **waiting for a check slot on
   this machine (3 checks running)**. A step's own `timeout=` doesn't count that wait, nor
   the time the runtime's checks run: it counts them apart, and each check keeps its own
@@ -15639,6 +15650,21 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   nextest or `node --test` output, at most 20, and only names the tool would run) and says
   to run them through the tool ([a test the sandbox
   blocked](docs/troubleshooting.md#a-test-the-sandbox-blocked)).
+- **A step's card says when its model works without the checks tool** (issue #2781): before
+  a plan step's model or a pull request round's model runs, the agent starts the tool's
+  server once itself (the MCP handshake and its tool list, within 30 s), since the model's
+  provider starts it out of the agent's sight. If it fails, the model runs without it, and
+  its instructions don't mention `run_check`; the card says why, as does the step's output
+  or the round's result: `checks tool unavailable: task-checks exited 2 at start: error:
+  unexpected argument '--named-tests' found` (its exit code and first line on stderr, with
+  secrets hidden), or that it didn't answer, refused to start or serves no `run_check`.
+  While it works, a model not offered the tool says why on the card too: `checks tool not
+  offered:` no task-checks program, the task (or round) lacks full access, the task has no
+  check the tool runs, or the provider is Codex. The card's warning gives the reason and says
+  that tests needing loopback, or Git's `sh.exe` on Windows, can't run in the model's shell,
+  only in the checks after it. A failed start's warning stays after the round or the step
+  ends, read from the round's or step's result ([a step or round without the checks
+  tool](docs/troubleshooting.md#a-step-or-round-without-the-checks-tool)).
 - **Tests that clone a local repository run through the checks tool too** (Windows, issue
   #1940): a test whose setup runs `git clone` over a local path can't run in the model's
   shell. In Proofkin these are the tests in `tests/pull_reviews.rs` and

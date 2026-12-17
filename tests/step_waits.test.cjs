@@ -24,7 +24,7 @@ class Node {
 }
 const { taskNode: card, planNode } = Object.assign(
   loadApp({}, statement("const STATUS_TEXT ="), statement("const WAITING_ON ="),
-    "const openRounds = new Set();"), {
+    "const openRounds = new Set();", "const openResults = new Map();"), {
     Node,
     state: { tasks: [], runs: [] }, openPlans: new Map(), pauseRequests: new Map(),
     document: {
@@ -162,6 +162,38 @@ assert.equal(badge(done).className, "status done");
 assert.equal(badge(done).attrs["data-wait"], undefined);
 assert.equal(byClass(done, "task-round"), undefined, "the last round shows only while it runs");
 
+// A round whose model works without the checks tool says why, and what that means for tests,
+// while it runs; after, its last round's result, or the step's result, says so (#2781).
+const why = "checks tool unavailable: task-checks exited 2 at start: error: unexpected argument";
+const meaning = "Tests that need loopback, or Git's sh.exe on Windows,";
+const untooled = card(step({ phase: "running", text: "review 1 of 3: the model is reviewing", checks_tool: why }));
+const note = byClass(untooled, "step-checks-tool");
+assert.equal(note.tag, "p");
+assert.match(note.className, /\bwarn-text\b/);
+assert.equal(note.children[0].tag, "strong", "a warning says so in words, not by color alone");
+assert.equal(note.textContent,
+  `Warning: C${why.slice(1)}. ${meaning} can't run in the model's shell, only in the checks after it.`);
+assert.equal(note.attrs.title, undefined, "all of it is in its words, not a tooltip");
+assert.equal(byClass(fixing, "step-checks-tool"), undefined, "a model with the tool says nothing of it");
+// Its peer said why in the round's result: the reason ends at its own ")." even with
+// parentheses inside it.
+const stderr = "checks tool unavailable: task-checks exited 2 at start: error: unexpected argument (see --help)";
+const roundSaid = `Fixed CI: \`test\`. Model: gpt (copilot). Its model worked without the checks tool (${stderr}). Checks passed: \`test\` (2 runs).`;
+const waitedUntooled = byClass(card(step({ phase: "pull_request", waiting: "github", text: "waiting for GitHub checks" },
+  { last_round: roundSaid })), "step-checks-tool");
+assert.equal(waitedUntooled.textContent,
+  `Warning: C${stderr.slice(1)}. ${meaning} couldn't run in the model's shell, only in the checks after it.`);
+// A finished step's result says why its model worked without the tool, not its stale progress.
+const doneUntooled = card(step({ checks_tool: why }, { pull_request: false, status: "done",
+  output: `Made the feature.\n\nIts model worked without the checks tool (checks tool not offered: the provider is Codex).` }));
+assert.equal(byClass(doneUntooled, "step-checks-tool").textContent,
+  `Warning: Checks tool not offered: the provider is Codex. ${meaning} couldn't run in the model's shell, only in the checks after it.`);
+assert.equal(byClass(card(step({ checks_tool: why }, { pull_request: false, status: "done", output: "Made the feature." })), "step-checks-tool"),
+  undefined, "a result that doesn't say so, no note");
+assert.equal(byClass(card(step(null, { pull_request: false, status: "waiting", redo: {},
+  output: `Its model worked without the checks tool (${why}).` })), "step-checks-tool"),
+  undefined, "an earlier result's model says nothing of the redo's");
+
 function waitingBadgeTextMeetsContrastInEveryTheme() {
   const css = fs.readFileSync(path.join(ui, "app.css"), "utf8");
   const luminance = (hex) => hex.match(/[0-9a-f]{2}/gi)
@@ -186,4 +218,4 @@ function waitingBadgeTextMeetsContrastInEveryTheme() {
 }
 waitingBadgeTextMeetsContrastInEveryTheme();
 
-console.log("ok: step badges and chips name and color the wait; pull request cards say since when and show the last round and the review threads left for a person");
+console.log("ok: step badges and chips name and color the wait; pull request cards say since when and show the last round, the review threads left for a person, and why a model works without the checks tool");

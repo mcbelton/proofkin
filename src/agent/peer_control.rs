@@ -1128,7 +1128,17 @@ impl Inner {
             if active.deadline.expired() {
                 return Ok(Some(ControlStatus::TimedOut));
             }
-            let Some(_idle) = self.upgrades.try_idle() else {
+            // A pull request step between its looks holds off no upgrade, which hands it on to
+            // the new release, but going offline would stop it: it waits for it too (#2782).
+            let following = || {
+                self.served
+                    .lock()
+                    .unwrap()
+                    .running
+                    .values()
+                    .any(|task| task.work.is_aside())
+            };
+            let Some(_idle) = self.upgrades.try_idle().filter(|_| !following()) else {
                 self.report_control(
                     &active.request,
                     ControlStatus::Waiting {
@@ -1379,8 +1389,9 @@ mod tests {
     use super::*;
     use crate::{AgentConfig, Network, SecretKey};
 
-    #[tokio::test]
-    async fn a_drain_that_cannot_finish_within_six_hours_stays_paused() {
+    /// A worker whose profile lets `boss` control it, and that `boss` paused: the start of a
+    /// drain to take it offline.
+    async fn controlled_worker() -> (tempfile::TempDir, Profile, EndpointId, Agent) {
         let home = tempfile::tempdir().unwrap();
         let profile = Profile::open_in(home.path(), "worker").unwrap();
         let boss = SecretKey::generate().public();
@@ -1411,14 +1422,15 @@ mod tests {
         config.trust = profile.trust().unwrap();
         config.pause_profile = Some(profile.clone());
         let (worker, _) = Agent::bind(config).await.unwrap();
-        let busy = worker.try_work_in_progress().unwrap();
         profile
             .set_availability(ControlState::Paused, boss, false, false, true)
             .unwrap();
         worker.refresh_pause(&profile).unwrap();
+        (home, profile, boss, worker)
+    }
 
-        // Exercise the same drain as a wire request, without advancing QUIC's idle timers.
-        tokio::time::pause();
+    /// `boss`'s drain to take its worker offline once it is idle.
+    fn offline_drain(boss: EndpointId) -> Option<Drain> {
         let request = Request {
             peer: boss,
             name: "boss".into(),
@@ -1427,10 +1439,20 @@ mod tests {
             owner: false,
             origin: None,
         };
-        let mut drain = Some(Drain {
+        Some(Drain {
             request,
             deadline: IdleDeadline::new(),
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn a_drain_that_cannot_finish_within_six_hours_stays_paused() {
+        let (_home, profile, boss, worker) = controlled_worker().await;
+        let busy = worker.try_work_in_progress().unwrap();
+
+        // Exercise the same drain as a wire request, without advancing QUIC's idle timers.
+        tokio::time::pause();
+        let mut drain = offline_drain(boss);
         tokio::time::advance(Duration::from_secs(6 * 3600 - 1)).await;
         worker.inner.advance_drain(&mut drain);
         assert!(drain.is_some());
@@ -1449,6 +1471,50 @@ mod tests {
         assert!(worker.paused() && !worker.standby());
         assert!(profile.reload().unwrap().config.paused);
         tokio::time::resume();
+        worker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn going_offline_when_idle_waits_for_a_pull_request_step_between_its_looks() {
+        let (_home, _profile, boss, worker) = controlled_worker().await;
+        let work =
+            super::super::peer_upgrade::WorkSlot::new(worker.try_work_in_progress().unwrap());
+        work.set_aside();
+        let step = super::super::ServedTask {
+            cancel: None,
+            plan_step: true,
+            label: Some("Follow its pull request".into()),
+            awaiting_replay: None,
+            named: None,
+            branch: Some("fix".into()),
+            sessions: Default::default(),
+            work,
+            checks_tool: None,
+        };
+        worker
+            .inner
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .insert((boss, 7), step);
+
+        let mut drain = offline_drain(boss);
+        worker.inner.advance_drain(&mut drain);
+        assert!(drain.is_some());
+        assert!(!worker.standby());
+        assert_eq!(
+            worker.inner.controls.reports.lock().unwrap().get(&boss),
+            Some(&(5, ControlStatus::Waiting { steps_left: 1 }))
+        );
+
+        worker.inner.served.lock().unwrap().running.clear();
+        worker.inner.advance_drain(&mut drain);
+        assert!(drain.is_none());
+        assert_eq!(
+            worker.inner.controls.reports.lock().unwrap().get(&boss),
+            Some(&(5, ControlStatus::Applied))
+        );
         worker.shutdown().await;
     }
 }

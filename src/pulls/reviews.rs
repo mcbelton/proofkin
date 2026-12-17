@@ -955,6 +955,16 @@ impl MaintenanceRounds {
             .any(|kept| kept.commit.as_deref() == Some(head))
     }
 
+    /// Whether a CI fix or review round waits to try again with work whose checks passed, which
+    /// an earlier try kept (#1588): only this step's memory has that work, so an upgrade waits
+    /// for that try rather than restarting the step without it (#2782).
+    pub(crate) fn holds_kept_work(&self) -> bool {
+        self.ci_retries
+            .values()
+            .chain(self.review_retries.values())
+            .any(|retry| retry.kept.is_some() && retry.waiting().is_some())
+    }
+
     pub(crate) fn tried(&self, thread: &ReviewThread) -> bool {
         // Before replies were marked, a reply followed the comment the round tried.
         self.tried.contains(thread.latest())
@@ -1527,6 +1537,39 @@ mod tests {
         let mut declined = kept(None, true);
         assert_eq!(declined.on_head(&head), KeptOn::GoesOn);
         assert_eq!(declined.on_head(&commit), KeptOn::Has(head.clone()));
+    }
+
+    /// Issue #2782: a CI fix whose try GitHub stopped after its checks passed waits to try
+    /// again with the fix it kept: until then the step holds off an upgrade, which would
+    /// restart it without that fix; not once the retry is due, nor for a retry with nothing kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_waiting_to_try_again_with_its_checked_work_holds_off_an_upgrade() {
+        use crate::llm::Access;
+        use crate::pulls::maintenance::{KeptRound, RETRY_DELAYS};
+
+        let head = "a".repeat(40);
+        let github = anyhow::anyhow!("the GitHub CLI failed: net/http: TLS handshake timeout");
+        let mut rounds = MaintenanceRounds::default();
+        let retry = rounds.ci_retries.entry(head.clone()).or_default();
+        assert!(retry.put_off(&github, RETRY_DELAYS));
+        assert!(!rounds.holds_kept_work());
+
+        rounds.ci_retries.get_mut(&head).unwrap().kept = Some(KeptRound {
+            head: head.clone(),
+            check: Some("test".to_owned()),
+            merged: None,
+            commit: Some("b".repeat(40)),
+            pushed: false,
+            access: Access::Full,
+            status: "Fixed CI: test".to_owned(),
+            report: String::new(),
+            replies: Vec::new(),
+            fact: None,
+        });
+        assert!(rounds.holds_kept_work());
+
+        tokio::time::advance(RETRY_DELAYS[0]).await;
+        assert!(!rounds.holds_kept_work());
     }
 
     /// Issue #1588: a review round's later try matches its replies with its threads as GitHub

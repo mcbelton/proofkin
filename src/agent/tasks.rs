@@ -466,7 +466,16 @@ impl Inner {
                     }
                     Ok(TaskStop::Shutdown) => {
                         stopping = true;
-                        let reason = format!("{} stopped before it finished the task", self.name);
+                        // A pull request step stopped as this agent restarts onto an upgrade
+                        // between its looks: its requester sends it again to the new release,
+                        // which follows its pull request on (#2782).
+                        let upgrading = task.pull_request.is_some()
+                            && *self.upgrades.restarting.borrow();
+                        let reason = if upgrading {
+                            super::peer_upgrade::UPGRADING.to_owned()
+                        } else {
+                            format!("{} stopped before it finished the task", self.name)
+                        };
                         machine_stop = Some(reason.clone());
                         reason
                     }
@@ -1622,12 +1631,30 @@ impl Inner {
         // Kept until the task ends, which removes it: the tool's runs count across the task's
         // model runs, so the budget it states is the task's (#1768).
         let mut task_runs = None;
+        // Why its model works without the tool though it has checks, for its progress (#2781).
+        let wanted = !commands.is_empty() || offers.named_tests;
+        let mut checks_tool = if checks.is_empty() {
+            None
+        } else if self.task_checks.is_none() {
+            Some(crate::checks_mcp::not_offered("no task-checks program"))
+        } else if !full {
+            Some(crate::checks_mcp::not_offered("the task lacks full access"))
+        } else if !wanted {
+            Some(crate::checks_mcp::not_offered(
+                "the task has no check the tool runs",
+            ))
+        } else if task.provider == Provider::Codex {
+            Some(crate::checks_mcp::not_offered("the provider is Codex"))
+        } else {
+            None
+        };
         if let Some(program) = &self.task_checks
-            && (!commands.is_empty() || offers.named_tests)
+            && wanted
             && task.provider != Provider::Codex
         {
+            let program = crate::checks_mcp::own_program(program).await;
             let mut server = crate::checks_mcp::server(
-                program,
+                &program,
                 &ctx.workspace,
                 &commands,
                 manifests.as_deref(),
@@ -1636,9 +1663,21 @@ impl Inner {
             task_runs
                 .insert(crate::checks_mcp::TaskRuns::new()?)
                 .count_in(&mut server)?;
-            ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
-            // Its model's shell runs in the sandbox (full access), which blocks loopback.
-            tool_guidance = crate::checks_mcp::sandbox_guidance(&offers);
+            // A server that fails to start gives the model no tool: its prompt doesn't promise
+            // one, and its progress and result say why.
+            if let Some(why) = crate::checks_mcp::probe(&server).await {
+                eprintln!("{}: task {task_id}: {why}", self.name);
+                drop(task_runs.take());
+                updates.push(format!("Its model worked without the checks tool ({why})."));
+                checks_tool = Some(why);
+            } else {
+                ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
+                // Its model's shell runs in the sandbox (full access), which blocks loopback.
+                tool_guidance = crate::checks_mcp::sandbox_guidance(&offers);
+            }
+        }
+        if let Some(served) = self.served.lock().unwrap().running.get_mut(&(*id, task_id)) {
+            served.checks_tool = checks_tool.as_deref().map(Into::into);
         }
         // A Work IQ server becomes this task's own address on this machine, with a bearer
         // that stops working when the task ends: the model never gets the account's token.
@@ -1921,6 +1960,7 @@ Your task:
                 attempts: Some(attempts),
                 // Its timeout leaves out the time it resolves conflicts (#1943).
                 merging: resolving,
+                checks_tool: checks_tool.as_deref().map(Into::into),
                 ..Progress::new(Phase::Running, text)
             };
             self.send_progress(id, task_id, progress.clone());
@@ -2268,10 +2308,12 @@ Your task:
                     let reply = reports.last().map_or("", String::as_str);
                     if used == attempts {
                         let reply = reply.trim_end();
-                        if reply.is_empty() {
-                            bail!("{why}");
-                        }
-                        bail!("{reply}\n\n{why}");
+                        let failed = if reply.is_empty() {
+                            why
+                        } else {
+                            format!("{reply}\n\n{why}")
+                        };
+                        bail!("{}", with_task_notes(failed, &updates));
                     }
                     prompt.prompt = crate::evidence::no_changes_prompt(&asked, &why, reply);
                     reports.push(format!(

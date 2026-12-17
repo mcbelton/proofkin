@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PULL-STEP-ASIDE-KEEPS-ACCEPTED-WORK-2782",
+      "area": "agents",
+      "claim": "A pull request step that sets its work aside between its looks still counts as accepted work for going offline when idle: the drain waits for it, and goes offline once it ends. A CI fix or review round waiting to try again with checked work an earlier try kept holds off an upgrade until that retry is due, since only the step's memory has that work (issue #2782).",
+      "tests": [
+        "lib::agent::peer_control::going_offline_when_idle_waits_for_a_pull_request_step_between_its_looks",
+        "lib::pulls::reviews::a_round_waiting_to_try_again_with_its_checked_work_holds_off_an_upgrade"
+      ]
+    }
+  ]
+}

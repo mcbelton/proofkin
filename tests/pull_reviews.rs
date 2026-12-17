@@ -12331,3 +12331,72 @@ fn a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head
         },
     );
 }
+
+/// A release updater that finds a release newer than the worker's once `found` lets it, and
+/// installs it without touching any binary, counting its installs.
+#[derive(Default)]
+struct NewRelease {
+    found: Notify,
+    installs: AtomicUsize,
+}
+
+#[async_trait]
+impl proofkin::upgrade::PeerUpdater for NewRelease {
+    async fn latest_release(&self) -> Result<proofkin::upgrade::Version> {
+        self.found.notified().await;
+        Ok("999.0.0".parse().unwrap())
+    }
+
+    async fn install(&self, _: proofkin::upgrade::Version) -> Result<proofkin::upgrade::Installed> {
+        self.installs.fetch_add(1, Ordering::SeqCst);
+        Ok(proofkin::upgrade::Installed {
+            restart: Box::new(|| Ok(())),
+            note: None,
+        })
+    }
+}
+
+/// Issue #2782: an agent following an open pull request for its step installs an upgrade it
+/// finds between the step's looks at the pull request, rather than wait for it to be merged,
+/// which can take days. As it restarts, the step answers that it is installing an upgrade, as
+/// a step it refuses for one does, so its requester sends it again to the new release; the
+/// pull request stays open and its branch stays as it was.
+#[test]
+fn an_agent_following_a_pull_request_upgrades_between_its_looks_and_hands_the_step_back() {
+    with_fake_gh(
+        "an_agent_following_a_pull_request_upgrades_between_its_looks_and_hands_the_step_back",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let releases = Profile::open_in(home.path(), "worker").unwrap();
+            releases.set_install_releases(true).unwrap();
+            let updater = Arc::new(NewRelease::default());
+            let mut f = Fixture::build(gh, Mode::Off, Vec::new(), None, None, None, {
+                let updater = updater.clone();
+                move |worker, _| {
+                    worker.upgrade_profile = Some(releases);
+                    worker.updater = Some(updater);
+                }
+            })
+            .await;
+            let run = f.start();
+            f.wait_polls(2).await;
+            updater.found.notify_one();
+            timeout(TEST_WAIT, f.worker.wait_restarting())
+                .await
+                .expect("the worker upgraded while it followed the pull request");
+            assert_eq!(updater.installs.load(Ordering::SeqCst), 1);
+            f.worker.shutdown().await;
+            let (done, progress) = timeout(TEST_WAIT, run)
+                .await
+                .expect("the step answered as the worker restarted")
+                .unwrap();
+            assert!(done.refused && !done.ok, "{}; {progress:?}", done.output);
+            let upgrading = "This agent is installing a Proofkin upgrade; try again shortly";
+            assert_eq!(done.output, upgrading);
+            assert_eq!(done.stopped.as_deref(), Some(upgrading));
+            assert_eq!(f.head(), f.signed, "its branch stays as it was");
+            assert!(f.calls("MergeAttempt").is_empty());
+            f.boss.shutdown().await;
+        },
+    );
+}

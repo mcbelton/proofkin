@@ -859,6 +859,8 @@ impl Inner {
                 named: None,
                 branch: task.pull_request.as_ref().map(|ask| ask.branch.clone()),
                 sessions: crate::housekeeping::SessionIds::default(),
+                work: peer_upgrade::WorkSlot::default(),
+                checks_tool: None,
             },
         );
         Some(stop)
@@ -1056,6 +1058,18 @@ impl Inner {
                 }
                 // A round merging its base branch in says so all along (#1943).
                 progress.merging |= asks.merging.load(Ordering::SeqCst);
+                // And its latest round's model's missing checks tool, until the next (#2781).
+                if progress.checks_tool.is_none() {
+                    progress.checks_tool =
+                        asks.checks_tool.lock().unwrap().as_deref().map(Into::into);
+                }
+            }
+            // A step's model's missing checks tool, in all it reports after it too (#2781).
+            if progress.checks_tool.is_none() {
+                progress.checks_tool = served
+                    .running
+                    .get(&(*peer, task_id))
+                    .and_then(|task| task.checks_tool.clone());
             }
         }
         if progress.retro.is_none() {
@@ -1637,6 +1651,11 @@ async fn run_connection(
                         continue;
                     };
                     inner.rank_served(key, rank);
+                    // A pull request step sets its work aside between its looks (#2782).
+                    let work = peer_upgrade::WorkSlot::new(work);
+                    if let Some(running) = inner.served.lock().unwrap().running.get_mut(&key) {
+                        running.work = work.clone();
+                    }
                     let (inner, from) = (inner.clone(), name.clone());
                     let original = task.clone();
                     tokio::spawn(async move {

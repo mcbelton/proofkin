@@ -21,7 +21,12 @@ struct TaskChecks {
 impl TaskChecks {
     fn start(home: &Path, work: &Path, command: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_proofkin"))
-            .args(["task-checks", "--dir"])
+            .args([
+                "task-checks",
+                "--agent-version",
+                env!("CARGO_PKG_VERSION"),
+                "--dir",
+            ])
             .arg(work)
             .args(["--check", &format!("test={command}")])
             .envs([
