@@ -9464,6 +9464,212 @@ fn a_failed_test_goes_to_the_model_at_once_without_a_rerun() {
     );
 }
 
+/// How many of the fake GitHub's answers to a CI-fix round's looks at a failed job's run say
+/// it is still in progress, its slow job running on: 16 looks 150 s apart, 40 minutes (#2968).
+const SLOW_RUN_LOOKS: usize = 16;
+
+/// The failed job's own log (`actions/jobs/{job_id}/logs`) of a job whose runner shut down
+/// before its tests ran (#2968).
+const RUNNER_SHUTDOWN_OWN_LOG: &str = concat!(
+    "2026-12-17T10:00:01.1000000Z Current runner version: '2.330.0'\n",
+    "2026-12-17T10:00:09.2000000Z ##[group]Run cargo test --locked\n",
+    "2026-12-17T10:02:00.1000000Z ##[error]The runner has received a shutdown signal. This can \
+     happen when the runner service is stopped, or a manually started runner is canceled.\n",
+    "2026-12-17T10:02:00.2000000Z ##[error]Process completed with exit code 143.\n",
+);
+
+/// The same job's failed steps' log (`gh run view --log-failed`), which GitHub gives once the
+/// job's run completed.
+const RUNNER_SHUTDOWN_LOG: &str = concat!(
+    "test\tRun cargo test --locked\t2026-12-17T10:00:09.2000000Z ##[group]Run cargo test\n",
+    "test\tRun cargo test --locked\t2026-12-17T10:02:00.1000000Z ##[error]The runner has \
+     received a shutdown signal. This can happen when the runner service is stopped, or a \
+     manually started runner is canceled.\n",
+    "test\tRun cargo test --locked\t2026-12-17T10:02:00.2000000Z ##[error]Process completed \
+     with exit code 143.\n",
+);
+
+/// The fake GitHub's calls, in the order they were made, by op.
+fn ops_in_order(f: &Fixture) -> Vec<String> {
+    fs::read_to_string(f.gh.join("calls.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|call| call["op"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Issue #2968, with #1267: the failed job's runner shut down after 2 minutes, while another job
+/// of its run (a slow Windows half) runs 40 minutes more. The round reads the job's own log
+/// while the run goes on, sees GitHub's failure, and waits for the run up to its workflow's
+/// timeout (the slow job's 60 minutes), with no model round and no person asked, even though
+/// GitHub refuses to say the run's status now and then. Once the run completed, it re-runs the
+/// failed jobs, and the step merges once the re-run passes.
+#[test]
+fn ci_fix_reruns_runner_shutdown_after_slow_run_completes() {
+    with_fake_gh(
+        "ci_fix_reruns_runner_shutdown_after_slow_run_completes",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            f.fail_ci_here();
+            f.state["workflows"] = json!({
+                "ci.yml": "name: ci\non:\n  pull_request:\njobs:\n  test:\n    \
+                    runs-on: ubuntu-latest\n    timeout-minutes: 10\n  windows:\n    \
+                    uses: ./.github/workflows/windows.yml\n",
+                "windows.yml": "name: windows\non:\n  workflow_call:\njobs:\n  test-windows:\n    \
+                    runs-on: windows-latest\n    timeout-minutes: 60\n",
+            });
+            // GitHub refuses to say the run's status now and then over the wait: more times in
+            // all than a round tries in a row, but never twice in a row.
+            let mut statuses = Vec::new();
+            for look in 0..SLOW_RUN_LOOKS {
+                if look % 3 == 0 {
+                    statuses.push("");
+                }
+                statuses.push("in_progress");
+            }
+            assert!(statuses.iter().filter(|s| s.is_empty()).count() > 5);
+            statuses.push("completed");
+            let looks = statuses.len();
+            f.state["runStatuses"] = json!(statuses);
+            f.state["ownJobLogs"] = json!([RUNNER_SHUTDOWN_OWN_LOG]);
+            f.state["jobLog"] = json!(RUNNER_SHUTDOWN_LOG);
+            // The re-run passes.
+            f.state["rerun"] = json!({
+                "checks": [{
+                    "name": JOB, "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+                }],
+                "ciRollup": "SUCCESS",
+                "mergeStateStatus": "CLEAN",
+            });
+            f.save();
+            let run = f.queue_plan(&profile, "update=off");
+            let updates = run.updates.clone();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            // It looked at the run all the while it went on, read the job's own log once, and
+            // re-ran the failed jobs only once the run completed.
+            assert_eq!(f.calls("RunStatus").len(), looks);
+            assert_eq!(f.calls("OwnJobLog"), [json!({"found": true})]);
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            let ops = ops_in_order(&f);
+            let last_look = ops.iter().rposition(|op| op == "RunStatus").unwrap();
+            let rerun = ops.iter().position(|op| op == "RerunFailedJobs").unwrap();
+            assert!(last_look < rerun, "{ops:?}");
+            assert!(f.calls("EvidenceReport").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty(), "{:?}", f.ci_comments());
+            let waiting = "failed for GitHub's reasons (The runner has received a shutdown \
+                           signal";
+            let until = "waiting for its run's other jobs to finish before re-running it (up to \
+                         the workflow's timeout, 1 h)";
+            let said = format!("re-ran `{JOB}`: it failed for GitHub's reasons (The runner");
+            {
+                let updates = updates.lock().unwrap();
+                let waits: Vec<_> = updates
+                    .iter()
+                    .filter(|p| p.text.contains(waiting) && p.text.contains(until))
+                    .collect();
+                assert_eq!(waits.len(), 1, "said once: {updates:?}");
+                assert!(
+                    updates.iter().any(|p| p.text.contains(&said)),
+                    "{said}: {updates:?}"
+                );
+                for never in ["the model is fixing", "needs a person"] {
+                    assert!(
+                        updates.iter().all(|p| !p.text.contains(never)),
+                        "{never}: {updates:?}"
+                    );
+                }
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2968: the failed job failed a test while another job of its run still runs. The
+/// round reads the job's own log as soon as GitHub gives it, when the job has ended (here on
+/// the 3rd look), and the model gets it at once: the round doesn't wait for the run to
+/// complete, nor ask for a person after 10 minutes.
+#[test]
+fn ci_fix_reads_failed_job_log_while_run_continues() {
+    with_fake_gh(
+        "ci_fix_reads_failed_job_log_while_run_continues",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.fail_ci_here();
+            // The run never completes in this test; the job's own log comes on the 3rd look.
+            f.state["runStatuses"] = json!(vec!["in_progress"; 4 * SLOW_RUN_LOOKS]);
+            let own = job_log_with(
+                &f,
+                &[
+                    "test serves_pages ... FAILED",
+                    "expected 200 OK, got 404 Not Found",
+                    "##[error]Process completed with exit code 101.",
+                ],
+            );
+            f.state["ownJobLogs"] = json!([null, null, own]);
+            f.save();
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+                "{comments:?}"
+            );
+            assert!(!comments[0].contains("needs a person"), "{comments:?}");
+            assert_eq!(f.calls("RunStatus").len(), 3);
+            assert_eq!(
+                f.calls("OwnJobLog"),
+                [
+                    json!({"found": false}),
+                    json!({"found": false}),
+                    json!({"found": true}),
+                ]
+            );
+            // Not the run's log, which GitHub gives only once the run completed.
+            assert!(f.calls("FailedJobLog").is_empty());
+            assert!(f.calls("EvidenceReport").is_empty());
+            assert!(f.calls("RerunFailedJobs").is_empty());
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let logs = f.reviewer.ci_logs.lock().unwrap().clone();
+            assert_eq!(logs.len(), 1);
+            assert!(
+                logs[0].contains("test serves_pages ... FAILED")
+                    && logs[0].contains("exit code 101"),
+                "{logs:?}"
+            );
+            let progress = f.finish(run, true).await;
+            let waited = format!(
+                ": CI fix 1 of 2: waiting for the log of failed check `{JOB}` while its run's \
+                 other jobs go on (up to the workflow's timeout, 6 h)"
+            );
+            let read = format!(
+                ": CI fix 1 of 2: read the failed job's own log on the 3rd try for failed check \
+                 `{JOB}`"
+            );
+            for note in [waited, read] {
+                assert!(
+                    progress.iter().any(|p| p.text.contains(&note)),
+                    "{note}: {progress:?}"
+                );
+            }
+            assert!(
+                progress.iter().all(|p| !p.text.contains("needs a person")),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
 impl Fixture {
     /// Takes every one of the worker's task slots with a task that holds it until it is
     /// dropped, so that the step's next round waits for a slot (#2086).
@@ -9866,6 +10072,84 @@ fn a_check_that_fails_while_a_ci_fix_waits_for_a_slot_joins_the_queued_check_in_
                 );
             }
             assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #2086, with #2968: while a CI fix of the failed `checks / formatting` waits for a slot,
+/// `ux` fails too, while its run goes on and GitHub has no log of it yet. Once the round has
+/// its slot, it finds `ux` failing and gives the slot up while it waits for `ux`'s log: every
+/// one of the worker's slots can be taken meanwhile. Once the run completed, it takes a slot
+/// again and fixes both checks, with `ux`'s log.
+#[test]
+fn a_check_whose_run_goes_on_found_at_slot_time_leaves_the_slot_free_while_the_round_waits() {
+    with_fake_gh(
+        "a_check_whose_run_goes_on_found_at_slot_time_leaves_the_slot_free_while_the_round_waits",
+        async |gh| {
+            let (mut f, run, held) = ci_fix_waiting_for_a_slot(gh, &[]).await;
+            f.state["checks"] = json!([
+                actions_check(JOB, 42, 713, true, Some("FAILURE")),
+                actions_check("ux", 42, 801, true, Some("FAILURE")),
+            ]);
+            f.state["failedJob"] = json!("801");
+            f.state["jobLog"] = job_log_with(&f, &["axe: label-content-name-mismatch on #kb-list"]);
+            // The queued check's run had completed; `ux`'s goes on, without its own log yet,
+            // until the test says it completed.
+            let mut statuses = vec!["completed"];
+            statuses.extend(vec!["in_progress"; 2000]);
+            f.state["runStatuses"] = json!(statuses);
+            f.save();
+            drop(held);
+            let waiting = "CI fix 1 of 2: waiting for the log of failed check `ux` while its \
+                           run's other jobs go on";
+            wait_for("the round to wait for `ux`'s log", || {
+                f.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.text.contains(waiting))
+            })
+            .await;
+            // It holds no slot while it waits: each of the worker's is taken by a task that
+            // holds it, and none waits for one.
+            let held = f.hold_slots().await;
+            wait_for("every task that holds a slot to have one", || {
+                f.boss
+                    .peers()
+                    .into_iter()
+                    .find(|peer| peer.name == "worker")
+                    .and_then(|peer| peer.load)
+                    .is_some_and(|load| load.running == load.slots && load.queued == 0)
+            })
+            .await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0, "no model ran");
+            f.state.as_object_mut().unwrap().remove("runStatuses");
+            f.save();
+            drop(held);
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            assert_eq!(
+                f.calls("FailedJobLog"),
+                [
+                    json!({"head": f.signed}),
+                    json!({"head": f.signed, "job": "801"})
+                ]
+            );
+            let logs = f.reviewer.ci_logs.lock().unwrap().clone();
+            let [_, ux_log] = logs.as_slice() else {
+                panic!("a log of each check: {logs:?}");
+            };
+            assert!(
+                ux_log.contains("axe: label-content-name-mismatch on #kb-list"),
+                "{ux_log}"
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].starts_with(&format!("Fixed CI: `{JOB}`, `ux`. Changed files: ")),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
             f.shutdown().await;
         },
     );

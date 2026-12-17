@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "CI-WAIT-WITHOUT-SLOT-2968",
+      "area": "pull-requests",
+      "claim": "A pull request step's CI-fix round never waits for a failed job's run to go on (issue #2968) while it holds its worker's slot: when it finds, once it has its slot, a failing check whose log it hasn't read, it gives the slot up while it reads that log, waiting as it does for the first check's, then takes a slot again and reads the pull request's checks again (#2086).",
+      "tests": [
+        "pull_reviews::a_check_whose_run_goes_on_found_at_slot_time_leaves_the_slot_free_while_the_round_waits"
+      ]
+    }
+  ]
+}

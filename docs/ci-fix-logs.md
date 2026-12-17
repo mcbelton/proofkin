@@ -4,7 +4,9 @@ A CI-fix round reads the failed check with the repository's account. What it rea
 the kind of check:
 
 - **A GitHub Actions job** of the pull request's repository: the log of its failed steps
-  (`gh run view --log-failed`), and its run's small artifacts.
+  (`gh run view --log-failed`), and its run's small artifacts. While the job's run goes on, it
+  reads the job's own log instead, which GitHub gives as soon as the job ended
+  ([a run that goes on](#a-run-that-goes-on)).
 - **An Azure Pipelines build on Azure Repos**: the logs of its failed tasks
   ([Azure Repos](azure-repos.md#azure-pipelines)).
 - **A check run of any other app on GitHub**, such as Jenkins, CircleCI, Buildkite, or Azure
@@ -36,6 +38,42 @@ has no `gh` and no GitHub credentials (on Azure Repos, no `az` and no Azure DevO
 credentials), so it gets nothing of CI but what the round read
 ([what the model is told](#what-the-model-is-told-about-ci)).
 
+## When the failed job's run is still going
+
+A job can fail while the rest of its workflow run goes on: a fast Linux job fails after 2
+minutes, and the run's Windows jobs run 40 minutes more. The round doesn't give up after a fixed
+time and ask a person (issues #1096, #1267 and #2968):
+
+- **It waits as long as the run's other jobs are queued or running,** bounded by the workflow's
+  timeout and 10 minutes more, not for a fixed 10 minutes. It looks every 150 seconds. The
+  timeout is the longest of the workflow's jobs' `timeout-minutes`, through the workflows of the
+  repository its jobs call (`uses: ./…`), as the run's head commit has them: GitHub's 6 hours for
+  a job that sets none or sets it by an expression, and when a workflow can't be read. A run
+  that waits for a person to approve a deployment, or that outlasts its timeout, ends the wait.
+- **It reads the failed job's own log as soon as that job ends**, without waiting for the run.
+  A test failure goes to the model at once, with the log as the rest of this page describes.
+- **A failure for GitHub's reasons waits for the run to complete.** That is a server error, a
+  runner that lost contact with GitHub or shut down, or an action or tool download that failed
+  (the first `##[error]` of the log decides, as in [the README](../README.md)). GitHub can't
+  re-run failed jobs while their run goes on, so once it completes, the step re-runs the failed
+  jobs once. It uses no model round,
+  counts no CI round and asks no person. When the re-run passes, the step goes on to be merged;
+  when the re-run fails too, the model gets the re-run's log.
+- **A failed job someone ran again** (by hand, or by tooling) is a newer attempt, so the round
+  waits for that attempt and goes on when it passes, as in
+  [the checks failing once it has its slot](#the-checks-failing-once-it-has-its-slot).
+- **Only when the log still can't be read once the run has completed** does the round use the
+  failed tests of CI's `evidence-report` artifact, and only if that names none does it ask for a
+  person, saying why.
+
+While it waits, the step's progress says what for: the failed job's log while its run's other
+jobs go on, or, for a failure for GitHub's reasons, the run's other jobs to finish before it
+re-runs the failed job, each with the workflow's timeout, e.g.:
+
+```
+CI fix 1 of 2: waiting for the log of failed check `test` while its run's other jobs go on (up to the workflow's timeout, 1 h 15 min)
+```
+
 ## The checks failing once it has its slot
 
 A CI-fix round reads the failed check's log, then waits for a free slot on its peer. CI can
@@ -58,6 +96,11 @@ So once the round has its slot, it reads the pull request's head and its checks 
   attempt: a check that failed while it waited is in its brief, and one that passed since is
   left out. When they aren't the checks it was queued for, its card says so:
   `` CI fix 1 of 2: CI changed while the round waited for its slot: fixing failed check `ux` ``.
+  It reads the log of a check it hasn't read without its slot: it gives the slot up while it
+  reads it, which can wait for the check's run to go on
+  ([when the failed job's run is still going](#when-the-failed-jobs-run-is-still-going)), then
+  takes a slot again and reads the head and its checks again. It never waits for a run while
+  it holds a slot.
 
 A round that doesn't run uses none of the pull request's rounds: the next CI fix is still
 `CI fix 1 of 2`. A CI fix a person's **Retry** started stays asked for on its head when it
@@ -163,7 +206,8 @@ With the log, the round saves the text files of the failed job's run's small art
 as CI's evidence report, each in `.proofkin-tmp/ci/artifacts/<artifact>/`. It reads them under
 the rule it reads the job's log by: only of a trusted job, a GitHub Actions job of the pull
 request's own repository (a check run of GitHub Actions that links to a job there), and only
-once the job's run completed and the round read the job's log. It reads no artifacts of
+once the round read the job's log, which it does once the job ended, even while its run goes
+on. It reads no artifacts of
 another check, of an Azure Pipelines build, or when CI's evidence report stood in for the log.
 
 - **Small artifacts.** The round downloads the run's artifacts, the smallest first, while their

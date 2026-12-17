@@ -57,6 +57,26 @@ pub(super) fn calls_in(text: &str) -> Vec<(String, String)> {
 /// The jobs of workflow `text`, each by the name GitHub gives its check runs (the job's
 /// `name:`, else its ID), with what it `uses:`, if anything.
 pub(super) fn workflow_jobs(text: &str) -> Vec<(String, Option<String>)> {
+    jobs_with(text, &["name", "uses"])
+        .into_iter()
+        .map(|(id, fields)| {
+            let name = fields[0].filter(|name| !name.is_empty());
+            (name.unwrap_or(id).to_owned(), fields[1].map(str::to_owned))
+        })
+        .collect()
+}
+
+/// The jobs of workflow `text`, each with what it `uses:` and its `timeout-minutes:`, if
+/// anything (#2968).
+pub(crate) fn job_timeouts(text: &str) -> Vec<(Option<String>, Option<String>)> {
+    jobs_with(text, &["uses", "timeout-minutes"])
+        .into_iter()
+        .map(|(_, fields)| (fields[0].map(str::to_owned), fields[1].map(str::to_owned)))
+        .collect()
+}
+
+/// The jobs of workflow `text`, each by its ID, with the value of each of `fields` it sets.
+fn jobs_with<'a>(text: &'a str, fields: &[&str]) -> Vec<(&'a str, Vec<Option<&'a str>>)> {
     let lines = yaml_lines(text);
     let Some(start) = lines.iter().position(|(indent, line)| {
         *indent == 0 && yaml_key(line).is_some_and(|(key, _)| key == "jobs")
@@ -68,8 +88,8 @@ pub(super) fn workflow_jobs(text: &str) -> Vec<(String, Option<String>)> {
         return Vec::new();
     };
     let mut found = Vec::new();
-    for (at, (indent, line)) in jobs.iter().enumerate() {
-        let Some((id, _)) = yaml_key(line).filter(|_| *indent == level) else {
+    for (at, &(indent, line)) in jobs.iter().enumerate() {
+        let Some((id, _)) = yaml_key(line).filter(|_| indent == level) else {
             continue;
         };
         let body = yaml_children(jobs, at);
@@ -77,14 +97,10 @@ pub(super) fn workflow_jobs(text: &str) -> Vec<(String, Option<String>)> {
             let level = body.first()?.0;
             body.iter()
                 .filter(|(indent, _)| *indent == level)
-                .find_map(|(_, line)| yaml_key(line).filter(|(key, _)| *key == name))
+                .find_map(|&(_, line)| yaml_key(line).filter(|(key, _)| *key == name))
                 .map(|(_, value)| yaml_unquote(value))
         };
-        let name = field("name").filter(|name| !name.is_empty());
-        found.push((
-            name.unwrap_or(id).to_owned(),
-            field("uses").map(str::to_owned),
-        ));
+        found.push((id, fields.iter().map(|name| field(name)).collect()));
     }
     found
 }
