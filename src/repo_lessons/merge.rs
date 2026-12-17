@@ -371,7 +371,6 @@ pub(super) async fn follow(
     let store = Store::read(&profile.dir, repo)?;
     // The merge setting it started under: one its owner changes meanwhile stops a merge.
     let stored = store.merge;
-    let repairs = store.repairs;
     let Some(pull) = store.pull else {
         return Ok(Followed::default());
     };
@@ -420,9 +419,7 @@ pub(super) async fn follow(
         Readiness::Ready { id, head } => (id, head),
         Readiness::Outdated => return follow.update(&base, &head, &lines).await,
         Readiness::Repair(needs) if needs.head == head => {
-            return super::repair::needed(
-                profile, repo, &pull, workers, repairs, asked, &needs, now,
-            );
+            return super::repair::needed(profile, repo, &pull, workers, asked, &needs, now);
         }
         Readiness::Repair(_) => {
             follow.wait("its branch moved: waiting for GitHub to check it".into())?;

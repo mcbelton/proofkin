@@ -626,21 +626,22 @@ function holdLessonsPull(p, held) {
 }
 
 // Address now (#2854, #2889): the lessons pull request whose repair round the worker picker
-// starts, the row's button that opened it, and the peer that isn't its owner's own that the
-// confirmation asks about.
-const lessonsRepair = { pull: null, opener: null, worker: null };
+// starts, the row's button that opened it, the peer that isn't its owner's own that the
+// confirmation asks about, and how many times the picker opened: an answer to a picker since
+// closed or opened again leaves the dialogs alone.
+const lessonsRepair = { pull: null, opener: null, worker: null, opened: 0 };
 
 /** Whether its owner may ask for a repair round of lessons pull request `p` now: the boss
  * found it needs a repair when it last looked, nothing holds it, no round is sent or running,
- * and the boss hasn't stopped after its most rounds. The agent refuses in its own words
- * otherwise. */
+ * and it hasn't had its most rounds yet, whatever state its last one is in. The agent refuses
+ * in its own words otherwise. */
 function lessonsRepairWanted(p) {
   const pull = p.pull_request;
   const r = pull.repair;
   if (!pull.repair_needed || pull.held) return false;
   if (r && (r.state === "assigned" || r.state === "running")) return false;
   const rounds = lessonsRepairLimits?.rounds;
-  return !(r?.state === "blocked" && rounds && r.round >= rounds);
+  return !(r && rounds && r.round >= rounds);
 }
 
 /** Peer `w` in the worker picker, as a choice: one that may repair it, one that isn't its
@@ -662,7 +663,7 @@ function lessonsRepairChoice(w, checked) {
  * peer with the condition it misses. */
 function openLessonsRepair(p, opener) {
   const pull = p.pull_request;
-  Object.assign(lessonsRepair, { pull: p, opener, worker: null });
+  Object.assign(lessonsRepair, { pull: p, opener, worker: null, opened: lessonsRepair.opened + 1 });
   $("#lessons-repair-h").textContent = `Address lessons pull request #${pull.number} of ${p.repository} now`;
   $("#lessons-repair-why").textContent = pull.waiting ? `It waits: ${pull.waiting}` : "Its checks failed or a review asked for changes.";
   const workers = p.workers ?? [];
@@ -708,10 +709,13 @@ function openLessonsRepairConfirm(w) {
  * that may), `confirm` once its owner confirmed a peer that isn't theirs, `button` busy
  * meanwhile. Started, the dialogs close and its row follows the round as an automatic one; a
  * refusal shows in the picker in the agent's words, and one that asks to confirm the peer opens
- * the confirmation. */
+ * the confirmation. Once the picker it was sent from closed, or opened again, its row still
+ * follows the round, and a refusal shows as a toast. */
 async function startLessonsRepair(worker, confirm, button) {
   const p = lessonsRepair.pull;
   const pull = p.pull_request;
+  const opened = lessonsRepair.opened;
+  const stale = () => opened !== lessonsRepair.opened || !$("#lessons-repair-dialog").open;
   $("#lessons-repair-error").textContent = "";
   let answer;
   try {
@@ -720,6 +724,10 @@ async function startLessonsRepair(worker, confirm, button) {
       body: JSON.stringify({ repository: p.name, ...(worker ? { worker } : {}), ...(confirm ? { confirm: true } : {}) }),
     }));
   } catch (err) {
+    if (stale()) {
+      toast(err.message, "error");
+      return;
+    }
     if (err.status === 409 && err.body?.confirm === true && worker && !confirm) {
       openLessonsRepairConfirm((p.workers ?? []).find((w) => w.name === worker) ?? { name: worker });
       return;
@@ -731,14 +739,17 @@ async function startLessonsRepair(worker, confirm, button) {
   }
   if (answer === undefined) return;
   const started = answer.started;
-  if ($("#lessons-repair-confirm-dialog").open) $("#lessons-repair-confirm-dialog").close();
-  $("#lessons-repair-dialog").close();
+  const current = !stale();
+  if (current) {
+    if ($("#lessons-repair-confirm-dialog").open) $("#lessons-repair-confirm-dialog").close();
+    $("#lessons-repair-dialog").close();
+  }
   toast(started
     ? `Repair round ${started.round} of lessons pull request #${pull.number} of ${p.repository} started on ${peerShown(started.worker)}`
     : `A repair round of lessons pull request #${pull.number} of ${p.repository} started`);
   await loadLessonsPulls();
   // Its row follows the round now, without Address now….
-  if (!$("#lessons-pulls").contains(document.activeElement)) $("#lessons-pulls-h").focus();
+  if (current && !$("#lessons-pulls").contains(document.activeElement)) $("#lessons-pulls-h").focus();
 }
 
 /** Mark yours…: opens the allowlist entry of the peer the confirmation asks about, on its "This

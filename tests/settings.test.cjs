@@ -2141,6 +2141,8 @@ async function lessonsRepairCases() {
   assert.equal(await offered({}, repair({ state: "blocked", round: 5, blocker: "the boss stopped repairing it after 5 rounds" })), false, "after its most rounds");
   assert.equal(await offered({}, repair({ state: "blocked", round: 2, tries: 2, blocker: "2 repair rounds in a row left its head as it was" })), true, "stopped after its tries");
   for (const state of ["ended", "waiting"]) assert.equal(await offered({}, repair({ state })), true, state);
+  // Its last round ended or counted: none other may start, whatever state it is in.
+  for (const state of ["ended", "waiting"]) assert.equal(await offered({}, repair({ state, round: 5 })), false, `${state} after its most rounds`);
   pull = base;
   await S.loadLessonsPulls();
 
@@ -2260,6 +2262,50 @@ async function lessonsRepairCases() {
   assert.ok(!confirm.open && !picker.open, "started, both close");
   assert.equal(toasts.at(-1).text, "Repair round 2 of lessons pull request #31 of ada/app started on alice");
   assert.equal(words(list.querySelector('[data-lessons-repair="app"]')), `Repair round 2 of 5: sent to alice, since ${new Date(at * 1000).toISOString()}`);
+
+  // An answer to a picker since closed and opened again leaves the dialogs alone: started, its
+  // row follows the round, and a refusal shows as a toast, not a confirmation.
+  const later = () => {
+    const gated = new Promise((resolve) => { release = resolve; });
+    sandbox.api = async (p, options) => {
+      if (options?.method === "POST") await gated;
+      return api(p, options);
+    };
+  };
+  const reopened = async (work) => {
+    pull = base;
+    await S.loadLessonsPulls();
+    await fire(address(), "click");
+    later();
+    const sent = writes(() => fire($("#lessons-repair-form"), "submit"));
+    await tick();
+    await fire($("#lessons-repair-cancel"), "click");
+    await fire(address(), "click");
+    assert.ok(picker.open, "the picker opened again");
+    release();
+    await work(await sent);
+    sandbox.api = api;
+  };
+  answer("POST /api/lessons/pulls/31/repair", (body) => {
+    pull = { ...base, waiting: undefined, repair: repair({ worker: body.worker, state: "running", progress: "reading the failed checks" }) };
+    return { name: "app", started: { worker: body.worker, round: 1 } };
+  });
+  await reopened((sent) => {
+    assert.deepEqual(sent, [{ method: "POST", path: "/api/lessons/pulls/31/repair", body: { repository: "app", worker: "laptop" } }]);
+    assert.ok(picker.open, "the picker opened again stays open");
+    assert.equal(toasts.at(-1).text, "Repair round 1 of lessons pull request #31 of ada/app started on laptop");
+    assert.equal(words(list.querySelector('[data-lessons-repair="app"]')), "Repair round 1 of 5: laptop repairing it: reading the failed checks");
+  });
+  await fire($("#lessons-repair-cancel"), "click");
+  answer("POST /api/lessons/pulls/31/repair", () => {
+    throw Object.assign(new Error("laptop isn't yours: confirm it for this round"), { status: 409, body: { error: "laptop isn't yours: confirm it for this round", confirm: true } });
+  });
+  await reopened(() => {
+    assert.ok(picker.open && !confirm.open, "no confirmation over the picker opened again");
+    assert.equal(words($("#lessons-repair-error")), "");
+    assert.deepEqual(toasts.at(-1), { text: "laptop isn't yours: confirm it for this round", kind: "error" });
+  });
+  await fire($("#lessons-repair-cancel"), "click");
 
   // When the agent asks to confirm a worker the list had as yours, the confirmation opens.
   pull = base;

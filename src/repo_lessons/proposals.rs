@@ -64,7 +64,7 @@ const SAID: &str = "the development skill says it already";
 const TWICE: &str = "an earlier lesson waiting says it";
 
 /// One tending at a time in this process: two would open two lessons pull requests.
-static TENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static TENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A lessons pull request the boss opened for a repository, until it merges or closes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,9 +465,10 @@ pub(super) async fn tend_with(
     )
 }
 
-/// [`tend_with`], with the repair round its owner `asked` for now, if any (#2889): what it
-/// said, and what became of their ask, when its lessons pull request was followed to a
-/// repair.
+/// [`tend_with`], with the repair round its owner `asked` for now of its lessons pull request
+/// numbered as it says, if any (#2889): what it said, and what became of their ask, when its
+/// lessons pull request was followed to a repair. An ask follows only that pull request, while
+/// it is still the open one: it opens none.
 #[allow(clippy::too_many_arguments)]
 async fn tend_asked(
     github: &dyn Github,
@@ -476,11 +477,28 @@ async fn tend_asked(
     repo: &Repo,
     by: &By,
     mode: MergeMode,
-    asked: Option<&RepairAsk>,
+    asked: Option<(u64, &RepairAsk)>,
     now: u64,
 ) -> Result<(Vec<String>, Option<Answer>)> {
     let _one = TENDING.lock().await;
     let store = Store::read(&profile.dir, repo)?;
+    // Checked once no other tending runs: one may have followed the pull request it asks about
+    // to its end, or opened another, meanwhile.
+    if let Some((number, _)) = asked {
+        let why = if store.off {
+            Some(format!("development lessons are off for {}", repo.slug))
+        } else if store.pull.as_ref().is_none_or(|pull| pull.number != number) {
+            Some(format!(
+                "#{number} isn't {}'s open lessons pull request",
+                repo.slug
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Ok((Vec::new(), Some(refused(why))));
+        }
+    }
     if store.off {
         return Ok((Vec::new(), None));
     }
@@ -489,8 +507,17 @@ async fn tend_asked(
     if let Some(pull) = &store.pull {
         let mut outcome = crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?;
         if outcome == PullOutcome::Open {
-            let follows =
-                merge::follow(github, workers, profile, repo, by, mode, asked, now).await?;
+            let follows = merge::follow(
+                github,
+                workers,
+                profile,
+                repo,
+                by,
+                mode,
+                asked.map(|(_, ask)| ask),
+                now,
+            )
+            .await?;
             said.extend(follows.said);
             answer = follows.answer;
             if !follows.merged {
@@ -498,6 +525,16 @@ async fn tend_asked(
                 return Ok((said, answer));
             }
             outcome = crate::pulls::pull_outcome(github.api(), &repo.slug, pull.number).await?;
+        }
+        if outcome != PullOutcome::Open && asked.is_some() {
+            // Merged or closed: the next tending follows it up and proposes what waits.
+            let answer = answer.or_else(|| {
+                Some(refused(format!(
+                    "#{} of {} is no longer open",
+                    pull.number, repo.slug
+                )))
+            });
+            return Ok((said, answer));
         }
         let merged = match outcome {
             PullOutcome::Open => return Ok((said, answer)),
@@ -513,6 +550,14 @@ async fn tend_asked(
     }
     said.extend(propose(github, profile, repo, by, now).await?);
     Ok((said, answer))
+}
+
+/// Its owner's ask for a repair round refused, because of `why`.
+fn refused(why: String) -> Answer {
+    Answer::Refused {
+        why,
+        confirm: false,
+    }
 }
 
 /// Runs one repair round of linked repository `repo`'s open lessons pull request `number` now,
@@ -553,33 +598,15 @@ pub(super) async fn repair_now_with(
     from: &str,
     now: u64,
 ) -> Result<(Vec<String>, Answer)> {
-    let store = Store::read(&profile.dir, repo)?;
-    if store.off {
-        return Ok((
-            Vec::new(),
-            Answer::Refused {
-                why: format!("development lessons are off for {}", repo.slug),
-                confirm: false,
-            },
-        ));
-    }
-    if store.pull.as_ref().is_none_or(|pull| pull.number != number) {
-        return Ok((
-            Vec::new(),
-            Answer::Refused {
-                why: format!("#{number} isn't {}'s open lessons pull request", repo.slug),
-                confirm: false,
-            },
-        ));
-    }
+    let merge = Store::read(&profile.dir, repo)?.merge;
     let (said, answer) = tend_asked(
         github,
         Some(workers),
         profile,
         repo,
         boss,
-        store.merge,
-        Some(asked),
+        merge,
+        Some((number, asked)),
         now,
     )
     .await?;

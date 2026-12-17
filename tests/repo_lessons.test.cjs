@@ -346,6 +346,30 @@ const listing = (more = {}) => ({
   assert.equal(words($("#repo-lessons-repairs-error")), "");
   assert.equal(repairs.value, "off");
 
+  // Who merges it and its repairs save at once, and their answers come back out of order: once
+  // both ended, it shows what is saved then, not the older answer that came last.
+  const pending = [];
+  answer = () => new Promise((resolve) => pending.push(resolve));
+  merge.value = "auto";
+  const savingMerge = fire(merge, "change");
+  repairs.value = "automatic";
+  const savingRepairs = fire(repairs, "change");
+  await tick();
+  assert.deepEqual(requests.splice(0), ['PUT /api/repos/app/lessons {"merge":"auto"}', 'PUT /api/repos/app/lessons {"repairs":"automatic"}']);
+  const [mergeSaved, repairsSaved] = pending.splice(0);
+  repairsSaved({ body: { ...asked, merge: "auto", repairs: "automatic" } });
+  await tick();
+  assert.deepEqual(requests.splice(0), [], "the merge setting still saves");
+  mergeSaved({ body: { ...asked, merge: "auto", repairs: "off" } });
+  await tick();
+  assert.deepEqual(requests.splice(0), ["GET /api/repos/app/lessons"]);
+  pending.shift()({ body: { ...asked, merge: "auto", repairs: "automatic" } });
+  await Promise.all([savingMerge, savingRepairs]);
+  assert.equal(merge.value, "auto");
+  assert.equal(repairs.value, "automatic");
+  assert.equal(repairsState(), "");
+  assert.equal(mergeState(), "");
+
   // Escape closes it, back to the button that opened it: drawn again meanwhile, found by its
   // repository.
   answer = () => ({ body: github });

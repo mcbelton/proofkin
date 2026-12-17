@@ -796,16 +796,14 @@ fn on_round(
 
 /// Follows lessons pull request `pull` of `repo`, which `needs` repairs, at `now`, with
 /// `workers`, or none (it then waits for its owner, as before #2816): assigns it as the
-/// repository's repair setting `mode` says, or the round its owner `asked` for (#2889), waits
-/// for its worker, or stops (see the module's docs). What it said, and, when its owner asked,
-/// what became of their ask.
-#[allow(clippy::too_many_arguments)]
+/// repository's repair setting says as it saves the assignment, or the round its owner `asked`
+/// for (#2889), waits for its worker, or stops (see the module's docs). What it said, and, when
+/// its owner asked, what became of their ask.
 pub(super) fn needed(
     profile: &Profile,
     repo: &Repo,
     pull: &LessonsPull,
     workers: Option<&dyn Workers>,
-    mode: RepairMode,
     asked: Option<&RepairAsk>,
     needs: &Needs,
     now: u64,
@@ -820,7 +818,11 @@ pub(super) fn needed(
         });
     };
     let peers = workers.peers(repo);
-    let next = edit(profile, repo, pull.number, |open| {
+    let number = pull.number;
+    let next = Store::update(&profile.dir, repo, |store| {
+        // The setting as it is now: one its owner changed while the boss looked starts nothing.
+        let mode = store.repairs;
+        let open = store.pull.as_mut().filter(|open| open.number == number)?;
         let before = open.repair.clone();
         let next = decide(
             &mut open.repair,
@@ -900,7 +902,7 @@ pub(super) fn needed(
                 (Some((worker, round, head, task, rejoin)), told, answer)
             }
         };
-        (send, told, answer, open.clone())
+        Some((send, told, answer, open.clone()))
     })?;
     let Some((send, told, mut answer, open)) = next else {
         return Ok(Followed::default());
@@ -1019,7 +1021,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::super::merge::{GRACE, MergeMode, approve, hold};
-    use super::super::proposals::{By, REMOVED, commit_file, repair_now_with, tend_with};
+    use super::super::proposals::{By, REMOVED, TENDING, commit_file, repair_now_with, tend_with};
     use super::super::tests::{FakeGithub, Gathering, gathering, run_git};
     use super::super::{Cited, Lesson};
     use super::*;
@@ -1874,6 +1876,124 @@ mod tests {
             audited.contains("asked of devbox, confirmed though not theirs by"),
             "{audited}"
         );
+    }
+
+    /// A repair setting its owner saves while the boss reads GitHub (#2889) holds for the round
+    /// the boss would start: set to ask meanwhile, nothing starts by itself.
+    #[tokio::test]
+    async fn a_repair_setting_saved_while_the_boss_looks_holds_for_its_next_round() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        let (profile, repo) = (g.profile.clone(), g.repo.clone());
+        github.meanwhile(move || {
+            assert!(set_repairs(&profile, &repo, RepairMode::Ask, &owner(), "the web UI").unwrap());
+        });
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        assert!(workers.sent().is_empty());
+        let pull = open_pull(&g);
+        assert!(pull.repair.is_none());
+        assert!(
+            pull.following
+                .waiting
+                .as_deref()
+                .is_some_and(|why| why.contains("(repairs: ask)")),
+            "{:?}",
+            pull.following.waiting
+        );
+    }
+
+    /// Address now waiting for another tending, which replaces the lessons pull request it asks
+    /// about meanwhile (#2889), is refused for the one it asked about: it starts nothing on the
+    /// one that replaced it.
+    #[tokio::test]
+    async fn address_now_for_a_pull_request_replaced_while_it_waited_starts_nothing() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "failing");
+        github.ready(32, "failing");
+        let workers = FakeWorkers::with(&["laptop"]);
+        assert!(set_repairs(&g.profile, &g.repo, RepairMode::Ask, &owner(), "the web UI").unwrap());
+        let tending = TENDING.lock().await;
+        let gathered = &g;
+        let replacing = async move {
+            // The ask waits for the tending that holds the lock.
+            tokio::task::yield_now().await;
+            Store::update(&gathered.profile.dir, &gathered.repo, |store| {
+                let pull = store.pull.as_mut().unwrap();
+                pull.number = 32;
+                pull.url = "https://github.com/acme/app/pull/32".into();
+            })
+            .unwrap();
+            drop(tending);
+        };
+        let ((said, answer), ()) = tokio::join!(
+            address_now(&g, &github, &workers, RepairAsk::default(), now + 60),
+            replacing
+        );
+        assert_eq!(
+            answer,
+            Answer::Refused {
+                why: "#31 isn't acme/app's open lessons pull request".into(),
+                confirm: false
+            }
+        );
+        assert!(said.is_empty(), "{said:?}");
+        assert!(workers.sent().is_empty());
+        assert!(open_pull(&g).repair.is_none());
+    }
+
+    /// Address now on a lessons pull request that closed on GitHub (#2889) is refused, and
+    /// opens no other one for the lessons waiting: the boss's next look does.
+    #[tokio::test]
+    async fn address_now_on_a_closed_pull_request_opens_no_other() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        let texts = [
+            "Pin each toolchain version the build uses in its manifest.",
+            "Write a failing test before fixing a reported bug.",
+            "Mark generated files so that reviews skip their diffs.",
+            "Log the request id with every error the server returns.",
+            "Prefer small commits that each build on their own.",
+        ];
+        let more: Vec<Lesson> = (0..5u64)
+            .map(|n| Lesson {
+                id: format!("{:016x}", 10 + n),
+                text: texts[n as usize].to_owned(),
+                evidence: vec![Cited {
+                    pull_request: 40 + n,
+                    round: "ci-1".into(),
+                    commit: "e5".repeat(20),
+                }],
+                run: "run-1".into(),
+                at_unix: now,
+                review_trusted: None,
+            })
+            .collect();
+        Store::update(&g.profile.dir, &g.repo, |store| store.lessons = more).unwrap();
+        github.set(31, "CLOSED", "");
+        let workers = FakeWorkers::with(&["laptop"]);
+
+        let (_, answer) = address_now(&g, &github, &workers, RepairAsk::default(), now + 60).await;
+        assert_eq!(
+            answer,
+            Answer::Refused {
+                why: "#31 of acme/app is no longer open".into(),
+                confirm: false
+            }
+        );
+        assert_eq!(github.opened().len(), 1, "it opens no other");
+        assert!(workers.sent().is_empty());
+
+        tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(github.opened().len(), 2, "the next look proposes them");
     }
 
     /// An ask for a round on a stopped repair that is refused, here because its owner hasn't

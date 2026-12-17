@@ -571,6 +571,9 @@ const repoLessons = {
   saving: new Set(),
   savingMerge: new Set(),
   savingRepairs: new Set(),
+  /// How many saves of each folder's lessons run now, and the folders whose saves overlapped.
+  putting: new Map(),
+  overlapped: new Set(),
   /// Answers older than the last request for the dialog are dropped.
   seq: 0,
 };
@@ -784,6 +787,48 @@ function repoLessonsEmpty(shown) {
   return "No lessons yet. Once one of this repository's pull requests merges after a CI-fix or review round, or a check fixed between attempts, your model keeps what it teaches here, with its evidence.";
 }
 
+/** Saves `change` to linked repository `r`'s lessons, and shows what the API answers while the
+ * dialog shows them, `saving` (the folders whose setting saves) without `r` by then. Its switch
+ * and settings save at once, and their answers may come back out of order: once the last of
+ * saves that overlapped ends, the dialog shows what is saved then, not an older answer. */
+async function saveRepoLessons(r, change, saving) {
+  const { putting, overlapped } = repoLessons;
+  putting.set(r.name, (putting.get(r.name) ?? 0) + 1);
+  if (putting.get(r.name) > 1) overlapped.add(r.name);
+  try {
+    const answer = await api(repoLessonsPath(r.name), { method: "PUT", body: JSON.stringify(change) });
+    if (repoLessonsShows(r)) {
+      // A load that started before it saved would show it as it was.
+      repoLessons.seq += 1;
+      repoLessons.loading = false;
+      saving.delete(r.name);
+      renderRepoLessons(answer);
+    }
+  } finally {
+    const left = putting.get(r.name) - 1;
+    if (left) {
+      putting.set(r.name, left);
+    } else {
+      putting.delete(r.name);
+      if (overlapped.delete(r.name)) await reloadRepoLessons(r);
+    }
+  }
+}
+
+/** Shows what is saved of linked repository `r`'s lessons, while the dialog shows them; when
+ * that fails, it shows what it did. */
+async function reloadRepoLessons(r) {
+  if (!repoLessonsShows(r)) return;
+  const seq = ++repoLessons.seq;
+  let shown;
+  try {
+    shown = await api(repoLessonsPath(r.name));
+  } catch {
+    return;
+  }
+  if (seq === repoLessons.seq && repoLessonsShows(r)) renderRepoLessons(shown);
+}
+
 /** Turns development lessons on or off for the dialog's repository, as its switch asks. The
  * switch says "Saving…" meanwhile; a refusal shows under it in the server's words, the switch
  * staying as it was. */
@@ -794,13 +839,7 @@ async function switchRepoLessons() {
   $("#repo-lessons-error").textContent = "";
   syncRepoLessonsSwitch();
   try {
-    const answer = await api(repoLessonsPath(r.name), { method: "PUT", body: JSON.stringify({ on: !shown.on }) });
-    if (repoLessonsShows(r)) {
-      // A load that started before the switch saved would show it as it was.
-      repoLessons.seq += 1;
-      repoLessons.loading = false;
-      renderRepoLessons(answer);
-    }
+    await saveRepoLessons(r, { on: !shown.on }, repoLessons.saving);
   } catch (err) {
     if (repoLessonsShows(r)) $("#repo-lessons-error").textContent = err.message;
     else toast(err.message, "error");
@@ -823,13 +862,7 @@ async function setRepoLessonsMerge() {
   $("#repo-lessons-merge-error").textContent = "";
   syncRepoLessonsMerge();
   try {
-    const answer = await api(repoLessonsPath(r.name), { method: "PUT", body: JSON.stringify({ merge }) });
-    if (repoLessonsShows(r)) {
-      repoLessons.seq += 1;
-      repoLessons.loading = false;
-      repoLessons.savingMerge.delete(r.name);
-      renderRepoLessons(answer);
-    }
+    await saveRepoLessons(r, { merge }, repoLessons.savingMerge);
   } catch (err) {
     if (repoLessonsShows(r)) $("#repo-lessons-merge-error").textContent = err.message;
     else toast(err.message, "error");
@@ -852,13 +885,7 @@ async function setRepoLessonsRepairs() {
   $("#repo-lessons-repairs-error").textContent = "";
   syncRepoLessonsRepairs();
   try {
-    const answer = await api(repoLessonsPath(r.name), { method: "PUT", body: JSON.stringify({ repairs }) });
-    if (repoLessonsShows(r)) {
-      repoLessons.seq += 1;
-      repoLessons.loading = false;
-      repoLessons.savingRepairs.delete(r.name);
-      renderRepoLessons(answer);
-    }
+    await saveRepoLessons(r, { repairs }, repoLessons.savingRepairs);
   } catch (err) {
     if (repoLessonsShows(r)) $("#repo-lessons-repairs-error").textContent = err.message;
     else toast(err.message, "error");
