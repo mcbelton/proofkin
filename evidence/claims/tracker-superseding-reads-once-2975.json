@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-SUPERSEDING-READS-ONCE",
+      "area": "tracker",
+      "claim": "Working out which runs later plans superseded (#2975) reads each saved run's work from its plan once a pass, not once for each plan that passed: the run lists' rebuild and the first sync's cleanup stay linear in the saved runs, and a plan that passed reads only the runs tracked on its issues, those tracked on an issue one of them was, and the runs they resume.",
+      "tests": [
+        "lib::tracker::superseding::superseding_reads_each_saved_runs_work_once_a_pass"
+      ]
+    }
+  ]
+}
