@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-NEW-ISSUES-GO-ON-THE-BOARD-AS-READY",
+      "area": "tracker",
+      "claim": "Each tracker look (#2814) puts the open issues filed in its repository since the last look, including those filed outside Proofkin, on its board as Todo/Ready: issues already on the board keep their status, closed issues and pull requests are left out, nothing is added twice, and the first look only notes the newest issue so older ones stay off the board.",
+      "tests": [
+        "lib::tracker::new_issues::an_issue_filed_outside_proofkin_goes_on_the_board_as_ready_at_the_next_look"
+      ]
+    },
+    {
+      "id": "TRACKER-NEW-ISSUES-WAIT-RETRY-AND-FILTER",
+      "area": "tracker",
+      "claim": "An issue filed in the last 5 minutes, or one GitHub wouldn't add, waits for the next look, which adds it; a label filter adds only issues with that label, whatever its case, and off reads and adds nothing.",
+      "tests": [
+        "lib::tracker::new_issues::new_issues_wait_while_just_filed_or_unadded_and_follow_the_label_filter"
+      ]
+    },
+    {
+      "id": "TRACKER-NEW-ISSUES-KEEP-HOW-FAR-THEY-LOOKED",
+      "area": "tracker",
+      "claim": "A look keeps how far it looked in the tracker's link, under its lock, without undoing what else changed there meanwhile, so the next look adds only what was filed since; a link changed to another repository by then is left as it is.",
+      "tests": [
+        "lib::tracker::new_issues::a_look_keeps_how_far_it_looked_in_the_link_with_what_else_changed"
+      ]
+    },
+    {
+      "id": "TRACKER-NEW-ISSUES-FILTER-SETTING",
+      "area": "tracker",
+      "claim": "The new-issue setting (tracker link --new-issues) reads all, off or label:<name>, refuses anything else, and is saved in the tracker's link only when it isn't the default.",
+      "tests": [
+        "lib::tracker::new_issues::the_new_issue_filter_reads_all_off_or_a_label_and_is_saved_only_when_changed"
+      ]
+    }
+  ]
+}

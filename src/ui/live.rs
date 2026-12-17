@@ -22,9 +22,10 @@ pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
     v["tasks"] = json!(tasks);
     v["approvals"] = approvals_json(&s);
     let profile = s.profile_now();
-    let (links, auto_resumes) = s.run_lists(&profile);
+    let (links, auto_resumes, superseded) = s.run_lists(&profile);
     v["auto_resumes"] = auto_resumes;
     v["run_links"] = links;
+    v["run_superseded"] = superseded;
     v["builtin_checks"] = folder_defaults::builtin_checks_json();
     Json(v)
 }

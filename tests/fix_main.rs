@@ -6,6 +6,7 @@
 //! A fake boss stands in for the drafter, the plans that run and the owner's approvals (see
 //! [`fix_main::Boss`]). Each test runs in a process of its own, with its own fake gh and state.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -15,8 +16,10 @@ use anyhow::Result;
 use proofkin::audit::{AuditLog, AuditRecord, FixMainEvent};
 use proofkin::fix_main::hold::{health, holding};
 use proofkin::fix_main::{self, Boss, LivePlan, State, Verdict};
-use proofkin::plan::{Plan, Priority, SquadStore};
+use proofkin::plan::{Plan, Priority, SquadStore, StepState};
 use proofkin::plan_draft::Subject;
+use proofkin::runs::RunRecord;
+use proofkin::tracker::{IssueRef, TrackedRun};
 use proofkin::{Access, Profile, TrustedPeer};
 use serde_json::{Value, json};
 
@@ -1150,6 +1153,229 @@ fn a_revert_asks_the_owner_first() {
             ]
         );
     });
+}
+
+/// The state of issue `number` in the fake gh, and why it was closed, if the tracker said.
+fn closed_as(gh: &Path, number: u64) -> (String, Option<String>) {
+    let state = state(gh);
+    let issue = state["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["number"] == number)
+        .unwrap()
+        .clone();
+    (
+        issue["state"].as_str().unwrap_or("open").to_owned(),
+        issue["state_reason"].as_str().map(str::to_owned),
+    )
+}
+
+/// Saves run `id` of plan `plan`, `text`, in `profile`'s runs: its steps in `states`, tracked on
+/// run issue `issue` and step issues `steps` of acme/app.
+fn save_run(
+    profile: &Profile,
+    (id, plan): (&str, u64),
+    text: &str,
+    states: &[(&str, StepState)],
+    issue: u64,
+    steps: &[(&str, u64)],
+) {
+    let at = |number: u64| IssueRef {
+        number,
+        url: format!("https://github.com/acme/app/issues/{number}"),
+    };
+    let states: BTreeMap<String, StepState> = states
+        .iter()
+        .map(|(step, state)| ((*step).to_owned(), state.clone()))
+        .collect();
+    let parsed = Plan::parse(text).unwrap();
+    let mut record = RunRecord::new("boss", "id", text, &parsed, &states, 0);
+    record.id = id.into();
+    record.plan = Some(plan);
+    record.tracked = Some(TrackedRun {
+        repo: Some("acme/app".into()),
+        issue: Some(at(issue)),
+        steps: steps
+            .iter()
+            .map(|(step, number)| ((*step).to_owned(), at(*number)))
+            .collect(),
+        ..TrackedRun::default()
+    });
+    record.save(&profile.runs_dir()).unwrap();
+}
+
+/// Issue #2813: a real break's issue is resolved by a later plan, and closes with the step
+/// issues an earlier plan on it left open. Plan 41 failed in its find step, leaving its find
+/// and ship step issues open under its run issue #20; plan 42 fixed it, and its pull request #43
+/// merged. While main still fails, nothing closes. Once a newer run on main passed, the boss
+/// closes those step issues as not planned, each with a comment naming plan 42 and #43, then
+/// closes #7 saying what resolved it, and #20, with nothing open under it, closes too. A step
+/// issue closed already is left as it is. The feed and the audit log say so, once.
+#[test]
+fn a_resolved_issue_closes_with_the_step_issues_earlier_runs_left_open() {
+    with_fake_gh(
+        "a_resolved_issue_closes_with_the_step_issues_earlier_runs_left_open",
+        async |gh| {
+            const FIXED: &str = "3333333333333333333333333333333333333333";
+            const PULL: &str = "https://github.com/acme/app/pull/43";
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let issue = |number: u64, title: &str, body: String, state: &str| {
+                json!({ "number": number, "title": title, "author": "alice", "labels": [],
+                        "body": body, "state": state, "parent": 20 })
+            };
+            let step = |number: u64, step: &str, state: &str| {
+                let body = format!("<!-- proofkin:step={step} -->\n\nStep of run `run-41`");
+                issue(number, step, body, state)
+            };
+            let mut seven = ci_issue();
+            seven["parent"] = json!(20);
+            let mut run_issue = issue(
+                20,
+                "Run run-41",
+                "Run `run-41`\n\n<!-- proofkin:run=run-41 -->".into(),
+                "open",
+            );
+            run_issue["parent"] = Value::Null;
+            let issues = json!([
+                seven,
+                run_issue,
+                step(21, "find", "open"),
+                step(22, "ship", "open"),
+                step(24, "check", "closed"),
+            ]);
+            seed(gh, issues, json!({ "conclusion": "failure" }));
+            let fake = FakeBoss::default();
+            fix_main::look(&profile, &fake).await.unwrap();
+            fix_main::look(&profile, &fake).await.unwrap();
+            assert!(fake.said("Fix main first: started plan 41 at priority urgent"));
+
+            // Plan 41 failed in its find step and ended; plan 42 fixed it.
+            fake.live.lock().unwrap().clear();
+            let failed = StepState::Failed {
+                peer: Some("alice".into()),
+                error: "The fix doesn't build.".into(),
+                evidence: None,
+                verified: false,
+                model: None,
+                note: None,
+                machine_stop: None,
+            };
+            let done = |output: &str| StepState::Done {
+                peer: "alice".into(),
+                output: output.into(),
+                evidence: None,
+                verified: true,
+                patch: None,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+            };
+            save_run(
+                &profile,
+                ("run-41", 41),
+                "find @alice:app Find the merge that broke main\n\
+                 check after find @alice:app apply=find Check it\n\
+                 fix after check @alice:app apply=check issue=acme/app#7 Fix it\n\
+                 ship after fix pr @alice:app",
+                &[("find", failed)],
+                20,
+                &[("find", 21), ("check", 24), ("fix", 7), ("ship", 22)],
+            );
+            save_run(
+                &profile,
+                ("run-42", 42),
+                "fix @alice:app issue=acme/app#7 Fix it\nship after fix pr @alice:app",
+                &[
+                    ("fix", done("Fixed.")),
+                    (
+                        "ship",
+                        done(&format!("Pull request #43 was merged: {PULL}")),
+                    ),
+                ],
+                30,
+                &[("fix", 7)],
+            );
+
+            // Main still fails: nothing closes.
+            fix_main::look(&profile, &fake).await.unwrap();
+            for number in [7, 20, 21, 22] {
+                assert_eq!(closed_as(gh, number).0, "open", "#{number}");
+            }
+
+            // A newer run on main passed.
+            change_state(gh, |state| {
+                state["runs"].as_array_mut().unwrap().push(json!({
+                    "id": 110, "workflow_id": 5, "name": "ci", "head_branch": "main",
+                    "head_sha": FIXED, "status": "completed", "conclusion": "success",
+                    "run_attempt": 1,
+                }));
+                state["compare"][format!("{BAD}...{FIXED}")] =
+                    json!({ "status": "ahead", "commits": ["Keep empty lines again (#43)"] });
+            });
+            let looked = fix_main::look(&profile, &fake).await.unwrap();
+            assert!(looked.problems.is_empty(), "{:?}", looked.problems);
+
+            for (number, step) in [(21, "find"), (22, "ship")] {
+                assert_eq!(
+                    closed_as(gh, number),
+                    ("closed".into(), Some("NOT_PLANNED".into())),
+                    "#{number}"
+                );
+                let said = comments(gh, number);
+                assert_eq!(said.len(), 1, "{said:?}");
+                assert!(
+                    said[0].contains(&format!(
+                        "Plan 42 (run `run-42`) passed and pull request [#43]({PULL}) merged, \
+                         doing the work plan 41 (run `run-41`) was for. That run ended without \
+                         finishing it, so its step `{step}` won't be done: this issue is closed \
+                         as not planned."
+                    )),
+                    "{said:?}"
+                );
+            }
+            assert_eq!(closed_as(gh, 24), ("closed".into(), None));
+            assert!(comments(gh, 24).is_empty());
+
+            assert_eq!(closed_as(gh, 7).0, "closed");
+            let resolved = comments(gh, 7);
+            let resolved = resolved.last().unwrap();
+            assert!(
+                resolved.starts_with(&format!(
+                    "**Resolved**: plan 42 (run `run-42`) passed and pull request [#43]({PULL}) \
+                     merged, and main is green again: \
+                     [run 110](https://github.com/acme/app/actions/runs/110) of the ci workflow \
+                     passed on commit"
+                )),
+                "{resolved}"
+            );
+            assert!(
+                resolved.ends_with(
+                    "The boss closes this issue and the 2 step issues earlier runs on it left \
+                     open, as not planned."
+                ),
+                "{resolved}"
+            );
+            assert_eq!(
+                closed_as(gh, 20),
+                ("closed".into(), Some("COMPLETED".into()))
+            );
+            assert!(fake.said("Fix main first: acme/app#7 is resolved, plan 42 (run `run-42`)"));
+            assert_eq!(holding(&profile, "acme/app", &[]), None);
+
+            // Once: the next look closes and says nothing more.
+            let said = state(gh)["comments"].as_array().unwrap().len();
+            fix_main::look(&profile, &fake).await.unwrap();
+            assert_eq!(state(gh)["comments"].as_array().unwrap().len(), said);
+            let resolutions: Vec<_> = audited(&profile)
+                .into_iter()
+                .filter(|(event, _)| *event == FixMainEvent::Resolved)
+                .collect();
+            assert_eq!(resolutions, [(FixMainEvent::Resolved, 7)]);
+        },
+    );
 }
 
 /// Issue #2347: a worker, with no squads and no plans of its own, whose allowlist has only its

@@ -78,6 +78,11 @@ A repository on another host than the profile's tracker, with no mapping, isn't 
         /// not given.
         #[arg(long, value_enum)]
         plan_details: Option<Switch>,
+        /// Which issues filed in the repository go on the board as to do each time the
+        /// tracker looks (tracker sync, and the agent every 10 minutes): all (the default),
+        /// label:<name> for those with that label, or off. Kept when not given.
+        #[arg(long, value_name = "all|label:NAME|off", value_parser = parse_new_issues)]
+        new_issues: Option<proofkin::tracker::NewIssueFilter>,
         #[command(flatten)]
         tracker: TrackerArgs,
     },
@@ -116,7 +121,8 @@ examples:
         #[command(flatten)]
         tracker: TrackerArgs,
     },
-    /// Close the run issues whose sub-issues are all closed (their pull requests merged).
+    /// Close the run issues whose sub-issues are all closed (their pull requests merged), and
+    /// put the issues filed since the last look on the board as to do.
     Sync {
         #[command(flatten)]
         profile: ProfileArg,
@@ -262,14 +268,19 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
             project,
             work_item_type,
             plan_details,
+            new_issues,
             tracker,
         } => {
             let (profile, slot) = tracker.open()?;
             if let Some(map) = map {
-                if slot != Slot::Main || work_item_type.is_some() || plan_details.is_some() {
+                if slot != Slot::Main
+                    || work_item_type.is_some()
+                    || plan_details.is_some()
+                    || new_issues.is_some()
+                {
                     bail!(
-                        "--repo maps one repository to a tracker: --for, --work-item-type and \
-                         --plan-details are for the profile's tracker link"
+                        "--repo maps one repository to a tracker: --for, --work-item-type, \
+                         --plan-details and --new-issues are for the profile's tracker link"
                     );
                 }
                 let linked = tracker::link_repo(
@@ -305,6 +316,9 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
                          Azure Boards need none"
                     );
                 }
+                if new_issues.is_some() {
+                    bail!("--new-issues is for a GitHub Project's board");
+                }
                 let mut linked =
                     tracker::prepare_boards_link(&profile, &repo, work_item_type.as_deref())
                         .await?;
@@ -322,11 +336,15 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
                      ado:<organization>/<project>"
                 );
             }
-            let tracker =
+            let mut tracker =
                 tracker::link(&profile, slot, &repo, project.as_deref(), plan_details).await?;
+            if let Some(add) = new_issues {
+                tracker.config.new_issues = tracker::set_new_issues(&profile, slot, add)?;
+            }
             println!("profile '{}' tracks its {what} on GitHub", profile.name);
             let waiting = tracker.waiting().await?;
             print_tracker(&tracker.info(), &waiting);
+            print_new_issues(&tracker.config);
         }
         TrackerCommand::Status { tracker } => {
             let (profile, slot) = tracker.open()?;
@@ -337,6 +355,7 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
                     Some(tracker) => {
                         let waiting = tracker.waiting().await?;
                         print_tracker(&tracker.info(), &waiting);
+                        print_new_issues(&tracker.config);
                     }
                     None => println!(
                         "profile '{}' has no {}; link one with: proofkin tracker link <owner/repo> --project <url>{} --profile {}",
@@ -497,6 +516,7 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
                     numbers,
                     open,
                     closed,
+                    ..Default::default()
                 })
                 .await?;
             for a in &result.added {
@@ -525,6 +545,14 @@ pub(super) async fn run_tracker(command: TrackerCommand) -> Result<()> {
         TrackerCommand::Sync { profile } => {
             let profile = Profile::open(&profile.name)?;
             let synced = tracker::sync(&profile).await?;
+            if let Some(cleaned) = &synced.cleanup {
+                if let Some(summary) = cleaned.summary() {
+                    println!("{summary}");
+                }
+                for problem in &cleaned.problems {
+                    eprintln!("tracker cleanup (tried again on the next sync): {problem}");
+                }
+            }
             print_synced(&synced.main);
             if let Some(tasks) = &synced.tasks {
                 println!("tasks tracker:");
@@ -571,5 +599,27 @@ fn print_synced(synced: &proofkin::tracker::Synced) {
     for num in &synced.closed {
         println!("closed run issue #{num}: all its sub-issues are closed");
     }
+    for added in &synced.added {
+        println!(
+            "put new issue #{} on the board as {}: {}",
+            added.number,
+            added.status.as_deref().unwrap_or("it is"),
+            added.title
+        );
+    }
+    for problem in &synced.problems {
+        println!("problem: {problem}");
+    }
     print_waiting(&synced.waiting);
+}
+
+/// Which new issues the tracker puts on its board, if it has one.
+fn print_new_issues(config: &proofkin::tracker::TrackerConfig) {
+    if config.project.is_some() {
+        println!("new issues: {}", config.new_issues.add.describe());
+    }
+}
+
+fn parse_new_issues(text: &str) -> Result<proofkin::tracker::NewIssueFilter, String> {
+    proofkin::tracker::NewIssueFilter::parse(text).map_err(|err| err.to_string())
 }

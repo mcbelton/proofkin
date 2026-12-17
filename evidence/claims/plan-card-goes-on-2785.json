@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CARD-LEADS-WITH-WHERE-WORK-GOES-ON",
+      "area": "web ui",
+      "claim": "A stopped plan whose work goes on in another plan leads its card with that plan, linked (#2785): 'Its work goes on in plan N' for the run that resumed it, with the step running there and its peer, and 'Its work was done in plan N' with its merged pull requests for the plan that superseded its run, linked to its run once the plan isn't listed. The resumed step's chip says 'in plan N', goes to that plan and has no dot of its own. A failed plan that a later plan superseded says 'No longer needed: #N fixed by plan M (#P)', leaves Needs you, and its Resume… asks first. The superseding plan and its issues come from the run lists GET /api/state and GET /api/runs answer (run_superseded), found with the tracker's own rule for closing a superseded run's step issues, so the card and the tracker agree. How it stopped is history under it; a stopped plan whose work goes on nowhere still says 'Cancelled by you.'",
+      "tests": [
+        "lib::ui::the_run_lists_name_the_plan_that_superseded_a_stopped_run",
+        "ui::a_stopped_plans_card_leads_with_the_plan_its_work_goes_on_in",
+        "ui::a_stopped_plan_with_no_successor_still_says_it_was_cancelled",
+        "ui::a_failed_plan_another_plan_fixed_is_no_longer_needed_and_leaves_needs_you"
+      ]
+    }
+  ]
+}

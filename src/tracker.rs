@@ -22,13 +22,20 @@
 //!   its work waits for a pull request (or a person's sign-off), Done when it is
 //!   closed. A step that changed no files is closed when it is done; a failed or
 //!   skipped one goes back to Todo. Results, failures and the run's verdict are
-//!   commented on the issues;
+//!   commented on the issues. In progress on the run's issue means a plan works on it now
+//!   (#2813): a run that ends leaving its issue open, with no other run working on it, sets
+//!   it back to the status it had before the run (kept with the run for a restart; Ready if
+//!   it had none), clears its Agent field and says what merged and what is left (see
+//!   [`Tracker::return_to_earlier_status`]);
 //! - each step's task carries its issue and those of the steps whose work it applies
 //!   ([`crate::plan::RunContext::issues`], as they are when it is sent): the worker's
 //!   commit references them (`Refs: owner/repo#N`) and a pull request from its branch closes
 //!   them, so the issues show the pull request. A run that passed once its pull request
 //!   steps' pull requests merged closes its own step issues they left open, even those its
-//!   saved state lost, which it finds by their step markers (see [`Run::close_merged`]). The
+//!   saved state lost, which it finds by their step markers (see [`Run::close_merged`]). It
+//!   closes as not planned the step issues still open that earlier ended runs on its issues
+//!   left when they didn't pass, naming the plan that did their work (see [`superseded_runs`]
+//!   and [`close_superseded`]). The
 //!   issue of a run that passed stays open while some of its sub-issues are (waiting for pull
 //!   requests, or other work) and is closed by [`Tracker::settle`] once all of them are. Only
 //!   an issue a run made is closed so (`track: <title>`, or no `track:`): one a person named
@@ -117,6 +124,7 @@ mod api;
 mod board;
 mod boards;
 mod cache;
+mod cleanup;
 mod comments;
 mod continuations;
 mod filing;
@@ -126,25 +134,28 @@ mod items;
 mod linking;
 mod mapping;
 mod marks;
+mod new_issues;
 mod pace;
 mod record;
 mod run;
 mod settings;
 mod settling;
 mod suggest;
+mod superseding;
 #[cfg(test)]
 mod testing;
 mod texts;
 mod tracking;
 
 pub use api::{Api, GhApi, GqlError, Reply};
-pub use board::{AddItems, AddResult, Added};
+pub use board::{AddItems, AddPreview, AddResult, Added, BoardAdd, BoardAdds};
 pub use boards::{
     BOARDS_PREFIX, BoardsInfo, BoardsLink, BoardsProject, LinkedBoards, boards_link, boards_status,
     is_work_item_url, names_boards, prepare_boards_link, work_item_for_draft,
 };
 pub(crate) use boards::{link_pull_request, work_item_text};
 pub use cache::{BoardLink, CacheKey, CacheTiming, CachedItems, Connect, ItemCache, item_cache};
+pub use cleanup::{Cleaned, clean_up};
 use comments::{
     cell, clip, default_title, defused, done_comment, evidence_line, failed_comment, fenced,
     issue_refs, plural, pull_result, run_body, run_comment, runs_on, safe, step_body, step_title,
@@ -165,6 +176,8 @@ pub use mapping::{
     DefinedTracker, ListedRepo, ListedTracker, MappedRepo, RepoLinked, RepoTrackers, TRACKERS_FILE,
     TrackerList, TrackerRef, WorkRepos, link_repo, list, parse_repository, work_repositories,
 };
+use new_issues::add_new_to;
+pub use new_issues::{NewIssueFilter, NewIssues, NewIssuesAdded, add_new_issues, set_new_issues};
 pub use pace::Pacer;
 use pace::{HeldBack, Wait};
 use settings::OpenRuns;
@@ -179,6 +192,10 @@ pub(crate) use suggest::suggest_next;
 pub use suggest::{
     Context as SuggestContext, FailedRun, ReadyItem, Suggested, Suggestion, failed_runs,
     ready_items,
+};
+pub use superseding::{
+    ClosedSteps, DoneBy, Superseded, SupersededBy, close_superseded, settle_superseded,
+    superseded_by, superseded_runs,
 };
 pub use texts::IssueTexts;
 pub use tracking::{IssueRefs, PauseNotice, Tracking, resume, start, take_up};
@@ -741,6 +758,12 @@ pub struct TrackedRun {
     /// [`Run::catch_up`]): a run that goes on after a restart makes them then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late: Option<LateIssues>,
+    /// The run issue's board status just before the run set it In progress, by name (empty if
+    /// it had none): it goes back there when the run ends with the issue open, after a restart
+    /// too (#2813). Older runs have none, and go back to the status their issue has, unless
+    /// that is In progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_before: Option<String>,
 }
 
 /// The step issues a tracked run still has to make once GitHub's limit for creating content
@@ -792,6 +815,10 @@ pub struct PlanInfo {
     /// owner didn't map it to, and tracks it only in a private one when some of its folders'
     /// repositories are unknown (see [`guard`]).
     pub repos: WorkRepos,
+    /// The folder of the profile's saved runs (see [`crate::profile::Profile::runs_dir`]), where
+    /// a run that passed finds the ended runs on its issue that it superseded (see
+    /// [`superseded_runs`]). Tracking sets it when the run starts or resumes.
+    pub runs: Option<PathBuf>,
 }
 
 /// The stopped run a run resumes: its ID, its plan's ID, and the steps it reuses.
@@ -905,8 +932,11 @@ struct Run {
     /// The agent that runs the plan.
     agent: String,
     issue: StepIssue,
-    /// The run issue's status on the board before the run, by name.
+    /// The run issue's status on the board before the run set it In progress, by name: where
+    /// it goes back to once no run works on it (see [`Working::hold`]).
     previous: Option<String>,
+    /// Its hold on the run's issue, which says whether another run works on it too.
+    working: Working,
     /// Whether a run made the run's issue (see [`made_by_a_run`]): only then does this run
     /// close it, or set it In review or Done.
     own_issue: bool,
@@ -1163,6 +1193,79 @@ impl Drop for Claim {
         let mut used = IN_USE.lock().unwrap_or_else(|err| err.into_inner());
         for key in &self.issues {
             used.remove(key);
+        }
+    }
+}
+
+/// The issues runs work on now (each run's issue), by host, repository and number: how many
+/// runs work on each, and the board status it goes back to once none does (see [`Working`]).
+/// Those of every run in this process are in [`WORKING`]; a fake GitHub in tests has its own.
+#[derive(Default)]
+pub struct WorkingIssues(std::sync::Mutex<WorkingMap>);
+
+/// Each issue runs work on, by host, repository and number: how many, and the status to go
+/// back to.
+type WorkingMap = BTreeMap<(String, String, u64), (usize, Option<String>)>;
+
+/// The issues the runs in this process work on now.
+static WORKING: WorkingIssues = WorkingIssues(std::sync::Mutex::new(BTreeMap::new()));
+
+impl WorkingIssues {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WorkingMap> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// How many runs work on issue `repo#number` on `host` now.
+    fn runs(&self, host: &str, repo: &str, number: u64) -> usize {
+        let key = (host.to_owned(), repo.to_ascii_lowercase(), number);
+        self.lock().get(&key).map_or(0, |(runs, _)| *runs)
+    }
+}
+
+/// A run's hold on its issue in [`WorkingIssues`], given up when the run is dropped: when it
+/// has ended, or was cancelled. "In progress" on the board means a plan works on the issue now
+/// (#2813): a run that ends while another still works on its issue leaves it In progress, and
+/// a run that starts on it meanwhile keeps the status the first found it in, to go back to.
+struct Working {
+    api: Arc<dyn Api>,
+    key: (String, String, u64),
+}
+
+impl Working {
+    /// Holds `issue` for a run of `tracker`'s that found it in board status `before`: the
+    /// hold, and the status the issue goes back to once no run works on it, `before` unless
+    /// another run works on it already, which found it first.
+    fn hold(tracker: &Tracker, issue: &Issue, before: Option<String>) -> (Self, Option<String>) {
+        let key = (
+            tracker.config.host.clone(),
+            issue.repo.to_ascii_lowercase(),
+            issue.number,
+        );
+        let api = tracker.api.clone();
+        let earlier = {
+            let mut working = api.working().lock();
+            let (runs, earlier) = working.entry(key.clone()).or_insert((0, before));
+            *runs += 1;
+            earlier.clone()
+        };
+        (Self { api, key }, earlier)
+    }
+
+    /// Whether another run works on its issue now.
+    fn shared(&self) -> bool {
+        let working = self.api.working().lock();
+        working.get(&self.key).is_some_and(|(runs, _)| *runs > 1)
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        let mut working = self.api.working().lock();
+        if let Some((runs, _)) = working.get_mut(&self.key) {
+            *runs -= 1;
+            if *runs == 0 {
+                working.remove(&self.key);
+            }
         }
     }
 }

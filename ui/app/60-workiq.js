@@ -343,8 +343,9 @@ function renderTracker(box, t, status, tasks = false) {
   if (status.waiting?.length) box.append(waitingRuns(status.waiting));
   box.append(el("div", { class: "repo-actions" },
     tasks ? null : el("button", { type: "button", class: "btn small", onclick: openTrackerItems }, t.board ? "Board items" : "Open issues"),
-    !tasks && t.board ? el("button", { "data-icon": "add", type: "button", class: "btn small", onclick: (e) => addAllToBoard(t, e.currentTarget) }, "Add existing issues") : null,
+    !tasks && t.board ? el("button", { "data-icon": "add", type: "button", class: "btn small", id: "board-add-btn", onclick: () => openBoardAddDialog(t) }, "Add existing issues") : null,
     el("button", { type: "button", class: "btn small danger", onclick: () => unlinkTracker(tasks) }, tasks ? "Stop tracking tasks" : "Stop tracking")));
+  if (!tasks && t.board) box.append(boardAddStatus(t, status.board_add));
 }
 
 /** Whether tracker link `t` (GET /api/tracker's) names an Azure DevOps project, whose Azure
@@ -393,22 +394,200 @@ function waitingRuns(runs) {
     el("button", { "data-icon": "refresh", type: "button", class: "btn small", onclick: (e) => syncTracker(e.currentTarget) }, "Check now"));
 }
 
-/** Puts every issue and pull request of the tracker's repository on its board. */
-async function addAllToBoard(t, button) {
+// ---------- Add existing issues (#2814) ----------
+// Which count of the dialog is the latest, its answer, the wait before counting typed numbers,
+// and the wait before looking again at a running add.
+const boardAdd = { seq: 0, preview: null, typing: null, watch: null };
+
+/** Opens Add existing issues for tracker link `t`, with what was chosen last time, and counts
+ * what that adds. */
+function openBoardAddDialog(t) {
+  $("#board-add-desc").textContent = `Puts issues of ${t.repo} on the board ${t.board.title}.`;
+  $("#board-add-error").textContent = "";
+  syncBoardAddFields();
+  $("#board-add-dialog").showModal();
+  $("#board-add-form").querySelector("input[name=board-add-which]:checked")?.focus();
+  return countBoardAdd();
+}
+
+/** The dialog's choice: `open` (open issues not on the board), `numbers` or `all`. */
+function boardAddWhich() {
+  return $("#board-add-form").querySelector("input[name=board-add-which]:checked")?.value ?? "open";
+}
+
+/** Shows the numbers field while numbers are chosen. */
+function syncBoardAddFields() {
+  $("#board-add-numbers-field").hidden = boardAddWhich() !== "numbers";
+}
+
+/** The issue numbers in `text` ("2804, 2805", "#2804 #2805"), each once: `{ numbers }`, or
+ * `{ problem }` in words. */
+function boardAddNumbers(text) {
+  const words = text.split(/[\s,;]+/).filter(Boolean);
+  if (!words.length) return { problem: "Type the numbers of the issues to add, such as 2804, 2805." };
+  const numbers = [];
+  for (const word of words) {
+    const digits = word.replace(/^#/, "");
+    if (!/^\d+$/.test(digits) || Number(digits) < 1) {
+      return { problem: `${word} isn't an issue number: type numbers such as 2804, 2805.` };
+    }
+    if (!numbers.includes(Number(digits))) numbers.push(Number(digits));
+  }
+  if (numbers.length > 100) return { problem: `That's ${numbers.length} numbers: add up to 100 at a time.` };
+  return { numbers };
+}
+
+/** What POST /api/tracker/add (and its preview) gets for the dialog's choice: `{ body }`, or
+ * `{ problem }` with the numbers typed. */
+function boardAddChoice() {
+  const which = boardAddWhich();
+  if (which === "all") return { body: { open: true, closed: true } };
+  if (which === "numbers") {
+    const typed = boardAddNumbers($("#board-add-numbers").value);
+    return typed.problem ? typed : { body: { numbers: typed.numbers } };
+  }
+  return { body: { open_issues: true } };
+}
+
+/** Says `text` on the numbers field, or nothing. */
+function boardAddProblem(text) {
+  const field = $("#board-add-numbers");
+  $("#board-add-numbers-error").textContent = text;
+  if (text) field.setAttribute("aria-invalid", "true");
+  else field.removeAttribute("aria-invalid");
+}
+
+/** Counts what the dialog's choice adds, adding nothing, and says it; the Add button says how
+ * many it adds. An answer to an earlier choice is dropped. */
+async function countBoardAdd() {
+  clearTimeout(boardAdd.typing);
+  const seq = ++boardAdd.seq;
+  const count = $("#board-add-count");
+  const submit = $("#board-add-submit");
+  boardAdd.preview = null;
+  submit.textContent = "Add";
+  $("#board-add-error").textContent = "";
+  boardAddProblem("");
+  const choice = boardAddChoice();
+  if (choice.problem) {
+    count.textContent = "";
+    // Nothing typed yet isn't a mistake until Add is pressed.
+    if ($("#board-add-numbers").value.trim()) boardAddProblem(choice.problem);
+    return;
+  }
+  count.textContent = "Counting…";
+  try {
+    const preview = await api("/api/tracker/add/preview", { method: "POST", body: JSON.stringify(choice.body) });
+    if (seq !== boardAdd.seq) return;
+    boardAdd.preview = preview;
+    count.textContent = preview.text;
+    if (preview.adding) submit.textContent = `Add ${nOf(preview.adding, "item")}`;
+  } catch (err) {
+    if (seq !== boardAdd.seq) return;
+    count.textContent = "";
+    $("#board-add-error").textContent = err.message;
+  }
+}
+
+/** Counts again a moment after the numbers are typed. */
+function boardAddTyped() {
+  clearTimeout(boardAdd.typing);
+  boardAdd.typing = setTimeout(countBoardAdd, 400);
+}
+
+/** Starts the add the dialog chose. It runs on in the agent: the card shows how far it is. */
+async function submitBoardAdd(e) {
+  e.preventDefault();
+  const button = $("#board-add-submit");
   if (buttonBusy(button)) return;
-  const ok = await confirmDialog({
-    title: `Put ${t.repo}'s issues on the board?`,
-    body: "Every issue and pull request goes on it: open issues to do, open pull requests in review, closed and merged ones done. Statuses already set stay.",
-    confirm: "Put issues on the board",
-    irreversible: true,
-  });
-  if (!ok) return;
+  $("#board-add-error").textContent = "";
+  const choice = boardAddChoice();
+  if (choice.problem) {
+    boardAddProblem(choice.problem);
+    $("#board-add-numbers").focus();
+    return;
+  }
+  boardAddProblem("");
   try {
     const res = await busyButton(button, "Adding…", () =>
-      api("/api/tracker/add", { method: "POST", body: JSON.stringify({ open: true, closed: true }) }));
+      api("/api/tracker/add", { method: "POST", body: JSON.stringify(choice.body) }));
     if (!res) return;
-    const added = res.added.filter((a) => !a.already).length;
-    toast(`Put ${added} on ${t.board.title}; ${res.added.length - added} were on it already${res.problems.length ? ` (${nOf(res.problems.length, "problem")}: see the activity feed)` : ""}`);
+    boardAdd.seq += 1;
+    $("#board-add-dialog").close();
+    showBoardAdd(res.add);
+  } catch (err) {
+    $("#board-add-error").textContent = err.message;
+  }
+}
+
+/** The Tracker card's lines for Add existing issues of tracker link `t`: how far the running add
+ * (`add`, GET /api/tracker/add's) is, else what the last one did. */
+function boardAddStatus(t, add) {
+  const box = el("div", { id: "board-add-status", class: "small", "data-repo": t.repo });
+  fillBoardAdd(box, add);
+  return box;
+}
+
+/** Shows `add` in `box`, and looks again in a moment while it runs. */
+function fillBoardAdd(box, add) {
+  const mine = add && add.repo === box.getAttribute("data-repo") ? add : null;
+  box.replaceChildren(...(mine ? boardAddLines(mine) : []));
+  clearTimeout(boardAdd.watch);
+  boardAdd.watch = mine?.state === "running" ? setTimeout(lookAtBoardAdd, 2000) : null;
+}
+
+/** Shows `add` (GET /api/tracker/add's) on the Tracker card; once the add it watched ends, says
+ * what it did. */
+function showBoardAdd(add) {
+  const was = tracker?.board_add;
+  if (tracker) tracker.board_add = add;
+  const box = $("#board-add-status");
+  if (box) fillBoardAdd(box, add);
+  if (add && add.state !== "running" && was?.state === "running" && was.started_ms === add.started_ms) {
+    toast(add.error ? `Adding ${add.what} to the board failed: ${add.error}` : add.summary, add.error ? "error" : undefined);
+  }
+}
+
+/** Looks how far the running add is. */
+async function lookAtBoardAdd() {
+  boardAdd.watch = null;
+  try {
+    const res = await api("/api/tracker/add");
+    showBoardAdd(res.add);
+  } catch {
+    // The agent may be busy or restarting: look again later.
+    boardAdd.watch = setTimeout(lookAtBoardAdd, 10_000);
+  }
+}
+
+/** What the card says of `add`. */
+function boardAddLines(add) {
+  if (add.state === "running") {
+    const far = add.total == null ? "Reading what to add…" : `Added ${add.done} of ${add.total}…`;
+    const stop = el("button", { type: "button", class: "btn small", onclick: (e) => stopBoardAdd(e.currentTarget) }, "Stop adding");
+    if (add.stopping) markBusy(stop, "Stopping…");
+    return [
+      el("p", {}, `Adding ${add.what} to the board, since ${stamp(add.started_ms)}. ${far}`),
+      el("p", { class: "muted" }, "It keeps going if you leave this page."),
+      el("div", { class: "repo-actions" }, stop),
+    ];
+  }
+  const when = add.ended_ms ? ` (${stamp(add.ended_ms)})` : "";
+  if (add.state === "failed") {
+    return [el("p", { class: "warn-text" }, `Adding ${add.what} to the board failed${when}: ${add.error}`)];
+  }
+  return [
+    el("p", {}, `${add.summary}${when}`),
+    add.problems.length ? el("ul", { class: "warn-text" }, ...add.problems.map((p) => el("li", { text: p }))) : null,
+  ];
+}
+
+/** Stops the running add before its next batch. */
+async function stopBoardAdd(button) {
+  if (buttonBusy(button)) return;
+  try {
+    const res = await busyButton(button, "Stopping…", () => api("/api/tracker/add", { method: "DELETE" }));
+    if (res) showBoardAdd(res.add);
   } catch (err) {
     toast(err.message, "error");
   }

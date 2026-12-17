@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-ADD-EXISTING-CHOOSES-AND-COUNTS-FIRST",
+      "area": "tracker",
+      "claim": "Add existing issues (#2814) adds only what the owner chose: the open issues not on the board by default (no closed issue, no pull request), typed issue numbers (each once, at most 100), or everything. Its preview counts what that adds and how many are on the board already, by status, without adding anything, and an empty choice is refused.",
+      "tests": [
+        "lib::tracker::board::add_existing_issues_counts_first_and_adds_only_the_open_issues_or_numbers_chosen"
+      ]
+    },
+    {
+      "id": "TRACKER-ADD-EXISTING-PROGRESS-AND-STOP",
+      "area": "tracker",
+      "claim": "Add existing issues adds 20 at a time and says how many it has added, of how many, before each batch and at the end. Asked to stop, it stops before its next batch, keeps what it added and says so ('Stopped after adding 20 items: …'). An add started again adds the rest, and its result reads 'Added 25 items: 22 open issues to Todo, 3 closed ones to Done. 20 are on the board already.'",
+      "tests": [
+        "lib::tracker::board::add_existing_issues_says_its_progress_by_batch_and_stops_when_asked"
+      ]
+    },
+    {
+      "id": "TRACKER-ADD-EXISTING-RUNS-IN-THE-AGENT",
+      "area": "tracker",
+      "claim": "The agent runs one add of existing issues at a time: a second is refused while one runs, Stop is refused when none runs, and an add ends done, stopped or failed with its summary, problems or error, which it keeps until the next add starts.",
+      "tests": [
+        "lib::tracker::board::one_board_add_runs_at_a_time_and_keeps_its_result_once_it_ends"
+      ]
+    },
+    {
+      "id": "TRACKER-ADD-EXISTING-DIALOG-AND-CARD",
+      "area": "web-ui",
+      "claim": "In the web UI, Add existing issues opens a dialog that offers the open issues not on the board (the default), issue numbers or everything. It counts the choice before adding, and its Add button says how many items it adds. Numbers that are not issue numbers are refused on the field before anything is sent, and the agent's refusals show in the dialog in its own words, keeping what was typed. While adding, the button is busy. The Tracker card shows how far the add is ('Added 182 of 410…') with Stop adding, also after a refresh. Once the add ends, a notice and the card say what it did, and the card keeps saying it after a refresh.",
+      "tests": [
+        "ui::add_existing_issues_counts_the_choice_first_and_shows_its_progress_and_result_on_the_card"
+      ]
+    }
+  ]
+}

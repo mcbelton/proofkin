@@ -277,7 +277,7 @@ impl Tracker {
         self.find_issues_in(&self.config.repo, numbers).await
     }
 
-    async fn find_issues_in(
+    pub(super) async fn find_issues_in(
         &self,
         repo: &str,
         numbers: &[u64],
