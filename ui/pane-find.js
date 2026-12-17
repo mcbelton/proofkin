@@ -571,6 +571,7 @@ function paneFind(options = {}) {
     for (const e of entries) {
       let shown = 0;
       let total = 0;
+      let hit = false;
       let matching = null;
       for (const id of e.s.lists) {
         const list = doc.getElementById(id);
@@ -583,15 +584,20 @@ function paneFind(options = {}) {
           const miss = active && !empty && !e.s.server && !paneFindMatch(parsed, card.textContent, card.paneFind ?? null);
           card.classList.toggle("pane-find-miss", miss);
           if (empty || card.hidden) continue;
-          total += 1;
+          // One marked uncounted (an Inbox request done elsewhere, #2892) is found and marked,
+          // but counts in no count.
+          const uncounted = card.getAttribute("data-find-uncounted");
+          const counted = uncounted === null || uncounted === undefined;
+          if (counted) total += 1;
           if (miss) continue;
-          shown += 1;
+          hit = true;
+          if (counted) shown += 1;
           if (active && parsed.words.length) mark(card, parsed.words);
         }
       }
       const heading = doc.getElementById(e.s.heading);
       const fold = e.s.fold ? doc.getElementById(e.s.fold) : heading?.closest("section");
-      if (fold) folds.push([fold, shown > 0]);
+      if (fold) folds.push([fold, hit]);
       const visible = active && total > 0 && sectionShown(heading);
       e.item.hidden = !visible;
       if (!visible) continue;
@@ -601,8 +607,8 @@ function paneFind(options = {}) {
         : matching !== null && shown < matching ? paneFindCount(shown, matching) : String(shown);
       if (e.count.textContent !== text) e.count.textContent = text;
       // A section without a match is named, not linked: there is nothing there to go to.
-      const want = shown ? e.link : e.plain;
-      if (!shown && e.plain.textContent !== `${e.s.label} ${text}`) e.plain.textContent = `${e.s.label} ${text}`;
+      const want = hit ? e.link : e.plain;
+      if (!hit && e.plain.textContent !== `${e.s.label} ${text}`) e.plain.textContent = `${e.s.label} ${text}`;
       if (e.item.firstElementChild !== want) e.item.replaceChildren(want);
     }
     // A section without a match folds to its heading while the find is on, unless a part of it

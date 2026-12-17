@@ -14517,7 +14517,11 @@ them in the web UI's **Tasks** pane and with `proofkin inbox list`, those that n
 first. You can ignore a request, have it triaged again, open it where it was asked, and grade
 its triage. An ignored request comes back, to be triaged again, when someone asks you directly
 again (a new @mention, review request, one-on-one message or assignment), but not on ordinary
-chatter; `proofkin inbox unignore <id>` stops ignoring it. It looks only while a connected
+chatter; `proofkin inbox unignore <id>` stops ignoring it. A request whose pull request merged
+or closed, whose review is no longer requested of you, or whose issue or work item closed or is
+no longer assigned to you is done elsewhere: it leaves what waits for you and every count, says
+why and when, and stays listed until retention
+([a request done elsewhere](docs/inbox.md#a-request-done-elsewhere)). The Inbox looks only while a connected
 repository is on for it
 (`proofkin inbox repo set <repo> --on`, or **Inbox settings** on the repository's row under
 **Settings › GitHub and the tracker**). A request that isn't triaged says why (the Inbox is

@@ -32,7 +32,9 @@
 // server sent them, and apply(items, { total }) says how many of the matches the list holds
 // ("20 of 57").
 // A section with only a few items shows only the find bar (#2500): paneFilterWanted says when
-// its toolbar shows. A spec with sorts but no chips is a sort-only toolbar.
+// its toolbar shows. A spec with sorts but no chips is a sort-only toolbar. A spec's
+// `counted(item)`, when it has one, says which items its count and status line count: the
+// Inbox's done-elsewhere requests show but count in none (#2892).
 "use strict";
 
 /** How long the list must settle before the status line says how much it shows. */
@@ -440,7 +442,9 @@ function paneFilterBar(spec, options = {}) {
      * `options.total` is how many match in all (null or left out: the server doesn't say). */
     apply(items, options = {}) {
       const shown = spec.server ? items.slice() : paneFilterApply(spec, state, items);
-      last = { shown: shown.length, total: spec.server ? options.total ?? null : items.length };
+      const counted = spec.counted ?? (() => true);
+      last = spec.server ? { shown: shown.length, total: options.total ?? null }
+        : { shown: shown.filter(counted).length, total: items.filter(counted).length };
       openChips(items);
       draw();
       schedule();

@@ -432,7 +432,8 @@ function reviewThreads(slug, number) {
 
 // GitHub's GraphQL API, `gh api graphql --input <file>`, for the pull request reviews (#2189):
 // a pull request's review threads (see reviewThreads), and resolving one, which adds a line to
-// <log>.writes.jsonl.
+// <log>.writes.jsonl. For the Inbox's done elsewhere (#2892), the pull requests and issues of a
+// repository, each `n<number>: issueOrPullRequest(number: <number>)` (see doneElsewhere).
 function graphql() {
   const input = flag("--input");
   const body = input ? JSON.parse(fs.readFileSync(input, "utf8")) : {};
@@ -440,7 +441,9 @@ function graphql() {
   const variables = body.variables || {};
   const signedInToken = Object.values(signedIn).some((users) => Object.values(users).includes(process.env.GH_TOKEN));
   if (!tokens[process.env.GH_TOKEN] && !signedInToken) fail(401, "Bad credentials");
-  if (query.includes("resolveReviewThread")) {
+  if (query.includes("issueOrPullRequest")) {
+    doneElsewhere(query, variables);
+  } else if (query.includes("resolveReviewThread")) {
     inbox.resolved = { ...(inbox.resolved || {}), [variables.id]: true };
     fs.writeFileSync(inboxPath, JSON.stringify(inbox));
     const line = { method: "POST", endpoint: "graphql", body: { resolveReviewThread: variables.id } };
@@ -453,5 +456,55 @@ function graphql() {
     console.log(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } }));
   } else {
     fail(400, "unexpected query");
+  }
+}
+
+// The pull requests and issues the Inbox reads to tell whether a request was done elsewhere
+// (#2892): `things`, by owner/repo#number, each `{ type }` (PullRequest or Issue), its `state`
+// (OPEN unless it says, MERGED or CLOSED), `mergedAt` and `closedAt`, its `reviewers` (each a
+// login, or `{ team: [logins] }`) and `assignees` (logins); the login of the token in gh's
+// environment is the viewer. One that isn't there answers null with an error naming it, and gh
+// exits with an error, printing the data too; `graphqlFail` (an HTTP status) fails the query.
+function doneElsewhere(query, variables) {
+  if (inbox.graphqlFail) fail(inbox.graphqlFail, "Server Error");
+  const host = flag("--hostname") || "github.com";
+  const token = process.env.GH_TOKEN;
+  const signedInAs = Object.entries(signedIn[host] || {}).find(([, given]) => given === token);
+  const viewer = signedInAs ? signedInAs[0] : (inbox.logins || {})[token];
+  const person = (login) => ({ isViewer: login === viewer });
+  const list = (nodes) => ({ totalCount: nodes.length, nodes });
+  const slug = `${variables.owner}/${variables.name}`;
+  const repository = {};
+  const errors = [];
+  for (const [, alias, number] of query.matchAll(/(\w+): issueOrPullRequest\(number: (\d+)\)/g)) {
+    const thing = (inbox.things || {})[`${slug}#${number}`];
+    if (!thing) {
+      repository[alias] = null;
+      const message = `Could not resolve to an issue or pull request with the number of ${number}.`;
+      errors.push({ type: "NOT_FOUND", path: ["repository", alias], message });
+      continue;
+    }
+    const answer = {
+      __typename: thing.type,
+      state: thing.state || "OPEN",
+      closedAt: thing.closedAt || null,
+      assignees: list((thing.assignees || []).map(person)),
+    };
+    if (thing.type === "PullRequest") {
+      answer.mergedAt = thing.mergedAt || null;
+      answer.reviewRequests = list((thing.reviewers || []).map((reviewer) => ({
+        requestedReviewer: reviewer.team
+          ? { __typename: "Team", members: list(reviewer.team.map(person)) }
+          : { __typename: "User", ...person(reviewer) },
+      })));
+    }
+    repository[alias] = answer;
+  }
+  const answer = { data: { repository } };
+  if (errors.length) answer.errors = errors;
+  console.log(JSON.stringify(answer));
+  if (errors.length) {
+    console.error("gh: Could not resolve to an issue or pull request");
+    process.exit(1);
   }
 }
