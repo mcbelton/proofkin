@@ -903,7 +903,7 @@ function requestLimit(path) {
   const route = path.split("?")[0];
   if (/^\/api\/(shares\/[^/]+\/checks\/try|checks\/run)$/.test(route)) return 0;
   const slow = [
-    /^\/api\/plans(\/draft|\/improve|\/check)?$/, /^\/api\/plans\/[^/]+\/steps\/[^/]+\/images$/,
+    /^\/api\/plans(\/draft|\/improve|\/check|\/conventions)?$/, /^\/api\/plans\/[^/]+\/steps\/[^/]+\/images$/,
     /^\/api\/ideas(\/check|\/preview)?$/, /^\/api\/standin\/(try|chats|teams|setup)(\/|$)/,
     /^\/api\/standin\/queue\/[^/]+\/(answer|send|draft)$/, /^\/api\/chat\/(ask|context-preview)$/,
     /^\/api\/standin\/topics\/[^/]+\/sources(\/[^/]+\/refresh)?$/,
