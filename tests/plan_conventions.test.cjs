@@ -77,6 +77,20 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
   assert.equal(input.value, `checks: ci\n${added}`);
   assert.deepEqual(checked, [text, added, `checks: ci\n${added}`]);
 
+  // Run on #squad:folder moves the folder's steps to the conventions' squad; Apply the
+  // conventions gives the plan the check made of them all at once (#2890).
+  input.value = text;
+  await fix("Run on #any:app");
+  assert.equal(input.value, "fix #any:app verify=test Change src/parser.rs\nship after fix pr #any:app");
+  input.value = text;
+  await fix("Apply the conventions");
+  const all = warnings[0].fixes.at(-1);
+  assert.equal(all.label, "Apply the conventions");
+  assert.equal(input.value, all.edits[0].text);
+  assert.match(input.value, /^checks: ci$/m);
+  assert.match(input.value, /^fix #any:app .*\bverify=lint\b/m);
+  assert.equal(checked.at(-1), all.edits[0].text);
+
   console.log("ok: the plan check's warnings about plan conventions show under the plan, and their fixes change it");
 })().catch((error) => {
   console.error(error);

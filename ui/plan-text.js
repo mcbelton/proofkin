@@ -472,9 +472,14 @@ const planText = (() => {
   }
 
   /// Makes a plan check fix's edits (Fix in src/plan.rs) on `text`: add or remove a
-  /// step's option, add a line after a step's, remove a claim, or set or add a header.
+  /// step's option, set who runs a step, add a line after a step's, remove a claim, set or
+  /// add a header, or replace the plan the check read with the plan it gives.
   function applyFix(text, edits) {
     for (const edit of edits) {
+      if (edit.do === "set_text") {
+        if (text === edit.from) text = edit.text;
+        continue;
+      }
       if (edit.do === "set_header") {
         text = setHeader(text, edit.header, edit.value);
         continue;
@@ -499,7 +504,12 @@ const planText = (() => {
         continue;
       }
       const step = parseStep(at.line);
-      (edit.do === "add" ? setOption : removeOption)(step, edit.option);
+      if (edit.do === "set_target") {
+        setTarget(step, edit.target);
+        if (edit.target.startsWith("#")) step.fallback = null;
+      } else {
+        (edit.do === "add" ? setOption : removeOption)(step, edit.option);
+      }
       const line = at.line.match(/^\s*/)[0] + formatStep(step);
       text = text.slice(0, at.start) + line + text.slice(at.end);
     }

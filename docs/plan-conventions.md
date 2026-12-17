@@ -165,7 +165,10 @@ the clone as it is. See
      The commit they were read at is named in the draft's first lines
      ([where the drafter finds them](#where-the-drafter-finds-them)).
 
-The plan is still yours to change before **Run plan**. Conventions only shape the draft,
+The plan is still yours to change before **Run plan**. Board items' **Plan it** applies them
+the same way to the plan it writes, without a model, and adds a pull request step where they
+ship through pull requests
+([Board items](board-items.md#plan-it-and-the-plan-conventions)). Conventions only shape the draft,
 except `checks: ci`, which also guides the review rounds and CI fixes of the repository's
 pull requests, whatever the plan's own `checks:` line says, `models:`, which those rounds also
 pick their model and effort within ([The owner's models](#the-owners-models)), and
@@ -474,13 +477,26 @@ editor), and in the console's `/plan`.
 
 | Departure | Warning ends with | Fix |
 |---|---|---|
-| A step in the folder runs on another peer or squad (not a sign-off, team or availability step, or one that falls back to the squad). Only when the profile has the squad. | `(squad: devboxes)` | None |
+| A step in the folder runs on another peer or squad (not a sign-off, team or availability step, or one that falls back to the squad). Only when the profile has the squad. | `(squad: devboxes)` | **Run on #devboxes:folder**, which moves each such step of the folder there, unless the step falls back to another squad (`or #squad`) |
 | A model step lacks some of the `verify:` checks | `(verify: fmt, clippy)` | **Add verify=...** |
 | With `checks: ci` and a `verify:` without `test` or `claims`, a model step runs the whole suite (`verify=test` or `verify=claims`). The warning names the step, and the plan's `// decision:` line that says why, if it has one ([The whole suite in CI](#the-whole-suite-in-ci)) | `(checks: ci)` | **Remove verify=...**, when the step keeps other checks |
 | The plan's `checks:` line, or the profile's default when it has none, runs checks elsewhere | `(checks: ci)` | **Set checks: ...** |
+| In a folder whose conventions ship through pull requests (`checks: ci` or `pr_labels:`), no step opens a pull request: the warning says the work stays on the workers' branches | `(checks: ci)`, else `(pr_labels: windows)` | **Open a pull request on #devboxes:folder**, which adds `ship after <its last steps> pr #devboxes:folder labels=windows <title>` |
 | A change has more or fewer steps than `steps:` allows. A change is a pull request step and the steps it comes after. A plan without one is one change. | `(steps: 3-5)` | None |
 | A model step names neither a model nor an effort (`model=`, `effort=`), nor does its plan (`model:`, `effort:`), nor does its agent set a model (`agent=`), where `models:` gives kinds of work their own | `(models: docs claude-sonnet-5.5 high, design max)` | **Add model=... effort=... (docs work)**, one for each kind of work |
 | With `wait: overlapping`, a running plan that has started, or an open pull request, changes the same files, not only shared docs, and the plan could wait for it | `(wait: overlapping)`, on the overlap warning, which counts the files it shares and lists them under it, those that make the plan wait first and the shared docs apart, then says that the conventions add this wait when the plan starts, even without a `wait:` line, so deleting its `wait:` lines doesn't stop it | **Run after it**, or, when the files come only from a running plan's open pull requests, **Wait for #N** for each of them, then **Run after plan N**; and **Run without waiting**, which replaces the plan's `wait:` lines with `wait: off` ([A plan that waits for nothing](#a-plan-that-waits-for-nothing)) |
+
+The check offers a fix for every convention warning it can fix, the squad's among them (**Run
+on #devboxes:proofkin**). Each warning that applying the conventions resolves also offers
+**Apply the conventions**, which does them all at once: the squad, `verify=` (less the checks
+that run the whole suite where CI runs it), the `checks:` line and the pull request step with
+its `pr_labels:`, as the drafter applies them. It replaces the plan only if it is still the
+text the check read; one you edited since keeps your edit, and its new check offers the fix
+again. The `models:` warning has only its own fix, and a warning it can't fix, such as a step
+count outside `steps:`, shows without one. **Plan it** on a board item ([Plan it and the plan
+conventions](board-items.md#plan-it-and-the-plan-conventions)) already writes its plan with
+the conventions applied, so its plan passes this check without a convention warning; the
+plan a person writes by hand, or an older **Plan it** plan, gets these warnings and fixes.
 
 An overlap that makes no plan wait, only in the shared docs or with a plan that hasn't
 started, shows as a note with no fix

@@ -1103,14 +1103,14 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                         ));
                     }
                     let conventions = proofkin::plan::conventions::Linked::of(&profile);
-                    problems.extend(conventions.departures(
-                        &plan,
+                    problems.extend(conventions.check(
+                        &text,
                         &peers,
                         &squads_now,
                         &skills,
                         profile.config.plan_checks,
+                        None,
                     ));
-                    problems.extend(conventions.suite_runs(&plan, &text, &peers, &squads_now));
                     problems.extend(clones.problems());
                     for p in &problems {
                         println!(

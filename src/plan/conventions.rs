@@ -318,6 +318,20 @@ impl Conventions {
         self.checks == Some(PlanChecks::Ci) && !self.verify.iter().any(|c| runs_whole_suite(c))
     }
 
+    /// Whether their folders' work ships through pull requests (#2890): their checks run in the
+    /// pull request's CI (`checks: ci`), or they label its pull requests (`pr_labels:`). A plan
+    /// there without a pull request step leaves its work on the workers' branches. Its
+    /// convention, as they write it, comes with it.
+    pub fn ships_through_pulls(&self) -> Option<String> {
+        if self.checks == Some(PlanChecks::Ci) {
+            Some("checks: ci".to_owned())
+        } else if !self.pr_labels.is_empty() {
+            Some(format!("pr_labels: {}", self.pr_labels.join(", ")))
+        } else {
+            None
+        }
+    }
+
     /// The patterns of the shared docs: those `shared:` names, else README.md and
     /// CHANGELOG.md.
     pub fn shared_docs(&self) -> Vec<&str> {
@@ -641,6 +655,24 @@ struct StepEdit {
     /// Its checks that run the whole suite, which its conventions leave to CI (#2835).
     drop: Vec<String>,
 }
+
+/// A repository whose conventions ship through pull requests, where a plan opens none
+/// ([`Linked::missing_pulls`]).
+struct MissingPull<'a> {
+    repo: &'a RepoConventions,
+    /// The plan's folder of the repository.
+    folder: String,
+    /// The convention that ships through pull requests, as they write it (`checks: ci`).
+    convention: String,
+    /// Who opens it (`#devs:app`).
+    target: String,
+    /// The lines of the pull request steps that would open it, in order: none where no such
+    /// step parses.
+    lines: Vec<String>,
+}
+
+/// The plan check's fix that applies the conventions ([`Linked::check`]).
+pub const APPLY_ALL: &str = "Apply the conventions";
 
 impl Linked {
     /// The conventions of `profile`'s linked repositories (see [`Self::load`]); when its
@@ -1186,6 +1218,248 @@ impl Linked {
         applied
     }
 
+    /// Plan `text` with the conventions of its steps' folders applied as [`Self::apply`]
+    /// applies them, and, for each folder whose conventions ship through pull requests
+    /// ([`Conventions::ships_through_pulls`]) and in which no step opens one, a pull request
+    /// step at the end ([`Self::missing_pulls`]), with their `pr_labels:` (#2890). It is the plan
+    /// the plan check's **Apply the conventions** gives ([`Self::check`]), and the one Board
+    /// items' **Plan it** writes.
+    pub fn apply_all(
+        &self,
+        text: &str,
+        owner_words: &str,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        tracker: Option<&str>,
+    ) -> Applied {
+        let mut applied = self.apply(text, owner_words, peers, squads, tracker);
+        let Ok(plan) = Plan::parse(&applied.text) else {
+            return applied;
+        };
+        let added: Vec<String> = self
+            .missing_pulls(&plan, &applied.text, peers, squads)
+            .into_iter()
+            .flat_map(|missing| missing.lines)
+            .collect();
+        applied.text = with_steps(&applied.text, &added);
+        applied
+    }
+
+    /// The pull requests plan `text` (`plan`) doesn't open (#2890): for each repository whose
+    /// conventions ship through pull requests ([`Conventions::ships_through_pulls`]) and in
+    /// whose folder a model works but no step opens one, the lines of the pull request steps
+    /// that would, to go after the plan's last step. Each runs on the conventions' squad (one
+    /// the profile has), else on who runs the folder's first model step, with the conventions'
+    /// `pr_labels:` and the plan's title, after the plan's last steps
+    /// (`ship after a,b pr #devs:app labels=windows Fix the parser`). Where that isn't a plan
+    /// that parses, it goes after the folder's last model step only, and without the title if
+    /// that's what it takes; work on separate branches (no `apply=` joins it) gets a pull
+    /// request each, as the plan format asks. None that parses: no lines.
+    fn missing_pulls(
+        &self,
+        plan: &Plan,
+        text: &str,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+    ) -> Vec<MissingPull<'_>> {
+        let last = last_steps(plan);
+        let mut taken: Vec<String> = plan.steps.iter().map(|s| s.id.clone()).collect();
+        let mut added: Vec<String> = Vec::new();
+        let mut found = Vec::new();
+        for repo in self.used(plan, peers, squads) {
+            let Some(convention) = repo.conventions.ships_through_pulls() else {
+                continue;
+            };
+            let in_repo = |s: &&Step| {
+                self.of_step(s, peers, squads)
+                    .is_some_and(|r| r.repo == repo.repo)
+            };
+            if plan.steps.iter().filter(in_repo).any(|s| s.pr) {
+                continue;
+            }
+            let work: Vec<&Step> = plan
+                .steps
+                .iter()
+                .filter(in_repo)
+                .filter(|s| s.runs_model())
+                .collect();
+            let Some(first) = work.first() else {
+                continue;
+            };
+            let folder = first.share.as_deref().unwrap_or(&repo.folder);
+            let target = match &repo.conventions.squad {
+                Some(squad) if squads.get(squad).is_some() || squads.is_any(squad) => {
+                    format!("#{squad}:{folder}")
+                }
+                _ => format!("{}:{folder}", first.target),
+            };
+            let ends = super::pull_requests::chain_ends(plan, &work);
+            let afters: Vec<Vec<Vec<&str>>> = match ends.as_slice() {
+                [end] => vec![vec![last.clone(), vec![end.id.as_str()]]],
+                _ => ends.iter().map(|end| vec![vec![end.id.as_str()]]).collect(),
+            };
+            let mut options = String::new();
+            if !repo.conventions.pr_labels.is_empty() {
+                options = format!(" labels={}", repo.conventions.pr_labels.join(","));
+            }
+            let title = pull_title(plan, first);
+            let mut lines = Vec::new();
+            for choices in afters {
+                let id = (1..)
+                    .map(|n| match n {
+                        1 => "ship".to_owned(),
+                        n => format!("ship-{n}"),
+                    })
+                    .find(|id| !taken.contains(id))
+                    .expect("a free name");
+                let parses = |line: &String| {
+                    let mut all = added.clone();
+                    all.push(line.clone());
+                    Plan::parse(&with_steps(text, &all)).is_ok()
+                };
+                let made = choices
+                    .iter()
+                    .flat_map(|after| {
+                        let head = format!("{id} after {} pr {target}{options}", after.join(","));
+                        [format!("{head} {title}"), head]
+                    })
+                    .find(parses);
+                if let Some(line) = made {
+                    taken.push(id);
+                    added.push(line.clone());
+                    lines.push(line);
+                }
+            }
+            found.push(MissingPull {
+                repo,
+                folder: folder.to_owned(),
+                convention,
+                target,
+                lines,
+            });
+        }
+        found
+    }
+
+    /// The plan check's warnings for the pull requests `plan`, as plan `text` writes it,
+    /// doesn't open where its folders' conventions ship their work through them
+    /// ([`Self::missing_pulls`], #2890): its work would stay on the workers' branches. Each
+    /// offers to add the pull request steps that would, where the plan parses with them.
+    fn missing_pull_problems(
+        &self,
+        plan: &Plan,
+        text: &str,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+    ) -> Vec<Problem> {
+        let Some(end) = plan.steps.last() else {
+            return Vec::new();
+        };
+        self.missing_pulls(plan, text, peers, squads)
+            .into_iter()
+            .map(|missing| {
+                let mut after = end.id.clone();
+                let edits: Vec<Edit> = missing
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        let edit = Edit::AddLine {
+                            after: std::mem::take(&mut after),
+                            line: line.clone(),
+                        };
+                        after = line
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned();
+                        edit
+                    })
+                    .collect();
+                let fixes = if edits.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Fix {
+                        label: format!("Open a pull request on {}", missing.target),
+                        edits,
+                    }]
+                };
+                Problem {
+                    step: None,
+                    claim: None,
+                    code: Some(CODE),
+                    error: false,
+                    info: false,
+                    details: Vec::new(),
+                    message: format!(
+                        "no step opens a pull request in {}, so the work stays on the workers' \
+                         branches, but {} ship it through pull requests ({})",
+                        missing.folder,
+                        of_all(&[missing.repo]),
+                        missing.convention
+                    ),
+                    fixes,
+                }
+            })
+            .collect()
+    }
+
+    /// The plan check's warnings about the plan conventions of plan `text`'s folders (#2890):
+    /// where it departs from them ([`Self::departures`]), the pull requests it doesn't open
+    /// where they ship through pull requests ([`Self::missing_pull_problems`]), and its steps
+    /// that run the whole suite they leave to CI ([`Self::suite_runs`]). Each one that applying
+    /// the conventions resolves also offers **Apply the conventions**, which replaces the plan
+    /// with the one [`Self::apply_all`] makes of it, as drafting does: the squad, `verify=`,
+    /// `checks:`, and the pull request steps with their `pr_labels:`. A plan that doesn't parse
+    /// gets none: the check says why.
+    pub fn check(
+        &self,
+        text: &str,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        skills: &Skills,
+        default_checks: PlanChecks,
+        tracker: Option<&str>,
+    ) -> Vec<Problem> {
+        let Ok(plan) = Plan::parse(text) else {
+            return Vec::new();
+        };
+        let mut found = self.departures_marked(&plan, peers, squads, skills, default_checks);
+        found.extend(
+            self.missing_pull_problems(&plan, text, peers, squads)
+                .into_iter()
+                .map(|p| {
+                    let applies = !p.fixes.is_empty();
+                    (p, applies)
+                }),
+        );
+        let decided = suite_decision(text).is_some();
+        found.extend(
+            self.suite_runs(&plan, text, peers, squads)
+                .into_iter()
+                .map(|p| {
+                    let applies = !decided && !p.fixes.is_empty();
+                    (p, applies)
+                }),
+        );
+        let applied = self.apply_all(text, "", peers, squads, tracker).text;
+        let all = (applied != text && Plan::parse(&applied).is_ok()).then(|| Fix {
+            label: APPLY_ALL.into(),
+            edits: vec![Edit::SetText {
+                from: text.to_owned(),
+                text: applied,
+            }],
+        });
+        found
+            .into_iter()
+            .map(|(mut problem, applies)| {
+                if applies && let Some(all) = &all {
+                    problem.fixes.push(all.clone());
+                }
+                problem
+            })
+            .collect()
+    }
+
     /// The `wait:` lines that the `wait: overlapping` of the conventions of `plan`'s steps'
     /// folders gives it, for the plans running here that have started (not `this`, the plan
     /// itself once it runs here, nor one of [`Self::unstarted`]) and the open pull requests
@@ -1432,7 +1706,9 @@ impl Linked {
     /// work their own (`models:`), with a fix for each kind; the plan's checks running
     /// elsewhere than their `checks:` says (with no `checks:` line, where the profile's
     /// `default_checks` runs them); and a change (see [`changes`]) of more or fewer steps than
-    /// their `steps:`. Their `wait:` is in [`Self::overlap_problems`].
+    /// their `steps:`. Their `wait:` is in [`Self::overlap_problems`]. A step off their squad
+    /// is offered **Run on #squad:folder**, which moves each such step of the folder there
+    /// (one that falls back to another squad stays: it has no such fix).
     pub fn departures(
         &self,
         plan: &Plan,
@@ -1441,6 +1717,21 @@ impl Linked {
         skills: &Skills,
         default_checks: PlanChecks,
     ) -> Vec<Problem> {
+        self.departures_marked(plan, peers, squads, skills, default_checks)
+            .into_iter()
+            .map(|(problem, _)| problem)
+            .collect()
+    }
+
+    /// [`Self::departures`], each with whether [`Self::apply`] resolves it.
+    fn departures_marked(
+        &self,
+        plan: &Plan,
+        peers: &[PeerInfo],
+        squads: &SquadStore,
+        skills: &Skills,
+        default_checks: PlanChecks,
+    ) -> Vec<(Problem, bool)> {
         let warn = |step: Option<&str>, message: String, fixes: Vec<Fix>| Problem {
             step: step.map(str::to_owned),
             claim: None,
@@ -1451,6 +1742,33 @@ impl Linked {
             message,
             fixes,
         };
+        let off_squad = |step: &Step, squad: &str| {
+            (squads.get(squad).is_some() || squads.is_any(squad))
+                && !step.approve
+                && step.team.is_none()
+                && step.availability.is_none()
+                && !step.pin.strict
+                && step.target != Target::Squad(squad.to_owned())
+                && step.fallback.as_ref().is_none_or(|f| f.squad != squad)
+        };
+        // Each repository's steps off its conventions' squad that can move there, as
+        // [`Self::apply`] moves them.
+        let mut moves: BTreeMap<&str, Vec<Edit>> = BTreeMap::new();
+        for step in plan.steps.iter().filter(|s| s.fallback.is_none()) {
+            if let Some(repo) = self.of_step(step, peers, squads)
+                && let Some(squad) = &repo.conventions.squad
+                && off_squad(step, squad)
+            {
+                let folder = step.share.as_deref().unwrap_or_default();
+                moves
+                    .entry(repo.repo.as_str())
+                    .or_default()
+                    .push(Edit::SetTarget {
+                        step: step.id.clone(),
+                        target: format!("#{squad}:{folder}"),
+                    });
+            }
+        }
         let mut found = Vec::new();
         for step in &plan.steps {
             let Some(repo) = self.of_step(step, peers, squads) else {
@@ -1458,24 +1776,29 @@ impl Linked {
             };
             let c = &repo.conventions;
             if let Some(squad) = &c.squad
-                && (squads.get(squad).is_some() || squads.is_any(squad))
-                && !step.approve
-                && step.team.is_none()
-                && step.availability.is_none()
-                && !step.pin.strict
-                && step.target != Target::Squad(squad.clone())
-                && step.fallback.as_ref().is_none_or(|f| f.squad != *squad)
+                && off_squad(step, squad)
             {
                 let folder = step.share.as_deref().unwrap_or_default();
-                found.push(warn(
-                    Some(&step.id),
-                    format!(
-                        "runs on {}:{folder}, but {} run the folder's steps on \
-                         #{squad}:{folder} (squad: {squad})",
-                        step.target,
-                        of_all(&[repo])
+                let fixes = match moves.get(repo.repo.as_str()) {
+                    Some(edits) if step.fallback.is_none() => vec![Fix {
+                        label: format!("Run on #{squad}:{folder}"),
+                        edits: edits.clone(),
+                    }],
+                    _ => Vec::new(),
+                };
+                let applies = !fixes.is_empty();
+                found.push((
+                    warn(
+                        Some(&step.id),
+                        format!(
+                            "runs on {}:{folder}, but {} run the folder's steps on \
+                             #{squad}:{folder} (squad: {squad})",
+                            step.target,
+                            of_all(&[repo])
+                        ),
+                        fixes,
                     ),
-                    Vec::new(),
+                    applies,
                 ));
             }
             let missing: Vec<&str> = c
@@ -1486,22 +1809,25 @@ impl Linked {
                 .collect();
             if step.runs_model() && !missing.is_empty() {
                 let option = format!("verify={}", missing.join(","));
-                found.push(warn(
-                    Some(&step.id),
-                    format!(
-                        "doesn't run {option}, but {} give each model step verify={} \
-                         (verify: {})",
-                        of_all(&[repo]),
-                        c.verify.join(","),
-                        c.verify.join(", ")
-                    ),
-                    vec![Fix {
-                        label: format!("Add {option}"),
-                        edits: vec![Edit::Add {
-                            step: step.id.clone(),
-                            option,
+                found.push((
+                    warn(
+                        Some(&step.id),
+                        format!(
+                            "doesn't run {option}, but {} give each model step verify={} \
+                             (verify: {})",
+                            of_all(&[repo]),
+                            c.verify.join(","),
+                            c.verify.join(", ")
+                        ),
+                        vec![Fix {
+                            label: format!("Add {option}"),
+                            edits: vec![Edit::Add {
+                                step: step.id.clone(),
+                                option,
+                            }],
                         }],
-                    }],
+                    ),
+                    true,
                 ));
             }
             // A plan's or a step's own model and effort hold over `models:` (#2269), and so does
@@ -1522,15 +1848,18 @@ impl Linked {
                             .collect(),
                     })
                     .collect();
-                found.push(warn(
-                    Some(&step.id),
-                    format!(
-                        "names no model= or effort=, nor does the plan (model:, effort:), but {} \
-                         give kinds of work their own (models: {})",
-                        of_all(&[repo]),
-                        c.models_line()
+                found.push((
+                    warn(
+                        Some(&step.id),
+                        format!(
+                            "names no model= or effort=, nor does the plan (model:, effort:), \
+                             but {} give kinds of work their own (models: {})",
+                            of_all(&[repo]),
+                            c.models_line()
+                        ),
+                        fixes,
                     ),
-                    fixes,
+                    false,
                 ));
             }
         }
@@ -1561,20 +1890,24 @@ impl Linked {
                         where_checks(runs)
                     ),
                 };
-                found.push(warn(
-                    None,
-                    format!(
-                        "{now}, but {} run them {} (checks: {mode})",
-                        of_all(&saying),
-                        where_checks(wanted)
-                    ),
-                    vec![Fix {
-                        label: format!("Set checks: {mode}"),
-                        edits: vec![Edit::SetHeader {
-                            header: "checks",
-                            value: Some(mode.to_owned()),
+                // Applying the conventions gives a plan a `checks:` line only where it has none.
+                found.push((
+                    warn(
+                        None,
+                        format!(
+                            "{now}, but {} run them {} (checks: {mode})",
+                            of_all(&saying),
+                            where_checks(wanted)
+                        ),
+                        vec![Fix {
+                            label: format!("Set checks: {mode}"),
+                            edits: vec![Edit::SetHeader {
+                                header: "checks",
+                                value: Some(mode.to_owned()),
+                            }],
                         }],
-                    }],
+                    ),
+                    plan.checks.is_none(),
                 ));
             }
         }
@@ -1592,19 +1925,22 @@ impl Linked {
                 }
                 let ids: Vec<&str> = change.iter().map(|s| s.id.as_str()).collect();
                 let has = format!("{} ({})", steps(change.len()), ids.join(", "));
-                found.push(warn(
-                    pr.map(|s| s.id.as_str()),
-                    format!(
-                        "{} {has}, but {} give a change {} (steps: {wanted})",
-                        if pr.is_some() {
-                            "its change has"
-                        } else {
-                            "the plan's change has"
-                        },
-                        of_all(&[repo]),
-                        wanted.words()
+                found.push((
+                    warn(
+                        pr.map(|s| s.id.as_str()),
+                        format!(
+                            "{} {has}, but {} give a change {} (steps: {wanted})",
+                            if pr.is_some() {
+                                "its change has"
+                            } else {
+                                "the plan's change has"
+                            },
+                            of_all(&[repo]),
+                            wanted.words()
+                        ),
+                        Vec::new(),
                     ),
-                    Vec::new(),
+                    false,
                 ));
             }
         }
@@ -1934,6 +2270,62 @@ fn step_lines(lines: &[&str]) -> Vec<(usize, String)> {
         }
     }
     found
+}
+
+/// The plan's last steps, which a pull request step at its end comes after: those no other
+/// step comes after, leaving out pull request and availability steps (#2890).
+fn last_steps(plan: &Plan) -> Vec<&str> {
+    let counted = |s: &&Step| !s.pr && s.availability.is_none();
+    plan.steps
+        .iter()
+        .filter(counted)
+        .filter(|s| {
+            !plan
+                .steps
+                .iter()
+                .filter(counted)
+                .any(|other| other.after.contains(&s.id))
+        })
+        .map(|s| s.id.as_str())
+        .collect()
+}
+
+/// The title of a pull request step `plan` lacks: the first line of its description, else
+/// its first claim, else what its folder's first model step `first` does, as a task's title
+/// ([`crate::llm::title_of`]).
+fn pull_title(plan: &Plan, first: &Step) -> String {
+    let source = plan
+        .about
+        .as_deref()
+        .and_then(|about| about.lines().find(|l| !l.trim().is_empty()))
+        .map(str::to_owned)
+        .or_else(|| plan.claims.first().map(|c| c.text.clone()))
+        .unwrap_or_else(|| first.own_text().to_owned());
+    let title = crate::llm::title_of(&source);
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Plan `text` with step lines `added` after its last step and the lines it continues on,
+/// where the plan check's fix puts a line after it (ui/plan-text.js).
+fn with_steps(text: &str, added: &[String]) -> String {
+    if added.is_empty() {
+        return text.to_owned();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let at = match step_lines(&lines).last() {
+        Some(&(at, _)) => {
+            let mut end = continuation_after(&lines, at).1;
+            while end > at + 1 && lines[end - 1].trim().is_empty() {
+                end -= 1;
+            }
+            end
+        }
+        None => lines.len(),
+    };
+    let mut out: Vec<&str> = lines[..at].to_vec();
+    out.extend(added.iter().map(String::as_str));
+    out.extend(&lines[at..]);
+    out.join("\n")
 }
 
 /// The byte ranges of `line`'s words.
@@ -2586,6 +2978,154 @@ mod tests {
         assert_eq!(
             linked.overlap_problems(&elsewhere, &[], &squads, overlaps),
             [overlap.problem()]
+        );
+    }
+
+    /// The plan conventions of folder proofkin (mcbelton/proofkin) as this repository's say:
+    /// squad devboxes, CI checks, `verify:` and a pull request label (#2890).
+    fn proofkin_conventions() -> (Linked, SquadStore) {
+        let linked = Linked {
+            repos: vec![RepoConventions {
+                folder: "proofkin".into(),
+                repo: "mcbelton/proofkin".into(),
+                host: "github.com".into(),
+                conventions: Conventions::parse(
+                    "---\nsquad: devboxes\nchecks: ci\nverify: fmt, clippy\npr_labels: windows\n\
+                     ---\n",
+                )
+                .unwrap(),
+                missing_docs: Vec::new(),
+            }],
+            ..Linked::default()
+        };
+        let squads = SquadStore {
+            squads: vec![crate::plan::Squad {
+                name: "devboxes".into(),
+                members: vec!["w1".into()],
+            }],
+        };
+        (linked, squads)
+    }
+
+    /// Issue #2890: the plan Board items' Plan it wrote for #2805 runs on `#any` and opens no
+    /// pull request. The plan check offers to move its step to the conventions' squad
+    /// (**Run on #devboxes:proofkin**) and **Apply the conventions**, which gives a plan that
+    /// departs from nothing: on the squad, with `verify=`, `checks: ci`, and one pull request
+    /// step after the work, with the conventions' label.
+    #[test]
+    fn apply_the_conventions_fixes_a_plan_it_plan_that_runs_on_any_and_opens_no_pull_request() {
+        let (linked, squads) = proofkin_conventions();
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let check = |text: &str| linked.check(text, &[], &squads, &skills, PlanChecks::Local, None);
+        let text = "// 1 wave: #2805\nkind: bug\n\
+                    do #any:proofkin issue=#2805 Boss calls update-branch on a pull request the \
+                    owner already merged. It should stop.";
+        let warned = check(text);
+        let squad = warned
+            .iter()
+            .find(|p| p.message.ends_with("(squad: devboxes)"))
+            .expect("a squad warning");
+        assert_eq!(
+            squad.fixes[0],
+            Fix {
+                label: "Run on #devboxes:proofkin".into(),
+                edits: vec![Edit::SetTarget {
+                    step: "do".into(),
+                    target: "#devboxes:proofkin".into(),
+                }],
+            }
+        );
+        assert!(
+            warned.iter().any(|p| p
+                .message
+                .contains("the work stays on the workers' branches")),
+            "{warned:#?}"
+        );
+        let all = &squad.fixes[1];
+        assert_eq!(all.label, APPLY_ALL);
+        assert!(
+            warned.iter().all(|p| p.fixes.last() == Some(all)),
+            "{warned:#?}"
+        );
+        let [
+            Edit::SetText {
+                from,
+                text: applied,
+            },
+        ] = all.edits.as_slice()
+        else {
+            panic!("{all:#?}");
+        };
+        assert_eq!(from, text);
+        assert_eq!(check(applied), Vec::new(), "{applied}");
+        let plan = Plan::parse(applied).unwrap();
+        assert_eq!(plan.checks, Some(PlanChecks::Ci), "{applied}");
+        let pulls: Vec<&Step> = plan.steps.iter().filter(|s| s.pr).collect();
+        assert_eq!(pulls.len(), 1, "{applied}");
+        assert_eq!(
+            pulls[0].target,
+            Target::Squad("devboxes".into()),
+            "{applied}"
+        );
+        assert_eq!(pulls[0].after, ["do"], "{applied}");
+        assert_eq!(pulls[0].labels, ["windows"], "{applied}");
+        assert!(
+            applied.ends_with(
+                "ship after do pr #devboxes:proofkin labels=windows Boss calls update-branch on \
+                 a pull request the owner already merged"
+            ),
+            "{applied}"
+        );
+        let work = plan.steps.iter().find(|s| s.id == "do").unwrap();
+        assert_eq!(work.target, Target::Squad("devboxes".into()), "{applied}");
+        assert_eq!(work.checks, ["fmt", "clippy"], "{applied}");
+    }
+
+    /// Issue #2890: a plan whose work ships through pull requests by its folder's conventions
+    /// but opens none is warned that its work stays on the workers' branches, with a fix that
+    /// adds one pull request step after its last steps, which clears the warning. A plan that
+    /// opens one, or works in a folder without conventions, gets no such warning.
+    #[test]
+    fn a_plan_that_opens_no_pull_request_where_its_conventions_ship_through_them_is_warned() {
+        let (linked, squads) = proofkin_conventions();
+        let missing = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            linked.missing_pull_problems(&plan, text, &[], &squads)
+        };
+        let text = "checks: ci\n\
+                    fix #devboxes:proofkin verify=fmt,clippy Change src/parser.rs\n\
+                    docs after fix #devboxes:proofkin apply=fix verify=fmt,clippy Document it\n\
+                    review after fix,docs approve @me Check it";
+        let warned = missing(text);
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+        assert_eq!(
+            warned[0].message,
+            "no step opens a pull request in proofkin, so the work stays on the workers' \
+             branches, but the plan conventions of proofkin (mcbelton/proofkin) ship it through \
+             pull requests (checks: ci)"
+        );
+        let [Edit::AddLine { after, line }] = warned[0].fixes[0].edits.as_slice() else {
+            panic!("{warned:#?}");
+        };
+        assert_eq!(
+            warned[0].fixes[0].label,
+            "Open a pull request on #devboxes:proofkin"
+        );
+        assert_eq!(after, "review");
+        assert_eq!(
+            line,
+            "ship after review pr #devboxes:proofkin labels=windows Change src/parser.rs"
+        );
+        let fixed = format!("{text}\n{line}");
+        assert_eq!(missing(&fixed), Vec::new(), "{fixed}");
+
+        assert_eq!(missing("a @w1:web do it"), Vec::new());
+        let no_labels = app_with("---\nverify: fmt\n---\n");
+        let plan = Plan::parse("a @w1:app do it").unwrap();
+        assert_eq!(
+            no_labels.missing_pull_problems(&plan, "a @w1:app do it", &[], &squads),
+            Vec::new()
         );
     }
 

@@ -73,6 +73,12 @@ pub enum Edit {
     AddHeader { header: &'static str, value: String },
     /// Removes a claim's line.
     RemoveClaim { claim: String },
+    /// Sets who runs a step (`#squad:folder`), as its line names them; a squad drops the
+    /// fallback squad it had.
+    SetTarget { step: String, target: String },
+    /// Replaces the whole plan with `text`, if the plan is still `from`, the text the check
+    /// read: one edited since keeps the edit, and its new check offers the fix again.
+    SetText { from: String, text: String },
 }
 
 /// A step name like `base` that `plan` doesn't use yet (base, base-2, ...).

@@ -182,6 +182,18 @@ const cases = [
      { do: "add", step: "a", option: "issue=acme/shop#2" }]),
     "tracker: acme/docs\na @x:docs issue=acme/shop#2 Update the guide"],
   ["the last line removed", fixed("a @x do\nclaim: C-2 y", [{ do: "remove_claim", claim: "C-2" }]), "a @x do"],
+  ["a step moved to its conventions' squad", fixed("a @w1:app verify=fmt do\nb after a @w1:app do",
+    [{ do: "set_target", step: "a", target: "#devs:app" }, { do: "set_target", step: "b", target: "#devs:app" }]),
+    "a #devs:app verify=fmt do\nb after a #devs:app do"],
+  ["a pinned step moved to a squad loses its fallback squad", fixed("a @w1:app or #web do",
+    [{ do: "set_target", step: "a", target: "#devs:app" }]),
+    "a #devs:app do"],
+  ["the conventions applied to the plan the check read", fixed("a #any:app do",
+    [{ do: "set_text", from: "a #any:app do", text: "a #devs:app do\nship after a pr #devs:app" }]),
+    "a #devs:app do\nship after a pr #devs:app"],
+  ["the conventions not applied to a plan changed since the check", fixed("a #any:app do it",
+    [{ do: "set_text", from: "a #any:app do", text: "a #devs:app do" }]),
+    "a #any:app do it"],
 ];
 
 // The plan builder's model: a plan's text comes back as it was; renames and removals
@@ -747,39 +759,59 @@ function peerFolderChoices() {
   ]);
 }
 
-function planItNamesTheIssueOrItsOpenSubIssues() {
+async function planItNamesTheIssueOrItsOpenSubIssues() {
   const planTree = vm.runInNewContext(`${fs.readFileSync(path.join(__dirname, "..", "ui", "plan-tree.js"), "utf8")}\n;planTree`, {});
-  const plan = (item, all = [], peers = []) => {
+  // What the agent was asked to apply the folder's plan conventions to, and what Plan it said.
+  const sent = [];
+  const toasts = [];
+  // An agent whose folders keep no plan conventions gives the plan back as it is.
+  const plan = async (item, all = [], peers = [], applied = (text) => ({ text, notes: [] })) => {
     const composer = { value: "", dispatchEvent() {}, focus() {} };
-    vm.runInContext(slice("function kindOfLabels(", "/** The issue Draft with a model… was opened on")
+    await vm.runInContext(slice("function kindOfLabels(", "/** The issue Draft with a model… was opened on")
       + "planFromItem(item, all, 'acme/app');", Object.assign(loadApp({}), {
       planText, planTree, item, all, state: { peers, playbook: "release" },
       $: (id) => id === "#composer-input" ? composer : { close() {} },
-      document: { querySelector: () => null }, Event: class {}, toast() {},
+      document: { querySelector: () => null }, Event: class {}, toast: (message) => toasts.push(message),
+      api: async (to, options) => {
+        const { text } = JSON.parse(options.body);
+        sent.push([options.method, to, text]);
+        return applied(text);
+      },
     }));
     return composer.value;
   };
   const item = { number: 7, title: "Crash on start", labels: ["P1", "Bug"] };
-  assert.equal(plan(item), "// 1 wave: #7\nkind: bug\ndo #any issue=#7 Crash on start");
-  assert.equal(plan({ ...item, labels: ["documentation"] }),
+  assert.equal(await plan(item), "// 1 wave: #7\nkind: bug\ndo #any issue=#7 Crash on start");
+  assert.deepEqual(sent, [["POST", "/api/plans/conventions", "// 1 wave: #7\nkind: bug\ndo #any issue=#7 Crash on start"]]);
+  assert.equal(toasts.at(-1), "A plan for #7: check who does each step and how it is checked, then run it");
+  assert.equal(await plan({ ...item, labels: ["documentation"] }),
     "// 1 wave: #7\nkind: docs\ndo #any issue=#7 Crash on start");
-  assert.equal(plan({ ...item, labels: ["question"] }), "// 1 wave: #7\ndo #any issue=#7 Crash on start");
-  assert.equal(plan({ ...item, labels: ["task"], parent: 3 }),
+  assert.equal(await plan({ ...item, labels: ["question"] }), "// 1 wave: #7\ndo #any issue=#7 Crash on start");
+  assert.equal(await plan({ ...item, labels: ["task"], parent: 3 }),
     "// 1 wave: #7\ntracker: acme/app\ntrack: #3\nkind: task\ndo #any issue=#7 Crash on start");
 
   // Its open sub-issues, on #any in the first folder a worker shares.
   const worker = { name: "w1", capabilities: ["copilot"], shares: [{ name: "data" }, { name: "app" }] };
   const closed = { number: 8, title: "Record the crash", state: "closed", children: [] };
   const open = { number: 9, title: "Fix the crash", state: "open", children: [] };
-  assert.equal(plan({ ...item, parent: 3, children: [closed] }, [], [worker]),
+  assert.equal(await plan({ ...item, parent: 3, children: [closed] }, [], [worker]),
     "// 1 wave: #7\ntrack: #3\nkind: bug\ndo #any:app issue=#7 Crash on start");
-  assert.equal(plan({ ...item, parent: 3, children: [closed, open] }, [], [worker]),
+  assert.equal(await plan({ ...item, parent: 3, children: [closed, open] }, [], [worker]),
     "// 1 wave: #9\ntrack: #7\nkind: bug\ni9 #any:app issue=#9 Fix the crash");
+
+  // Where the folder keeps plan conventions, the composer gets the plan the agent made of
+  // them, and the toast adds what it couldn't apply.
+  const conventions = "// 1 wave: #7\nkind: bug\nchecks: ci\ndo #devs:app issue=#7 verify=fmt Crash on start\n"
+    + "ship after do pr #devs:app labels=windows Crash on start";
+  assert.equal(await plan(item, [], [worker], () => ({ text: conventions, notes: ["Squad #web isn't in this profile"] })),
+    conventions);
+  assert.equal(sent.at(-1)[2], "// 1 wave: #7\nkind: bug\ndo #any:app issue=#7 Crash on start");
+  assert.equal(toasts.at(-1),
+    "A plan for #7: check who does each step and how it is checked, then run it. Squad #web isn't in this profile.");
 }
 
 peerFolderChoices();
-planItNamesTheIssueOrItsOpenSubIssues();
-Promise.all([render, trackingControls()]).then(() => {
+Promise.all([render, trackingControls(), planItNamesTheIssueOrItsOpenSubIssues()]).then(() => {
   assert.match(card.textContent, /Issues in acme[/]app.*Tasks: issues in acme[/]tasks [(]private[)].*On the board Tasks board.*Stop tracking tasks/);
   assert.match(card.textContent, /Left open until their sub-issues close.*acme[/]docs#30 Publish docs/);
   console.log(`ok: ${cases.length} plan editor cases, peer folder choices, tracking controls and the Tracker card`);

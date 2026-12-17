@@ -126,8 +126,8 @@ use github::{
 use kept_tasks::{first_task_id, keep_tasks, load_tasks};
 use live::{events_stream, live_stream, page_keep_alive, page_stream, state};
 use ops::{
-    add_monitor, check_plan, delete_monitor, draft_plan, draft_plan_route, improve_plan, ops_state,
-    plan_check, plan_draft_options,
+    add_monitor, apply_plan_conventions, check_plan, delete_monitor, draft_plan, draft_plan_route,
+    improve_plan, ops_state, plan_check, plan_draft_options,
 };
 use peers::{ConfirmAsYou, allow_peer, change_peer, ignore_peer, remove_peer, trust_edit_error};
 use plan_controls::{
@@ -2460,6 +2460,7 @@ async fn start_inner(
             post(knowledge_shares::keep).delete(knowledge_shares::drop_received),
         )
         .route("/api/plans/check", post(check_plan))
+        .route("/api/plans/conventions", post(apply_plan_conventions))
         .route(
             "/api/plans/draft",
             get(plan_draft_options)
