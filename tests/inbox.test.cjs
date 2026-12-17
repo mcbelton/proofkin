@@ -129,7 +129,7 @@ const goneSettings = {
   description: "", work_items: null, uses: { kind: "github", repo: "acme/old" }, channels: [], keywords: [],
 };
 
-(async () => {
+async function everything() {
   // Before it loads, and with no Inbox, the panel is hidden.
   assert.equal(panel.hidden, true);
 
@@ -785,7 +785,92 @@ const goneSettings = {
   assert.deepEqual(toasts, []);
 
   console.log("ok: the Inbox panel lists each request with where it was asked, its triage and why, and its state, offers only Open, Ignore, Triage again and Grade…, shows how often triage was right per kind, and each connected repository's row shows and changes its Inbox settings; who sent a request shows apart from what they wrote, with their standing, their name in a box of its own, and what they wrote builds no control, loads nothing, shows each link's host and counts its hidden characters on its fold");
-})().catch((err) => {
+}
+
+// ---------- done elsewhere (#2892) ----------
+// A request whose pull request, issue or work item was done elsewhere shows "Done elsewhere"
+// where its state shows and says why and when from its done_elsewhere object, { reason, ref, at }
+// with `at` in RFC 3339 as the agent writes it, and counts in nothing; Triage again brings it
+// back, to count again.
+async function doneElsewhere() {
+  const done = (id, reason, ref, at, asked) => ({
+    ...review, id, state: "done_elsewhere", asked_ms: asked, headline: `Done ${reason}`, link: null, places: [place({ at_ms: asked })],
+    done_elsewhere: { reason, ref, at },
+  });
+  const merged = done("f1000001", "merged", "github.com/acme/app#8", "2026-12-15T14:02:00Z", 9600);
+  const gone = [
+    merged,
+    done("f1000002", "closed", "github.com/acme/app#9", "2026-12-15T14:03:00Z", 9590),
+    done("f1000003", "review_not_requested", "github.com/acme/app#10", "2026-12-15T14:04:00Z", 9580),
+    done("f1000004", "issue_closed", "github.com/acme/app#11", "2026-12-15T14:05:00Z", 9570),
+    done("f1000005", "work_item_closed", "acme/app#12", "2026-12-15T14:06:00Z", 9560),
+    done("f1000006", "unassigned", "github.com/acme/app#13", "2026-12-15T14:07:00Z", 9550),
+  ];
+  const signOff = (id, request) => ({
+    id, handler: "review", request, revision: 1, triaged: 5, at: 9, at_ms: 9000, outcome: "proposed", dropped: [],
+    summary: "file it", why: "Bob asks for it.", model: "copilot/gpt-5", model_calls: 1, workiq_calls: 0,
+    proposals: [{
+      action: "file", target: "the repository github.com/acme/app", repo: "github.com/acme/app", policy: "ask", title: "A bug", text: "Steps.",
+      acted: {
+        status: "asking", policy: "ask", at: 9, digest: `d-${id}`,
+        change: { action: "file", target: "the repository github.com/acme/app", repo: "github.com/acme/app", at: { repo: "github.com/acme/app" }, title: "A bug", text: "Steps." },
+      },
+    }],
+  });
+  const runs = [signOff("r1", review.id), signOff("r2", merged.id)];
+  answer = (call) => ({
+    "GET /api/inbox": { body: inbox({ requests: [review, ...gone, notice, newsletter], counts: { waiting: 1, new: 0, triaged: 1, ignored: 1 } }) },
+    "GET /api/inbox/runs": { body: { runs } },
+    "GET /api/inbox/follows": { body: { follows: [] } },
+  })[call];
+  await S.loadInbox();
+  requests.length = 0;
+
+  // Listed with the rest, after them, each under its own chip, never one that waits on you.
+  assert.deepEqual(rows().map((li) => li.dataset.request), [review.id, notice.id, ...gone.map((r) => r.id)]);
+  assert.deepEqual(ignoredRows().map((li) => li.dataset.request), [newsletter.id]);
+  for (const r of gone) {
+    const status = rowOf(r.id).querySelector(".status");
+    assert.equal(words(status), "Done elsewhere");
+    assert.equal(status.className, "status done");
+    assert.equal(status.getAttribute("data-wait"), null);
+  }
+  // Its reason line: what it names, what became of it and when, from `at` in RFC 3339 as the
+  // agent writes it, in the time the card shows.
+  const at = (time) => `at ${Date.parse(time)}`;
+  assert.deepEqual(gone.map((r) => lines(rowOf(r.id)).find((line) => line.startsWith("Done elsewhere"))), [
+    `Done elsewhere: github.com/acme/app#8 merged ${at("2026-12-15T14:02:00Z")}`,
+    `Done elsewhere: github.com/acme/app#9 closed ${at("2026-12-15T14:03:00Z")}`,
+    `Done elsewhere: github.com/acme/app#10 review no longer requested of you ${at("2026-12-15T14:04:00Z")}`,
+    `Done elsewhere: github.com/acme/app#11 issue closed ${at("2026-12-15T14:05:00Z")}`,
+    `Done elsewhere: acme/app#12 work item closed ${at("2026-12-15T14:06:00Z")}`,
+    `Done elsewhere: github.com/acme/app#13 no longer assigned to you ${at("2026-12-15T14:07:00Z")}`,
+  ]);
+  assert.ok(!lines(rowOf(review.id)).some((line) => line.startsWith("Done elsewhere")));
+  // Counted nowhere: not waiting, nor its handler's change to sign off, nor the Ignored fold.
+  assert.equal(words($("#inbox-count")), "1 waiting · 1 to sign off");
+  assert.equal(words($("#inbox-ignored-summary")), "Ignored (1)");
+  // Its actions are any request's: only its chip and reason line differ.
+  assert.deepEqual(actions(rowOf(merged.id)), ["Ignore", "Triage again", "Grade…"]);
+
+  // Triage again brings it back: it counts again, and says nothing of where it was.
+  const release = deferred();
+  const clicked = fire(control(rowOf(merged.id), "retriage"), "click");
+  await tick();
+  assert.deepEqual(requests.splice(0), [`POST /api/inbox/requests/${merged.id}/retriage`]);
+  release({ body: changed(merged, { state: "new", triage: null, done_elsewhere: null }) });
+  await clicked;
+  assert.equal(chip(rowOf(merged.id)), "Not triaged yet");
+  assert.ok(!lines(rowOf(merged.id)).some((line) => line.startsWith("Done elsewhere")));
+  assert.equal(words($("#inbox-count")), "1 waiting · 2 to sign off");
+  const counts = vm.runInContext("inboxState.info.counts", sandbox);
+  assert.deepEqual(JSON.parse(JSON.stringify(counts)), { waiting: 1, new: 1, triaged: 1, ignored: 1 });
+  assert.deepEqual(toasts, []);
+
+  console.log("ok: a request done elsewhere shows Done elsewhere and why from its done_elsewhere object, counts in no badge or count, and Triage again brings it back to count again");
+}
+
+(process.argv[2] === "done-elsewhere" ? doneElsewhere : everything)().catch((err) => {
   console.error(err);
   process.exit(1);
 });

@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-DONE-ELSEWHERE-PULL-REQUESTS",
+      "area": "inbox",
+      "claim": "A waiting or new Inbox request about a GitHub pull request moves to done_elsewhere (#2892) when a look reads that the pull request merged (reason merged) or closed (closed), or no longer requests the owner's review, nor a team of theirs, after asking them (review_not_requested). The requests JSON names it with done_elsewhere {reason, ref, at}, at in RFC 3339; a pull request still asking the owner stays where it was.",
+      "tests": [
+        "lib::inbox::sources::pull_requests_merged_closed_or_no_longer_asking_move_their_requests_to_done_elsewhere"
+      ]
+    },
+    {
+      "id": "INBOX-DONE-ELSEWHERE-ISSUES-AND-WORK-ITEMS",
+      "area": "inbox",
+      "claim": "A waiting or new Inbox request about a GitHub issue or an Azure Boards work item moves to done_elsewhere (#2892) when the issue closed (issue_closed) or the work item closed (work_item_closed), or either is no longer assigned to the owner after being assigned to them (unassigned).",
+      "tests": [
+        "lib::inbox::sources::closed_or_unassigned_issues_and_work_items_move_their_requests_to_done_elsewhere"
+      ]
+    },
+    {
+      "id": "INBOX-DONE-ELSEWHERE-READS",
+      "area": "inbox",
+      "claim": "The Inbox reads what its requests are about with one read-only query per repository and account (#2892), reads each request at most once an hour as recorded with the request, a request whose pull request the answer couldn't find included, and a failed read changes nothing and isn't counted as a read, so the request is read again later.",
+      "tests": [
+        "lib::inbox::sources::done_elsewhere_reads_each_repository_once_at_most_hourly_and_a_failed_read_changes_nothing"
+      ]
+    },
+    {
+      "id": "INBOX-DONE-ELSEWHERE-COUNTS-AND-COMING-BACK",
+      "area": "inbox",
+      "claim": "Requests done elsewhere are left out of the Inbox's counts and kept until retention ends (#2892).       A new direct ask brings one back. The owner brings one back with unignore, and it keeps waiting at later reads that find what moved it: only something that happens after then moves it to done_elsewhere again.",
+      "tests": [
+        "lib::inbox::sources::done_elsewhere_requests_are_left_out_of_counts_and_a_new_direct_ask_brings_one_back",
+              "lib::inbox::sources::bringing_a_request_back_from_done_elsewhere_holds_until_something_new_happens"
+      ]
+    }
+  ]
+}

@@ -505,6 +505,7 @@ impl Reader<'_> {
             cc_only: false,
             answered: false,
             ask: mentions(message, self.owner).then_some(Ask::Mention),
+            standing_ask: None,
             conversation: None,
         })
     }

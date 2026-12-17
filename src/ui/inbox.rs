@@ -37,8 +37,7 @@ use crate::inbox::actions::{
     Runs, Started, Tools, Until, Where, act, assigned_work, builtin, follows,
 };
 use crate::inbox::{
-    self, ChannelRef, InboxRepos, RepoChange, Requests, State as RequestState, WorkItems, digest,
-    repos, triage, view,
+    self, ChannelRef, InboxRepos, RepoChange, Requests, WorkItems, digest, repos, triage, view,
 };
 use crate::profile::Profile;
 use crate::repo_account::{Cli, OsCredentialStore, RepoAccounts};
@@ -80,9 +79,8 @@ fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
 }
 
 /// The requests, those waiting for the owner first, each with its newest message's sender and
-/// text, not all its messages; how many are in
-/// each state; how often triage was right per kind, by the owner's grades; whether the Inbox
-/// is on; why a request not triaged yet waits, when the next look can't triage it
+/// text, not all its messages; how many are in each state (those done elsewhere left out); how
+/// often triage was right per kind, by the owner's grades; whether the Inbox is on; why a request not triaged yet waits, when the next look can't triage it
 /// (`untriaged`, see [`triage::status`]), and why the last look failed (`triage_error`); and
 /// the kinds a grade may name as right (`kinds`: the actions catalog's, then the verdicts; the
 /// verdicts only, with why, `kinds_error`, when the catalog can't be read).
@@ -94,20 +92,7 @@ pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Valu
         .into_iter()
         .map(|request| view::request_json(request, false, domain.as_deref()))
         .collect();
-    let mut counts = Map::new();
-    for state in [
-        RequestState::Waiting,
-        RequestState::New,
-        RequestState::Triaged,
-        RequestState::Ignored,
-    ] {
-        let count = requests
-            .requests
-            .iter()
-            .filter(|r| r.state == state)
-            .count();
-        counts.insert(view::state_name(state).to_owned(), json!(count));
-    }
+    let counts = view::counts(&requests.requests);
     let on = inbox_on(&profile)?;
     let status = triage::status::TriageStatus::load(&profile).map_err(failed)?;
     let triage_error = status
@@ -201,7 +186,8 @@ pub(super) async fn ignore(
 }
 
 /// Stops ignoring the request, as `proofkin inbox unignore` does: it goes back to where its
-/// triage put it (#2669). Refuses one that isn't ignored.
+/// triage put it (#2669). Brings back one done elsewhere the same way, until something new
+/// happens to what it is about. Refuses one that is neither.
 pub(super) async fn unignore(
     State(s): State<AppState>,
     Path(id): Path<String>,
