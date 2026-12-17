@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "NET-REPAIR-KEPT-1",
+      "area": "network",
+      "claim": "A lessons repair's round the boss sends with its repair's identity (the task's origin names the lessons pull request and the round), for a task that repairs a lessons pull request, is kept by its worker through the boss's restart as a plan step is, without being one: once the boss's task grace (60 s) runs out, the worker keeps the round running and keeps the result of one that ended, for up to the boss's 2 h wait for its worker. Once the boss is back, a repair it names in its KeptSteps message's repairs keeps running, and its result waits, until the boss sends it again, which rejoins the same round (its model isn't run a second time) or answers with the kept result. A repair it doesn't name, or names only as a plan step, stops after the task grace ('boss no longer waits for it') and its result is dropped. Ordinary tasks, a repair an older boss sends without the repair's identity, and a task with the identity that repairs no lessons pull request still stop after the task grace and lose their results. A peer that doesn't know the repair identity or the repairs list ignores them.",
+      "tests": [
+        "lib::agent::connections::a_named_lessons_repair_outlives_its_bosss_restart_and_its_result_waits_to_be_collected",
+        "lib::agent::connections::a_lessons_repair_its_boss_no_longer_names_stops_after_the_grace_with_its_result",
+        "lib::agent::connections::ordinary_tasks_and_repairs_an_older_boss_sends_still_stop_after_the_task_grace",
+        "lib::protocol::named_repairs_and_a_repairs_origin_round_trip_and_older_workers_ignore_them"
+      ]
+    },
+    {
+      "id": "NET-REPAIR-KEPT-2",
+      "area": "network",
+      "claim": "The boss sends a lessons repair round with its repair's identity (pull request and round), keeps it on exit, and counts it as a step on a peer. After a restart longer than its worker's task grace, it names the rounds its lessons pull requests still wait for (assigned or running, within the 2 h wait for their worker) to their worker as it connects, until it rejoins or lets go of them, and lets go of a round it no longer waits for. It rejoins the same task on the same worker: the round ends once, ready, and its model ran once. The lessons status says the worker keeps the round running, waiting for the boss to come back, while the boss waits for it, and that the round rejoined after the boss restarted once it has.",
+      "tests": [
+        "pull_reviews::a_lessons_repair_round_outlives_a_boss_restart_longer_than_the_task_grace_and_runs_once",
+        "lib::agent::connections::the_boss_names_its_waited_lessons_repairs_to_their_worker_until_it_rejoins_or_releases_them",
+        "lib::agent::delegation::a_lessons_repair_round_counts_as_a_step_on_a_peer",
+        "lib::repo_lessons::repair::a_failing_lessons_pull_request_is_assigned_once_and_a_restart_rejoins_its_worker",
+        "lib::repo_lessons::repair::after_a_restart_without_its_worker_the_next_round_goes_to_another_after_a_wait",
+        "ui::the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for"
+      ]
+    }
+  ]
+}

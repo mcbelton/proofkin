@@ -1983,6 +1983,7 @@ impl StoppedPull<'_> {
                         plan: None,
                         step: Some("ship".into()),
                         task: None,
+                        repair: None,
                     }),
                     handoff: None,
                 },
@@ -3913,6 +3914,7 @@ async fn run_case(gh: &Path, case: Case) {
                 plan: None,
                 step: Some("ship".into()),
                 task: None,
+                repair: None,
             }),
         )
         .unwrap();

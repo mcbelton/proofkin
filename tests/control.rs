@@ -991,6 +991,7 @@ async fn offline_when_idle_finishes_the_step_and_disconnects_only_noncontrollers
                 plan: None,
                 step: Some("build".into()),
                 task: None,
+                repair: None,
             }),
         )
         .unwrap();

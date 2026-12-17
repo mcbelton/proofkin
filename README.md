@@ -1575,7 +1575,10 @@ reconnects and sends the same request, the worker sends the latest progress or t
 kept result without starting over. If the requester reconnects but doesn't ask again
 within two minutes, the worker stops the step with **stopped: boss no longer waits for
 it**. A step the requester names as one its kept runs still wait for after a restart waits
-up to 30 minutes instead ([a plan run goes on after its agent restarts](#plan-resume)). If
+up to 30 minutes instead ([a plan run goes on after its agent restarts](#plan-resume)). A
+[lessons repair round](docs/skills.md#a-repair-round-outlives-a-boss-restart) the boss names as
+it connects is kept the same way, for up to the boss's 2-hour wait, and ends once on rejoin
+(#2848). If
 the requester stays away for 24 hours, it says **stopped: boss was gone for 24 h**.
 
 An agent that stops on purpose (Ctrl+C, or **Stop** on a digital worker) says so first:
@@ -3934,7 +3937,9 @@ do under them, and the pull requests held one by one.
   verified, the rounds in a row that left it as it was and when the next starts, and a warning
   with why the boss stopped. The worker changes only the pull request's lesson lines: a round
   that would change code, tests or checks is never pushed, and stops the repair. Under `ask`,
-  it says the repaired head still waits for your approval.
+  it says the repaired head still waits for your approval. A round survives the boss's restart
+  (#2848): the card says the worker keeps it running, waiting for the boss to come back, and
+  once the boss rejoins it, that it rejoined after the boss restarted.
 - **Dependabot and Renovate pull requests** (#2529): a switch for each linked GitHub
   repository that lets the boss [take over](#dependency-bots-pull-requests) its dependency
   bots' pull requests whose CI fails, and merge those whose CI passes once their diff passes
@@ -4561,6 +4566,28 @@ lists those that make it wait first, then the shared docs, apart.
     answer. The drafter keeps each as your decision and writes it
     in the plan as a `// decision:` line, which every later redraft keeps ([Decisions the
     plan keeps](#draft-decisions)). So an answer from round 1 still holds in round 3.
+  - **A clear break starts a new session** (issue #2894). Answers belong to one piece of
+    work, so **Describe** drops the earlier ones, and sends no `earlier_answers`, only on a
+    clear break:
+    - the issue field names another issue, or is cleared;
+    - the goal is emptied before you type a new one;
+    - you press **Start over**, the button in **Describe** that starts a new drafting
+      session by hand and drops the earlier answers. It shows once a draft has asked you
+      something or you have earlier answers.
+
+    Editing the goal's words keeps the earlier answers, and so does an issue field that names
+    no issue or work item, such as a typo that **Draft plan** refuses. When answers are dropped,
+    **Describe** says so in a status line: *Your answers to the draft for #N aren't sent
+    with this one*, or *Your answers to the earlier draft aren't sent with this one* when
+    there is no issue. The line stays until the next draft. So replacing the plan in the
+    editor with a draft for another issue never sends the first issue's answers, and the new
+    plan carries none of them as `// decision:` lines. That holds too for a break while a
+    draft is still being written: the questions it comes back with belong to the session
+    that ended, so the next draft sends none of their answers.
+  - **Discard matches the editor as it opened.** After **Back to the conversation** ›
+    **Discard changes**, the draft the browser keeps matches the plan editor as it opened,
+    so **Describe** opens on the issue the editor opened with (from **Board items** or an
+    issue), or with no issue. It never brings back an older kept issue.
   - **Closing the editor ends the session.** The answers live only in the open editor's
     memory: closing it clears them, and Proofkin keeps them nowhere else, not in the
     browser's storage or cookies and not on the agent. Opening it again starts a new session
@@ -10971,7 +10998,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   you changed hasn't run or been scheduled, the editor's footer says **Unsaved changes to
   this plan**, the browser asks before the tab closes or reloads, and leaving the editor
   (its **Back**, the browser's Back, another screen) asks **Discard your changes to the plan?**:
-  **Keep editing** stays, **Discard changes** puts the plan back as it opened. The kept plan
+  **Keep editing** stays, **Discard changes** puts the plan back as it opened, Describe's
+  fields too. A draft started from Board items opens on that item's issue, so Discard keeps
+  it, and never brings back the issue of an older kept draft (#2894). The kept plan
   is forgotten once it runs, is scheduled or is discarded; a run that fails keeps it, and the
   page stays, saying so.
   As you type a plan, in Plan mode and in the editor's Text view, each part has its color:

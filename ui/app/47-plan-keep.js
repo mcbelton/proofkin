@@ -281,15 +281,32 @@ function planDraftDone(text) {
 }
 
 /** Discards what changed since the editor opened: the plan and Describe go back to how they
- * opened, the message box too, and nothing is kept. */
+ * opened, the message box too, and what is kept is the editor as it opened (#2894), so no
+ * older kept draft, or its issue, comes back. */
 function planDraftDiscard() {
   const s = planDraftState();
   if (s.base) {
     planDraftFill({ ...s.base, view: null });
     const composer = $("#composer-input");
     if (composer) composer.value = s.base.text;
+    planDraftWrite({ ...planDraftNow(), base: s.base });
+  } else {
+    planDraftWrite(null);
   }
-  planDraftWrite(null);
+  planDraftShow();
+}
+
+/** An opener filled Describe's fields `keys` (of planDraftFields) in as the editor opened, such
+ * as Draft with a model… from Board items naming the issue (#2894): the editor opened with
+ * them, so Discard goes back to them, and the kept draft follows at once. */
+function planDraftOpenedWith(...keys) {
+  const s = planDraftState();
+  if (!s.open || !s.base) return;
+  const now = planDraftDescribe();
+  const describe = { ...s.base.describe };
+  for (const key of keys) describe[key] = now[key];
+  s.base = { ...s.base, describe };
+  planDraftKeep();
   planDraftShow();
 }
 

@@ -1158,6 +1158,7 @@ impl Runner {
                     plan: None,
                     step: Some(case.id.clone()),
                     task: None,
+                    repair: None,
                 };
                 let delegation = match &run.sent {
                     Some(sent) => {
