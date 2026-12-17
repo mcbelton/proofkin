@@ -218,7 +218,8 @@ function resumeRunState(run, tasks = []) {
 /** The failed steps of failed step `task`'s run, still going, that offer Try again when the
  * run stops (#2961), from all tasks (`tasks`), in plan order; `task` among them. */
 function resumeQueueSteps(task, tasks = []) {
-  const offered = tasks.filter((s) => s.plan === task.plan && s.run === task.run && s.retry?.kind === "offer"
+  const run = task.retry?.run ?? task.run;
+  const offered = tasks.filter((s) => s.plan === task.plan && (s.retry?.run ?? s.run) === run && s.retry?.kind === "offer"
     && (s.status === "failed" || s.status === "cancelled"));
   return offered.some((s) => s.id === task.id) ? offered : [task, ...offered];
 }
@@ -229,9 +230,10 @@ function resumeQueueTimedOut(s) {
   return Number(s.retry?.timeout_secs) > 0;
 }
 
-/** Whether failed step `s` may send its work back: it runs after other steps. */
+/** Whether failed step `s` may send its work back: its retry names the model steps before it
+ * that made work, which the resume does again (#2961). */
 function resumeQueueSendsBack(s) {
-  return Boolean(s.after?.length);
+  return Boolean(s.retry?.send_back?.length);
 }
 
 /** How failed step `s` goes on when the run stops (#2961), from `choices` (by step):
@@ -246,12 +248,14 @@ function resumeQueueChoice(choices, s) {
 
 /** The body of POST /api/runs/ID/queued-resume for step `s` as `choices` say (#2961), the
  * body POST /api/runs/ID/resume takes: { steps: { [step]: { how: "send_back" } } }, or
- * { how: "again" } with, for more time, its timeout times that (at most 7d). */
+ * { how: "again" } with, for a step its timeout cancelled, the timeout it ran with times the
+ * factor chosen (at most 7d): the same time included, as the resume would otherwise give it
+ * the plan's timeout, not the more an automatic resume gave it. */
 function resumeQueueAsk(s, choices = {}) {
   const choice = resumeQueueChoice(choices, s);
   if (choice.how === "send_back" && resumeQueueSendsBack(s)) return { steps: { [s.step]: { how: "send_back" } } };
-  const factor = Number(choice.factor) || 1;
-  const timeout = resumeQueueTimedOut(s) && factor > 1
+  const factor = Math.max(Number(choice.factor) || 1, 1);
+  const timeout = resumeQueueTimedOut(s)
     ? resumeTimeoutText(Math.min(Number(s.retry.timeout_secs) * factor, 7 * 86400)) : null;
   return { steps: { [s.step]: { how: "again", ...(timeout ? { timeout } : {}) } } };
 }
@@ -391,7 +395,8 @@ function resumeDialogMode(queue) {
 function openQueuedResumeDialog(t, choice, opener) {
   const steps = resumeQueueSteps(t, state.tasks ?? []);
   Object.assign(resumeDialog, {
-    run: t.run, preview: null, choices: {}, opener, queue: { url: choice.url, plan: t.plan, step: t.step, steps },
+    run: choice.run ?? t.retry?.run ?? t.run, preview: null, choices: {}, opener,
+    queue: { url: choice.url, plan: t.plan, step: t.step, steps },
   });
   $("#resume-form").reset();
   $("#resume-h").textContent = `Try again when plan ${t.plan}'s run stops`;
@@ -407,8 +412,8 @@ function openQueuedResumeDialog(t, choice, opener) {
 }
 
 /** Queue mode's choices (#2961): the failed step, when the run has more than one, then Run it
- * again or Send its work back with its result, where it runs after other steps, and for a
- * step its timeout cancelled, how much more time it gets. */
+ * again or Send its work back with its result, where a model step before it made work, and
+ * for a step its timeout cancelled, how much more time it gets. */
 function renderQueueSteps() {
   const { queue, choices } = resumeDialog;
   const s = queue.steps.find((x) => x.step === queue.step) ?? queue.steps[0];
@@ -443,9 +448,9 @@ function renderQueueSteps() {
       el("span", { text: "Send its work back with its result" })),
     el("span", {
       class: "muted small team-sub", id: `${name}-hint`,
-      text: `The steps before it (${resumeAnd(s.after)}) are done again from their earlier work, told what ${s.step} found; then ${s.step} runs again on the new work.`,
+      text: `The steps before it (${resumeAnd(s.retry.send_back)}) are done again from their earlier work, told what ${s.step} found; then ${s.step} runs again on the new work.`,
     }),
-  ] : [el("p", { class: "muted small", text: "It runs again: no step runs before it." }), more];
+  ] : [el("p", { class: "muted small", text: "It runs again: no model step before it made work to send back." }), more];
   $("#resume-failed").replaceChildren(...[pick, el("fieldset", { class: "field resume-step" }, legend, how)].filter(Boolean));
   $("#resume-failed").hidden = false;
 }
@@ -486,8 +491,11 @@ async function submitQueuedResume() {
     const asked = body.steps[s.step];
     const mode = asked.how === "send_back" ? "send_back" : "again";
     const factor = asked.timeout ? Number(resumeQueueChoice(choices, s).factor) || 1 : 1;
+    const next = asked.timeout ? Math.min(Number(s.retry.timeout_secs) * factor, 7 * 86400) : null;
     const task = (state.tasks ?? []).find((x) => x.id === s.id);
-    if (task) task.retry = { ...task.retry, kind: "queued", mode, time_factor: factor };
+    if (task) {
+      task.retry = { ...task.retry, kind: "queued", run: resumeDialog.run, mode, time_factor: factor, next_timeout_secs: next };
+    }
     renderTasks();
     // Back to the card's Cancel retry, which replaced the button that opened it.
     const key = `queued:${resumeDialog.run}`;

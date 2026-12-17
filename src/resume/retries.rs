@@ -39,17 +39,28 @@ pub enum RetryMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Retry {
     pub kind: RetryKind,
+    /// The run going, whose resume this is: its step cards have no saved run yet.
+    pub run: String,
     /// The run's steps still running (or not yet started): the resume waits for them to end.
     pub waits_for: Vec<String>,
     pub mode: RetryMode,
-    /// How many times its timeout it runs again with: for a queued resume, as it asks (1 for
-    /// one that sends its work back or doesn't give it a timeout); else 2 for a step its
-    /// timeout cancelled (an automatic resume runs it with twice the time), and 1 otherwise.
+    /// The steps it may send its work back to, done again with its result, as the resume would
+    /// let it; none when it can only run again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub send_back: Vec<String>,
+    /// How many times its timeout it runs again with, rounded: for a queued resume, as it asks
+    /// (1 for one that sends its work back or doesn't give it a timeout); else, for a step its
+    /// timeout cancelled, as an automatic resume runs it (twice, at most 7 days), and 1
+    /// otherwise.
     pub time_factor: u64,
     /// For a step its timeout cancelled: that timeout, in seconds, from which the Resume
     /// dialog writes the timeout a queued resume asks for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// For a step its timeout cancelled that runs again: the timeout it runs again with, in
+    /// seconds, as `time_factor` rounds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_timeout_secs: Option<u64>,
     /// For an automatic resume: which try it is ("automatic resume 1 of 2"), of how many.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automatic_n: Option<usize>,
@@ -98,21 +109,24 @@ pub fn of_going(profile: &Profile, id: &str) -> BTreeMap<String, Retry> {
         .iter()
         .filter_map(|step| {
             let error = failed(&step.id)?;
-            let timeout_secs = TimedOut::of_error(error)
-                .filter(|_| step.availability.is_none())
-                .map(|timed_out| timed_out.timeout);
-            let doubled = if timeout_secs.is_some() { 2 } else { 1 };
-            let (kind, mode, time_factor, try_number) = match (&queued, &automatic) {
+            let timed_out = TimedOut::of_error(error).filter(|_| step.availability.is_none());
+            let timeout_secs = timed_out.as_ref().map(|timed_out| timed_out.timeout);
+            // An automatic resume's timeout, and the one a resume is offered with.
+            let doubled = timed_out.as_ref().map(TimedOut::doubled);
+            let (kind, mode, next_timeout_secs, try_number) = match (&queued, &automatic) {
                 (Some(queued), _) => {
-                    let (mode, factor) = match queued.ask.steps.get(&step.id) {
-                        Some(GoOn::SendBack) => (RetryMode::SendBack, 1),
+                    let (mode, next) = match queued.ask.steps.get(&step.id) {
+                        Some(GoOn::SendBack) => (RetryMode::SendBack, None),
                         Some(GoOn::Again {
                             timeout: Some(timeout),
                             ..
-                        }) => (RetryMode::Again, factor_of(timeout, timeout_secs)),
-                        _ => (RetryMode::Again, 1),
+                        }) => (
+                            RetryMode::Again,
+                            timeout_secs.and(crate::plan::parse_timeout(timeout).ok()),
+                        ),
+                        _ => (RetryMode::Again, None),
                     };
-                    (RetryKind::Queued, mode, factor, None)
+                    (RetryKind::Queued, mode, next, None)
                 }
                 (None, Some((automatic, _))) => (
                     RetryKind::Automatic,
@@ -124,10 +138,13 @@ pub fn of_going(profile: &Profile, id: &str) -> BTreeMap<String, Retry> {
             };
             let retry = Retry {
                 kind,
+                run: id.to_owned(),
                 waits_for: waits_for.clone(),
                 mode,
-                time_factor,
+                send_back: queued::send_back(&plan, step, &going.finished).unwrap_or_default(),
+                time_factor: factor_of(next_timeout_secs, timeout_secs),
                 timeout_secs,
+                next_timeout_secs,
                 automatic_n: try_number,
                 automatic_of: try_number.map(|_| AUTO_TRIES),
             };
@@ -137,11 +154,11 @@ pub fn of_going(profile: &Profile, id: &str) -> BTreeMap<String, Retry> {
 }
 
 /// How many times `cancelled` (the timeout that cancelled a step, in seconds) the timeout
-/// `asked` is, rounded and at least 1; 1 when either is unknown.
-fn factor_of(asked: &str, cancelled: Option<u64>) -> u64 {
-    match (crate::plan::parse_timeout(asked), cancelled) {
-        (Ok(asked), Some(cancelled)) if cancelled > 0 => {
-            (asked.saturating_add(cancelled / 2) / cancelled).max(1)
+/// `next` is, rounded and at least 1; 1 when either is unknown.
+fn factor_of(next: Option<u64>, cancelled: Option<u64>) -> u64 {
+    match (next, cancelled) {
+        (Some(next), Some(cancelled)) if cancelled > 0 => {
+            (next.saturating_add(cancelled / 2) / cancelled).max(1)
         }
         _ => 1,
     }
@@ -235,5 +252,45 @@ mod tests {
             retries(json!({ "how": "again" })),
             (queued(RetryMode::Again, 1), queued(RetryMode::Again, 1))
         );
+    }
+
+    /// Issue #2961: a failed step's retry says the timeout it runs again with, which its time
+    /// factor only rounds: an automatic resume's twice the timeout that cancelled it, at most 7
+    /// days, so less than twice a timeout of 5 days; or the timeout a queued resume asks, here
+    /// half as much again.
+    #[test]
+    fn a_retry_says_the_timeout_it_runs_again_with() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let dir = profile.runs_in_progress_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let timed_out = |timeout: &str| {
+            json!({
+                "status": "failed",
+                "error": format!("cancelled: it took longer than its timeout={timeout}"),
+            })
+        };
+        let kept = json!({
+            "run_id": "r1",
+            "text": "a @w:app timeout=1h Do it\nb @w:app timeout=5d That too\nc @w:app Then this",
+            "finished": { "a": timed_out("1h"), "b": timed_out("5d") },
+        });
+        std::fs::write(dir.join("1.json"), kept.to_string()).unwrap();
+        let shown = |r: &Retry| (r.kind, r.next_timeout_secs, r.time_factor, r.run.clone());
+        let retries = of_going(&profile, "r1");
+        let automatic = |next, factor| (RetryKind::Automatic, Some(next), factor, "r1".into());
+        assert_eq!(shown(&retries["a"]), automatic(2 * 3600, 2));
+        assert_eq!(shown(&retries["b"]), automatic(7 * 86400, 1));
+
+        std::fs::create_dir_all(profile.runs_dir().join("r1")).unwrap();
+        let queued = json!({
+            "run": "r1",
+            "ask": { "steps": { "a": { "how": "again", "timeout": "90m" } } },
+            "queued_unix": 1,
+        });
+        let file = profile.runs_dir().join("r1").join("queued-resume.json");
+        std::fs::write(file, queued.to_string()).unwrap();
+        let a = &of_going(&profile, "r1")["a"];
+        assert_eq!(shown(a), (RetryKind::Queued, Some(90 * 60), 2, "r1".into()));
     }
 }

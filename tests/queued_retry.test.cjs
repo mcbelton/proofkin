@@ -59,12 +59,15 @@ $("#resume-form").reset = () => {
 sandbox.initResumeDialog();
 
 // Plan 5 (#2813): close ran into its timeout after build; add still runs; cleanup was skipped
-// behind close. The run is r5.
+// behind close. The run is r5, which its steps' cards don't link to while it goes on: their
+// retries name it.
 const step = (id, name, status, more = {}) => ({
-  id, plan: 5, step: name, status, run: "r5", provider: "copilot", target: "belton-devbox", started_ms: 1, ...more,
+  id, plan: 5, step: name, status, provider: "copilot", target: "belton-devbox", started_ms: 1, ...more,
 });
 const timedOut = "cancelled: it took longer than its timeout=75m: it ran 75 min and had waited 0 s";
-const retry = (kind, more = {}) => ({ kind, waits_for: ["add"], mode: "again", time_factor: 2, timeout_secs: 4500, ...more });
+const retry = (kind, more = {}) => ({
+  kind, run: "r5", waits_for: ["add"], mode: "again", time_factor: 2, timeout_secs: 4500, send_back: ["build"], ...more,
+});
 function plan(closeRetry, more = {}) {
   sandbox.state.tasks = [
     step(1, "build", "done", { finished_ms: 2 }),
@@ -96,6 +99,13 @@ async function automaticCases() {
   plan(retry("automatic", { waits_for: ["add", "docs"], time_factor: 1, automatic_n: 2, automatic_of: 2 }),
     { extra: [step(5, "docs", "running")] });
   assert.equal(words(line()), "Tries again when add and docs end (automatic resume 2 of 2)");
+
+  // The timeout it runs again with, as the agent says: a whole multiple of the one it timed
+  // out after in words, else itself, as when 7 days cap twice 5 days.
+  plan(retry("automatic", { time_factor: 1, timeout_secs: 5 * 86400, next_timeout_secs: 7 * 86400, automatic_n: 1, automatic_of: 2 }));
+  assert.equal(words(line()), "Tries again when add ends (automatic resume 1 of 2), with timeout=7d");
+  plan(retry("automatic", { time_factor: 1, next_timeout_secs: 13500, automatic_n: 1, automatic_of: 2 }));
+  assert.equal(words(line()), "Tries again when add ends (automatic resume 1 of 2), with three times the time");
 
   // Another failed step that nothing follows still needs its owner.
   plan(retry("automatic", { automatic_n: 1, automatic_of: 2 }),
@@ -173,6 +183,22 @@ async function offerCases() {
   assert.deepEqual(await queue(), { steps: { close: { how: "send_back" } } });
   assert.equal(words(line()), "Queued: sends its work back when add ends");
 
+  // The same time is the timeout it timed out after, said, not the plan's, which an automatic
+  // resume may have raised it from.
+  plan(retry("offer"));
+  await fire(buttons()[0], "click");
+  $("#resume-queue-time").value = "1";
+  await fire($("#resume-queue-time"), "change");
+  assert.deepEqual(await queue(), { steps: { close: { how: "again", timeout: "75m" } } });
+  assert.equal(words(line()), "Queued: tries again when add ends");
+
+  // Its work can't be sent back where no model step before it made work: it only runs again.
+  plan(retry("offer", { send_back: undefined }));
+  await fire(buttons()[0], "click");
+  assert.deepEqual($("#resume-failed").querySelectorAll('input[type="radio"]'), []);
+  assert.ok($("#resume-queue-time"));
+  assert.deepEqual(await queue(), { steps: { close: { how: "again", timeout: "150m" } } });
+
   // The agent refuses: its words show in the dialog, which stays open with the choices made.
   plan(retry("offer"));
   await fire(buttons()[0], "click");
@@ -189,7 +215,7 @@ async function offerCases() {
 
   // Two failed steps offer it: the step is picked, and a step not its timeout cancelled, with
   // no step before it, only runs again, with the time it had.
-  plan(retry("offer"), { extra: [step(5, "lint", "failed", { finished_ms: 3, retry: retry("offer", { time_factor: 1, timeout_secs: undefined }) })] });
+  plan(retry("offer"), { extra: [step(5, "lint", "failed", { finished_ms: 3, retry: retry("offer", { time_factor: 1, timeout_secs: undefined, send_back: undefined }) })] });
   await fire(buttons()[0], "click");
   const pick = $("#resume-queue-step");
   assert.deepEqual(pick.querySelectorAll("option").map((o) => o.value), ["close", "lint"]);

@@ -353,17 +353,24 @@ function stepRetryChoice(task, progress, runs) {
   return { kind: "resume", url, body: {}, ...(findings ? { findings } : {}) };
 }
 
-/** What a failed step does while its run goes on (#2961), from its `retry` ({ kind, waits_for,
- * mode, time_factor, timeout_secs, automatic_n, automatic_of }): an automatic resume follows
- * it, a resume its owner queued does, or it offers Try again when the run stops, which queues
- * one. */
+/** What a failed step does while its run goes on (#2961), from its `retry` ({ kind, run,
+ * waits_for, mode, time_factor, timeout_secs, next_timeout_secs, send_back, automatic_n,
+ * automatic_of }): an automatic resume follows it, a resume its owner queued does, or it offers
+ * Try again when the run stops, which queues one. The run is the retry's own, as a step card
+ * of a run still going has no saved run yet. */
 function stepRetryWhileGoing(task) {
   const retry = task.retry;
-  if (retry?.kind === "automatic" || retry?.kind === "queued") return { kind: retry.kind, retry };
-  if (retry?.kind === "offer" && task.run) {
-    return { kind: "queue", retry, url: `/api/runs/${encodeURIComponent(task.run)}/queued-resume` };
-  }
+  const run = stepRetryRun(task);
+  const url = run ? `/api/runs/${encodeURIComponent(run)}/queued-resume` : undefined;
+  if (retry?.kind === "automatic") return { kind: retry.kind, retry };
+  if (retry?.kind === "queued") return { kind: retry.kind, retry, run, url };
+  if (retry?.kind === "offer" && run) return { kind: "queue", retry, run, url };
   return { kind: "unavailable", reason: "The run is still going. You can try again once it stops." };
+}
+
+/** The run a failed step's retry resumes: the one going, which its card has no link to yet. */
+function stepRetryRun(task) {
+  return task.retry?.run ?? task.run;
 }
 
 /** Steps `ids` as parts of a line, each in code: "a", "a and b", "a, b and c". */
@@ -382,12 +389,19 @@ function stepRetryWhen(retry) {
   return ["when ", ...stepRetryNames(ids), ids.length === 1 ? " ends" : " end"];
 }
 
-/** The more time a retry gives its step: ", with twice the time"; none for the same. */
+/** The more time a retry gives its step, from the timeout it runs again with against the one
+ * it timed out after: ", with twice the time", ", with timeout=2d" when that isn't a whole
+ * multiple (as with the 7 day cap); none for the same time. */
 function stepRetryMoreTime(retry) {
-  const factor = Number(retry.time_factor);
+  const next = Number(retry.next_timeout_secs);
+  const before = Number(retry.timeout_secs);
+  const factor = next > 0 && before > 0 ? next / before : Number(retry.time_factor);
   if (!(factor > 1)) return "";
-  const words = { 2: "twice", 3: "three times", 4: "four times" }[factor] ?? `${factor} times`;
-  return `, with ${words} the time`;
+  if (Number.isInteger(factor)) {
+    const words = { 2: "twice", 3: "three times", 4: "four times" }[factor] ?? `${factor} times`;
+    return `, with ${words} the time`;
+  }
+  return typeof resumeTimeoutText === "function" ? `, with timeout=${resumeTimeoutText(next)}` : "";
 }
 
 /** What a retry does: the step runs again, or sends its work back to the steps before it. */
@@ -421,7 +435,7 @@ function stepRetryWhileGoingParts(choice) {
 function stepRetryWhileGoingNode(t, choice) {
   const line = el("p", { class: "task-meta step-retry-line", role: "status" }, ...stepRetryWhileGoingParts(choice));
   if (choice.kind === "automatic") return line;
-  const key = `queued:${t.run}`;
+  const key = `queued:${choice.run}`;
   const busy = stepRetryRequests.has(key);
   const button = choice.kind === "queued"
     ? el("button", {
@@ -444,7 +458,8 @@ function stepRetryWhileGoingNode(t, choice) {
 /** Cancels the resume queued for failed step `t`'s run (#2961), with Cancel retry busy
  * meanwhile; the agent's refusal shows on the card. */
 async function cancelQueuedRetry(t, choice) {
-  const key = `queued:${t.run}`;
+  const run = choice.run ?? stepRetryRun(t);
+  const key = `queued:${run}`;
   if (stepRetryRequests.has(key)) return;
   const focused = document.activeElement?.getAttribute?.("data-step-retry") === key;
   const refocus = () => {
@@ -455,10 +470,10 @@ async function cancelQueuedRetry(t, choice) {
   renderTasks();
   refocus();
   try {
-    const result = await api(choice.url ?? `/api/runs/${encodeURIComponent(t.run)}/queued-resume`, { method: "DELETE" });
+    const result = await api(choice.url ?? `/api/runs/${encodeURIComponent(run)}/queued-resume`, { method: "DELETE" });
     // Until the agent's next word on its steps: the run's queued retries are offered again.
     for (const s of state.tasks ?? []) {
-      if (s.plan === t.plan && s.retry?.kind === "queued") s.retry = { ...s.retry, kind: "offer" };
+      if (stepRetryRun(s) === run && s.retry?.kind === "queued") s.retry = { ...s.retry, kind: "offer" };
     }
     toast(result?.message ?? `Cancelled the retry of step ${t.step}: plan ${t.plan}'s run isn't resumed when it stops.`);
   } catch (err) {

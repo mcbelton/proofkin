@@ -105,7 +105,13 @@ fn going_runs(s: &AppState) -> Vec<(String, HashMap<String, u64>)> {
         .collect()
 }
 
+/// Held while a run's retries are worked out and shown: each shows what is stored when it
+/// is worked out, so one worked out before a resume was queued or cancelled can't show over
+/// one worked out after.
+static SHOWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn show(s: &AppState, id: &str, steps: &HashMap<String, u64>) {
+    let _showing = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
     let retries = crate::resume::retries::of_going(&s.profile_now(), id);
     for (step, task) in steps {
         let retry = retries.get(step).cloned();
@@ -122,10 +128,43 @@ fn show(s: &AppState, id: &str, steps: &HashMap<String, u64>) {
     }
 }
 
+/// How often the boss looks for a change to its owner's settings, as `proofkin plan
+/// auto-resume` makes to its automatic resumes without telling it.
+const SETTING_EVERY: Duration = Duration::from_secs(5);
+
+/// Shows again what happens next to the failed steps of the runs going when the owner's
+/// settings file changes, as the command line changes the automatic resumes setting outside
+/// `PUT /api/plans/auto-resume`, until the agent stops. Any change of the file counts, not
+/// only of the setting read last: the setting turned off on the page and on again from the
+/// command line between two looks still shows again.
+pub(super) fn follow_setting(s: &AppState) {
+    let s = s.clone();
+    let file = s.info.profile.dir.join("profile.json");
+    let changed = move || std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+    tokio::spawn(async move {
+        let mut seen = changed();
+        let follow = async {
+            loop {
+                tokio::time::sleep(SETTING_EVERY).await;
+                let now = changed();
+                if now != seen {
+                    seen = now;
+                    show_all_retries(&s);
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = s.agent.wait_stopped() => {}
+            _ = follow => {}
+        }
+    });
+}
+
 /// Run `run` ended and was saved: makes the resume queued for it, as the Resume dialog would.
 /// True when one was queued, which takes the place of its automatic resume.
 pub(super) fn run_ended(s: &AppState, run: &RunRecord) -> bool {
-    match queued::take(&s.info.profile, run) {
+    match queued::to_make(&s.info.profile, run) {
         Ok(Some(ask)) => {
             make(s, run.id.clone(), ask);
             true
@@ -141,7 +180,8 @@ pub(super) fn run_ended(s: &AppState, run: &RunRecord) -> bool {
     }
 }
 
-/// Makes the queued resumes of runs that ended while the boss was stopped, as it starts.
+/// Makes the queued resumes of runs that ended while the boss was stopped, as it starts. One
+/// a run resumes already, kept or still going, is queued no longer.
 pub(super) fn restore(s: &AppState) {
     let profile = &s.info.profile;
     let resumed: Vec<String> = RunRecord::list(&profile.runs_dir())
@@ -149,42 +189,107 @@ pub(super) fn restore(s: &AppState) {
         .into_iter()
         .filter_map(|run| run.resumes)
         .collect();
+    let progress = profile.runs_in_progress_dir();
     for run in queued::left_over(profile) {
-        let ask = match queued::take(profile, &run) {
-            Ok(ask) => ask,
-            Err(e) => {
+        if resumed.contains(&run.id) || crate::resume::still_going(&progress, &run.id).is_some() {
+            if let Err(e) = queued::cancel(profile, &run.id) {
                 s.system(
                     "warn",
-                    format!("Could not read the queued resume of run {}: {e:#}", run.id),
+                    format!("Could not clear the queued resume of run {}: {e:#}", run.id),
                 );
-                continue;
             }
-        };
-        if let Some(ask) = ask.filter(|_| !resumed.contains(&run.id)) {
-            make(s, run.id, ask);
+            continue;
+        }
+        match queued::to_make(profile, &run) {
+            Ok(Some(ask)) => make(s, run.id, ask),
+            Ok(None) => {}
+            Err(e) => s.system(
+                "warn",
+                format!("Could not read the queued resume of run {}: {e:#}", run.id),
+            ),
         }
     }
 }
 
+/// How long the boss tries again to make a queued resume refused for now, as while the peers
+/// its steps need are away, before it leaves the run to its owner.
+const MAKE_WAIT: Duration = Duration::from_secs(60 * 60);
+/// How long it waits before it tries again.
+const MAKE_EVERY: Duration = Duration::from_secs(30);
+
+/// Makes the resume queued for run `id`, which stopped, as `ask` asks. Refused for now, it is
+/// tried again until [`MAKE_WAIT`] has passed; refused for good, or then, it is given up and
+/// the run needs its owner. It stays queued meanwhile, and for the next start if the agent
+/// stops first, until the run that resumes it is kept.
 fn make(s: &AppState, id: String, ask: crate::resume::Ask) {
     let s = s.clone();
     tokio::spawn(async move {
-        match resume_run_for(&s, &id, &ask, None).await {
-            Ok(Json(started)) => s.system(
-                "info",
-                format!(
-                    "Made the resume queued for run {id}: run {}",
-                    started["run"].as_str().unwrap_or("?")
-                ),
-            ),
-            Err((_, Json(error))) => {
-                let why = error["error"].as_str().unwrap_or("it was refused");
+        let agent = s.agent.clone();
+        tokio::select! {
+            biased;
+            _ = agent.wait_stopped() => {}
+            _ = make_until(&s, &id, &ask) => {}
+        }
+    });
+}
+
+async fn make_until(s: &AppState, id: &str, ask: &crate::resume::Ask) {
+    let deadline = tokio::time::Instant::now() + MAKE_WAIT;
+    let mut told = false;
+    loop {
+        let why = match resume_run_for(s, id, ask, None).await {
+            Ok(Json(started)) => {
+                s.system(
+                    "info",
+                    format!(
+                        "Made the resume queued for run {id}: run {}",
+                        started["run"].as_str().unwrap_or("?")
+                    ),
+                );
+                return;
+            }
+            Err((_, Json(error))) => error["error"]
+                .as_str()
+                .unwrap_or("it was refused")
+                .to_owned(),
+        };
+        let profile = s.profile_now();
+        // Its owner resumed the run or cancelled it meanwhile.
+        if !matches!(queued::queued(&profile, id), Ok(Some(_))) {
+            return;
+        }
+        let taken = crate::resume::still_going(&profile.runs_in_progress_dir(), id).is_some()
+            || RunRecord::list(&profile.runs_dir())
+                .unwrap_or_default()
+                .iter()
+                .any(|run| run.resumes.as_deref() == Some(id));
+        // What it asks doesn't fit the run's record: trying again changes nothing.
+        let lasting = taken
+            || crate::resume::prepare_profile(&profile, id, &s.agent.id().to_string(), ask)
+                .is_err();
+        if lasting || tokio::time::Instant::now() >= deadline {
+            if let Err(e) = queued::cancel(&profile, id) {
+                s.system(
+                    "warn",
+                    format!("Could not clear the queued resume of run {id}: {e:#}"),
+                );
+            }
+            if !taken {
                 s.system(
                     "warn",
                     format!("run {id} needs the owner: could not make its queued resume: {why}"),
                 );
-                s.send(json!({ "type": "runs" }));
             }
+            s.send(json!({ "type": "runs" }));
+            return;
         }
-    });
+        if !told {
+            told = true;
+            s.system(
+                "info",
+                format!("Could not make the resume queued for run {id} yet, trying again: {why}"),
+            );
+        }
+        tokio::time::sleep(MAKE_EVERY).await;
+    }
 }

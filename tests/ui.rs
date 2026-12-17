@@ -11502,10 +11502,12 @@ async fn timed_out_step_resumes_automatically_when_independent_step_ends() {
         retry,
         json!({
             "kind": "automatic",
+            "run": run.id,
             "waits_for": ["hold"],
             "mode": "again",
             "time_factor": 2,
             "timeout_secs": 1,
+            "next_timeout_secs": 2,
             "automatic_n": 1,
             "automatic_of": 2,
         })
@@ -11545,7 +11547,8 @@ async fn timed_out_step_resumes_automatically_when_independent_step_ends() {
 /// Issue #2961: when no automatic resume follows, here as the owner turned automatic resumes
 /// off while the run goes on, a failed step's retry offers a resume and the plan is in Needs
 /// you. A resume its owner queues then takes it out, saying how the step goes on (again, with
-/// three times its timeout); cancelling that resume offers one again.
+/// three times its timeout); cancelling that resume offers one again. Turning automatic resumes
+/// on again outside the page, as the command line does, has the card say it resumes by itself.
 #[tokio::test]
 async fn retry_offers_queue_when_no_automatic_resume_follows() {
     let run = RetryRun::start().await;
@@ -11561,10 +11564,12 @@ async fn retry_offers_queue_when_no_automatic_resume_follows() {
     assert_eq!(setting.status, 200, "{}", setting.body);
     let offer = json!({
         "kind": "offer",
+        "run": run.id,
         "waits_for": ["hold"],
         "mode": "again",
         "time_factor": 2,
         "timeout_secs": 1,
+        "next_timeout_secs": 2,
     });
     assert_eq!(run.retry("offer").await, offer);
     assert_eq!(run.groups().await.0, "needs");
@@ -11577,10 +11582,12 @@ async fn retry_offers_queue_when_no_automatic_resume_follows() {
         run.retry("queued").await,
         json!({
             "kind": "queued",
+            "run": run.id,
             "waits_for": ["hold"],
             "mode": "again",
             "time_factor": 3,
             "timeout_secs": 1,
+            "next_timeout_secs": 3,
         })
     );
     assert_ne!(run.groups().await.0, "needs");
@@ -11589,6 +11596,12 @@ async fn retry_offers_queue_when_no_automatic_resume_follows() {
     assert_eq!(cancelled.status, 200, "{}", cancelled.body);
     assert_eq!(run.retry("offer").await, offer);
     assert_eq!(run.groups().await.0, "needs");
+
+    // Turned on again outside the page, as `proofkin plan auto-resume on` does: the boss
+    // resumes the run by itself once more, and the card says so.
+    run.profile.set_auto_resume(true).unwrap();
+    assert_eq!(run.retry("automatic").await["automatic_n"], 1);
+    assert_ne!(run.groups().await.0, "needs");
     run.stop().await;
 }
 

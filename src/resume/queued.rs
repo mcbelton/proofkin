@@ -11,8 +11,10 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{Ask, GoOn, parse_on, send_back_to, timeout_of};
-use crate::plan::{Plan, StepState};
+use super::{
+    Ask, ContinuedPull, GoOn, can_retarget, committed, parse_on, send_back_to, timeout_of,
+};
+use crate::plan::{Plan, Step, StepState, Target};
 use crate::profile::Profile;
 use crate::runs::{RunRecord, unix_now};
 
@@ -105,7 +107,7 @@ pub fn queue(profile: &Profile, id: &str, ask: Ask) -> Result<QueuedResume, Refu
             Refused::Missing
         });
     };
-    check(&going, &ask).map_err(Refused::Bad)?;
+    check(profile, &going, &ask).map_err(Refused::Bad)?;
     let queued = QueuedResume {
         run: id.to_owned(),
         ask,
@@ -122,15 +124,18 @@ pub fn queue(profile: &Profile, id: &str, ask: Ask) -> Result<QueuedResume, Refu
     Ok(queued)
 }
 
-/// Whether `ask` fits the run `going`: it names at least one step, each failed there, with
-/// a place and timeout written as the Resume dialog writes them. The rest is checked when the
+/// Whether `ask` fits the run `going` of `profile`: it names at least one step, each failed
+/// there, with a place and timeout written as the Resume dialog writes them, and each moves or
+/// sends its work back only as the resume lets it (see [`super::prepare`]). Refused now rather
+/// than once the run ends, when no one is there to choose again. The rest is checked when the
 /// resume is made, against the run's record.
-fn check(going: &Going, ask: &Ask) -> Result<()> {
+fn check(profile: &Profile, going: &Going, ask: &Ask) -> Result<()> {
     if ask.steps.is_empty() {
         bail!("say which failed step to try again");
     }
     ask.note()?;
     let plan = Plan::parse(&going.text).context("the run's plan doesn't parse now")?;
+    let mut receipts = crate::pulls::retry::for_run(profile, &going.run_id)?;
     for (id, go_on) in &ask.steps {
         let step = plan
             .steps
@@ -143,22 +148,55 @@ fn check(going: &Going, ask: &Ask) -> Result<()> {
         match go_on {
             GoOn::Again { on, timeout } => {
                 if let Some(on) = on {
-                    parse_on(on)?;
+                    // It follows the pull request it opened.
+                    let pull = receipts.remove(id).is_some_and(|receipt| {
+                        ContinuedPull::from_receipt(&plan, step, &going.finished, receipt).is_some()
+                    });
+                    if !pull && !can_retarget(step, going.finished.get(id)) {
+                        bail!(
+                            "step {id} runs where the plan puts it: only a model, team, unsent pull request step, or step with a recorded open pull request runs on another peer or folder"
+                        );
+                    }
+                    let (target, _) = parse_on(on)?;
+                    if pull && !matches!(target, Target::Peer(_)) {
+                        bail!("step {id} needs a peer with the same repository, not a squad");
+                    }
                 }
                 if let Some(timeout) = timeout {
                     timeout_of(step, timeout)?;
                 }
             }
-            // Refused now rather than once the run ends, when no one is there to choose again.
-            GoOn::SendBack if send_back_to(&plan, step, &going.finished).is_empty() => {
-                bail!(
-                    "step {id} can't send its work back: no model step before it made any work (run it again instead)"
-                );
+            GoOn::SendBack => {
+                send_back(&plan, step, &going.finished)?;
             }
-            GoOn::SendBack => {}
         }
     }
     Ok(())
+}
+
+/// The steps failed step `step` of `plan` sends its work back to, its run's steps having ended
+/// as `finished` says; refused as the resume refuses it: when no model step before it made
+/// work, or when it never reached a peer though that work was committed (it found nothing in
+/// it).
+pub(super) fn send_back(
+    plan: &Plan,
+    step: &Step,
+    finished: &BTreeMap<String, StepState>,
+) -> Result<Vec<String>> {
+    let id = &step.id;
+    let targets = send_back_to(plan, step, finished);
+    if targets.is_empty() {
+        bail!(
+            "step {id} can't send its work back: no model step before it made any work (run it again instead)"
+        );
+    }
+    let unreached = matches!(finished.get(id), Some(StepState::Failed { peer: None, .. }));
+    if unreached && targets.iter().any(|target| committed(finished.get(target))) {
+        bail!(
+            "step {id} never reached a peer, so it found nothing in the work before it (run it again instead)"
+        );
+    }
+    Ok(targets)
 }
 
 /// Cancels the resume queued for run `id`; false if none was.
@@ -175,21 +213,22 @@ fn remove(profile: &Profile, id: &str) -> Result<bool> {
     }
 }
 
-/// Takes the resume queued for run `id` once it has ended (`run`, its saved record): the
-/// resume to make, or none if none was queued or its owner cancelled the run, which drops
-/// it. Either way it is queued no longer.
-pub fn take(profile: &Profile, run: &RunRecord) -> Result<Option<Ask>> {
+/// The resume queued for run `id` to make once it has ended (`run`, its saved record), or none
+/// if none was queued or its owner cancelled the run, which drops it. One to make stays queued,
+/// across a restart of the boss, until the run that resumes it is kept (see
+/// `ui::plan_runs::start_resumed`), or it is given up ([`cancel`]).
+pub fn to_make(profile: &Profile, run: &RunRecord) -> Result<Option<Ask>> {
     let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let queued = queued(profile, &run.id);
-    remove(profile, &run.id)?;
-    Ok(queued?
-        .filter(|_| !run.cancelled())
-        .map(|queued| queued.ask))
+    if run.cancelled() {
+        remove(profile, &run.id)?;
+        return Ok(None);
+    }
+    Ok(queued(profile, &run.id)?.map(|queued| queued.ask))
 }
 
 /// The runs with a queued resume that ended while the boss wasn't there to make it (it
-/// stopped between saving the run and making its resume): each has a saved record and no
-/// checkpoint left.
+/// stopped before the run that resumes it was kept): each has a saved record and no
+/// checkpoint of its own left.
 pub fn left_over(profile: &Profile) -> Vec<RunRecord> {
     let dir = profile.runs_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -202,4 +241,120 @@ pub fn left_over(profile: &Profile) -> Vec<RunRecord> {
         .filter(|id| path(profile, id).is_file() && going(&progress, id).is_none())
         .filter_map(|id| RunRecord::load(&dir, &id).ok().filter(|run| run.id == id))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::evidence::{Evidence, EvidenceKind, GitCommit};
+
+    /// Issue #2961: a resume queued while its run goes on is refused at once when the resume
+    /// made once the run ends would refuse it, while its owner can still choose again: a failed
+    /// sign-off moved to another peer, or the work before a step sent back though the step
+    /// never reached a peer to find anything in it, that work being committed.
+    #[test]
+    fn queue_refuses_what_the_resume_would_refuse() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let dir = profile.runs_in_progress_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = iroh::SecretKey::generate().public();
+        let mut evidence = Evidence::new(EvidenceKind::Task, "w", key, key, 1);
+        evidence.git = Some(GitCommit {
+            branch: "p2p/boss/work".into(),
+            base: "base".into(),
+            commit: Some("c-work".into()),
+            files: vec!["work.rs".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        let made = StepState::Done {
+            peer: "w".into(),
+            output: "made it".into(),
+            evidence: Some(evidence),
+            verified: true,
+            patch: Some("the work".into()),
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let refused = |check: Option<&str>, ask: serde_json::Value| {
+            let kept = json!({
+                "run_id": "r1",
+                "text": "work @w:app Do it\n\
+                         check after work @w:app apply=work Check it\n\
+                         ok approve @me Sign it",
+                "finished": {
+                    "work": made,
+                    "check": StepState::failed(check.map(str::to_owned), "it broke".into()),
+                    "ok": StepState::failed(None, "not approved".into()),
+                },
+            });
+            std::fs::write(dir.join("1.json"), kept.to_string()).unwrap();
+            let ask = serde_json::from_value(ask).unwrap();
+            match queue(&profile, "r1", ask) {
+                Err(Refused::Bad(e)) => Some(format!("{e:#}")),
+                Err(other) => panic!("{other:?}"),
+                Ok(_) => None,
+            }
+        };
+        let moved = json!({ "steps": { "ok": { "how": "again", "on": "@w" } } });
+        assert!(
+            refused(Some("w"), moved)
+                .unwrap()
+                .starts_with("step ok runs where the plan puts it")
+        );
+        let back = json!({ "steps": { "check": { "how": "send_back" } } });
+        assert_eq!(
+            refused(None, back.clone()).unwrap(),
+            "step check never reached a peer, so it found nothing in the work before it (run it again instead)"
+        );
+        assert_eq!(refused(Some("w"), back), None);
+        let again = json!({ "steps": { "check": { "how": "again", "on": "@v" } } });
+        assert_eq!(refused(Some("w"), again), None);
+    }
+
+    /// Issue #2961: a queued resume stays queued after its run ends, until the run that
+    /// resumes it is kept, so a restart of the boss or a resume refused for now loses nothing;
+    /// a run its owner cancelled drops it.
+    #[test]
+    fn queued_resume_stays_until_its_resume_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let text = "work @w:app Do it";
+        let plan = Plan::parse(text).unwrap();
+        let ended = |state: StepState| {
+            let states = BTreeMap::from([("work".to_owned(), state)]);
+            let mut run = RunRecord::new("boss", "b", text, &plan, &states, 1);
+            run.id = "r1".into();
+            run
+        };
+        let ask: Ask =
+            serde_json::from_value(json!({ "steps": { "work": { "how": "again" } } })).unwrap();
+        let queued = QueuedResume {
+            run: "r1".into(),
+            ask: ask.clone(),
+            queued_unix: 1,
+        };
+        let file = path(&profile, "r1");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(&queued).unwrap()).unwrap();
+
+        let failed = ended(StepState::failed(Some("w".into()), "it broke".into()));
+        assert_eq!(to_make(&profile, &failed).unwrap(), Some(ask.clone()));
+        assert_eq!(to_make(&profile, &failed).unwrap(), Some(ask));
+        assert!(file.is_file());
+
+        let cancelled = ended(StepState::Cancelled {
+            peer: None,
+            by: "me".into(),
+            why: None,
+        });
+        assert_eq!(to_make(&profile, &cancelled).unwrap(), None);
+        assert!(!file.exists());
+    }
 }

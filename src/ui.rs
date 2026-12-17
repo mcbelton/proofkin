@@ -1824,6 +1824,7 @@ async fn start_inner(
     stopped.steps = stopped.steps.saturating_sub(resume_plans(&shared));
     retries.restore();
     queued_resume::restore(&shared);
+    queued_resume::follow_setting(&shared);
     let stopped_note = stopped.note();
     if let Some(note) = &stopped_note {
         shared.system("warn", note.clone());
