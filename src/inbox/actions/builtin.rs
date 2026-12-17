@@ -36,16 +36,17 @@
 //! [`Gathered::Nothing`]), and its own rules may ask the owner's model a question of their own,
 //! on the handler's daily budget (see [`About::asking`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::ensure;
 use serde_json::{Map, Value};
 
-use super::act::Action;
+use super::act::{Action, Change};
 use super::assigned_work::AssignedWork;
 use super::handlers::{ActionKind, ActionPolicy, Follow, Handler, Mode};
-use crate::inbox::{Item, Ref, Request};
+use crate::inbox::{Item, Ref, Request, Triage};
 use crate::profile::Profile;
 use crate::repo_account::{Cli, CredentialStore};
 use crate::standin::Asking;
@@ -138,6 +139,55 @@ pub trait BuiltIn: Send + Sync {
     fn round(&self, _changed: &[&str], first: bool) -> Round {
         if first { Round::Nothing } else { Round::Counts }
     }
+
+    /// The only actions a handler made from it may take, when it allows only some (see
+    /// [`super::limits`]): a handler that takes another is refused, and so is any proposal of
+    /// another. Any action, by default.
+    fn allowed_actions(&self) -> Option<&'static [ActionKind]> {
+        None
+    }
+
+    /// Whether a handler made from it acts on its own only while the owner is away, even when
+    /// the owner set it to act always (see [`super::AutoWhen`]). Not by default.
+    fn auto_only_when_away(&self) -> bool {
+        false
+    }
+
+    /// Fails, saying why, unless its own rules keep `triage`, which names its kind, for a
+    /// request whose items Proofkin's rules let triage read are `items`, and whose repositories
+    /// catalog names `repos` (`host/slug`): such as a question about a repository triage named.
+    /// Triage then names no kind for the request, and says why. Any triage, by default.
+    fn check_triage(
+        &self,
+        _triage: &Triage,
+        _items: &[&Item],
+        _repos: &[String],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Why Proofkin refuses to make a change of `action` in `repo` whose text is `text` for a
+    /// handler made from it, of `profile`'s, if it does, whatever its policy: on its own or on
+    /// the owner's sign-off. By default, only for one that allows only some actions (see
+    /// [`BuiltIn::allowed_actions`]), by [`super::limits::refuses`].
+    fn refuses(
+        &self,
+        profile: &Profile,
+        action: ActionKind,
+        repo: Option<&str>,
+        text: &str,
+    ) -> Option<String> {
+        let allowed = self.allowed_actions()?;
+        super::limits::refuses(allowed, profile, action, repo, text)
+    }
+
+    /// The part of the text of `change`, drafted for a handler made from it, that
+    /// [`BuiltIn::refuses`] checks: all of it, by default. A built-in that puts data of its own
+    /// in a change's text, such as CI's logs under a plan's step, may leave that data out,
+    /// exactly as it put it there.
+    fn checked_text<'a>(&self, change: &'a Change) -> Cow<'a, str> {
+        Cow::Borrowed(&change.text)
+    }
 }
 
 /// What a change to what a follow follows is to its handler's built-in (see
@@ -191,6 +241,15 @@ pub struct Ruled {
     pub instructions: String,
     /// The proposals its own rules made, in order.
     pub proposals: Vec<Ruling>,
+    /// The replies its own rules wrote, after its proposals: each in the Teams thread or the
+    /// mail of the item it answers, by the policy of replying there, as [`Declined::reply`]
+    /// goes (see [`ReplyTo`]). One whose item can't be replied to is dropped, saying why.
+    pub replies: Vec<ReplyTo>,
+    /// Why its proposals and replies wait for the owner's sign-off, if they must, even where
+    /// their policy acts on its own, such as an answer whose task returned a change Proofkin
+    /// refused (see [`super::repo_question`]): each one's draft says why, in practice too
+    /// (see [`super::policies::ASKS`]).
+    pub asks: Option<String>,
     /// The actions only its own rules propose.
     pub own: Vec<ActionKind>,
     /// What it decided, in a sentence: the run's summary when no model says one.
@@ -304,12 +363,17 @@ pub struct Scope {
 }
 
 /// The built-in handlers Proofkin has: #2189's pull request reviews (see
-/// [`super::pr_review`]), whose reviews run as plans the agent's web UI starts, and #2193's
-/// assigned work (see [`AssignedWork`]).
+/// [`super::pr_review`]), whose reviews run as plans the agent's web UI starts, #2193's
+/// assigned work (see [`AssignedWork`]), and #2618's questions about a repository or a status
+/// and build failures on the owner's own pull requests (see [`super::limits`]), whose
+/// repository questions are answered by tasks the agent's web UI starts too.
 pub fn all() -> Vec<Arc<dyn BuiltIn>> {
     vec![
         Arc::new(super::pr_review::PrReview::served()),
         Arc::new(AssignedWork),
+        Arc::new(super::repo_question::RepoQuestion::served()),
+        Arc::new(super::status_question::StatusQuestion),
+        Arc::new(super::build_failure::BuildFailure),
     ]
 }
 

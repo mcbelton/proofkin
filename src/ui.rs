@@ -3498,6 +3498,55 @@ pub fn running_steps(
         })
 }
 
+/// A plan run going on now, as kept for a restart (see
+/// [`crate::profile::Profile::runs_in_progress_dir`]): what a status question in the Inbox reads
+/// of it (#2618).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoingPlan {
+    pub run_id: String,
+    /// The plan, as the web UI numbers it (a saved run's [`RunRecord::plan`]).
+    pub plan: u64,
+    /// The plan, as started.
+    pub text: String,
+    pub started: u64,
+    /// The issues it is tracked on.
+    pub tracked: Option<crate::tracker::TrackedRun>,
+    /// Its steps that ended, as they ended.
+    pub finished: std::collections::BTreeMap<String, StepState>,
+    /// Its running steps, each with the open pull request it follows, if any.
+    pub running: std::collections::BTreeMap<String, Option<crate::pulls::retry::PullRef>>,
+}
+
+/// The plan runs going on now that `dir` keeps (see
+/// [`crate::profile::Profile::runs_in_progress_dir`]), newest first.
+pub fn plans_going(dir: &std::path::Path) -> Vec<GoingPlan> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut going: Vec<GoingPlan> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
+        .map(|kept| GoingPlan {
+            run_id: kept.run_id,
+            plan: kept.plan,
+            text: kept.text,
+            started: kept.started,
+            tracked: kept.tracked,
+            finished: kept.finished,
+            running: kept
+                .running
+                .into_iter()
+                .map(|(step, (_, progress))| (step, progress.pull))
+                .collect(),
+        })
+        .collect();
+    going.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+    going
+}
+
 /// The plan steps the runs kept in `dir` for a restart still wait for at peers (see
 /// [`crate::profile::Profile::runs_in_progress_dir`]), each with its peer and task id: read
 /// from the runs' journals as this agent starts, before any run goes on, for its agent to name

@@ -37124,7 +37124,13 @@ fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_declin
 /// (follow.every_mins, budget.looks_per_day, settings.squad…) shows under that input, as a
 /// sentence, action names as their boxes say them; Start from fills what it covers unless the
 /// owner typed it, sent empty while it is the built-in's; a handler without skills says so in a
-/// hint. Each handler's card lists what it follows now (not what ended, nor another handler's),
+/// hint. Issue #2618: Start from offers repo-question, status-question and build-failure beside
+/// pr-review and assigned-work, each in a short line; each starts in practice with only its own
+/// actions (replies for the questions, a plan for a build failure), each policy's hint naming the
+/// repository it applies in, the plan's note saying when it may push to the pull request's
+/// branch, and When auto acts saying it acts on its own only while away; a kind of the owner's
+/// own offers every action again; Change… shows the same. Each handler's card lists what it
+/// follows now (not what ended, nor another handler's),
 /// each with where it stands, its next look and its deadline: Extend… gives it more time, and Stop
 /// asks first, shows a refusal in the agent's words, then drops it from the card. A digital
 /// worker's agent has no Inbox, and the card says so (tests/inbox_actions.test.cjs, run in node).

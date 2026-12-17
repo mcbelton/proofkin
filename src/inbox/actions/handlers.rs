@@ -840,6 +840,12 @@ impl Handler {
         }
         crate::standin::check_mcp(profile, &self.mcp, "handler").map_err(|e| ("mcp", e))?;
         self.check_actions().map_err(|e| ("actions", e))?;
+        if let Some(builtin) = self.builtin_in(builtins)
+            && let Some(allowed) = builtin.allowed_actions()
+        {
+            super::limits::check_actions(builtin.name(), allowed, self.actions.keys())
+                .map_err(|why| ("actions", anyhow!(why)))?;
+        }
         if let Some(follow) = &self.follow {
             follow.check()?;
             if let Some(builtin) = self.builtin_in(builtins) {
@@ -1276,7 +1282,9 @@ impl Handlers {
     /// with what it does and its policy when none is given, the policies, the places it may
     /// take requests in (see [`Where`]), the built-in handlers `builtins`, each with what a
     /// handler made from it starts with (its mode, actions and follow, and its own settings at
-    /// their defaults), and what forbids automatic approvals for `profile`, if anything does.
+    /// their defaults), the only actions it may take when it allows only some (null: any), and
+    /// whether its auto acts only while the owner is away; and what forbids automatic approvals
+    /// for `profile`, if anything does.
     pub fn to_json(&self, profile: &Profile, builtins: &[Arc<dyn BuiltIn>]) -> Value {
         let handlers: Vec<Value> = self
             .handlers
@@ -1301,6 +1309,12 @@ impl Handlers {
             .iter()
             .map(|builtin| {
                 let made = Handler::of_builtin(builtin.as_ref());
+                let allowed = builtin.allowed_actions().map(|allowed| {
+                    allowed
+                        .iter()
+                        .map(|action| action.name())
+                        .collect::<Vec<_>>()
+                });
                 json!({
                     "name": builtin.name(),
                     "kind": builtin.kind(),
@@ -1309,6 +1323,8 @@ impl Handlers {
                     "actions": made.actions,
                     "follow": made.follow,
                     "settings": builtin.defaults(),
+                    "allowed_actions": allowed,
+                    "auto_only_when_away": builtin.auto_only_when_away(),
                 })
             })
             .collect();

@@ -3353,6 +3353,29 @@ const INBOX_HANDLER_INPUTS = {
  * (#2189). */
 const INBOX_PR_REVIEW = "pr-review";
 
+/** What the dialog says of each built-in handler (#2618): what it does, in Start from, and,
+ * for one that acts in a single repository, which one its actions' policies apply in, and a
+ * note under an action's policy. A built-in it doesn't list says the line it covers. */
+const INBOX_BUILTIN_GUIDE = {
+  "pr-review": { short: "Reviews the pull requests you are asked to review" },
+  "assigned-work": { short: "Plans the issues and work items assigned to you" },
+  "repo-question": {
+    short: "Answers questions about one of your repositories",
+    repo: "the repository the question is about",
+  },
+  "status-question": {
+    short: "Answers where an issue, work item, pull request, plan or release stands",
+    repo: "the repository the question is about",
+  },
+  "build-failure": {
+    short: "Plans a fix when a check fails on a pull request you opened",
+    repo: "the pull request's repository",
+    notes: {
+      plan: "Your pull request's branch: Proofkin never pushes to it. A plan that starts opens its own pull request with the fix. Practice drafts the plan for you to grade, Ask waits for your sign-off, and Auto starts it on its own only while you are away.",
+    },
+  },
+};
+
 /** Whether a handler practices or is live, in words. */
 const INBOX_MODE_WORDS = {
   practice: "Practice: it drafts every change for you to grade",
@@ -3707,7 +3730,7 @@ function inboxHandlerFill(handler) {
   const builtins = answer.builtins ?? [];
   $("#inbox-handler-builtin-field").hidden = Boolean(handler) || !builtins.length;
   $("#inbox-handler-builtin").replaceChildren(el("option", { value: "", text: "A kind of your own" }),
-    ...builtins.map((b) => el("option", { value: b.name, text: `${b.name}: ${b.about}` })));
+    ...builtins.map((b) => el("option", { value: b.name, text: `${b.name}: ${INBOX_BUILTIN_GUIDE[b.name]?.short ?? b.about}` })));
   $("#inbox-handler-builtin").value = "";
   const kind = $("#inbox-handler-kind");
   kind.value = handler?.kind ?? "";
@@ -3721,7 +3744,7 @@ function inboxHandlerFill(handler) {
   $("#inbox-handler-instructions").value = handler?.instructions ?? "";
   inboxHandlerFillSkills(handler?.skills ?? []);
   inboxHandlerFillMcp(handler?.mcp ?? {});
-  inboxHandlerFillActions(handler?.actions ?? {});
+  inboxHandlerFillActions(handler?.actions ?? {}, handler?.builtin ? inboxBuiltin(handler.builtin) : null);
   const auto = handler?.auto ?? "away";
   for (const radio of document.querySelectorAll('#inbox-handler-form input[name="inbox-handler-auto"]')) radio.checked = radio.value === auto;
   inboxHandlerFillSettings(handler?.builtin ?? null, handler?.settings ?? {});
@@ -3925,27 +3948,52 @@ async function inboxHandlerRuleNow(seq) {
 
 /** The dialog's actions: one row for each action the agent lists, ticked with its policies where
  * the handler (`given`) takes it; an action not ticked shows its default policy once ticked,
- * approving at ask. */
-function inboxHandlerFillActions(given) {
+ * approving at ask. A handler made from a built-in that allows only some actions (`builtin`, as
+ * the agent lists it) shows only those, each saying which repository its policy applies in,
+ * and says when its auto acts only while the owner is away (#2618). */
+function inboxHandlerFillActions(given, builtin = null) {
   const forbidden = inboxState.handlers.auto_approvals_forbidden_by;
   const note = $("#inbox-handler-approve-forbidden");
   note.hidden = !forbidden;
   note.replaceChildren(...wholeWords(forbidden ? `Automatic approvals are forbidden by ${forbidden}: approving asks you, or is off, wherever it doesn't approve on its own already.` : ""));
-  $("#inbox-handler-actions").replaceChildren(...(inboxState.handlers.actions ?? []).map((info) => inboxHandlerActionRow(info, given[info.action])));
+  const allowed = builtin?.allowed_actions ?? null;
+  const offered = (inboxState.handlers.actions ?? []).filter((info) => !allowed || allowed.includes(info.action));
+  $("#inbox-handler-actions").replaceChildren(...offered.map((info) => inboxHandlerActionRow(info, given[info.action], builtin)));
+  $("#inbox-handler-auto-away").hidden = !builtin?.auto_only_when_away;
+}
+
+/** The actions the dialog's rows take now, with their policies and the repositories picked for
+ * their own, as a handler's actions are given. */
+function inboxHandlerTicked() {
+  const given = {};
+  for (const row of $("#inbox-handler-actions").children) {
+    if (!row.inputs?.take.checked) continue;
+    const repos = {};
+    for (const line of row.repos.children) if (line.inputs.repo.value) repos[line.inputs.repo.value] = line.inputs.policy.value;
+    given[row.dataset.action] = { policy: row.inputs.policy.value, repos };
+  }
+  return given;
 }
 
 /** Action `info`'s row (`{action, about, policy}`): ticked when the handler takes it, then its
- * policy where no repository has one of its own, each repository's own, and Add a repository. */
-function inboxHandlerActionRow(info, given) {
+ * policy where no repository has one of its own, each repository's own, and Add a repository.
+ * For a handler made from `builtin`, the hint says which repository its policy applies in, and
+ * its note for the action follows it, as the policy's description. */
+function inboxHandlerActionRow(info, given, builtin = null) {
   const name = info.action;
   const id = `inbox-handler-action-${name}`;
+  const guide = builtin ? INBOX_BUILTIN_GUIDE[builtin.name] ?? null : null;
   const take = el("input", {
     type: "checkbox", class: "inbox-handler-take", id: `${id}-take`, checked: Boolean(given), "aria-describedby": "inbox-handler-actions-error",
   });
   const policy = inboxHandlerPolicySelect(name, given?.policy ?? info.policy, false, null);
   policy.id = `${id}-policy`;
-  policy.setAttribute("aria-describedby", `${id}-policy-hint`);
+  const noteText = guide?.notes?.[name] ?? "";
+  policy.setAttribute("aria-describedby", [`${id}-policy-hint`, noteText ? `${id}-policy-note` : ""].filter(Boolean).join(" "));
   const ruleNote = inboxHandlerRuleNote(policy);
+  const hint = guide?.repo
+    ? `It applies in ${guide.repo}, unless that repository has a policy of its own below.`
+    : "Where no repository below has a policy of its own, and where a request names none.";
   const repos = el("div", { class: "pair-rows inbox-handler-repos", id: `${id}-repos` });
   for (const [repo, set] of Object.entries(given?.repos ?? {})) repos.append(inboxHandlerRepoRow(name, repo, set, set));
   const connected = (inboxState.repos ?? []).some((r) => r.connected);
@@ -3961,7 +4009,8 @@ function inboxHandlerActionRow(info, given) {
       el("label", { for: policy.id, text: "Its policy" }),
       policy,
       ruleNote,
-      el("span", { class: "muted small", id: `${id}-policy-hint`, text: "Where no repository below has a policy of its own, and where a request names none." })),
+      el("span", { class: "muted small", id: `${id}-policy-hint`, text: hint }),
+      noteText ? el("span", { class: "muted small", id: `${id}-policy-note`, text: noteText }) : null),
     repos,
     connected ? add : el("p", { class: "muted small", text: "Connect a repository to give it a policy of its own here." }));
   take.addEventListener("change", () => {
@@ -4051,10 +4100,12 @@ function inboxHandlerPickBuiltin() {
     kind.value = builtin.kind;
     kind.setAttribute("readonly", "");
     inboxHandlerFillMode(builtin.mode ?? "live");
-    inboxHandlerFillActions(builtin.actions ?? {});
+    inboxHandlerFillActions(builtin.actions ?? {}, builtin);
     inboxHandlerFillFollow(builtin.follow ?? null);
   } else {
     kind.removeAttribute("readonly");
+    // A kind of the owner's own may take any action again, keeping those ticked.
+    inboxHandlerFillActions(inboxHandlerTicked());
   }
   inboxHandlerFillSettings(builtin?.name ?? null, {});
 }

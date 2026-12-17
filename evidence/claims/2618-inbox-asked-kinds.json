@@ -1,0 +1,85 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-ASKED-KINDS-BUILT-IN",
+      "area": "inbox",
+      "claim": "Proofkin has three more Inbox handlers built in (#2618, src/inbox/actions/repo_question.rs, status_question.rs and build_failure.rs): repo-question, status-question and build-failure, each handling the kind of its name with no description of its own. A handler made from one starts in practice, with only its own actions, each at practice: a reply in Teams and to mail for the two questions, a plan for a build failure. Adding or changing one to take any other action is refused on the actions field, naming what it takes. Triage's catalog lists the three kinds with what each covers.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::the_question_and_build_failure_handlers_are_built_in_in_practice_with_only_their_actions",
+        "lib::inbox::actions::assigned_work::the_assigned_work_handler_is_built_in_and_triage_names_its_kind"
+      ]
+    },
+    {
+      "id": "INBOX-ASKED-KINDS-API",
+      "area": "inbox",
+      "claim": "The web UI's API lists each built-in handler with the only actions a handler made from it may take (allowed_actions: reply and reply-mail for repo-question and status-question, plan for build-failure, null for pr-review and assigned-work, which may take any) and whether its auto acts only while the owner is away (auto_only_when_away: true for the three of #2618).",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::the_question_and_build_failure_handlers_are_built_in_in_practice_with_only_their_actions"
+      ]
+    },
+    {
+      "id": "INBOX-ASKED-KINDS-UI",
+      "area": "inbox",
+      "claim": "Settings › Inbox › Add a handler… › Start from offers repo-question, status-question and build-failure beside pr-review and assigned-work, each with a short description (#2618, ui/inbox.js). Picking one fills its kind and what it covers, starts it in practice, and shows only its own actions, ticked at practice: replying in Teams and to the mail for the questions, a plan for a build failure. Each policy's hint names the repository it applies in (the one the question is about, or the pull request's), with Add a repository for a policy of its own; the plan's note says Proofkin never pushes to the pull request's branch, a plan that starts opens its own pull request, and Auto starts it only while the owner is away; and When auto acts says it acts on its own only while the owner is away. A kind of the owner's own offers every action again, keeping those ticked. Added with a repository's own plan policy, it is sent as the built-in's; Change… shows the same actions, policies and notes.",
+      "tests": [
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows"
+      ]
+    },
+    {
+      "id": "INBOX-ASKED-KINDS-TRIAGE",
+      "area": "inbox",
+      "claim": "Triage names the repo-question, status-question and build-failure kinds only as Proofkin's rules for each allow, whatever the model answered (#2618, triage::kind_rules); otherwise the request has no kind, keeps its verdict, and triage's why says which rule left it out. A repository question names a repository on for the Inbox, nothing outside those, and was asked in Teams or mail; a status question also names what it asks about: an issue, work item or pull request, a plan by its ID or a release by its version; a build failure names exactly one pull request, in the repository triage named.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::triage_names_the_question_and_build_failure_kinds_only_as_their_rules_allow"
+      ]
+    },
+    {
+      "id": "INBOX-ASKED-KINDS-LIMITS",
+      "area": "inbox",
+      "claim": "Proofkin enforces the limits of #2190 on these handlers on the server (#2618, src/inbox/actions/limits.rs), whatever the owner set and the model proposed. A change of theirs acts on its own only while the owner is away, even when the handler is set to act always, and otherwise waits for a sign-off. A change in a repository that isn't connected and on for the Inbox is refused, on its own and on a sign-off, and nothing is made. A plan that asks to approve or merge a pull request, go past the branch's rules, deploy or release, change secrets, permissions or collaborators, delete a repository, branch, release or tag, or force push is refused before it is drafted, naming what it asked for. A plan that only fixes the build is not refused.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_questions_reply_acts_on_its_own_only_while_away_and_only_in_a_repository_on_for_the_inbox",
+        "lib::inbox::actions::limits::plans_that_ask_for_an_operation_proofkin_must_not_do_are_named",
+        "lib::inbox::actions::limits::plans_that_only_fix_the_build_ask_for_nothing_forbidden"
+      ]
+    },
+    {
+      "id": "INBOX-BUILD-FAILURE-OWN-PULL-REQUESTS",
+      "area": "inbox",
+      "claim": "The build-failure handler (#2618), against a fake model, Work IQ and gh, reads the pull request with its repository's account before any model is asked. It takes a pull request only when it is open, was opened by one of the owner's accounts on a branch Proofkin's steps didn't make (p2p/..., proofkin/...), and a check failed on its head. Its model gets the pull request's title, branches, head and the checks that failed, as data: in an envelope of their own, with hidden characters stripped and a closing tag in the title neutralized, as the request's item is in its own. Its plan goes by its policy, in that repository. A pull request someone else opened, one on a Proofkin branch, and one whose checks passed are each refused, saying why, and no model is asked.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::the_build_failure_handler_plans_only_for_the_owners_own_pull_request_with_a_failed_check"
+      ]
+    },
+    {
+      "id": "INBOX-REPO-QUESTION-ANSWERS",
+      "area": "inbox",
+      "claim": "The repo-question handler (#2618, src/inbox/actions/repo_question.rs and repo_question/answer.rs), against a fake web UI that starts plans, answers a question through a read-only task on a member of the repository's squad (the squad its plan conventions name, in the folder linked to it), started once while the request waits, with no model of the owner's asked. The task's plan is one untracked `answer #squad:folder timeout=30m` step with no MCP server, Work IQ, agent, skill, issue, base or pull request, that says to change, commit and push nothing. The question reaches it only in an envelope, hidden characters stripped and counted and envelope tags neutralized, and nothing in it can add a step. The answer counts only with the task's own ID; it goes as a reply where the question was asked, by the reply policy (practice by default), citing the files the task read, only paths inside the repository and once each. A change the task returns anyway is refused: its patch is deleted from the run, and the reply waits for the owner's sign-off, even with auto set to act always while the owner is away, saying which files the refused change touched, and nothing is made.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_repository_question_is_answered_in_practice_by_a_read_only_task_citing_the_files_it_read",
+        "lib::inbox::actions::asked_kinds::a_change_the_answer_task_returns_is_refused_and_its_reply_waits_for_a_sign_off",
+        "lib::inbox::actions::asked_kinds::a_repository_questions_task_gets_its_thread_only_in_envelopes_without_hidden_characters",
+        "lib::inbox::actions::asked_kinds::a_questions_reply_acts_on_its_own_only_while_away_and_only_in_a_repository_on_for_the_inbox"
+      ]
+    },
+    {
+      "id": "INBOX-STATUS-QUESTION-FROM-WHAT-PROOFKIN-KNOWS",
+      "area": "inbox",
+      "claim": "The status-question handler (#2618, src/inbox/actions/status_question.rs and status_question/), against a fake Work IQ and gh, answers with no model asked, from what Proofkin knows: for 'where is work item 42?' on a repository that keeps its work items as its own GitHub issues, the issue's state and the plan going on that works on it, with where each of its steps is; for a merged pull request, when it merged, how its checks stand, the first published release since its merge that has its merge commit (not a later one), or that no published release has it yet, and the saved plan whose step opened it. Its one reply goes in the Teams thread the question was asked in, at practice, starting 'From what Proofkin knows now:'. What it doesn't know, such as a plan it has no record of, it says so and that the owner will answer, and it doesn't guess.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_status_question_on_a_work_item_answers_its_state_and_its_plans_steps_with_no_model",
+        "lib::inbox::actions::asked_kinds::a_status_question_on_a_fix_answers_its_checks_and_release_and_says_what_it_doesnt_know"
+      ]
+    },
+    {
+      "id": "INBOX-BUILD-FAILURE-PLANS",
+      "area": "inbox",
+      "claim": "The build-failure handler's plan (#2618, build_failure::draft), against a fake model, gh and planner, is drafted from Proofkin's own goal: fix what made the pull request's checks fail as a CI fix would, from its head commit, naming its branch and head, in its repository alone, with what the model proposed apart, as data. Under its first step Proofkin puts the failing jobs' names and the end of each one's failed steps' log, read with the repository's account through the CI evidence code fix main uses, each in an external_content envelope with its hidden characters removed. A failure triaged to it runs in practice: the plan is drafted and nothing starts. At ask it starts once the owner signs it off, exactly as drafted; at auto it waits for a sign-off while the owner is here and starts on its own only while they are away. What CI printed in the log, such as git push --force or deploy, doesn't make Proofkin refuse the plan. A pull request on a branch Proofkin's steps made (p2p/..., proofkin/...) and a request in a repository that isn't connected get no plan: no model is asked, nothing is drafted or started, and no log is read.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_build_failure_is_drafted_in_practice_into_a_plan_with_its_failing_jobs_and_enveloped_log_tail",
+        "lib::inbox::actions::asked_kinds::a_build_failure_plan_starts_only_as_its_policy_allows_though_its_log_names_refused_operations",
+        "lib::inbox::actions::asked_kinds::the_build_failure_handler_plans_nothing_for_a_plans_own_pull_request_nor_an_unconnected_repository"
+      ]
+    }
+  ]
+}

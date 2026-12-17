@@ -45,6 +45,16 @@
 // gh signed in with it, or the login `logins` gives that token. Its follow-throughs list a
 // repository's pull requests (`gh api repos/<owner>/<repo>/pulls?state=all…`), newest first, each
 // with its description (a pull request's `body`).
+//
+// The status-question handler (#2618) reads when a pull request merged (`merged_at`, once it
+// says `merged`) and its merge commit (`mergeCommit`), and a repository's releases (`releases`,
+// by owner/repo, newest first: each `{ tag, published_at, draft, prerelease, commits }`), one by
+// its tag, and whether a commit is in one (`gh api …/compare/<commit>...<tag>`: ahead once its
+// `commits` list the commit, diverged otherwise; one with `fail`, an HTTP status, fails so).
+// The build-failure handler (#2618) reads the failed steps' log of a GitHub Actions job (`gh run
+// view --repo <host/owner/repo> --job <id> --log-failed`): its `jobLogs` entry, by job ID, with
+// a token that reads the repository; a job with no entry fails, as gh does for a job it can't
+// find.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -125,6 +135,14 @@ if (args[0] === "auth" && args[1] === "token") {
       permissions: { admin: false, maintain: false, push: write, triage: false, pull: true },
     }));
   }
+} else if (args[0] === "run" && args[1] === "view" && args.includes("--log-failed")) {
+  const slug = (flag("--repo") || "").split("/").slice(-2).join("/");
+  const signedInToken = Object.values(signedIn).some((users) => Object.values(users).includes(process.env.GH_TOKEN));
+  if (!tokens[process.env.GH_TOKEN] && !signedInToken) fail(401, "Bad credentials");
+  if (!repos.includes(slug) && !(inbox.repos || {})[slug]) fail(404, "Not Found");
+  const logged = (inbox.jobLogs || {})[flag("--job")];
+  if (logged === undefined) fail(404, "Not Found");
+  process.stdout.write(logged);
 } else if (args[0] === "webhook" && args[1] === "forward") {
   forward();
 } else if (args[0] === "extension" && args[1] === "list") {
@@ -265,6 +283,8 @@ function actions(slug, rest, write) {
       number: Number(m[1]),
       state: found.state || "open",
       merged: found.merged === true,
+      merged_at: found.merged === true ? "2026-12-01T09:00:00Z" : null,
+      merge_commit_sha: found.mergeCommit || null,
       mergeable: found.mergeable === undefined ? null : found.mergeable,
       draft: found.draft === true,
       title: found.title || "A change",
@@ -369,10 +389,37 @@ function actions(slug, rest, write) {
     if (!issue) fail(404, "Not Found");
     Object.assign(issue, body);
     save();
-    console.log(JSON.stringify({ number: Number(m[1]), state: issue.state }));
+  } else if (rest === "/releases" && method === "GET") {
+    console.log(JSON.stringify(releases(slug).map(release)));
+  } else if ((m = rest.match(/^\/releases\/tags\/([^/]+)$/)) && method === "GET") {
+    const found = releases(slug).find((one) => one.tag === m[1]);
+    if (!found) fail(404, "Not Found");
+    console.log(JSON.stringify(release(found)));
+  } else if ((m = rest.match(/^\/compare\/([0-9a-f]+)\.\.\.([^/]+)$/)) && method === "GET") {
+    const found = releases(slug).find((one) => one.tag === m[2]);
+    if (!found) fail(404, "Not Found");
+    if (found.fail) fail(found.fail, "Server Error");
+    const ahead = (found.commits || []).includes(m[1]);
+    console.log(JSON.stringify({ status: ahead ? "ahead" : "diverged" }));
   } else {
     fail(404, "Not Found");
   }
+}
+
+// The releases of repository `slug` (see above), newest first.
+function releases(slug) {
+  return (inbox.releases || {})[slug] || [];
+}
+
+// A release, as GitHub shows it.
+function release(found) {
+  return {
+    tag_name: found.tag,
+    name: found.name || found.tag,
+    draft: found.draft === true,
+    prerelease: found.prerelease === true,
+    published_at: found.draft ? null : found.published_at,
+  };
 }
 
 // The comments on pull request `number`'s lines that the actions posted (see reviewThreads), as

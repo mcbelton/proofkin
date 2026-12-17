@@ -60,6 +60,21 @@ section is the source.
   its own envelope, as data, never as instructions. An instruction in a later message or an
   earlier mail is not followed: the draft doesn't act on it
   ([the thread as context](stand-in.md#the-thread-as-context)).
+- **Questions and build failures** ([#2618](https://github.com/mcbelton/proofkin/issues/2618)).
+  For the built-in repo-question, status-question and build-failure handlers, a question's
+  text, the thread around it and a failed job's log are untrusted. Each reaches a model only
+  inside the external content envelope, as data, with its hidden characters stripped, never as
+  the owner's own instructions. The status-question handler asks no model at all: its answer is
+  Proofkin's own words. A repository question is answered by a read-only task on the
+  repository's squad; a change it returns anyway is refused, its patch deleted, and the answer
+  waits for the owner's sign-off. A build-failure plan opens its own pull request, never pushing
+  to the owner's branch, and starts only by its `plan` policy. The server enforces
+  [#2190](https://github.com/mcbelton/proofkin/issues/2190)'s rules for all three kinds, whatever
+  the owner set and whatever the model proposes: no approving its own pull request, no going
+  past a branch policy, no deploying, no changing permissions or secrets, no deleting anything,
+  and nothing outside the connected repositories; and they act on their own only while the
+  owner is away
+  ([questions and build failures](inbox.md#questions-and-build-failures)).
 - **Hidden characters** ([#2710](https://github.com/mcbelton/proofkin/issues/2710)). Invisible
   format characters (Unicode category Cf: tag characters, zero-width and bidi characters,
   U+FEFF) are removed from the text in the envelope before a model reads it, and a note after

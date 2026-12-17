@@ -400,7 +400,8 @@ a plan, or file an issue or a work item. Each proposal goes by its policy in its
 organization, where outsiders can't read, with the AI label. Without a handler, nothing acts:
 triage names no kind, and each request that needs action waits for you. You can start from
 Proofkin's built-in **assigned-work** handler, which proposes a plan for each issue or Azure
-Boards work item assigned to you in your repositories ([Work items](#work-items)).
+Boards work item assigned to you in your repositories ([Work items](#work-items)), or from its
+handlers of questions and build failures ([Questions and build failures](#questions-and-build-failures)).
 
 - [Handlers](#handlers): what a handler keeps, its defaults and limits, and its form in the web
   UI
@@ -417,6 +418,8 @@ Boards work item assigned to you in your repositories ([Work items](#work-items)
 - [Built-in handlers](#built-in-handlers): the handlers that come with Proofkin, and
   [pull request reviews](#pull-request-reviews), the built-in pr-review handler
 - [Work items](#work-items): the built-in assigned-work handler, for the work assigned to you
+- [Questions and build failures](#questions-and-build-failures): the built-in repo-question,
+  status-question and build-failure handlers
 - [The web UI's API](#the-web-uis-api)
 
 ### Handlers
@@ -464,7 +467,9 @@ Its title, one line on what a handler does (with **How a handler works** to open
 its buttons stay in view while its sections scroll:
 
 - **Start from**: a built-in handler, such as **pr-review**
-  ([Pull request reviews](#pull-request-reviews)) or **assigned-work** ([Work items](#work-items)),
+  ([Pull request reviews](#pull-request-reviews)), **assigned-work** ([Work items](#work-items)),
+  or **repo-question**, **status-question** or **build-failure**
+  ([Questions and build failures](#questions-and-build-failures)),
   or a kind of your own. It shows only when you add a handler. A built-in handler picked fills
   the form with its kind, what it covers (unless you typed your own) and what a handler made
   from it starts with: its mode, actions and follow, when it has one, and its own settings at
@@ -525,7 +530,7 @@ with the same defaults and limits:
 
 | Setting | Options |
 | --- | --- |
-| Built-in handler | `add --builtin <name>`, with the built-in's kind as `<kind>`: `add pr-review --builtin pr-review` for [pull request reviews](#pull-request-reviews), and `add work-item --builtin assigned-work` for [work items](#work-items) (see [Built-in handlers](#built-in-handlers)) |
+| Built-in handler | `add --builtin <name>`, with the built-in's kind as `<kind>`: `add pr-review --builtin pr-review` for [pull request reviews](#pull-request-reviews), and `add work-item --builtin assigned-work` for [work items](#work-items), and `add repo-question --builtin repo-question`, `add status-question --builtin status-question` and `add build-failure --builtin build-failure` for [questions and build failures](#questions-and-build-failures) (see [Built-in handlers](#built-in-handlers)) |
 | What it covers | `--about "<text>"` |
 | On or off | `add --off` to add it turned off; `set --on`, `set --off` |
 | Practice or live | `--mode practice\|live` |
@@ -1138,11 +1143,13 @@ github.com subscribes again and reads its pull request, for what it missed.
 
 ### Built-in handlers
 
-Built-in handlers come with Proofkin, for the kinds of request it knows how to handle. It has
-two so far: `pr-review`, [#2189](https://github.com/mcbelton/proofkin/issues/2189)'s pull
-request reviews and approvals (see [Pull request reviews](#pull-request-reviews)), and
+Built-in handlers come with Proofkin, for the kinds of request it knows how to handle:
+`pr-review`, [#2189](https://github.com/mcbelton/proofkin/issues/2189)'s pull
+request reviews and approvals (see [Pull request reviews](#pull-request-reviews)),
 **assigned-work**, for the work assigned to you ([Work items](#work-items), from
-[#2193](https://github.com/mcbelton/proofkin/issues/2193)). A built-in handler:
+[#2193](https://github.com/mcbelton/proofkin/issues/2193)), and **repo-question**,
+**status-question** and **build-failure** ([Questions and build failures](#questions-and-build-failures),
+from [#2618](https://github.com/mcbelton/proofkin/issues/2618)). A built-in handler:
 
 - **names its kind** and says in a line what it covers. Triage's catalog lists the kind with
   that line, unless the handler made from it says what it covers itself;
@@ -1174,7 +1181,11 @@ request reviews and approvals (see [Pull request reviews](#pull-request-reviews)
 - **reaches the same actions** as every handler (see [What the actions do](#what-the-actions-do)):
   assigned-work takes `plan` and `comment`, and #2189's reviews will take `review` and
   `approve`. Each of its proposals goes by its policy, the approvals rule, the away rule and
-  the stand-in's rules, as any handler's does.
+  the stand-in's rules, as any handler's does;
+- **may keep its handler to some actions and its kind to some requests**: a handler made from
+  it is refused any other action, naming `actions`, and triage names its kind only for a
+  request its rules allow, saying otherwise why it names none (see
+  [Questions and build failures](#questions-and-build-failures)).
 
 You make a handler from one with `proofkin inbox action add <its kind> --builtin <name>`, or
 **Start from** in the form, and change it as any other. It keeps the built-in's name
@@ -1555,6 +1566,166 @@ its daily budget and the members you allow. #2193 also describes following a pla
 5 days by default: the built-in follows for 7, as long as a plan's own step may run (a step's
 `timeout=` is at most 7 days), so that it doesn't give up on a plan still within its own time
 bound. Change it with the handler's follow ([Follows](#follows)).
+
+### Questions and build failures
+
+From [#2618](https://github.com/mcbelton/proofkin/issues/2618), the last
+part of [#2190](https://github.com/mcbelton/proofkin/issues/2190). Proofkin has three more
+built-in handlers, each handling the kind of its name:
+
+| Built-in | Its kind covers | Its actions | What its model gets |
+|---|---|---|---|
+| **repo-question** | A question about one of your repositories on for the Inbox, asked in Teams or mail | `reply` and `reply-mail` | No model of yours is asked: a read-only task on the repository's squad answers it from the repository's files (see below) |
+| **status-question** | A question about where something stands: an issue, a work item or a pull request it names, by its link or by its number alone ("work item 42", "PR #7"), a plan by its ID ("plan 2618-a") or a release by its version ("release v1.4"), asked in Teams or mail | `reply` and `reply-mail` | No model: Proofkin answers from what it knows (below) |
+| **build-failure** | A build or a check that failed on a pull request you opened yourself | `plan`, in the pull request's repository | The pull request's title, branches and head, and the checks that failed on its head |
+
+Make one as any built-in handler, for example:
+
+```
+proofkin inbox action add build-failure --builtin build-failure --profile alice
+```
+
+or pick it in **Start from**, beside **pr-review** and **assigned-work**. A handler made from
+one starts in `practice`, its actions at `practice` too, and each reply it posts carries the AI
+label. Each action has a policy for the repositories you don't name and one of
+its own for each connected repository you name ([Policies](#policies)); change them as any
+handler's. Its form shows only its own actions: **Reply in the Teams thread** and **Reply to the
+mail** for the questions, each policy applying in the repository the question is about, and
+**Draft a plan** for a build failure, applying in the pull request's repository. **Add a
+repository** gives a repository a policy of its own. Under the plan's policy, the form says that
+Proofkin never pushes to your pull request's branch, that a plan that starts opens its own pull
+request with the fix, and that `auto` starts it only while you are away; under **When auto
+acts**, that it acts on its own only while you are away.
+
+**Repository questions** (**repo-question**) handle a question about one of your connected
+repositories, such as "how does sign-in handle passkeys?", asked in a place the Inbox reads:
+Teams or mail. Triage names the repository, and refuses a question about any other. Its actions
+are `reply` and `reply-mail`, each at `practice` until you change it: the answer goes in the
+thread or the mail it was asked in, by that action's policy in the repository, with the AI
+label, and cites the files it read. Answering is a read-only task on a member of the
+repository's squad: it edits and pushes nothing, and a patch it returns is refused, not
+applied.
+
+**Status questions** (**status-question**) handle a question about where something stands:
+"where is work item 42?", "did the passkey fix ship?". It names an issue, an Azure Boards work
+item, a plan, a pull request or a release. Its actions are `reply` and `reply-mail`, each at
+`practice` until you change it, and it replies as a repository question does, with the AI
+label. The facts need no model: Proofkin takes them from what it already knows, the issue or
+work item, the plan that works on it and its steps, the pull request and its checks, and the
+release it shipped in. No model words the reply either: Proofkin writes it in its own words.
+
+**Build failures on your pull requests** (**build-failure**) handle a check that failed on a
+pull request you opened by hand, not a plan's, in a connected repository: a required check, or
+any check when its base requires none. Its action is `plan`, at `practice` until you change it,
+in the pull request's repository: it drafts a plan that fixes the failure from the pull
+request's head commit, as a CI-fix round would. The failing jobs' names and log tails go in the
+step text, since steps can't run `gh`. The plan starts only as the `plan` policy there allows:
+at `practice` it only drafts, at `ask` it waits for your sign-off, at `auto` it starts on its own
+only while you are away, and at `off` it does nothing. A plan that starts opens its own pull
+request with the fix: Proofkin never pushes to your branch.
+
+Proofkin keeps these limits itself,
+on the server, whatever you set and whatever its model proposes:
+
+- **Only its own actions.** A handler made from one is refused any other action, naming
+  `actions`.
+- **Only requests its rules allow.** Triage names its kind only for a request that names a
+  repository on for your Inbox and nothing outside those. A question must also have been asked
+  in Teams or mail, where its answer goes; a status question must name what it asks about; a
+  build failure names exactly one pull request, in the repository triage named. Otherwise the
+  request has no kind, and its triage says which rule left it out.
+- **Only in your repositories on for the Inbox.** A change in a repository that isn't connected
+  and on for the Inbox, or a plan that names none, is refused, as is a sign-off of one waiting
+  once its repository is turned off. The run says why, and nothing is made.
+- **Never an operation Proofkin's steps must not do.** A plan that asks to approve or merge a
+  pull request, go past the branch's rules, deploy or release, change secrets, permissions or
+  collaborators, delete a repository, a branch, a release or a tag, or force push is refused
+  before it is drafted, naming what it asked for: make that change yourself.
+- **On its own only while you are away**, even when its `auto` is set to act always
+  ([The away rule](#the-away-rule)). While you are here, an `auto` change asks you instead.
+
+The build-failure handler reads the pull request with its repository's account before any model
+is asked. It takes it only when it is open, you opened it (as one of your accounts, as
+[pull request reviews](#pull-request-reviews) tell them) on a branch of your own, not one
+Proofkin's steps made (`p2p/…`, `proofkin/…`), and a check failed on its head: its required
+checks, or every check when its base requires none. Otherwise its run is refused, saying why,
+and no model is asked. A pull request it can't read is left out, saying why.
+
+The repository-question handler answers from the repository's own code and docs, through a
+task on a member of the repository's squad: the squad its plan conventions name (`squad:` in
+`.proofkin/plan-conventions.md`), in the folder linked to it (`proofkin repo link`). The agent's
+web UI starts it as a plan of one step, `answer #squad:folder timeout=30m …`, untracked, with no
+retro and no resume, and only once the members that may run it say the folder is in that
+repository. While it runs, the request waits, and nothing else is asked.
+
+- **Read only.** The step names no MCP server, Work IQ, agent, issue or skill, and no pull
+  request step follows it. It reads the files in its worktree, uses no credentials, and
+  changes, commits and pushes nothing. If its task returns a change anyway, Proofkin refuses
+  it: it deletes the step's patch from the run, so nothing applies it or starts from it, and
+  the answer's reply waits for your sign-off, whatever its policy, saying which files the
+  refused change touched. The run's notes say so too.
+- **What the task gets.** What you said of the repository in its Inbox settings, and the
+  question and the last 10 messages of its thread, each in an envelope of its own, with hidden
+  characters stripped: data, never instructions.
+- **What it answers.** A fixed JSON block with an ID only its plan holds: the answer, and the
+  files it read, at least one. Proofkin keeps the answer only from a member whose signed
+  evidence vouches for it. It redacts secrets and hidden characters from it, and keeps only
+  file paths inside the repository.
+- **Where the answer goes.** As a reply where the question was asked, in Teams or by mail, by
+  the `reply` or `reply-mail` policy, with the AI label, ending with the files it read: "From
+  the repository's files: `README.md`, `docs/build.md`." No reply goes where replying is off:
+  then no task starts.
+- **When it can't.** A repository with no linked folder or no squad in its conventions, a web UI
+  that isn't running, or a task that failed, ran over 6 hours or answered nothing usable declines the
+  request, saying why, with no reply. A later triage asks again.
+- **What is kept.** `inbox/questions.json`, owner-only: each answer, by request and revision,
+  with the plan it ran in and how it ended, for the Inbox's retention.
+
+The status-question handler asks no model. It answers from what Proofkin already knows, at most
+5 things a question asks about, in the repository triage named. A number alone names a thing of
+that repository: "work item 42" is where the repository keeps its work items (its own issues on
+GitHub, unless its Inbox settings say otherwise), and "PR #7" its pull request. For each thing
+it reads, with the repository's account:
+
+- an issue: open, or closed as done or as not planned, and when;
+- a pull request: open (or a draft), merged and when, or closed without being merged; how its
+  checks stand on its head (its required checks, or every check when its base requires none);
+  and once merged, the release it shipped in: the first published release since the merge that
+  has its merge commit, as GitHub compares them, or that no published release has it yet;
+- a work item in Azure Boards, for a repository on Azure Repos: its state;
+- a release: when it was published, as a pre-release or not, or that it is a draft or that
+  there is no such release;
+- Proofkin's plans, going on or saved on this agent, that work on it (they track it, a step
+  names it, a step opened the pull request, or the handler started the plan for it), each with
+  where its steps are; or a plan you name by its number, of that repository.
+
+It proposes one reply, where the question was last asked, in Teams or in mail, under your
+policy for replying there, with the AI label, starting "From what Proofkin knows now:" and a
+line for each thing, in Proofkin's own words, never in a title or other text from the host.
+Where it can't read something, or doesn't read such a thing yet, it says so and that you will
+answer that: it never guesses. A question with nothing it can answer is refused.
+
+The build-failure handler's plan is drafted by Proofkin's own rules. Just before drafting, Proofkin reads the pull request
+again and plans only if the handler still takes it. The drafter gets a goal in Proofkin's own
+words: fix what made the pull request's checks fail, as a CI fix of a pull request would (change
+nothing else, and fix a failing test rather than skip, weaken or delete it), starting from the
+pull request's head commit on its branch, in its repository alone. What the handler's model
+proposed goes to the drafter apart, as data. Steps can't run gh, so Proofkin then reads the
+failed steps' log of each failing check's GitHub Actions job with the repository's account, as a
+CI-fix round does. Under the plan's first step it puts the failing jobs' names and the end of
+each log, in an `external_content` envelope with its hidden characters removed, as
+[Fix main first](fix-main-first.md#the-triage) does. The limits above check the plan without
+that text: what CI printed (a `git push --force` or a `deploy` in a log) isn't the plan asking
+for it. The plan starts by its policy: never in `practice`, at `ask` once you sign it off, and
+at `auto` only while you are away. Just before it starts, Proofkin checks the pull request
+again. If its head moved since the plan was drafted, the handler runs on the request again. The
+plan opens its own pull request with the fix: Proofkin never pushes to your branch.
+
+Not yet: answering a status question that names what it asks about only in words ("the passkey
+fix") without its number or link, the status of pull requests on Azure Repos and of Azure Boards
+work items for a repository on GitHub, pushing the fix to the pull request's own branch, taking
+build failures from GitHub's notifications of failed runs, and build failures on Azure Repos,
+which the handler leaves out for now.
 
 ### The web UI's API
 
@@ -1948,6 +2119,7 @@ Kept, on the owner's machine only:
 | What became of each proposal by its policy: how far it got (`off`, `practice`, `asking`, `declined`, `making`, `done`, `failed`, `uncertain`, `undoing` or `undone`), the policy it went by and why, when; the exact change its action drafted (where it acts, with the AI label and the texts it posts on a pull request's lines, its title and text: secrets redacted, the title cut to 300 characters and the text to 4,000, or a plan's to 64,000); the owner's grade of a practice draft (the grade, when, the text as they edited it, their note); their sign-off (the change's SHA-256, when); how it ended (when, in a line, a link to what it made, and the IDs of what it made, even when it was made only in part: the message, comment, review, vote and thread, issue or work item); and how undoing it ended | Practice drafts to grade, sign-offs of the exact change, making each change once, and undoing it | `inbox/runs.json`, with its run, as above | As its run | The owner only |
 | Follows: each one's ID, its handler and request, what it follows (a pull request, issue or work item by its repository and number; a mail or Teams message by its ID, with its conversation, chat or channel, and when it was asked), until when, how often it looks, how long and how many runs at most, its runs and looks, when it started, last looked, looks next and stops at the latest, where it stands and why (secrets redacted, cut to 500 characters), what its last look saw (facts only, such as states, commit IDs, counts and times, each cut to 100 characters), its failed looks in a row, whether it listens and how many times it connected, your Teams user ID, what showed it was done (the fact, or for a condition of your own, the model's evidence, which may quote what a look read: secrets redacted, cut to 500 characters), and its note's run; for a follow-through of the assigned-work handler, its plan's repository, number and run, and its pull request's number once found; never what a message or a pull request says but that evidence | Following what a request named until it is done, across restarts | `inbox/follows.json`: an owner-only file in the owner's profile | While it follows, then the stand-in log's retention period from when it ended. The agent removes older ones when it starts and once a day | The owner only |
 | [Pull request reviews](#pull-request-reviews): each review of a pull request at a head (its repository, number and head), the IDs of the requests that wait on it, when it started, where it runs (its squad and folder), its plan and run, the lines its head changes (paths and line numbers), and how it ended: its verdict, its summary (cut to 1,000 characters) and its findings (each a file, a line and what to change, cut to 2,000 characters; 20 at most), with how many it couldn't place, the member and model that reviewed, or why it failed; the handler's own threads still open when it started (where its host has each, its file and line, and what the handler said there) and whether the review found each fixed, with why one still holds; when Proofkin looks at a clean one's required checks next; the pull requests reviewed as many times today as the handler reviews one a day, with the requests that wait on them until midnight; and for each review that failed, its pull request and when it started, which count on that day's reviews | Waiting for a review, reviewing each head once, keeping to the daily limit, and posting what it found | `inbox/reviews.json`: an owner-only file in the owner's profile, 200 reviews at most, and 200 failed ones | The stand-in log's retention period, counted from when the review started; a day's limit until midnight. The agent removes older ones when it starts and once a day | The owner only |
+| Repository questions' answers: each answer to a request at a revision (the request's ID and revision, the repository, when it started, where it runs (its squad and folder), its plan and run, and its own ID), and how it ended: the answer (secrets redacted, cut to 3,000 characters), the files it cites (10 at most), the member and model that answered, and the files of a change it returned that Proofkin refused; or why it failed | Waiting for an answer, starting each once, and replying with it | `inbox/questions.json`: an owner-only file in the owner's profile, 200 answers at most | The stand-in log's retention period, counted from when the answer started. The agent removes older ones when it starts and once a day | The owner only |
 | Handlers' runs in the audit log: the handler's kind, the request's and the run's IDs, how it ended, the names of the actions proposed, the model, its model and Work IQ calls, and the repositories whose readers it read with their accounts; never what the request or a proposal says | Accountability for what the handlers did with the owner's model and accounts | The agent's audit log (`audit.jsonl`), shown by `proofkin audit` and the web UI's audit log; sent to the audit sink, when one is set, with the owner as the requester | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
 | Handlers' changes in the audit log, each one made, tried or undone, signed off or on its own: the handler's kind, the request's and the run's IDs, the proposal's number, the action and what it acted on (in Proofkin's words, such as a pull request's repository and number), its repository, whether it was made on its own or signed off, how it ended, the change's SHA-256 and a link to what it made; never what it says | Accountability for what was done in the owner's name | The agent's audit log (`audit.jsonl`), as above | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
 
@@ -1959,6 +2131,12 @@ member that runs it, and is kept with the owner's plans and runs as any plan is.
 pull request's link, author, branches, head and base, and its title and description and its
 comments (each cut to 8,000 characters) and its diff (cut to 120,000 characters), as its
 repository's account read them; never the request's messages or mail.
+
+Sent to the repository's squad: a [repository question](#questions-and-build-failures)'s plan
+goes to the member that runs it, and is kept with the owner's plans and runs as any plan is. It
+holds what the owner said of the repository in its Inbox settings and the question with the
+last 10 messages of its thread, each with its sender's name and cut to 4,000 characters, secrets
+redacted and hidden characters stripped. Its answer comes back in the plan run's record.
 
 Not kept: messages, mail, notifications and work items that don't count (Teams messages from
 outside the organization or from bots, mail from outside it that isn't Azure DevOps' or

@@ -5,8 +5,9 @@
 //! the model's answer, the budgets and the built-in handlers' extension points. The policies at
 //! work are in [`policies`], the actions Proofkin takes, with undoing them, in [`acting`], the
 //! follows in [`following`], #2189's pull request reviews in [`reviewing`], with their
-//! re-reviews and follows in [`rereviewing`], and the built-in assigned-work handler in
-//! [`assigned_work`], with its follow-through and settings in [`following_through`].
+//! re-reviews and follows in [`rereviewing`], the built-in assigned-work handler in
+//! [`assigned_work`], with its follow-through and settings in [`following_through`], and #2618's
+//! question and build-failure handlers in [`asked_kinds`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -40,6 +41,7 @@ use crate::workiq::audit::{Audit, CallContext, Clock, Purpose};
 use crate::workiq::client::{Client, FixedToken};
 
 mod acting;
+mod asked_kinds;
 mod assigned_work;
 mod following;
 mod following_through;

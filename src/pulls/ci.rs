@@ -1165,17 +1165,25 @@ pub(crate) async fn failed_job_log(
     target: &str,
     job: u64,
 ) -> Result<CiLog> {
-    let job = job.to_string();
-    let args = [
-        "run",
-        "view",
-        "--repo",
-        target,
-        "--job",
-        &job,
-        "--log-failed",
-    ];
+    let args = failed_job_log_args(target, job);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = gh_output(creds, &args, "the failed job log request").await?;
+    failed_job_log_of(&out)
+}
+
+/// The gh arguments [`failed_job_log`] reads job `job`'s failed steps' log of repository
+/// `target` (`host/owner/name`) with.
+pub(crate) fn failed_job_log_args(target: &str, job: u64) -> Vec<String> {
+    ["run", "view", "--repo", target, "--job"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain([job.to_string(), "--log-failed".to_owned()])
+        .collect()
+}
+
+/// The failed steps' log gh answered `out` with, to [`failed_job_log_args`], as
+/// [`failed_job_log`] reads it.
+pub(crate) fn failed_job_log_of(out: &std::process::Output) -> Result<CiLog> {
     if !out.status.success() {
         let said = crate::redact::redact(&String::from_utf8_lossy(&out.stderr)).0;
         let said: String = crate::runs::one_line(&said).chars().take(200).collect();
@@ -1753,6 +1761,12 @@ struct ShownCheck {
     content: String,
 }
 
+/// What a CI fix does, and doesn't do, to fix a failed check: [`fix_prompt`] gives it its
+/// model, and the build-failure handler's plans their drafter
+/// ([`crate::inbox::actions::build_failure`]).
+pub(crate) const FIX_RULES: &str =
+    "Change nothing else.\nFix a failing test; do not skip, weaken, or delete it.";
+
 /// The CI fix's prompt for its failed checks `failed`, each with its job's (or Azure
 /// Pipelines build's) log as the round read it of the check's latest attempt (#2086) and the
 /// files the round saved of it, with the worker's check `guidance`
@@ -1788,8 +1802,7 @@ pub(crate) fn fix_prompt(
     crate::boundary::guard(&format!(
         "## {title}
 
-{fix} Change nothing else.
-Fix a failing test; do not skip, weaken, or delete it.
+{fix} {FIX_RULES}
 {guidance}
 Do not commit, push, or reply on {host} yourself.
 `{cli}` and {host} credentials aren't available to you: {read}
