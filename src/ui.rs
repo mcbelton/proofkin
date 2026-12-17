@@ -2543,6 +2543,10 @@ async fn start_inner(
         )
         .route("/api/lessons/pulls", get(repo_lessons::lessons_pulls))
         .route(
+            "/api/lessons/pulls/{number}/repair",
+            post(repo_lessons::repair_lessons_pull),
+        )
+        .route(
             "/api/repos/{name}/deps",
             get(repo_deps::get_deps).put(repo_deps::set_deps),
         )

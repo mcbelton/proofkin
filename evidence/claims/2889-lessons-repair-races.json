@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-SETTING-ATOMIC-2889",
+      "area": "repo-lessons",
+      "claim": "A lessons pull request repair setting its owner saves while the boss reads GitHub holds for the round the boss would start: set to Ask me meanwhile, no round starts by itself.",
+      "tests": [
+        "lib::repo_lessons::repair::a_repair_setting_saved_while_the_boss_looks_holds_for_its_next_round"
+      ]
+    },
+    {
+      "id": "LESSONS-ADDRESS-NOW-PINNED-2889",
+      "area": "repo-lessons",
+      "claim": "Address now is checked against the open lessons pull request once no other tending runs: an ask for one that another tending replaced meanwhile is refused and starts no round on the new one, and an ask for one that closed is refused without opening another lessons pull request.",
+      "tests": [
+        "lib::repo_lessons::repair::address_now_for_a_pull_request_replaced_while_it_waited_starts_nothing",
+        "lib::repo_lessons::repair::address_now_on_a_closed_pull_request_opens_no_other"
+      ]
+    }
+  ]
+}

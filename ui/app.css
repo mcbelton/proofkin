@@ -2289,6 +2289,10 @@ pre.diff:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .repo-lessons-body > p, .repo-lessons-group > p { margin: 0; overflow-wrap: anywhere; }
 .repo-lessons-group h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .repo-lessons-items { list-style: none; margin: 4px 0 0; padding: 0; }
+/* Who could repair its open lessons pull request (#2854): one peer a line, what it misses beside
+   its name. */
+[data-repo-lessons-workers] > p { margin: 4px 0 0; }
+.repo-lessons-workers { margin: 2px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
 .repo-lesson { padding: 8px 0; border-bottom: 1px solid var(--border); }
 .repo-lesson:last-child { border-bottom: 0; }
 .repo-lesson p { margin: 0; overflow-wrap: anywhere; }
@@ -3595,6 +3599,9 @@ dialog.tall .dialog-body { height: 100%; max-height: none; }
 .merge-hold .row-actions .btn { margin-left: 0; }
 /* A lessons pull request's repair (#2816): its lines under the row's, each a whole line. */
 .merge-hold .lessons-repair-line { flex-basis: 100%; }
+/* Address now's worker picker (#2854): one worker a line, what it misses beside its name. Its
+   form sits in a wrapper, so that picking a worker isn't a change guardDialog asks to discard. */
+.lessons-repair-workers { display: flex; flex-direction: column; gap: 8px; margin-bottom: 6px; }
 .merge-held .btn { margin-left: 8px; }
 /* A linked repository's dependency bots (#2529): its switch, then the bot pull requests the boss
    handled under it. */

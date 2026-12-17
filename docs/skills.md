@@ -390,9 +390,10 @@ their text.
 
 When a lessons pull request's checks fail, or a review thread or a review asks for changes,
 and its head still changes only lines the boss proposed, the boss's hourly look gives it one
-repair assignment (#2816), including one already open when the boss upgraded. It goes to one of
+repair assignment (#2816), including one already open when the boss upgraded, unless the
+[repair mode](#the-repair-mode-and-address-now) is **Ask me** or **Off**. It goes to one of
 your own connected peers that shares a folder linked to the repository with pull request steps
-on, at v0.56.22 or later; it follows the pull request on its branch with its CI-fix and review
+on, at v0.56.22 or later; you can also pick another peer for one round, as that section says; it follows the pull request on its branch with its CI-fix and review
 rounds, as a pull request step does. The boss keeps the assignment with the pull request: its
 worker, the head it checked, its round, what the worker last said, its failed rounds and why it
 stopped. **Lessons pull requests** in the Merging card shows it under the pull request's row,
@@ -426,8 +427,45 @@ updated as the worker reports:
 - **Bounded.** At most 5 rounds for each pull request. After a round that leaves its head as it
   was, the boss waits 30 minutes before the next; a second such round in a row stops it until
   someone else pushes to it. Then the feed says once why the boss stopped, and leaves it to you.
-- **No worker?** The pull request waits, and the feed says once how to add one: share a folder
-  linked to the repository with `proofkin share pull-requests <folder>` from your own peer.
+- **No worker?** The pull request waits, and the feed says why (#2854), once until that changes. It names each
+  connected peer that shares a folder linked to the repository with the first condition it
+  misses: it isn't yours, runs a release older than v0.56.22, is paused, doesn't serve Copilot,
+  shares the folder with pull request steps off, without worktrees or read-only, or its queue is
+  full; and the repair's worker, while it isn't connected. For example: *belton-devbox,
+  belton-devbox2 and 6 others share proofkin but aren't yours*. For a peer that isn't yours, it
+  says how to make it yours: mark it yours in Settings › Peers and allowlist
+  (`proofkin peers allow <peer> --own`), or have it prove one of your GitHub accounts
+  (`proofkin peers mine`). That grants it what your own peers get, such as Microsoft 365 as you,
+  knowledge topics and MCP servers, so the boss never does it by itself. With no peer sharing a
+  linked folder, it says how to add one: share a folder linked to the repository with
+  `proofkin share pull-requests <folder>` from your own peer. `/api/lessons/pulls` lists each
+  pull request's peers the same way, those that may repair it first, in `workers`.
+- **Repair setting** (#2889). Next to its merge setting, each repository says whether the boss
+  starts its lessons pull requests' repairs by itself: `automatic`, the default, as above;
+  `ask`, where no round starts by itself and the row says what needs a repair and that
+  **Address now** runs a round; or `off`, where no round starts by itself and the row says
+  only why it waits, as before repairs existed. A round already running ends as it would. The
+  repository's **Lessons** button sets it, under **Repairs of its lessons pull requests**.
+- **Address now** (#2889) runs one repair round now, in every mode, and counts it toward the 5:
+  on the worker you pick, or the first that may repair it. It skips the 30-minute wait after a
+  round that left the head as it was, and starts again a repair the boss stopped and left to
+  you, but not one that used all its rounds, and nothing while a round runs, the pull request is
+  held, its merge setting is `off`, or it doesn't need a repair: it says why instead. An ask
+  that is refused changes nothing, so a stopped repair stays stopped. A peer
+  that isn't yours but misses nothing else runs it only once you confirm it: it then pushes to
+  the lessons pull request's branch with its own GitHub account, under the same lessons-only
+  checks and merge gate, and the confirmation is audited. Its own peer must also count your
+  boss as its owner's, or it refuses the round, and the row says so.
+- **Address now… on Settings › Merging** (#2854, #2889). A lessons pull request's row has
+  **Address now…** while it needs a repair (`repair_needed` in `/api/lessons/pulls`), isn't
+  held, has no round sent or running, and the boss hasn't stopped after its 5 rounds. It says
+  why the pull request waits and lists the workers that may repair it first, the first picked,
+  then each other peer with what it misses; only a peer that isn't yours but misses nothing
+  else can be picked among those. Picking one of those, or a pick the agent answers needs
+  confirming, asks first: for this round only, that peer pushes to the pull request's branch
+  with its own GitHub account, under the lessons-only scope checks and the merge gate.
+  **Run this round on** it starts the round; **Mark yours…** opens its allowlist entry instead,
+  which says what marking it yours grants. Once a round starts, the row follows it.
 - **Holds and the merge setting come first.** A held pull request, or one of a repository whose
   merge setting is `off`, gets no new repair round; a round already running ends as it would,
   and merges nothing. A repaired head is checked as any other: it merges
@@ -435,6 +473,75 @@ updated as the worker reports:
   and a repair that changes more is left to you. Under `ask` you approve the repaired head.
 - **Nothing is learned from it.** A repair runs outside any plan, so no lesson is gathered from
   its rounds.
+
+#### What each peer misses
+
+When no worker can repair the pull request (#2854), the feed, the row and the **Lessons**
+dialog say why for each connected peer that shares a folder linked to the repository, naming
+the first of these conditions the peer doesn't meet, in this order:
+
+1. **Not yours**: the peer isn't [one of your own](../README.md#your-own-peers).
+2. **Older than v0.56.22**.
+3. **Paused**.
+4. **No Copilot**: it doesn't serve Copilot.
+5. **Pull request steps off** for the folder.
+6. **No worktrees** for the folder.
+7. **Read-only access** to the folder.
+8. **No free slot**: its slots are taken and its queue is full.
+
+The repair's own worker, while it isn't connected, is named as not connected.
+
+Peers with the same reason are grouped, for example: *no worker can repair it: bob, desk and 6
+others share shop but aren't yours*. A peer that is yours is named with its own reason. When
+no connected peer shares a linked folder, the message says so and how to share one, as before.
+
+For *not yours*, it says how to make the peer yours and what that grants:
+
+- mark it yours in **Settings › Peers and allowlist** (**This is one of my own machines or
+  agents** in its **Change…**), or have it
+  [prove one of your GitHub accounts](../README.md#proven-github-accounts);
+- that grants it what your own peers get: Microsoft 365 as you, knowledge topics, MCP servers
+  and the linked repositories' folders without a GitHub check.
+
+Proofkin never marks a peer yours by itself.
+
+#### The repair mode and Address now
+
+Each repository's **Lessons** dialog on the **GitHub** card in Settings has **Repairs**, next
+to who merges (#2889). It sets how a repair starts:
+
+- **Automatic** (the default, as #2816 above): the boss assigns a worker when the checks fail
+  or a review asks for changes.
+- **Ask me**: nothing runs by itself. The row says what needs a repair and offers **Address
+  now**.
+- **Off**: no round starts by itself. The row only says why it waits, as before #2816.
+
+While a repair is needed and none runs, in every mode, the row in **Settings › GitHub and the
+tracker › Merging** offers **Address now**. It runs one repair round now, and asks which
+worker:
+
+- **Eligible workers** come first.
+- **Connected peers that miss a condition** follow, each with that condition, as
+  [above](#what-each-peer-misses).
+- A peer that is eligible except that it **isn't marked yours** can be picked for this round
+  only after you confirm. The confirmation says what that peer then does: it pushes to the
+  pull request's branch with its own GitHub account, under the same lessons-only scope checks
+  and the merge gate. It offers **Mark yours…**, which opens that peer's entry in **Settings ›
+  Peers and allowlist**, and says what marking grants: account-backed MCP offers, and linked
+  repositories' folders without a GitHub check. Confirming for this round marks nothing.
+
+The round counts as one of the pull request's 5 rounds, and the row then shows it as an
+automatic one does. Nothing else changes: the lessons-only scope, attribution and line checks;
+no lesson is ever added; only the threads the worker addressed are resolved; the merge
+setting stays (under `ask` you approve the final head); and no second pull request opens. A
+hold still stops the round.
+
+`POST /api/lessons/pulls/{number}/repair` does the same for a script: it runs one repair round
+now, for the open lessons pull request `{number}`. Its body may have `{"worker": "<peer>"}`;
+without `worker`, the boss picks the worker as it does for an automatic round. It answers an
+error as `{"error": ...}`, in the server's words: for a pull request that needs no repair or
+already has a round running, a held one, a worker that can't repair it, and a worker that
+isn't yours until the request confirms it, as the dialog does.
 
 #### What the worker does
 
@@ -554,7 +661,10 @@ audited.
 
 Each repository on the **GitHub** card in Settings has a **Lessons** button. Its dialog has the
 switch, **Who merges its lessons pull requests** (the merge setting: once you approve, after an
-hour ready, or you on GitHub), and the repository's lessons with their evidence (the pull
+hour ready, or you on GitHub), **Repairs** (Automatic, Ask me or Off), and, while its open lessons pull request needs a
+repair, each connected peer that shares a linked folder, with whether it can repair it or the
+first condition it misses; and
+the repository's lessons with their evidence (the pull
 request, the round and the commit) and when each was kept:
 
 - **Waiting**, and what for: 5 lessons, a week, or the open lessons pull request;
@@ -565,17 +675,24 @@ request, the round and the commit) and when each was kept:
 pull request under **Lessons pull requests**, with who merges it and why it waits. **Approve
 merge…** shows when the boss asks for your approval, with the commit it asks about: your
 approval is for that commit, and is refused once the boss asks about another. **Hold** stops
-the boss merging one until you **Release…** it, even while it is following it.
+the boss merging one until you **Release…** it, even while it is following it. While a repair
+is needed and none runs, the row says what needs it and why no worker takes it, and offers
+**Address now** ([the repair mode and Address now](#the-repair-mode-and-address-now)).
 
 It says so when the repository keeps no skills yet. Lessons and their evidence show as plain
 text, never as Markdown. The feed (or the terminal, for a plan run there) says what a run's
 gatherings kept or why one couldn't gather, and when a lessons pull request opens, merges or
 closes. The page uses
 `GET /api/repos/{name}/lessons` and `PUT /api/repos/{name}/lessons` with `{"on": true}`,
-`{"on": false}` or `{"merge": "auto"}` (`ask`, `off`), `POST /api/repos/{name}/lessons/approve`
+`{"on": false}`, `{"merge": "auto"}` (`ask`, `off`) or `{"repairs": "ask"}` (`automatic`,
+`off`), `POST /api/repos/{name}/lessons/approve`
 with `{"head": "<the commit asked about>"}`,
-`PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`, and
-`GET /api/lessons/pulls`.
+`PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`,
+`GET /api/lessons/pulls`, and `POST /api/lessons/pulls/{number}/repair` with an optional
+`{"worker": "<name or id>", "confirm": true, "repository": "owner/name"}`: it answers 409 with
+`{"error": …, "confirm": true}` for a worker that isn't yours until you confirm it. Both
+`GET /api/lessons/pulls` and the repository's lessons list the open lessons pull request's
+possible workers in `workers`.
 
 ## Built-in skills from practice
 

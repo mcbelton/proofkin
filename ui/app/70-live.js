@@ -716,7 +716,7 @@ function init() {
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
-    "#image-view-dialog", "#cancel-plan-dialog"]) guardDialog($(id));
+    "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog"]) guardDialog($(id));
   initDevelop();
   initPlanEditorPage();
   initPlanDraftKeep();
@@ -726,6 +726,7 @@ function init() {
   if (typeof initIdeas === "function") initIdeas();
   initRepoSkill();
   initRepoLessons();
+  initLessonsRepair();
   initRepoAccounts();
   if (typeof initRepoConnect === "function") initRepoConnect();
   if (typeof initInbox === "function") initInbox();

@@ -3932,14 +3932,30 @@ do under them, and the pull requests held one by one.
   **Release…** it. It is separate from the plan switches above: a lessons pull request needs
   neither **Merge pull requests automatically** nor a plan. When its checks fail or a review
   thread asks for changes, the boss has one of your own peers
-  [repair it](docs/skills.md#the-boss-has-lessons-pull-requests-repaired) (#2816). Under its
+  [repair it](docs/skills.md#the-boss-has-lessons-pull-requests-repaired) (#2816), as the
+  repository's **Repairs** setting says: **Automatic**, **Ask me** or **Off** (#2889). When no
+  worker can, the row names the condition each connected peer misses (#2854), and **Address
+  now** runs one round with a worker you pick
+  ([details](docs/skills.md#the-repair-mode-and-address-now)). Under its
   row, the card shows the worker, the round, what the worker last said, the head the boss
   verified, the rounds in a row that left it as it was and when the next starts, and a warning
   with why the boss stopped. The worker changes only the pull request's lesson lines: a round
   that would change code, tests or checks is never pushed, and stops the repair. Under `ask`,
   it says the repaired head still waits for your approval. A round survives the boss's restart
   (#2848): the card says the worker keeps it running, waiting for the boss to come back, and
-  once the boss rejoins it, that it rejoined after the boss restarted.
+  once the boss rejoins it, that it rejoined after the boss restarted. When no peer can repair
+  it, the boss
+  says why for each connected peer that shares a folder linked to the repository, such as one
+  that isn't yours, with how to make it yours (#2854). Each repository's repair setting
+  (#2889), next to its merge setting, says whether the boss starts repairs by itself:
+  `automatic` (the default), `ask` (the row says what needs a repair, and **Address now** runs
+  one round) or `off` (the row says only why it waits); set it with the repository's **Lessons**
+  button. **Address now…**, on a row that needs a repair with none running, runs one counted
+  round in every mode: it lists the workers that may repair it first, then each other peer with
+  what it misses, and you pick one. A peer that isn't yours runs it only once you confirm it:
+  the confirmation says that for this round it pushes with its own GitHub account, under the
+  lessons-only scope checks and the merge gate, and **Mark yours…** opens its allowlist entry
+  instead.
 - **Dependabot and Renovate pull requests** (#2529): a switch for each linked GitHub
   repository that lets the boss [take over](#dependency-bots-pull-requests) its dependency
   bots' pull requests whose CI fails, and merge those whose CI passes once their diff passes
