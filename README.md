@@ -11327,7 +11327,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   planned. A failed run superseded so says *No longer needed: #2698 fixed by plan 74 (#9)*,
   leaves *Needs you*, and its **Resume…** asks first; only once later plans finished every
   issue it worked on (#2975). Until then it stays in *Needs you* and says which they finished:
-  *#10 finished by plan 74 (#9); still to do: #20*. A resumed step's chip on the old card
+  *#10 finished by plan 74 (#9); still to do: #20*, each issue with the plan that finished it
+  (*#15 by another plan*). A resumed step's chip on the old card
   says *in plan 71* and goes there. How it stopped is history under it (*Earlier, ship was
   cancelled by you at 11:08 PM.*); only a stopped run whose work goes on nowhere still says
   *Cancelled by you.* A stopped run the boss will resume by

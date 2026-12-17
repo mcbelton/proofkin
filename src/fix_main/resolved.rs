@@ -6,7 +6,8 @@
 //! [`crate::tracker::close_superseded`]), then closes the issue, and their run issues close once
 //! all their sub-issues are. An issue closed already (by the fix's pull request, or by the
 //! workflow once main passed) has its leftover step issues closed the same way, once no plan on
-//! it runs.
+//! it runs. That plan's record then keeps that it finished the issue (see
+//! [`crate::tracker::keep_finished`]).
 
 use anyhow::{Result, bail};
 
@@ -140,6 +141,20 @@ impl Intake<'_> {
             t.resolved = true;
             t.open = false;
         })?;
+        // The plan's record keeps that it finished the issue, as the run lists and later plans
+        // read it.
+        let (dir, run, issue) = (self.profile.runs_dir(), by.run.clone(), on[0].clone());
+        let kept =
+            tokio::task::spawn_blocking(move || tracker::keep_finished(&dir, &run, &issue)).await?;
+        if let Err(e) = kept {
+            self.boss.tell(
+                "warn",
+                &format!(
+                    "Fix main first: couldn't keep on {} that it resolved {repo}#{number}: {e:#}",
+                    named(by.plan, &by.run)
+                ),
+            );
+        }
         for (tracker, issue) in settle {
             if let Err(e) = tracker::settle_superseded(self.profile, &tracker, issue).await {
                 self.boss.tell(

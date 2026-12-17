@@ -197,8 +197,8 @@ pub use suggest::{
     ready_items,
 };
 pub use superseding::{
-    ClosedSteps, DoneBy, Superseded, SupersededBy, close_superseded, settle_superseded,
-    superseded_by, superseded_runs,
+    ClosedSteps, DoneBy, Superseded, SupersededBy, close_superseded, keep_finished,
+    settle_superseded, superseded_by, superseded_runs,
 };
 pub use texts::IssueTexts;
 pub use tracking::{IssueRefs, PauseNotice, Tracking, resume, start, take_up};
@@ -772,10 +772,12 @@ pub struct TrackedRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_before: Option<String>,
     /// The issues it worked on that were closed as completed when it passed with merged pull
-    /// requests: those it finished, which supersede what failed runs left open on them
-    /// (#2975). Empty if it finished none, as a plan that leaves its issue open, or if GitHub
-    /// couldn't tell. None if it didn't pass, or for a run saved before #2975, which counts as
-    /// having finished every issue of its work, as the tracker took it then.
+    /// requests, with its own issue that a run made, which it closes as completed itself: those
+    /// it finished, which supersede what failed runs left open on them (#2975). Empty if it
+    /// finished none, as a plan that leaves its issue open, if it didn't pass, if GitHub
+    /// couldn't tell, or if its tracking didn't end in time. None only for a run saved before
+    /// #2975, which counts as having finished every issue of its work, as the tracker took it
+    /// then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed: Option<Vec<IssueRef>>,
 }
@@ -981,8 +983,8 @@ struct Run {
     refs: IssueRefs,
     kept: Kept,
     /// The issues it worked on that it finished, as [`TrackedRun::completed`] says, once it
-    /// passed and read them.
-    completed: Option<Vec<IssueRef>>,
+    /// passed and read them: none until then.
+    completed: Vec<IssueRef>,
 }
 
 /// What a run's tracking does once GitHub's limit for creating content allows it (see

@@ -175,6 +175,25 @@ async function unneededCases() {
   assert.deepEqual(partial.querySelectorAll("a").map((a) => a.getAttribute("href")), [ISSUE, "#plan-90", FIX, ISSUE2]);
   assert.equal(sandbox.taskGroupOf(failed), "needs", "it still needs you");
   assert.equal(sandbox.planSupersededBy("r80"), null, "Resume… doesn't ask first");
+
+  // Plan 90 finished #2698 and another plan #2697 (#2975): each issue is said with who
+  // finished it, plan 90's pull request linked only with its own.
+  const ISSUE0 = "https://github.com/acme/app/issues/2697";
+  const shared = [{ ...partly[0], others: [{ number: 2697, url: ISSUE0 }] }];
+  show({ tasks: [...failed, ...fixed], runs: [{ id: "r80" }, { id: "r90" }], runSuperseded: shared });
+  assert.equal(lead(80).textContent,
+    "#2698 finished by plan 90 (#2707); #2697 by another plan; still to do: #2699");
+  const whole = [{ ...shared[0], left: [] }];
+  show({ tasks: [...failed, ...fixed], runs: [{ id: "r80" }, { id: "r90" }], runSuperseded: whole });
+  assert.equal(lead(80).textContent, "No longer needed: #2698 fixed by plan 90 (#2707); #2697 by another plan");
+  assert.deepEqual(lead(80).querySelectorAll("a").map((a) => a.getAttribute("href")), [ISSUE, "#plan-90", FIX, ISSUE0]);
+  const again = card(80).querySelectorAll("button").find((b) => b.textContent === "Resume…");
+  const asking = fire(again, "click");
+  assert.match($("#confirm-body").textContent,
+    /^It is no longer needed: Plan 90 did its work on #2698, merging pull request #2707, and another plan on #2697\. /);
+  dialog.returnValue = "";
+  dialog.close();
+  await asking;
 }
 
 const section = process.argv[2];

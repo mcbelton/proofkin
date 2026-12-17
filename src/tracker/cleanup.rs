@@ -476,16 +476,19 @@ async fn clean_up_with(
         let Some(tracker) = tracked.repo.as_deref().and_then(tracker_for) else {
             continue;
         };
-        match finished_issues(tracker, &work).await {
-            Ok(done) => {
-                if let Some(tracked) = run.tracked.as_mut() {
-                    tracked.completed = Some(done);
-                }
+        // Kept here alone: its saved record stays as it is, for the next sync.
+        let done = match finished_issues(tracker, &work).await {
+            Ok(done) => done,
+            Err(err) => {
+                cleaned.problems.push(format!(
+                    "reading the issues {} worked on: {err:#}",
+                    run_name(run.plan, &run.id)
+                ));
+                Vec::new()
             }
-            Err(err) => cleaned.problems.push(format!(
-                "reading the issues {} worked on: {err:#}",
-                run_name(run.plan, &run.id)
-            )),
+        };
+        if let Some(tracked) = run.tracked.as_mut() {
+            tracked.completed = Some(done);
         }
     }
     let finished: HashMap<&str, u64> = saved

@@ -867,10 +867,11 @@ struct ReadRunLists {
 
 /// Each saved run in `profile`'s runs that a later plan superseded, whole or in part (#2785,
 /// #2975), as the tracker finds them (see [`crate::tracker::superseded_by`]): `{ id, by: { run,
-/// plan, pulls }, issues, left }`, `pulls` the pull requests that plan merged, `issues` the
-/// issues of the run's work that are finished and `left` those still to do, each `{ number,
-/// url }`. A stopped plan's card leads with the plan its work went on in, and a failed one says
-/// it is no longer needed once nothing is left, else which of its issues a later plan finished.
+/// plan, pulls }, issues, others, left }`, `pulls` the pull requests that plan merged, `issues`
+/// the issues of the run's work that plan finished, `others` those other plans finished and
+/// `left` those still to do, each `{ number, url }`. A stopped plan's card leads with the plan
+/// its work went on in, and a failed one says it is no longer needed once nothing is left, else
+/// which of its issues later plans finished.
 fn superseded_list(profile: &Profile) -> Vec<Value> {
     fn refs<'a>(items: impl Iterator<Item = (u64, &'a str)>) -> Vec<Value> {
         items
@@ -883,11 +884,13 @@ fn superseded_list(profile: &Profile) -> Vec<Value> {
             let by = &found.by;
             let pulls = refs(by.pulls.iter().map(|(n, url)| (*n, url.as_str())));
             let issues = refs(found.issues.iter().map(|i| (i.number, i.url.as_str())));
+            let others = refs(found.others.iter().map(|i| (i.number, i.url.as_str())));
             let left = refs(found.left.iter().map(|i| (i.number, i.url.as_str())));
             json!({
                 "id": id,
                 "by": { "run": by.run, "plan": by.plan, "pulls": pulls },
                 "issues": issues,
+                "others": others,
                 "left": left,
             })
         })
@@ -3684,7 +3687,7 @@ mod tests {
         let issues = json!([{ "number": 10, "url": issue(10).url }]);
         assert_eq!(
             superseded_list(&profile),
-            [json!({ "id": "r1", "by": by, "issues": issues, "left": [] })]
+            [json!({ "id": "r1", "by": by, "issues": issues, "others": [], "left": [] })]
         );
     }
 

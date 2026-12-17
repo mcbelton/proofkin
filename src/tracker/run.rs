@@ -68,7 +68,7 @@ impl Run {
             record: self.record.comment.clone(),
             late: self.late.kept(),
             status_before: Some(self.previous.clone().unwrap_or_default()),
-            completed: self.completed.clone(),
+            completed: Some(self.completed.clone()),
         }
     }
 
@@ -458,7 +458,7 @@ impl Run {
             late,
             refs: IssueRefs::default(),
             kept: Kept::default(),
-            completed: None,
+            completed: Vec::new(),
         };
         run.issue.open = true;
         run.seed_record().await;
@@ -833,7 +833,7 @@ impl Run {
             let own = self.own_step_issues(subs);
             ours.extend(own.iter().map(|(_, issue)| issue.id.clone()));
             closed = self.close_merged(run, &own, &pulls).await;
-            closed.extend(self.close_superseded(run, pulls).await);
+            closed.extend(self.close_superseded(run, pulls, open).await);
         }
         let open_subs: Vec<String> = subs
             .iter()
@@ -952,23 +952,39 @@ impl Run {
     /// Closes as not planned the step issues that ended runs left open on the issues it
     /// finished, the runs this one superseded by passing with its pull requests (`pulls`)
     /// merged (see [`superseded_runs`]). It finished those of the issues of its work (see
-    /// [`superseding::work_of`]) closed as completed now, which its record keeps (see
+    /// [`superseding::work_of`]) closed as completed now, and its own issue when a run made it
+    /// and it is still `open`: it closes that as completed as it ends, or once its sub-issues
+    /// are, the superseded runs' step issues under it among them. Its record keeps them (see
     /// [`TrackedRun::completed`]): none if it leaves its issue open, and then it supersedes
     /// nothing. A superseded run's own issue goes to the run issues settled below once every
     /// issue of its work is finished, and closes once all its sub-issues are. Returns the ids
     /// of the step issues it closed.
-    async fn close_superseded(&mut self, run: &RunRecord, pulls: Vec<Merged>) -> Vec<String> {
+    async fn close_superseded(
+        &mut self,
+        run: &RunRecord,
+        pulls: Vec<Merged>,
+        open: bool,
+    ) -> Vec<String> {
         let work = superseding::work_of(run, &self.tracked()).all;
-        let done = match superseding::finished_issues(&self.tracker, &work).await {
+        let mut done = match superseding::finished_issues(&self.tracker, &work).await {
             Ok(done) => done,
             Err(err) => {
                 // It finished nothing it can tell, so it supersedes nothing, now or later.
-                self.completed = Some(Vec::new());
+                self.completed = Vec::new();
                 self.problem(format!("reading the issues it worked on: {err:#}"));
                 return Vec::new();
             }
         };
-        self.completed = Some(done.clone());
+        let own = IssueRef {
+            number: self.issue.number,
+            url: self.issue.url.clone(),
+        };
+        let at = superseding::place(&own);
+        let is_own = |i: &IssueRef| at.is_some() && superseding::place(i) == at;
+        if self.own_issue && open && !done.iter().any(is_own) {
+            done.extend(work.iter().find(|i| is_own(i)).cloned());
+        }
+        self.completed.clone_from(&done);
         let Some(runs_dir) = self.record.info.runs.clone() else {
             return Vec::new();
         };

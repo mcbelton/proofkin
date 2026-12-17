@@ -1410,7 +1410,8 @@ says which issues and plan (*No longer needed: #2698
 fixed by plan 2312 (#2707)*), keeps its evidence and leaves *Needs you*. **Resume…** then asks
 first. While some of its issues are still open, it stays in *Needs you*, **Resume…** doesn't
 ask first, and its card says which a later plan finished (*#10 finished by plan 2312 (#2707);
-still to do: #20*) (#2975). Nothing changes in what the runs did or keep.
+still to do: #20*) (#2975). An issue another plan finished is said with that plan (*#15 by
+another plan*). Nothing changes in what the runs did or keep.
 
 **Issues filed outside Proofkin reach the board.** Each time the tracker looks, the tracked
 repository's open issues filed since its last look, such as ones made with `gh issue create`,
