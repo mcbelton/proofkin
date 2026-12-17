@@ -3380,8 +3380,33 @@ async fn require_local_host(State(s): State<AppState>, req: Request, next: Next)
     if is_local_request(&s, &req) {
         next.run(req).await
     } else {
-        (StatusCode::FORBIDDEN, "forbidden host").into_response()
+        let refusal = (StatusCode::FORBIDDEN, "forbidden host").into_response();
+        refuse_after_body(req, refusal).await
     }
+}
+
+/// The largest body a refused request may declare to have it read before its refusal is sent.
+const REFUSED_BODY_MAX: usize = 64 * 1024;
+/// How long reading that body may take.
+const REFUSED_BODY_WAIT: Duration = Duration::from_secs(2);
+
+/// `refusal`, sent once `req`'s body is read when it declares a small one (a Content-Length of
+/// up to [`REFUSED_BODY_MAX`], read within [`REFUSED_BODY_WAIT`]). Sent with the body unread,
+/// the connection closes, and a body that comes after that resets it: on Windows the reset
+/// drops the refusal before a relay that passed the head on first reads it (#2977). A larger
+/// body, or one without a length, isn't waited for.
+async fn refuse_after_body(req: Request, refusal: Response) -> Response {
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|length| (1..=REFUSED_BODY_MAX).contains(length));
+    if let Some(length) = declared {
+        let read = axum::body::to_bytes(req.into_body(), length);
+        let _ = tokio::time::timeout(REFUSED_BODY_WAIT, read).await;
+    }
+    refusal
 }
 
 /// Rejects requests whose Host isn't this loopback server or a host the profile allows for
@@ -3394,13 +3419,15 @@ async fn require_ui_host(State(s): State<AppState>, req: Request, next: Next) ->
         proxy::Route::Direct => is_local_request(&s, &req) || s.ui_host_allowed(host),
         proxy::Route::Proxied => s.ui_host_allowed(host),
         proxy::Route::Rewritten(forwarded) => {
-            return proxy::refuse(&s, req.uri().path(), &forwarded);
+            let refusal = proxy::refuse(&s, req.uri().path(), &forwarded);
+            return refuse_after_body(req, refusal).await;
         }
     };
     if allowed {
         next.run(req).await
     } else {
-        (StatusCode::FORBIDDEN, "forbidden host").into_response()
+        let refusal = (StatusCode::FORBIDDEN, "forbidden host").into_response();
+        refuse_after_body(req, refusal).await
     }
 }
 
