@@ -1966,6 +1966,72 @@ pub fn fan_in_note(first: &str, merged: &[&str], conflicts: &[String]) -> String
     format!("It started from {} ({had}).", joined_work(first, merged))
 }
 
+/// What a fan-in's task tells its model of its report (#2974): the checks it ran, and no
+/// claim that something builds that none of them built.
+pub const JOIN_REPORT: &str = "This step joins the work of other steps. In your report, \
+     name each check you ran, and don't say that a target compiles or builds unless a check you \
+     ran built it.";
+
+/// What a fan-in's next attempt may change once checks failed on the work it joins (#2974), in
+/// place of its task's "change nothing else".
+const JOIN_MAY_CHANGE: &str = "change only what the failed checks name, and nothing unrelated";
+
+/// The prompt for a fan-in's (#2309) next attempt after checks failed on the work it joins
+/// (#2974): that work came together, but one side's change may not fit the other's (a field
+/// one added that a struct literal from the other lacks, a function one renamed that the other
+/// still calls). Its model may change what the failures name, and nothing unrelated: this
+/// replaces the task's "change nothing else". Then what failed, as any retry is told
+/// ([`retry_prompt_with_ci`]), and the task.
+pub(crate) fn join_retry_prompt(task: &str, checks: &[CheckResult], defer_to_ci: bool) -> String {
+    let task = task.replace("change nothing else", JOIN_MAY_CHANGE);
+    let retry = retry_prompt_with_ci(&task, checks, defer_to_ci);
+    let retry = retry
+        .strip_prefix(crate::boundary::DIRECTIVE)
+        .unwrap_or(&retry);
+    crate::boundary::guard(&format!(
+        "## The work this step joins failed its checks\n\nThe work of the steps this step joins \
+         came together, but the checks below failed on it: one side's change may not fit the \
+         other's work, such as a struct field one side added that a literal from the other \
+         lacks, or a function one side renamed that the other still calls by its old name. You \
+         may change what the failures name to make the joined work pass, for example add the \
+         missing field to the literal or call the function by its new name, but {JOIN_MAY_CHANGE}. \
+         This replaces any instruction in the task to resolve conflicts and change nothing \
+         else.\n\n{retry}"
+    ))
+}
+
+/// What a fan-in's result says of the checks run on the work it joins (#2974): each that ran,
+/// by attempt (`ran`: each attempt's checks, by name, and whether each passed), or that none
+/// did, so nothing in it shows that the work builds.
+pub(crate) fn join_checks_note(ran: &[(u32, Vec<(String, bool)>)]) -> String {
+    let said = |checks: &[(String, bool)]| {
+        let said: Vec<String> = (checks.iter())
+            .map(|(name, passed)| {
+                let how = if *passed { "passed" } else { "failed" };
+                format!("`{name}` {how}")
+            })
+            .collect();
+        said.join(", ")
+    };
+    let ran: Vec<_> = ran
+        .iter()
+        .filter(|(_, checks)| !checks.is_empty())
+        .collect();
+    match ran.as_slice() {
+        [] => "No check ran on the joined work, so nothing here shows that it builds.".to_owned(),
+        [(_, checks)] => format!("The checks run on the joined work: {}.", said(checks)),
+        several => {
+            let by_attempt: Vec<String> = (several.iter())
+                .map(|(attempt, checks)| format!("attempt {attempt}: {}", said(checks)))
+                .collect();
+            format!(
+                "The checks run on the joined work: {}.",
+                by_attempt.join("; ")
+            )
+        }
+    }
+}
+
 /// What a task whose kept work (see [`crate::llm::LlmTask::kept_work`]) applied as it was
 /// says: no model ran.
 pub const KEPT_WORK_COMMITTED: &str =
@@ -2064,6 +2130,30 @@ mod tests {
             both.contains("`<<<<<<<`, `=======` and `>>>>>>>`: `c.txt`. These files were deleted"),
             "{both}"
         );
+    }
+
+    /// Issue #2974: a fan-in's result names the checks run on the work it joins, by attempt
+    /// when several ran them; with none, it says nothing shows that the work builds.
+    #[test]
+    fn a_joins_report_names_the_checks_it_ran() {
+        let checks = |ran: &[(&str, bool)]| -> Vec<(String, bool)> {
+            ran.iter().map(|(n, p)| (n.to_string(), *p)).collect()
+        };
+        assert_eq!(
+            join_checks_note(&[(1, checks(&[("clippy", true), ("fmt", true)]))]),
+            "The checks run on the joined work: `clippy` passed, `fmt` passed."
+        );
+        assert_eq!(
+            join_checks_note(&[
+                (1, checks(&[("clippy", false)])),
+                (2, checks(&[("clippy", true)])),
+            ]),
+            "The checks run on the joined work: attempt 1: `clippy` failed; attempt 2: \
+             `clippy` passed."
+        );
+        let none = "No check ran on the joined work, so nothing here shows that it builds.";
+        assert_eq!(join_checks_note(&[]), none);
+        assert_eq!(join_checks_note(&[(1, Vec::new())]), none);
     }
 
     fn record(key: &SecretKey) -> Evidence {

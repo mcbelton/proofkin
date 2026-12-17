@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{Plan, Resume, Step, StepState};
 use crate::llm::policy::repository_path;
-use crate::llm::{FanIn, LlmTask, StepWork};
+use crate::llm::{FanIn, JoinRetry, LlmTask, StepWork};
 
 /// How `apply=` is saved (see [`Step::apply`]): one step's name as a string, as before
 /// fan-ins, so that older agents read a run's steps as they did; several as a list; none as
@@ -636,6 +636,41 @@ pub(super) fn applied_work(
         merges,
     });
     Ok((Some(patch), fan_in, there))
+}
+
+/// How many attempts a fan-in makes when its step names none (#2974): a second, told what
+/// failed, for checks that fail on the joined work, such as a struct literal from one side
+/// without the field the other added.
+const JOIN_ATTEMPTS: u32 = 2;
+
+/// Whether `step` is a fan-in its model runs: one that applies the work of several steps.
+fn joins(step: &Step) -> bool {
+    step.apply.len() > 1 && step.runs_model()
+}
+
+/// The attempts `step`'s task makes: those its `attempts=` names, else a fan-in's
+/// [`JOIN_ATTEMPTS`] (#2974). Only an attempt whose checks fail costs another.
+pub(super) fn attempts(step: &Step) -> Option<u32> {
+    step.attempts
+        .or_else(|| joins(step).then_some(JOIN_ATTEMPTS))
+}
+
+/// For a fan-in `step` (#2974), the plan's code model its attempts after one whose checks failed
+/// run on: the model the first step it applies that names one on the fan-in's own provider names,
+/// in `apply=` order, with that step's reasoning effort; if none names one, the worker's default.
+/// Never the model the fan-in itself names, which is light for the common case of a merge with
+/// nothing to fix, nor another provider's model, which the fan-in's provider can't run.
+pub(super) fn join_retry(plan: &Plan, step: &Step) -> Option<JoinRetry> {
+    if !joins(step) {
+        return None;
+    }
+    let coded = (step.apply.iter())
+        .filter_map(|id| plan.steps.iter().find(|s| s.id == *id))
+        .find(|s| s.model.is_some() && s.provider == step.provider);
+    Some(JoinRetry {
+        model: coded.and_then(|s| s.model.clone()),
+        effort: coded.and_then(|s| s.effort.clone()),
+    })
 }
 
 /// What the work of each step of a run going on after a restart, or resuming a stopped one,
@@ -1570,5 +1605,51 @@ mod tests {
         assert_eq!(read(r#"{"apply":["a","b"]}"#), ["a", "b"]);
         assert!(read(r#"{"apply":null}"#).is_empty());
         assert!(read("{}").is_empty());
+    }
+
+    /// Issue #2974: a fan-in's attempts after one whose checks failed run on the model the
+    /// first step it applies that names one names, in `apply=` order, with that step's effort,
+    /// also when a later one names another; with none naming one, on the worker's default.
+    /// Never on the light model the fan-in names, nor on a model of a step that runs on another
+    /// provider. A fan-in with no `attempts=` makes 2, one that names them keeps them, and a
+    /// step that applies one step's work is as before.
+    #[test]
+    fn a_joins_retry_runs_on_the_first_applied_steps_model_else_the_peers_default() {
+        let plan = Plan::parse(
+            "plain @w1:app Lay the ground\n\
+             more @w1:app Write more\n\
+             code @w1:app model=code-model effort=high Write the core\n\
+             other @w1:app model=other-model Write the docs\n\
+             codex @w1:app using codex model=codex-model effort=high Write the tests\n\
+             join after plain,code,other @w1:app apply=plain,code,other model=light-model \
+             effort=low verify=clippy Join them\n\
+             back after code,other @w1:app apply=other,code model=light-model verify=clippy \
+             attempts=3 Join them the other way\n\
+             bare after plain,more @w1:app apply=plain,more model=light-model Join the two\n\
+             mixed after codex,other @w1:app apply=codex,other model=light-model Join those\n\
+             apart after codex,plain @w1:app apply=codex,plain model=light-model Join these\n\
+             one after code @w1:app apply=code verify=clippy Build on it",
+        )
+        .unwrap();
+        let step = |id: &str| plan.steps.iter().find(|s| s.id == id).unwrap();
+        let retry = |id: &str| join_retry(&plan, step(id));
+        let on = |model: Option<&str>, effort: Option<&str>| {
+            Some(JoinRetry {
+                model: model.map(Into::into),
+                effort: effort.map(Into::into),
+            })
+        };
+        assert_eq!(retry("join"), on(Some("code-model"), Some("high")));
+        assert_eq!(retry("back"), on(Some("other-model"), None));
+        assert_eq!(retry("bare"), on(None, None));
+        assert_eq!(retry("mixed"), on(Some("other-model"), None));
+        assert_eq!(retry("apart"), on(None, None));
+        assert_eq!(retry("one"), None);
+        assert_eq!(step("join").model.as_deref(), Some("light-model"));
+        let tries = |id: &str| attempts(step(id));
+        assert_eq!(tries("join"), Some(2));
+        assert_eq!(tries("back"), Some(3));
+        assert_eq!(tries("bare"), Some(2));
+        assert_eq!(tries("one"), None);
     }
 }
