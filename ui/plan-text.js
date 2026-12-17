@@ -471,6 +471,25 @@ const planText = (() => {
     return placeLine(text, at, kind, line, select);
   }
 
+  /// Step line `line` with a peer target named by a shown-as name of several words
+  /// (`@Office 2:app`, src/peer_names.rs) as one word, for a fix that sets who runs the step:
+  /// such a name has no `:`, so the target runs to the word that names its folder, with no
+  /// option or other target before it. Any other line is as it was.
+  function oneWordTarget(line) {
+    const words = [...line.matchAll(/\S+/g)];
+    let i = NAME.test(words[0]?.[0] ?? "") && !KEYWORDS.has(words[0][0]) ? 1 : 0;
+    if (words[i]?.[0] === "after") i += 2;
+    if (["approve", "team", "pr", ...AVAILABILITY].includes(words[i]?.[0])) i++;
+    const target = words[i];
+    if (!target || !/^@[^:]+$/.test(target[0])) return line;
+    const rest = words.slice(i + 1);
+    const folder = rest.findIndex((w) => w[0].includes(":"));
+    const name = rest.slice(0, folder + 1).map((w) => w[0]);
+    if (folder < 0 || name.some((w) => /[=@#]/.test(w)) || !/^[^:]+:./.test(name.at(-1))) return line;
+    const end = rest[folder].index + rest[folder][0].length;
+    return `${line.slice(0, target.index)}${target[0]}${name.join("")}${line.slice(end)}`;
+  }
+
   /// Makes a plan check fix's edits (Fix in src/plan.rs) on `text`: add or remove a
   /// step's option, set who runs a step, add a line after a step's, remove a claim, set or
   /// add a header, or replace the plan the check read with the plan it gives.
@@ -503,7 +522,7 @@ const planText = (() => {
         text = `${text.slice(0, at.blockEnd)}\n${edit.line}${text.slice(at.blockEnd)}`;
         continue;
       }
-      const step = parseStep(at.line);
+      const step = parseStep(edit.do === "set_target" ? oneWordTarget(at.line) : at.line);
       if (edit.do === "set_target") {
         setTarget(step, edit.target);
         if (edit.target.startsWith("#")) step.fallback = null;

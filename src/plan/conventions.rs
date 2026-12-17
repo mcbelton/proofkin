@@ -1253,8 +1253,11 @@ impl Linked {
     /// `pr_labels:` and the plan's title, after the plan's last steps
     /// (`ship after a,b pr #devs:app labels=windows Fix the parser`). Where that isn't a plan
     /// that parses, it goes after the folder's last model step only, and without the title if
-    /// that's what it takes; work on separate branches (no `apply=` joins it) gets a pull
-    /// request each, as the plan format asks. None that parses: no lines.
+    /// that's what it takes. Work on separate branches (no `apply=` joins it) is joined first
+    /// by a step on the same target with the conventions' `verify=` (`join after a,b #devs:app
+    /// apply=a,b verify=fmt Join the work of a and b`), and the one pull request goes after
+    /// the plan's last steps and that join, so it still waits for their sign-offs. None that
+    /// parses and ships all the folder's work: no lines.
     fn missing_pulls(
         &self,
         plan: &Plan,
@@ -1294,41 +1297,63 @@ impl Linked {
                 _ => format!("{}:{folder}", first.target),
             };
             let ends = super::pull_requests::chain_ends(plan, &work);
-            let afters: Vec<Vec<Vec<&str>>> = match ends.as_slice() {
-                [end] => vec![vec![last.clone(), vec![end.id.as_str()]]],
-                _ => ends.iter().map(|end| vec![vec![end.id.as_str()]]).collect(),
-            };
             let mut options = String::new();
             if !repo.conventions.pr_labels.is_empty() {
                 options = format!(" labels={}", repo.conventions.pr_labels.join(","));
             }
             let title = pull_title(plan, first);
-            let mut lines = Vec::new();
-            for choices in afters {
-                let id = (1..)
+            let free = |base: &str, taken: &[String]| {
+                (1..)
                     .map(|n| match n {
-                        1 => "ship".to_owned(),
-                        n => format!("ship-{n}"),
+                        1 => base.to_owned(),
+                        n => format!("{base}-{n}"),
                     })
                     .find(|id| !taken.contains(id))
-                    .expect("a free name");
-                let parses = |line: &String| {
-                    let mut all = added.clone();
-                    all.push(line.clone());
-                    Plan::parse(&with_steps(text, &all)).is_ok()
-                };
-                let made = choices
-                    .iter()
-                    .flat_map(|after| {
-                        let head = format!("{id} after {} pr {target}{options}", after.join(","));
-                        [format!("{head} {title}"), head]
-                    })
-                    .find(parses);
-                if let Some(line) = made {
-                    taken.push(id);
-                    added.push(line.clone());
-                    lines.push(line);
+                    .expect("a free name")
+            };
+            // Work on separate branches is joined first (a fan-in, #2309), so that one pull
+            // request ships all of it after the plan's last steps, its sign-offs among them.
+            let mut lines = Vec::new();
+            let mut gated: Vec<String> = last.iter().map(|&id| id.to_owned()).collect();
+            let mut tail: Vec<String> = ends.iter().map(|end| end.id.clone()).collect();
+            if ends.len() > 1 {
+                let join = free("join", &taken);
+                let ids = tail.join(",");
+                let mut verify = String::new();
+                if !repo.conventions.verify.is_empty() {
+                    verify = format!(" verify={}", repo.conventions.verify.join(","));
                 }
+                lines.push(format!(
+                    "{join} after {ids} {target} apply={ids}{verify} Join the work of {}",
+                    tail.join(" and ")
+                ));
+                gated.retain(|id| !tail.contains(id));
+                gated.push(join.clone());
+                taken.push(join.clone());
+                tail = vec![join];
+            }
+            let id = free("ship", &taken);
+            let parses = |line: &String| {
+                let mut all = added.clone();
+                all.extend(lines.iter().cloned());
+                all.push(line.clone());
+                Plan::parse(&with_steps(text, &all)).is_ok()
+            };
+            let made = [gated, tail]
+                .iter()
+                .flat_map(|after| {
+                    let head = format!("{id} after {} pr {target}{options}", after.join(","));
+                    [format!("{head} {title}"), head]
+                })
+                .find(parses);
+            match made {
+                Some(line) => {
+                    taken.push(id);
+                    lines.push(line);
+                    added.extend(lines.iter().cloned());
+                }
+                // Nothing that ships all the work: no fix, and the warning stays.
+                None => lines.clear(),
             }
             found.push(MissingPull {
                 repo,
@@ -1708,7 +1733,8 @@ impl Linked {
     /// `default_checks` runs them); and a change (see [`changes`]) of more or fewer steps than
     /// their `steps:`. Their `wait:` is in [`Self::overlap_problems`]. A step off their squad
     /// is offered **Run on #squad:folder**, which moves each such step of the folder there
-    /// (one that falls back to another squad stays: it has no such fix).
+    /// (one that falls back to another squad stays: it has no such fix), where the plan still
+    /// parses with them there.
     pub fn departures(
         &self,
         plan: &Plan,
@@ -1769,6 +1795,21 @@ impl Linked {
                     });
             }
         }
+        // A move the plan wouldn't parse with, such as work on separate branches that a pull
+        // request step's peer kept apart, isn't offered.
+        moves.retain(|_, edits| {
+            let mut moved = plan.clone();
+            for edit in edits.iter() {
+                if let Edit::SetTarget { step, target } = edit
+                    && let Some(step) = moved.steps.iter_mut().find(|s| s.id == *step)
+                    && let Some(squad) = target.strip_prefix('#').and_then(|t| t.split(':').next())
+                {
+                    step.target = Target::Squad(squad.to_owned());
+                    step.fallback = None;
+                }
+            }
+            moved.validate().is_ok()
+        });
         let mut found = Vec::new();
         for step in &plan.steps {
             let Some(repo) = self.of_step(step, peers, squads) else {
@@ -3127,6 +3168,92 @@ mod tests {
             no_labels.missing_pull_problems(&plan, "a @w1:app do it", &[], &squads),
             Vec::new()
         );
+    }
+
+    /// Issue #2890: where a folder's work is on separate branches (no `apply=` joins it), the
+    /// pull request its conventions ask for comes after a step that joins that work, and
+    /// after the plan's last steps, so it still waits for their sign-off and ships all of the
+    /// work; the plan it gives departs from nothing.
+    #[test]
+    fn a_missing_pull_request_joins_work_on_separate_branches_after_the_sign_off() {
+        let (linked, squads) = proofkin_conventions();
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let check = |text: &str| linked.check(text, &[], &squads, &skills, PlanChecks::Ci, None);
+        let apart = "checks: ci\n\
+                     a #devboxes:proofkin verify=fmt,clippy Change src/a.rs\n\
+                     b #devboxes:proofkin verify=fmt,clippy Change src/b.rs\n\
+                     review after a,b approve @me Check it";
+        let applied = linked.apply_all(apart, "", &[], &squads, None).text;
+        assert_eq!(
+            applied,
+            format!(
+                "{apart}\n\
+                 join after a,b #devboxes:proofkin apply=a,b verify=fmt,clippy Join the work of \
+                 a and b\n\
+                 ship after review,join pr #devboxes:proofkin labels=windows Change src/a.rs"
+            )
+        );
+        assert_eq!(check(&applied), Vec::new(), "{applied}");
+
+        let chained = "checks: ci\n\
+                       a #devboxes:proofkin verify=fmt,clippy Change src/a.rs\n\
+                       b after a #devboxes:proofkin verify=fmt,clippy Change src/b.rs";
+        let plan = Plan::parse(chained).unwrap();
+        let warned = linked.missing_pull_problems(&plan, chained, &[], &squads);
+        let lines: Vec<(&str, &str)> = warned[0].fixes[0]
+            .edits
+            .iter()
+            .map(|edit| match edit {
+                Edit::AddLine { after, line } => (after.as_str(), line.as_str()),
+                _ => panic!("{warned:#?}"),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (
+                    "b",
+                    "join after a,b #devboxes:proofkin apply=a,b verify=fmt,clippy Join the work \
+                     of a and b"
+                ),
+                (
+                    "join",
+                    "ship after join pr #devboxes:proofkin labels=windows Change src/a.rs"
+                ),
+            ]
+        );
+        let fixed = format!("{chained}\n{}\n{}", lines[0].1, lines[1].1);
+        assert_eq!(check(&fixed), Vec::new(), "{fixed}");
+    }
+
+    /// Issue #2890: **Run on #squad:folder** isn't offered where moving the folder's steps
+    /// to the squad would give a plan that doesn't parse: here the pull request step's peer
+    /// kept the other peer's work off its branch, and on the squad both would be its sources
+    /// on separate branches. Where the plan parses with them there, it is offered.
+    #[test]
+    fn run_on_the_squad_is_offered_only_where_the_plan_parses_with_its_steps_there() {
+        let linked = app_with("---\nsquad: devs\n---\n");
+        let mut squads = SquadStore::default();
+        squads
+            .set("devs", vec!["alice".into(), "bob".into()])
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let squad_fixes = |text: &str| {
+            let plan = Plan::parse(text).unwrap();
+            linked
+                .departures(&plan, &[], &squads, &skills, PlanChecks::Local)
+                .into_iter()
+                .filter(|p| p.message.ends_with("(squad: devs)"))
+                .map(|p| p.fixes.len())
+                .collect::<Vec<_>>()
+        };
+        let apart = "a @alice:app Do A\nb after a @bob:app Do B\nship after b pr @bob:app Ship";
+        assert_eq!(squad_fixes(apart), [0, 0, 0]);
+        let joined =
+            "a @alice:app Do A\nb after a @bob:app apply=a Do B\nship after b pr @bob:app Ship";
+        assert_eq!(squad_fixes(joined), [1, 1, 1]);
     }
 
     /// Issue #2523: plan conventions whose `verify:` names the built-in `hooks` give it to each
