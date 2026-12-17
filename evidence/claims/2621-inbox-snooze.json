@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-SNOOZE",
+      "area": "inbox",
+      "claim": "POST /api/inbox/bulk (#2621) takes the action snooze with until, a time to come in milliseconds since the Unix epoch or \"activity\", and unsnooze, answering one result per ID as the bulk route's other actions do. A request snoozed is left out of GET /api/inbox's requests and counts and listed apart under snoozed with until_ms, until its time passes; the snooze is kept with the request in requests.json, so it holds across a restart of the agent. Unsnooze brings a snoozed request back at once, and refuses one not snoozed on its own. A time that has passed, a snooze without until, an until that is neither a number nor \"activity\", and until with another action are refused with 400 naming until, and change nothing. Something new in a request ends a snooze until activity but not one until a time; something that asks the owner directly ends any snooze; ignoring a request ends its snooze, and an ignored request can't be snoozed. The daily digest leaves snoozed requests out.",
+      "tests": [
+        "inbox::a_bulk_snooze_hides_requests_until_their_time_even_across_a_restart",
+        "inbox::a_bulk_unsnooze_brings_snoozed_requests_back",
+        "lib::inbox::requests::a_snooze_holds_until_its_time_or_until_something_new_comes"
+      ]
+    },
+    {
+      "id": "INBOX-SOURCE-ERRORS",
+      "area": "inbox",
+      "claim": "GET /api/inbox (#2621) says how each of the Inbox's sources stands, in the order they look: whether it is on, when it last looked (checked_ms), and why its last look failed or read only part of the source (error: {error, at_ms, partial}), so a source that can't be read shows apart from an empty Inbox. A source's failed look is kept with its checkpoints, secrets redacted, until a look reads all of it. When the sources' settings or checkpoints can't be read, sources is empty and sources_error says why, and the list still answers.",
+      "tests": [
+        "inbox::the_inbox_list_reports_a_source_that_failed_to_read",
+        "lib::inbox::sources::a_failed_look_is_kept_until_a_look_reads_the_source_again"
+      ]
+    }
+  ]
+}

@@ -228,6 +228,16 @@ A request is in one of these states:
 | `done_elsewhere` | What it is about was done elsewhere: its pull request merged or closed, or no longer asks for your review, or its issue or work item closed or is no longer assigned to you (see [A request done elsewhere](#a-request-done-elsewhere)). It isn't counted |
 | `ignored` | You ignored it. A later message about it doesn't bring it back, but a new direct ask does (see [Coming back](#an-ignored-request-coming-back)). Retriage and stop ignoring also bring it back |
 
+A request waiting, new or triaged can also be snoozed: it keeps its state, but leaves the list
+and every count until its snooze ends (see [A snoozed request](#a-snoozed-request)).
+
+`GET /api/inbox` and `proofkin inbox list --json` also say why each request is yours, as
+`ask`: how its newest item that says so asks you (`review_request`, `mention`, `assignment` or
+`direct_message`), whether the item asks itself or carries what its source says it is about
+(a comment on a pull request whose review is requested of you), or `null` when none does
+([#2893](https://github.com/mcbelton/proofkin/issues/2893)). The panel shows it on the
+request's row.
+
 ### A request done elsewhere
 
 A request waiting for you, or new, is often done before you get to it: someone else reviewed
@@ -242,8 +252,9 @@ elsewhere to `done_elsewhere`:
 | A GitHub issue | It closed (`issue_closed`), or an assignment asked you and it is no longer assigned to you (`unassigned`) |
 | An Azure Boards work item | It reached a done state, such as Closed, Done or Removed (`work_item_closed`), or it is no longer assigned to you (`unassigned`; known only with an `az` login account) |
 
-The panel shows it under a **Done elsewhere** chip, with a line that says why and when, in your
-local time: "Done elsewhere: github.com/acme/app#8 merged 14:02".
+The panel shows it under a **Done elsewhere** chip that says what became of it ("Done
+elsewhere: merged"), with a line in its reading pane that says why and when, in your local
+time: "Done elsewhere: github.com/acme/app#8 merged 14:02".
 
 - **The reads only read.** GitHub is read with one GraphQL query (`gh api graphql`) for each
   repository, with that repository's own account, of up to 50 requests: those never read
@@ -295,6 +306,26 @@ action or handed it to you; triaged if triage said it is for your information or
 new if it has no current triage. A request that came back shows its "Back:" line instead.
 Once you stop ignoring one, **Undo** shows inline on its row, in **Ignore**'s place, and
 ignores it again.
+
+### A snoozed request
+
+**Snooze** puts a request off without ignoring it
+([#2621](https://github.com/mcbelton/proofkin/issues/2621)). You snooze it:
+
+- **until a time** you pick, shown in your local time; or
+- **until there's new activity**: a new message or notification about it, from anyone,
+  chatter included. A snoozed request isn't a direct ask: this doesn't change when an ignored
+  request comes back (see [Coming back](#an-ignored-request-coming-back)), which stays as it is.
+
+Something that asks you directly, such as a new @mention or review request, ends any snooze,
+one until a time too. A snoozed request keeps its state meanwhile, so it comes back on its own
+as it stands, at its time or on the new activity: waiting, new or triaged. Until then it is
+listed under **Snoozed**, saying until when, and is left out of the panel's counts and of the
+requests the [daily digest](#the-daily-digest) lists. Snoozing asks nothing: an inline **Undo**
+shows where its row was and brings the request back at once. Both go through the bulk call (see
+[The web UI's API](#the-web-uis-api)). A request done elsewhere or ignored can't be snoozed:
+the panel offers no **Snooze** for it, and the bulk call refuses it on its own, naming its
+state; ignoring a snoozed request ends its snooze.
 
 ## Triage
 
@@ -1591,26 +1622,142 @@ The assigned-work handler's settings ([Its settings](#its-settings)) have a rout
 What is wrong is refused with 400, naming the field, and changes nothing. A member no peer or
 squad matches isn't wrong: `PUT` saves it and its answer lists it under `unknown_members`.
 
+`POST /api/inbox/bulk` acts on many requests in one call (#2893), `{"action", "ids"}`: `ignore`
+ignores them, `unignore` stops ignoring them (the panel's **Undo**), `triage` has them
+triaged again, each as its own request's route does, and `snooze` and `unsnooze` snooze them
+and bring them back (see below). It acts only on the IDs given, at most
+1,000, and on each once, however often it is listed. It answers `{"results": [{"id", "ok",
+"error"}]}`, one for each ID, in the order first given: an ID not in the Inbox, or a request
+that can't be so changed, such as one not ignored to stop ignoring, is refused on its own,
+with why in `error`, and the others go on. A wrong body is refused with 400, naming the field,
+and changes nothing. The panel sends only the IDs of the rows that are both selected and shown,
+and says from the answer how many were acted on and which were not.
+
+`snooze` (#2621) takes the requests out of the Inbox's list until `until`, given with it: a
+time to come, in milliseconds since the Unix epoch, or `"activity"`, until something new comes
+to the request. Another action given `until`, a time that has passed, or none, is refused with
+400, naming `until`. `unsnooze`, the snooze's **Undo**, brings them back at once; a request not
+snoozed is refused on its own. A snooze is kept with the request, so it holds across a
+restart, and once its time passes the request is back where its state puts it. Something new
+in the request ends a snooze until `"activity"`; something that asks you directly, such as a
+mention or a review request, ends any snooze. Ignoring a request ends its snooze, and one
+ignored or done elsewhere can't be snoozed.
+
+`GET /api/inbox` lists the requests snoozed now apart, under `snoozed`, each with its
+`snoozed`: `{"until_ms", "at_ms"}`, `until_ms` null for until activity. They are left out of
+`requests`, of the counts, and of the [daily digest](#the-daily-digest). The list also says how
+each source stands, so a source that can't be read never looks like an empty Inbox:
+`sources`, one per source in the order they look, `{"source", "name", "on", "checked_ms",
+"error"}`, where `checked_ms` is when it last looked and `error`, `{"error", "at_ms",
+"partial"}`, is why that look failed (secrets redacted), or read only part of the source, such
+as one account of two (`partial`), until a look reads all of it. When the sources' settings or
+checkpoints can't be read, `sources` is empty and `sources_error` says why.
+
 ## The Inbox panel
 
 The Inbox panel is in the web UI's **Tasks** pane, and the address `#inbox` brings it into
 view at any width: on a phone it opens the **Tasks** tab (never **Conversation**), and it
 expands the pane and the panel if they are folded. Its head says in one line what the Inbox is;
-**How the Inbox works**, folded under it, says the rest. It lists the requests waiting for you
-first, then those not triaged yet, then the rest, each group newest first. Ignored requests
-are folded under **Ignored**, each with **Stop ignoring** (as **Triage again** does today),
-and one that came back on a new direct ask shows "Back: Bob asked you again, 09:41" (see
-[An ignored request coming back](#an-ignored-request-coming-back)). A request whose pull
-request, issue or work item was done elsewhere
-([#2892](https://github.com/mcbelton/proofkin/issues/2892)) is listed after the rest with a
-**Done elsewhere** chip and a line saying why and when, in your local time ("Done elsewhere:
-github.com/acme/app#8 merged 14:02"; or closed, review no longer requested of you, issue closed,
-work item closed, no longer assigned to you). It counts in none of the panel's counts, and
-offers what any request does: **Triage again** brings it back (see
-[A request done elsewhere](#a-request-done-elsewhere)). Its head counts the
-requests waiting for you, and the changes
-that wait for your sign-off and the practice drafts that wait for your grade. Each request
-shows:
+**How the Inbox works**, folded under it, says the rest. Its head counts the requests waiting
+for you, and the changes that wait for your sign-off and the practice drafts that wait for
+your grade. A long queue is made to be read at a glance
+([#2893](https://github.com/mcbelton/proofkin/issues/2893)): compact rows, like requests in
+groups, bulk actions, paging, and one reading pane for the rest.
+
+### The list
+
+It lists the requests waiting for you first, then those not triaged yet, then the rest, each
+newest first. **Snoozed** and **Ignored** are folded below them. Each request is **one row**,
+on one line, or on two at most on a narrow pane:
+
+- its headline;
+- a **reason chip**, why it is yours: "Review requested", "Mentions you", "Assigned to you"
+  or "Message to you";
+- where it was asked (a place by its chat's topic or channel's name, never its ID, as
+  [Requests](#requests) says), when, in your local time, and how many messages it holds;
+- an **outcome chip**, its state or what became of it: "Waits for you", "Not triaged yet",
+  "To triage again", "Triaged", "Snoozed until 14:00", "Ignored", or "Done elsewhere: merged".
+
+Both chips are words, never only a color. A row carries a checkbox (see
+[Selecting and acting on many](#selecting-and-acting-on-many)) and opens in the
+[reading pane](#the-reading-pane).
+
+A request whose pull request, issue or work item was done elsewhere
+([#2892](https://github.com/mcbelton/proofkin/issues/2892)) is listed after the rest, its
+outcome chip **Done elsewhere** with the reason: merged, closed, review no longer requested of
+you, issue closed, work item closed or no longer assigned to you. The reading pane says why and
+when, in your local time ("Done elsewhere: github.com/acme/app#8 merged 14:02"). It counts in
+none of the panel's badges or counts, in a row or in a group, and offers what any request does
+but **Snooze…**: **Triage again** brings it back (see
+[A request done elsewhere](#a-request-done-elsewhere)).
+A request that came back on a new direct ask shows "Back: Bob asked you again, 09:41" (see
+[An ignored request coming back](#an-ignored-request-coming-back)).
+
+### Groups of like requests
+
+Requests with the same reason, the same repository or place, the same state and the same
+triage outcome fold into one **group row**, with a checkbox, their count and the cause, in
+words: "17 review requests in widgets · no handler takes pull request reviews there".
+Done-elsewhere is an outcome too, so requests done elsewhere group on their own, by what became
+of them: "9 review requests in widgets", its outcome chip "Done elsewhere: merged", and no group
+counts toward a badge for them. A group is shown where its newest request would be; a request
+with none like it is a row of its own.
+
+- **Folded or open.** A group of more than 3 starts folded, and one of 2 or 3 open. Open, it
+  lists its requests as compact rows, the newest first.
+- **The action that fixes the cause**, where there is one. Review requests in a repository
+  that no handler takes offer **Add a pr-review handler for widgets…**: it opens Add a handler
+  (see [Handlers](#handlers)) with the pull request review built-in picked and the repository
+  named in its actions' policies, and saves nothing until you save it. Once a pr-review handler
+  is made, the group offers **Change the pr-review handler for widgets…**, which opens it the
+  same way. A group with no fix to offer shows none.
+- **Snooze all 17…** opens the [snooze dialog](#snooze) for all of them; a group done elsewhere
+  or ignored offers none.
+- **Ignore all 17.** It asks first, naming the count, because it settles requests you haven't
+  opened. Then **Undo** shows inline where the group was, and puts all 17 back where their
+  triage left them. Both go through the bulk call (see [The web UI's API](#the-web-uis-api)).
+
+### Selecting and acting on many
+
+Each row and each group has a checkbox; a group's selects all its requests, and shows as
+partly selected when only some are. Once any is selected, a bar says what is acted on:
+
+- **Snooze 4 requests…**, which opens the [snooze dialog](#snooze);
+- **Ignore 4 requests**, which asks first when more than one is selected, naming the count,
+  and shows **Undo** inline in the bar afterwards;
+- **Triage 4 again**;
+- "4 of 12 shown selected · 3 hidden by filters", said politely to a screen reader as it
+  changes.
+
+A bulk action acts only on rows that are **both selected and shown**. A filter that hides a
+selected row deselects it, so the count never includes what you can't see. One call takes the
+IDs and answers for each: the bar says how many were acted on and names those that weren't and
+why, and keeps those selected so you can try again. Its buttons are `aria-disabled` and say
+what they are doing ("Ignoring…") while the call runs, keeping their focus.
+
+### Long lists and live updates
+
+The list shows the first 50 rows or groups, then **Show 50 more**; focus stays on the button
+(or goes to the first new row) as it adds them, and nothing already shown moves. A look that
+finds something new shows "3 new – show" at the top of the list instead of changing it, and an
+update that comes while the pointer or the focus is in the list waits until both have left it:
+the rows under them are never reordered or removed. Paging never takes away the row selected,
+checked or last used.
+
+### Keyboard
+
+The list is a list of rows with controls in them, not an ARIA listbox, and one tab stop. While
+focus is on a row, **Up** and **Down** move between rows and groups, **Home** and **End** to
+the first and last, and **Enter** opens the row in the reading pane and moves focus into it (or
+opens or folds a group). **Escape** in the reading pane goes back to its row. These keys work
+only while focus is in the list, so a page-wide single-key shortcut never fires from them (see
+[docs/ux-guidelines.md](ux-guidelines.md#inbox-and-triage)).
+
+### The reading pane
+
+Selecting a row shows the rest of it in one **reading pane** beside the list, or under the row
+on a narrow pane, as the stand-in's Messages workspace does
+([docs/stand-in.md](stand-in.md)). It shows:
 
 - what it is about, and where and when it was asked (a place by its chat's topic or channel's
   name, never its ID, as [Requests](#requests) says). These lines, like who sent it and its
@@ -1636,14 +1783,20 @@ shows:
 When triage's last look failed, the panel's head says when and why, until a look runs without
 failing. A practice draft's grade is confirmed as "Graded the draft: small edits".
 
-A request itself offers only four buttons:
+In its reading pane, a request itself offers only five buttons:
 
 - **Open**: opens it where it was asked, in a new tab. It shows only for https links;
-- **Ignore**: focus goes to the next request, or to the **Ignored** fold when none is left.
+- **Snooze…**: puts it away until a time you choose (see [Snooze](#snooze)). A snoozed
+  request offers **Stop snoozing** in its place, which brings it back now;
+- **Ignore**: focus goes to the next request's row, or to the **Ignored** fold when none is
+  left.
   There the row offers **Stop ignoring**, and once you stop ignoring it, **Undo** shows inline
   on the row in **Ignore**'s place;
 - **Triage again**;
 - **Grade…**.
+
+The buttons, the chips and the groups' fix actions are the panel's own: none is built from
+what a sender wrote.
 
 Under them, **What your handlers did** with it:
 
@@ -1673,9 +1826,50 @@ Under them, **What your handlers did** with it:
   - a **change made**: how it ended with a link to it, and **Undo**, which asks first, where its
     host allows, or why it can't be undone.
 
+### When the Inbox is off
+
 When no repository is on, the panel says the Inbox is off and links to its settings. When the
 Inbox is off and has no requests, the panel is hidden. A digital worker's web UI doesn't show
 it.
+
+### Snooze
+
+**Snooze…** on a request's reading pane, **Snooze all N…** on a group and **Snooze N
+requests…** on the selection bar ([#2621](https://github.com/mcbelton/proofkin/issues/2621))
+open one dialog that asks until when: **There's new activity on it**, **In an hour**,
+**Tomorrow at 09:00** (chosen first), **Monday at 09:00** (the next Monday), or **A time you
+pick**, which must be after now. Times are in your local time. **Snooze** sends them in one
+call (`POST /api/inbox/bulk` with `action` `snooze`, their `ids` and `until`, a time in
+milliseconds since the Unix epoch, or `"activity"`), and says "Snoozing…" meanwhile; a failure
+shows in the dialog, which keeps what you chose. Then the requests fold under **Snoozed**, and
+where their rows were, **Undo** shows inline for 10 minutes, saying until when, with the focus
+on it. It brings them back (`action` `unsnooze`). A request the agent refused to snooze stays
+listed, named there with why. Under **Snoozed**, each says until when and offers **Stop
+snoozing**. Snoozed requests count in no waiting count, nor do their handlers' changes to sign
+off and drafts to grade in the panel's head. **Snooze N requests…** snoozes only those still
+selected and shown when you press **Snooze**: one a refresh took from the list meanwhile is
+left as it is.
+
+### What the panel says when it lists nothing
+
+The panel tells apart four cases ([#2621](https://github.com/mcbelton/proofkin/issues/2621)),
+so a failed read never looks like an empty Inbox:
+
+- **Loading**: "Reading your Inbox…", once the first read takes more than a second, and
+  "Reading the Inbox again…" while **Retry** reads it;
+- **Empty**: "Nothing waits for you · checked 09:42 · Teams, GitHub OK", only when the Inbox
+  was read and every source that is on answered: when it last looked, and the sources it read.
+  Requests that are snoozed or ignored don't count. While a source that is on hasn't been read
+  yet, it says so instead ("Nothing here yet: GitHub hasn't been read yet · checked 09:42 ·
+  Teams OK"), never calling it OK;
+- **No match**: "No request matches the filters or the find.", when the toolbar's filters or
+  the find hide every request the list would show, with **Clear filters**, which turns them
+  off and clears the find. The find, folding a panel it finds nothing in to its heading, keeps
+  this, the errors below and **Retry** showing;
+- **A source failed**: an alert naming each source whose last read failed, or read only part
+  of it, with why ("GitHub couldn't be read at its last look, so the Inbox may miss what it
+  holds: …"), and **Retry**. When the agent can't read how its sources stand
+  (`sources_error`), or the Inbox itself can't be read, that error shows with **Retry** too.
 
 ## Commands
 
@@ -1714,7 +1908,8 @@ The commands refuse a digital worker's profile and name its owner's.
 
 Each morning from 8:00 local time, while the agent runs and a repository is on for the Inbox,
 the agent builds a digest from your requests alone, without the model. It lists the requests
-waiting for you (up to 20, and counts the rest), each with what triage said, where it was
+waiting for you (up to 20, and counts the rest), leaving out those you snoozed, each with what
+triage said, where it was
 asked and a link there. It also counts what came since the last digest: how many requests,
 how many of those are for your information, and how many aren't triaged yet. A day with
 nothing waiting and nothing new sends none.
@@ -1738,12 +1933,12 @@ Kept, on the owner's machine only:
 | Data | Purpose | Where | How long | Who can read it |
 | --- | --- | --- | --- | --- |
 | Items: each item's source and its ID there, when it was asked and when it was kept, its sender's name and ID, where it was asked, a link to it, its subject and text (secrets redacted; the text cut to 4,000 characters), whether it had the owner only on Cc and whether they answered it, its refs, and the account (never a token) of the connected repository that read it | Gathering what people ask the owner for | `inbox/requests.json`: an owner-only file in the owner's profile. Never sent to peers, and never in evidence runs or the audit log. Triage sends the newest 10 items its rules keep to the owner's model, as data in envelopes | The stand-in log's retention period (`proofkin standin retention`, 30 days by default, 1 to 90), counted from when the item was kept. The agent removes older items when it starts and once a day | The owner only |
-| Requests: each request's ID, its revision, its items, and its state (`new`, `waiting`, `triaged`, `done_elsewhere` or `ignored`); for one done elsewhere, why, what it is about and when; and when what it is about was last read, and when it was brought back from done elsewhere, with whether a read since found it open or asking the owner again | Listing what waits for the owner, joining what is asked about one thing, and not leaving done work in Waits for you | `inbox/requests.json`, as above | Until the stand-in log's retention period ends, counted from when its newest item was kept; the request goes with its last item. A request done elsewhere stays listed under its state until then, and the owner can bring it back before | The owner only |
+| Requests: each request's ID, its revision, its items, and its state (`new`, `waiting`, `triaged`, `done_elsewhere` or `ignored`); for one done elsewhere, why, what it is about and when; for one snoozed, when it was snoozed and until when (a time, or until new activity); and when what it is about was last read, and when it was brought back from done elsewhere, with whether a read since found it open or asking the owner again | Listing what waits for the owner, joining what is asked about one thing, not leaving done work in Waits for you, and putting a request off until later | `inbox/requests.json`, as above | Until the stand-in log's retention period ends, counted from when its newest item was kept; the request goes with its last item. A request done elsewhere stays listed under its state until then, and the owner can bring it back before | The owner only |
 | Triage: a request's verdict, kind of action, repository, what's missing, how sure, its summary and why (secrets redacted, each cut to 1,000 characters), when, the provider and model (none for the rules), and the revision it triaged | Sorting requests, and showing why | `inbox/requests.json`, as above. The digest carries a waiting request's triage to the owner | Until it is replaced by the next triage, the owner retriages, an item leaves the request, or the request goes | The owner only |
 | Grades: when, the revision graded, the verdict, kind and repository the triage named, and whether its kind and repository were right | Showing how often triage was right, per kind | `inbox/requests.json`, as above | The stand-in log's retention period, from when the grade was given, or until its request goes | The owner only |
 | Each connected repository's Inbox settings: on or off, its description, its Azure Boards project and area paths or GitHub repository, its Teams channels, keywords, and whether it is a work repository | Which repositories the Inbox reads for, and triage's repositories catalog | `inbox/repos.json`: an owner-only file in the owner's profile. Triage gives the description, keywords, work flag, work items and Teams channels of those on to the owner's model | Until the owner changes them | The owner only |
 | The sources' settings: each one's on or off, how often it looks and its calls a day | How each source looks | `inbox/sources.json`: an owner-only file in the owner's profile | Until the owner changes them | The owner only |
-| Checkpoints: when each source first looked, last looked, last found something and looks next, its failures in a row, its calls today, and its checkpoint (see [Checkpoints](#checkpoints)): IDs, times and links, never a message, notification or work item | Reading only what is new, within each source's budget | `inbox/sources-state.json`: an owner-only file in the owner's profile | Until the source is turned off, which forgets its checkpoint | The owner only |
+| Checkpoints: when each source first looked, last looked, last found something and looks next, its failures in a row, why its last look failed or read only part of it (secrets redacted, cut to 500 characters) and when, its calls today, and its checkpoint (see [Checkpoints](#checkpoints)): IDs, times and links, never a message, notification or work item | Reading only what is new, within each source's budget | `inbox/sources-state.json`: an owner-only file in the owner's profile | Until the source is turned off, which forgets its checkpoint | The owner only |
 | GitHub's and Azure Boards' calls: for each call, when, the source, what it called (`gh api notifications`, `gh api graphql` to see what was [done elsewhere](#a-request-done-elsewhere), `az boards query` or `az repos pr list`), where (a GitHub host, or an Azure DevOps project or repository), the account as Proofkin names it (never its token), how it ended (`ok`, `not_modified` or `failed`) and how many items it gave; never what it read | Accountability for what the Inbox read with the owner's accounts | The agent's audit log (`audit.jsonl`), shown by `proofkin audit` and the web UI's audit log; sent to the audit sink, when one is set, with the owner as the requester | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
 | Teams' and mail's calls, the handlers' reads of who can read a chat or channel, and the digest's send: one line per Work IQ call with purpose `inbox`: time, tool, the query's SHA-256 and length (never its text), outcome, result counts and duration | Accountability, and the stand-in's daily budget | The Work IQ audit log (`workiq-audit.jsonl`) in the owner's profile | Append-only: Proofkin doesn't remove its lines | The owner |
 | The digest's state: whether the daily digest is on, the day the last one was due, and when the last one was made, how many requests waited and where it went (or the kind of failure); never a digest's text | Sending the digest once a day, and showing the last one | `inbox/digest.json`: an owner-only file in the owner's profile | Until the next digest replaces it | The owner only |

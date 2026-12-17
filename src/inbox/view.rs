@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 
 use super::actions::{FollowStatus, Followed};
 use super::{
-    ChannelRef, Grade, InboxRepos, Item, RepoSettings, Request, Source, State, Triage, Verdict,
-    WorkItems,
+    Ask, ChannelRef, Grade, InboxRepos, Item, RepoSettings, Request, Source, State, Triage,
+    Verdict, WorkItems,
 };
 use crate::repo_account::RepoAccounts;
 use crate::workiq::notice::clean_to;
@@ -98,12 +98,16 @@ pub fn sorted(requests: &[Request]) -> Vec<&Request> {
 }
 
 /// How many of `requests` are in each state, by its name, as the panel's head and the Inbox's
-/// badge count them: those done elsewhere (#2892) are left out.
-pub fn counts(requests: &[Request]) -> serde_json::Map<String, Value> {
+/// badge count them: those done elsewhere (#2892), and those snoozed at `now` (#2621), are left
+/// out.
+pub fn counts(requests: &[Request], now: u64) -> serde_json::Map<String, Value> {
     [State::Waiting, State::New, State::Triaged, State::Ignored]
         .into_iter()
         .map(|state| {
-            let count = requests.iter().filter(|r| r.state == state).count();
+            let count = requests
+                .iter()
+                .filter(|r| r.state == state && r.snoozed_at(now).is_none())
+                .count();
             (state_name(state).to_owned(), json!(count))
         })
         .collect()
@@ -136,6 +140,17 @@ pub fn headline(request: &Request) -> String {
             .unwrap_or_default(),
     };
     plain(&text, LINE_CHARS)
+}
+
+/// Why `request` is the owner's, for its row's reason chip (#2893): how its newest item that
+/// says so asks them, directly or as its source says it is about them (a comment on a pull
+/// request whose review is asked of them).
+pub fn ask(request: &Request) -> Option<Ask> {
+    let mut items: Vec<&Item> = request.items.iter().collect();
+    items.sort_by_key(|item| std::cmp::Reverse(item.at));
+    items
+        .into_iter()
+        .find_map(|item| item.ask.or(item.standing_ask))
 }
 
 /// The link to `request`'s source: its newest place's that may be shown.
@@ -239,7 +254,8 @@ pub fn standing(item: &Item, domain: Option<&str>) -> &'static str {
 /// `request` as the API answers it: where each was asked, with the link there, its triage and
 /// why, its state and the owner's grades; who sent its newest item (`from`, cleaned as
 /// [`plain`] does), what Proofkin checked of them (`standing`, see [`standing`], mail by the
-/// owner's organization's `domain`) and its text. With `full`, its items too.
+/// owner's organization's `domain`), its text, why it is the owner's (`ask`, see [`ask`]), and
+/// its snooze while it holds (`snoozed`, see [`super::Snooze`]). With `full`, its items too.
 pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Value {
     let places: Vec<Value> = request
         .places()
@@ -266,6 +282,7 @@ pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Valu
             .filter(|name| !name.is_empty()),
         "standing": newest(request).map(|item| standing(item, domain)),
         "text": newest(request).map(|item| item.text.as_str()),
+        "ask": ask(request),
         "item_count": request.items.len(),
         "places": places,
         "link": link(request),
@@ -290,6 +307,10 @@ pub fn request_json(request: &Request, full: bool, domain: Option<&str>) -> Valu
             "at": rfc3339(done.at),
         })),
         "context": request.context,
+        "snoozed": request.snoozed_at(crate::runs::unix_now()).map(|snooze| json!({
+            "until_ms": snooze.until.map(ms),
+            "at_ms": ms(snooze.at),
+        })),
     });
     if full {
         value["items"] = request.items.iter().map(item_json).collect();
@@ -659,6 +680,7 @@ where
 mod tests {
     use super::*;
     use crate::inbox::Arrived;
+    use crate::inbox::Requests;
     use crate::inbox::Sender;
 
     fn item(source: Source, id: &str, name: &str, at: u64, text: &str) -> Item {
@@ -674,6 +696,13 @@ mod tests {
             ..Arrived::default()
         };
         Item::keep(source, arrived, at)
+    }
+
+    // Built through `Requests::add`, so it holds whatever fields a request has.
+    fn request_of(item: Item) -> Request {
+        let mut requests = Requests::default();
+        requests.add(item);
+        requests.requests.remove(0)
     }
 
     /// The origin the page shows by a request's text (#2624) says what its source checked of
@@ -715,19 +744,8 @@ mod tests {
             20,
             "Please **approve** it\n![x](https://evil.example/x.png)",
         );
-        let request = Request {
-            id: "a1b2c3d4".to_owned(),
-            state: State::New,
-            revision: 1,
-            items: vec![github, newest],
-            triage: None,
-            grades: Vec::new(),
-            held: None,
-            back: None,
-            done_elsewhere: None,
-            elsewhere: Default::default(),
-            context: Default::default(),
-        };
+        let mut request = request_of(github.clone());
+        request.items = vec![github, newest];
         let json = request_json(&request, false, domain);
         let from = json["from"].as_str().unwrap();
         assert!(
@@ -748,6 +766,32 @@ mod tests {
         );
     }
 
+    /// A request's row shows why it is the owner's (#2893): the API's `ask` is how its newest
+    /// item that says so asks them, a direct ask before what its source says it is about, and
+    /// nothing when no item says.
+    #[test]
+    fn a_request_says_why_it_is_the_owners_by_its_newest_ask() {
+        let with = |at, ask, standing_ask| Item {
+            ask,
+            standing_ask,
+            ..item(Source::Github, "github.com", "GitHub", at, "hi")
+        };
+        let mut requests = crate::inbox::Requests::default();
+        requests.add(with(30, None, None));
+        let mut request = requests.requests.remove(0);
+        request.items.extend([
+            with(10, Some(Ask::Mention), None),
+            with(20, None, Some(Ask::ReviewRequest)),
+        ]);
+        assert_eq!(request_json(&request, false, None)["ask"], "review_request");
+        request
+            .items
+            .push(with(40, Some(Ask::Assignment), Some(Ask::ReviewRequest)));
+        assert_eq!(request_json(&request, false, None)["ask"], "assignment");
+        request.items = vec![with(50, None, None)];
+        assert!(request_json(&request, false, None)["ask"].is_null());
+    }
+
     /// The lines the page shows of a request besides its headline and sender (#2624), the
     /// places it was asked and its triage's why and what is missing, come without an invisible
     /// or bidirectional character too: a chat's name or the model's words, which come from other
@@ -766,30 +810,21 @@ mod tests {
             text: "hi".to_owned(),
             ..Arrived::default()
         };
-        let request = Request {
-            id: "a1b2c3d4".to_owned(),
-            state: State::Waiting,
+        let mut request = request_of(Item::keep(Source::Teams, arrived, 10));
+        request.state = State::Waiting;
+        request.revision = 1;
+        request.triage = Some(Triage {
+            verdict: Verdict::Act,
+            kind: None,
+            repo: None,
+            missing: vec!["which\u{2066} branch".to_owned()],
+            confidence: 70,
+            summary: "A review".to_owned(),
+            why: "Ana asks\u{200f} for a review".to_owned(),
+            at: 10,
+            model: None,
             revision: 1,
-            items: vec![Item::keep(Source::Teams, arrived, 10)],
-            triage: Some(Triage {
-                verdict: Verdict::Act,
-                kind: None,
-                repo: None,
-                missing: vec!["which\u{2066} branch".to_owned()],
-                confidence: 70,
-                summary: "A review".to_owned(),
-                why: "Ana asks\u{200f} for a review".to_owned(),
-                at: 10,
-                model: None,
-                revision: 1,
-            }),
-            grades: Vec::new(),
-            held: None,
-            back: None,
-            done_elsewhere: None,
-            elsewhere: Default::default(),
-            context: Default::default(),
-        };
+        });
         let json = request_json(&request, false, None);
         let shown = [
             json["places"][0]["where"].as_str().unwrap(),

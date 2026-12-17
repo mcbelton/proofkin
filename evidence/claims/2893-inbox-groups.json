@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-GROUPS",
+      "area": "inbox",
+      "claim": "The Inbox panel folds like requests into one group row (#2893): requests with the same reason, repository (or, with none, place), state and triage outcome show as one row saying how many, where and what triage said (\"110 review requests in widgets · no handler takes pull request reviews there\"), with their state chip. A group of more than three starts folded; opened, its compact rows show under it, newest first, and the arrow keys reach them only then. The find bar reads a group's rows as the list's own. Review requests no handler takes in a repository offer a fix, \"Add a pr-review handler for widgets…\" (or Change… once one is made), which opens the handler dialog with the pull request review built-in picked and the repository named in each of its actions' policies, and saves nothing. Ignore all N asks first, naming how many and where; Cancel sends nothing. Confirmed, it sends every ID in one call (POST /api/inbox/bulk), its button saying Ignoring… meanwhile. A failed call says why on the group; where the group was, an inline Undo shows with focus on it, naming any request the agent refused and why, and Undo brings the ignored ones back in one call, with focus on the group again.",
+      "tests": [
+        "ui::like_inbox_requests_fold_into_a_group_with_its_fix_and_ignore_all_with_undo"
+      ]
+    }
+  ]
+}

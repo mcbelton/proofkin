@@ -626,25 +626,59 @@ risk is a queue that hides what matters or looks emptier than it is.
 
 - **Queue by who must act.** Sections: **Needs you**, **Handlers working**, **Snoozed**,
   **Ignored**. Only **Needs you** drives badges and the tab title. Rank it by what it blocks:
-  sign-offs and merges, then replies, then grading. New arrivals show "3 new – show" and never
-  reorder rows under the pointer or focus. Why: a badge that counts everything stops meaning
-  anything. *To follow:* **Handlers working** and **Snoozed**;
-  today the Inbox has the requests' states (`waiting`, `new`, `triaged`, `ignored`).
+  sign-offs and merges, then replies, then grading. A request done elsewhere has left
+  **Needs you**: it shows an outcome chip with its reason ("Done elsewhere: merged") and
+  counts in no badge or count. Why: a badge that counts everything stops meaning
+  anything. *To follow:* **Handlers working**; today the Inbox has the requests' states
+  (`waiting`, `new`, `triaged`, `done_elsewhere`, `ignored`), and **Snoozed** folds those
+  snoozed apart.
+- **Rows stay compact; a request reads in its pane**
+  ([#2893](https://github.com/mcbelton/proofkin/issues/2893)). A row is one line or two: what
+  it is about, a reason chip, where, when and how many messages, and its state or outcome chip.
+  Selecting it opens one reading pane beside the list on a wide panel and under its row on a
+  narrow one, with everything else, as the stand-in's Messages workspace does. The arrow keys
+  move between rows only while a row has focus; Enter opens the pane and Escape goes back to
+  the row. Why: a queue of full cards shows a handful of requests at a time, and the owner
+  scans before they read.
 - **Every row says why it is there and what became of it.** A reason chip ("Mentions you in
   #widgets", "Review requested") and an outcome chip ("practice draft", "auto – done
   09:41"), both words, both filterable. Why: the owner decides faster, and checks what a
-  handler did without opening it.
+  handler did without opening it. Today a request's row has its reason chip and, done
+  elsewhere, its outcome ("Done elsewhere: merged"). *To follow:* a handler's outcome on the
+  row, and filters by reason and outcome.
+- **Fold like requests into a group, and fix the cause there.** Requests with the same reason,
+  repository or place, state and triage outcome show as one row saying how many and why ("110
+  review requests in widgets · no handler takes pull request reviews there"), newest first
+  inside, folded while it holds more than three. It offers the fix of their cause where one
+  exists, which opens the form filled in and saves nothing until the owner saves ("Add a
+  pr-review handler for widgets…"), **Snooze all N…**, and **Ignore all N**, which asks first,
+  naming the count, and leaves **Undo** where the group was. Why: a hundred alike rows hide the
+  few that differ, and they share one cause the owner can fix once.
 - **Snooze before Ignore, and let an ignored request return on a new direct ask.** A
   request the owner ignored comes back when someone asks them directly again (a new
   @mention, a new review request, a new 1:1 message about it or a new assignment), is
   triaged again, and says so ("Back: Bob asked you again, 09:41"); ordinary chatter doesn't
-  bring it back ([docs/inbox.md](inbox.md#requests)). *To follow:* **Snooze**. Either way,
-  **Undo** stays inline on the row that was ignored or snoozed, not in a toast alone. Why:
-  most of what the owner puts off they mean to come back to, and Ignore is for good.
+  bring it back ([docs/inbox.md](inbox.md#requests)). **Snooze** puts a request off until a
+  time, or until there's new activity, and it comes back on its own
+  ([#2621](https://github.com/mcbelton/proofkin/issues/2621),
+  [docs/inbox.md](inbox.md#a-snoozed-request)). Either way, **Undo** stays inline on the row
+  that was ignored or snoozed, not in a toast alone. Why: most of what the owner puts off they
+  mean to come back to, and Ignore is for good.
 - **Bulk actions act only on rows that are both selected and visible, and say how many.**
-  "Ignore 4 requests"; "4 of 12 shown selected · 3 hidden by filters". A filter that hides
-  a selected row deselects it. A list of rows with buttons in them is a list, not an ARIA
-  listbox. Why: acting on rows the owner can't see is acting without their knowing.
+  "Ignore 4 requests"; "Triage 4 again"; "4 of 12 shown selected · 3 hidden by filters". A
+  filter that hides a selected row deselects it. One call takes the IDs and answers for each,
+  so the bar says what was acted on and what wasn't, and why. A bulk Ignore of more than one
+  asks first, naming the count, as it settles requests the owner may not have opened, and
+  leaves **Undo** inline in the bar. A list of rows with
+  buttons in them is a list, not an ARIA listbox. Why: acting on rows the owner can't see is
+  acting without their knowing.
+- **A long list is paged, and live updates don't move it.** The list shows the first 50 rows
+  or groups, then **Show 50 more**, which keeps the focus. A live update shows "3 new – show"
+  and never reorders or removes the rows under the pointer or the focus. Why: a row that moves
+  as the owner clicks is the wrong row acted on.
+- **Up and Down move between rows while focus is in the list.** **Enter** opens the reading
+  pane and **Escape** goes back to its row. These keys are scoped to the list, as the next
+  rule says.
 - **Single-key shortcuts are scoped, or can be turned off, and are listed.** A key that
   types a character (WCAG 2.1.4, level A) only works while focus is in the control it
   belongs to, or can be turned off or remapped. List them in a "?" dialog and in
@@ -654,9 +688,9 @@ risk is a queue that hides what matters or looks emptier than it is.
 - **Four different empty states: loading, empty, nothing found, and a source that failed.**
   An error is never "inbox zero". "Nothing waits for you · checked 09:42 · Teams, GitHub OK"
   is not "Teams couldn't be read: Retry", and the second is an alert that names the source.
-  A filter that finds nothing says so and offers **Clear**. Why: an empty list after a failed
-  read says all is well when nothing was checked. *To follow:* the Inbox's four
-  states in full.
+  A filter that finds nothing says so and offers **Clear filters**. Why: an empty list after a
+  failed read says all is well when nothing was checked. The Inbox shows each of the four
+  ([docs/inbox.md](inbox.md#what-the-panel-says-when-it-lists-nothing)).
 
 ## Forms
 
@@ -1056,7 +1090,9 @@ the owner. These rules assume the text is hostile and the owner is hurried.
     when the window ends, after which the action is final. An action is recoverable when the
     agent can restore it now, or with a short restore window that is simple to add (10
     minutes, like a deleted conversation). Where it lacks a restore path, add the window on the
-    server, not a confirm.
+    server, not a confirm. One exception: **Ignore all** on a group, and a bulk **Ignore** of
+    more than one selected request, ask first, naming the count and opening on **Cancel**,
+    because they settle requests the owner hasn't opened; their **Undo** still shows inline.
   - **An unrecoverable action, or one that leads to a merge,** keeps one in-page confirm
     that names the object and says what is lost and what stays, with the contract under
     [Dialogs](#dialogs). Releasing a hold is one.
@@ -1176,6 +1212,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Action | Tier | Why |
 | --- | --- | --- |
 | Remove handler | Recoverable | New 10-minute window: `POST /api/inbox/actions/{kind}/restore` puts it back where it was, after the same checks as adding one (a follow that stopped meanwhile stays stopped) |
+| Ignore all N (a group's, or the selected requests) | Recoverable | Asks first, naming the count and opening on **Cancel**, as it settles requests the owner hasn't opened; inline **Undo** on the group or bar sends `unignore` for the same IDs through `POST /api/inbox/bulk` |
 | Stop following; stop follow-through | Unrecoverable | No resume path |
 | Undo a handler's change | Unrecoverable | Undone once, never made again |
 | Remove a never-answer subject; remove a topic; remove a source | Unrecoverable | No restore path |

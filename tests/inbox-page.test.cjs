@@ -692,7 +692,7 @@ async function openSettings(section) {
   // stays closed. The page reads the Inbox again on its own every 20 s.
   const fold = $("#inbox-ignored");
   const summary = $("#inbox-ignored-summary");
-  const inboxTimer = intervals.find((t) => String(t.fn).includes("loadInbox()"));
+  const inboxTimer = intervals.find((t) => String(t.fn).includes("loadInbox("));
   assert.ok(inboxTimer, "the page reads the Inbox again now and then");
   const again = async (requests) => {
     ignoredRequests = requests;
@@ -705,6 +705,10 @@ async function openSettings(section) {
   await click(summary);
   assert.equal(fold.open, true);
   await again([...ignoredRequests, ignoredRequest("f6a7b8c9", 9600)]);
+  // A new request waits for "N new – show" (#2893); shown, the Inbox is drawn again.
+  assert.equal(words(summary), "Ignored (1)", "a new request waits to be shown");
+  assert.equal(words($("#inbox-fresh-show")), "1 new – show");
+  await click($("#inbox-fresh-show"));
   assert.equal(words(summary), "Ignored (2)", "the Inbox was drawn again");
   assert.equal(fold.open, true, "the fold remembers it was open");
   await click(summary);

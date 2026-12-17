@@ -175,11 +175,16 @@ const kept = (changed, n) => {
   assert.deepEqual(requests.splice(0), ["GET /api/inbox", "GET /api/inbox/runs", "GET /api/inbox/follows"]);
   // What waits for the owner counts in the panel's head.
   assert.equal(words($("#inbox-count")), "2 waiting · 2 to sign off · 1 draft to grade");
-  // The request still offers only its own four buttons; what its handlers did shows under them.
-  const row = rowOf("a1b2c3d4");
-  assert.deepEqual(row.querySelector(".task-actions").children.map(words), ["Open", "Ignore", "Triage again", "Grade…"]);
-  assert.equal(words(row.querySelector(".inbox-handled-h")), "What your handlers did");
+  // The request still offers only its own four buttons, in its reading pane (#2893); what its
+  // handlers did shows under them.
+  const select = (id) => rowOf(id).querySelector(".inbox-row-open").click();
+  select("b2c3d4e5");
+  assert.ok(rowOf("b2c3d4e5").querySelector(".inbox-reading"));
   assert.equal(rowOf("b2c3d4e5").querySelector(".inbox-handled"), null, "nothing for a request no handler did anything with");
+  select("a1b2c3d4");
+  const row = rowOf("a1b2c3d4");
+  assert.deepEqual(row.querySelector(".task-actions").children.map(words), ["Open", "Snooze…", "Ignore", "Triage again", "Grade…"]);
+  assert.equal(words(row.querySelector(".inbox-handled-h")), "What your handlers did");
 
   // ---------- its follows ----------
   // Where each stands, with its runs and looks, its next look and its deadline, or how it ended.

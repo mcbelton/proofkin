@@ -9,7 +9,9 @@
 //! new direct ask brings it back (#2669): an item that @mentions the owner, requests their
 //! review, writes to them alone or assigns them something (see [`super::Ask`]) makes it wait
 //! for them again, to be triaged again, and it says who asked (see [`Back`]). The owner can also
-//! stop ignoring it themselves (see [`Requests::unignore`]).
+//! stop ignoring it themselves (see [`Requests::unignore`]). The owner can also snooze it
+//! (#2621): it leaves the list until a time, or until something new comes to it, and then comes
+//! back on its own (see [`Snooze`]).
 //!
 //! A request waiting or new whose pull request merged or closed, whose review is no longer
 //! requested of the owner, or whose issue or work item closed or is no longer assigned to them
@@ -307,6 +309,25 @@ impl Back {
     }
 }
 
+/// The owner snoozed a request (#2621): it leaves the Inbox's list until its time, or, with
+/// none, until something new comes to it; a direct ask ends either (see [`Requests::add`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snooze {
+    /// When it comes back, in seconds since the Unix epoch: none, when something new comes to
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// When the owner snoozed it.
+    pub at: u64,
+}
+
+impl Snooze {
+    /// Whether it still holds at `now`.
+    pub fn holds(&self, now: u64) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
+}
+
 /// Items about one thing, and what became of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -344,9 +365,18 @@ pub struct Request {
         skip_serializing_if = "crate::draft_context::Choice::is_default"
     )]
     pub context: crate::draft_context::Choice,
+    /// The owner's snooze of it, kept after its time until something changes it (see
+    /// [`Request::snoozed_at`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed: Option<Snooze>,
 }
 
 impl Request {
+    /// Its snooze, if it holds at `now`: the request is out of the Inbox's list.
+    pub fn snoozed_at(&self, now: u64) -> Option<&Snooze> {
+        self.snoozed.as_ref().filter(|snooze| snooze.holds(now))
+    }
+
     /// Its items' refs, each once, in the order they came.
     pub fn refs(&self) -> Vec<&Ref> {
         let mut refs: Vec<&Ref> = Vec::new();
@@ -510,7 +540,8 @@ impl Requests {
     /// ignored request back: it waits for them, to be triaged again, and says who asked (see
     /// [`Back`]). So does one asked after the read that moved a request done elsewhere, which
     /// then moves again only on what happens after it came back (see [`Watch::back`]). Other
-    /// items leave it ignored, or done elsewhere.
+    /// items leave it ignored, or done elsewhere. An item that joins a request ends its snooze
+    /// until something new comes, and one that asks directly ends any snooze (see [`Snooze`]).
     pub fn add(&mut self, item: Item) -> Added {
         if let Some(request) = self
             .requests
@@ -536,10 +567,13 @@ impl Requests {
                 done_elsewhere: None,
                 elsewhere: Watch::default(),
                 context: Default::default(),
+                snoozed: None,
             });
             return Added::New(id);
         };
         let back = Back::of(&item);
+        // Something new ends a snooze until there is; a direct ask ends any snooze.
+        let wakes = back.is_some();
         let mut merged = Vec::new();
         for &at in rest.iter().rev() {
             merged.push(self.requests.remove(at));
@@ -585,6 +619,9 @@ impl Requests {
             }
             request.state = State::Waiting;
             request.back = Some(back);
+        }
+        if wakes || request.snoozed.as_ref().is_some_and(|s| s.until.is_none()) {
+            request.snoozed = None;
         }
         request.items.push(item);
         request.changed();
@@ -644,12 +681,42 @@ impl Requests {
     }
 
     /// The owner ignores request `id`, until a new direct ask brings it back (see
-    /// [`Requests::add`]).
+    /// [`Requests::add`]). Its snooze ends.
     pub fn ignore(&mut self, id: &str) -> Result<()> {
         let request = self.get_mut(id)?;
         request.state = State::Ignored;
         request.back = None;
         request.done_elsewhere = None;
+        request.snoozed = None;
+        Ok(())
+    }
+
+    /// The owner snoozes request `id` at `now` (#2621), until `until` (seconds since the Unix
+    /// epoch), or with none until something new comes to it (see [`Snooze`]): it leaves the
+    /// Inbox's list until then. Snoozing it again sets its time again. Fails for a request
+    /// ignored or done elsewhere, or a time not to come.
+    pub fn snooze_at(&mut self, id: &str, until: Option<u64>, now: u64) -> Result<()> {
+        let request = self.get_mut(id)?;
+        match request.state {
+            State::Ignored => bail!("request {id} is ignored"),
+            State::DoneElsewhere => bail!("request {id} is done elsewhere"),
+            _ => {}
+        }
+        if until.is_some_and(|until| until <= now) {
+            bail!("a snooze ends at a time to come");
+        }
+        request.snoozed = Some(Snooze { until, at: now });
+        Ok(())
+    }
+
+    /// The owner ends the snooze of request `id` at `now`: it is back in the Inbox's list.
+    /// Fails for a request not snoozed then.
+    pub fn unsnooze_at(&mut self, id: &str, now: u64) -> Result<()> {
+        let request = self.get_mut(id)?;
+        if request.snoozed_at(now).is_none() {
+            bail!("request {id} isn't snoozed");
+        }
+        request.snoozed = None;
         Ok(())
     }
 
@@ -738,6 +805,7 @@ impl Requests {
         if let Some((reason, at)) = moved {
             request.state = State::DoneElsewhere;
             request.back = None;
+            request.snoozed = None;
             request.done_elsewhere = Some(DoneElsewhere {
                 reason,
                 what: fact.what.clone(),
@@ -1216,6 +1284,59 @@ mod tests {
         let request = requests.get(new.id()).unwrap();
         assert_eq!(request.state, State::New);
         assert_eq!(request.back, None);
+    }
+
+    /// A snooze (#2621) holds a request out of the list until its time, and the counts leave it
+    /// out until then; one until something new ends when an item joins it, while one until a
+    /// time outlasts chatter and ends only on a direct ask. A snooze ending before now, or of a
+    /// request ignored, is refused, and ignoring a snoozed request ends its snooze.
+    #[test]
+    fn a_snooze_holds_until_its_time_or_until_something_new_comes() {
+        let mut requests = Requests::default();
+        let id = requests
+            .add(item(Source::Mail, "m1", "inbox", WIDGETS_PR, NOW))
+            .id()
+            .to_owned();
+        requests
+            .record_triage(&id, triage(Verdict::Act, 0))
+            .unwrap();
+        let waiting = |requests: &Requests, now| {
+            crate::inbox::view::counts(&requests.requests, now)["waiting"].clone()
+        };
+        requests.snooze_at(&id, Some(NOW + DAY), NOW).unwrap();
+        let request = requests.get(&id).unwrap();
+        assert!(request.snoozed_at(NOW + DAY - 1).is_some());
+        assert!(request.snoozed_at(NOW + DAY).is_none());
+        assert_eq!(waiting(&requests, NOW + 1), 0);
+        assert_eq!(waiting(&requests, NOW + DAY), 1);
+
+        let chatter = item(Source::Teams, "t1", "chat-7", WIDGETS_PR, NOW + 60);
+        requests.add(chatter);
+        assert!(requests.get(&id).unwrap().snoozed_at(NOW + 61).is_some());
+        let mut asked = item(Source::Teams, "t2", "chat-7", WIDGETS_PR, NOW + 120);
+        asked.ask = Some(Ask::Mention);
+        requests.add(asked);
+        assert_eq!(requests.get(&id).unwrap().snoozed, None);
+
+        requests.snooze_at(&id, None, NOW + 180).unwrap();
+        assert!(
+            requests
+                .get(&id)
+                .unwrap()
+                .snoozed_at(NOW + 10 * DAY)
+                .is_some()
+        );
+        let more = item(Source::Github, "g1", "widgets", WIDGETS_PR, NOW + 240);
+        requests.add(more);
+        assert_eq!(requests.get(&id).unwrap().snoozed, None);
+
+        let past = requests.snooze_at(&id, Some(NOW), NOW).unwrap_err();
+        assert!(past.to_string().contains("a time to come"), "{past}");
+        requests.snooze_at(&id, None, NOW).unwrap();
+        requests.ignore(&id).unwrap();
+        assert_eq!(requests.get(&id).unwrap().snoozed, None);
+        let ignored = requests.snooze_at(&id, None, NOW).unwrap_err();
+        assert!(ignored.to_string().contains("is ignored"), "{ignored}");
     }
 
     /// Stop ignoring puts a request back where it stood (#2669): one whose triage of its

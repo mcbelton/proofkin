@@ -310,9 +310,11 @@ function paneFindSkillRecord(s) {
   };
 }
 
-/** Inbox request `r`'s record (GET /api/inbox). */
+/** Inbox request `r`'s record (GET /api/inbox): with what its sender wrote and why triage said
+ * what it did, which its reading pane shows only while it is selected (#2893). */
 function paneFindInboxRecord(r) {
   return {
+    text: [r.text, r.triage?.why],
     is: [r.state],
     peer: [r.from],
     repo: [r.triage?.repo],
@@ -729,6 +731,9 @@ if (typeof document === "object" && typeof window === "object" && document.addEv
       onChange: () => {
         if (typeof renderTasks === "function") renderTasks();
         if (typeof panePagesFindChanged === "function") panePagesFindChanged();
+        // The Inbox pages the rows the find keeps, and a find that hides a checked request
+        // unchecks it (#2893).
+        if (typeof renderInbox === "function") renderInbox();
       },
     });
   }, { once: true });

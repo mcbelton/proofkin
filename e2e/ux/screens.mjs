@@ -24,6 +24,7 @@ import { PAGED, servePages } from "./pages.mjs";
 import { IDEA_SIZES, ideaLayout, openIdeaFilled } from "./idea.mjs";
 import { LONG_PLAN, PLAN_EDITOR_SIZES, PLAN_EDITOR_VIEWS, openPlanEditor, planEditorFooter } from "./plan-editor.mjs";
 import { handlerLayout, openHandlerChecked, openHandlerRefused } from "./inbox-handler.mjs";
+import { openLongInbox } from "./inbox-long.mjs";
 import { watchUntrusted } from "./untrusted.mjs";
 import { UNTRUSTED } from "../agent/seed.mjs";
 
@@ -652,17 +653,34 @@ export const SCREENS = [
     open: async (page, { plans }) => {
       // The Inbox's requests (start.mjs writes them, seed.mjs's inboxFiles): two waiting, one
       // asked in two places, one graded, the one from outside, and the ignored one, unfolded; the
-      // first one's grade form open.
+      // first one selected, its reading pane showing with its grade form open. The two mails for
+      // your information fold into one group, open as it holds two (#2893).
       await openTasks(page, plans);
       const panel = page.locator("#inbox-panel");
       await expect(panel).toBeVisible();
-      await expect(page.locator("#inbox-list > li.inbox-request")).toHaveCount(4);
+      await expect(page.locator("#inbox-list li.inbox-request")).toHaveCount(4);
+      await expect(page.locator("#inbox-list > li.inbox-group")).toHaveCount(1);
+      await expect(page.locator("#inbox-list > li.inbox-group .inbox-group-toggle")).toHaveAttribute("aria-expanded", "true");
       await page.locator("#inbox-ignored-summary").click();
       await expect(page.locator("#inbox-ignored-list > li.inbox-request")).toHaveCount(1);
+      await page.locator('#inbox-list [data-request="1a2b3c4d"] .inbox-row-open').click();
+      await expect(page.locator("#inbox-1a2b3c4d-reading")).toBeVisible();
       await page.locator('#inbox-list [data-request="1a2b3c4d"] [data-inbox-focus="grade"]').click();
       await expect(page.locator("#inbox-1a2b3c4d-grade")).toBeVisible();
       await expect(page.locator("#inbox-tallies > li")).toHaveCount(1);
       await panel.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: "Inbox: a long queue",
+    root: "#inbox-panel",
+    open: async (page, { plans }) => {
+      // #2893: 110 requests (ux/inbox-long.mjs), as the agent would list them after a busy week:
+      // 40 review requests in widgets folded into one group, two small groups open, then the
+      // others alone, the first 50 rows or groups with Show more; the newest selected, its
+      // reading pane beside the list at 1024 px and under its row elsewhere, and the one under
+      // it checked, with the bulk bar.
+      await openLongInbox(page, () => openTasks(page, plans));
     },
   },
   {
@@ -672,7 +690,7 @@ export const SCREENS = [
     watch: watchUntrusted,
     open: async (page, { plans }) => {
       // The request whose text is hostile (seed.mjs, UNTRUSTED), its row in view as the Inbox
-      // lists it.
+      // lists it, not selected: its count of hidden characters shows on the row itself.
       await openTasks(page, plans);
       const row = page.locator(`#inbox-list [data-request="${UNTRUSTED.id}"]`);
       await expect(row).toBeVisible();
@@ -712,11 +730,13 @@ export const SCREENS = [
     name: "Inbox: what the handlers did",
     root: "#inbox-panel",
     open: async (page, { plans }) => {
-      // Under the first request, its handler's follow and run (start.mjs writes them,
-      // seed.mjs's inboxFiles): the practice draft's grade form open on small edits, its text to
-      // edit, and the approval that waits for the sign-off, its edit form open.
+      // Under the first request, selected, its handler's follow and run in its reading pane
+      // (start.mjs writes them, seed.mjs's inboxFiles): the practice draft's grade form open on
+      // small edits, its text to edit, and the approval that waits for the sign-off, its edit
+      // form open.
       await openTasks(page, plans);
       const row = page.locator('#inbox-list [data-request="1a2b3c4d"]');
+      await row.locator(".inbox-row-open").click();
       await expect(row.locator(".inbox-follow")).toHaveCount(1);
       await expect(row.locator(".inbox-proposal")).toHaveCount(3);
       await row.locator('[data-inbox-focus="7b8c9d0e-1-grade"]').click();

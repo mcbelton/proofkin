@@ -12060,7 +12060,9 @@ It opens these screens and dialogs:
   gives;
 - Tasks, the Inbox panel (its ignored requests shown and a grade form open; what a handler did
   with a request, a practice draft's grade form and a sign-off's edit form open; the request
-  from outside), the
+  from outside; a long queue of 110 requests, which a route of the check's own gives, folded
+  into groups and paged after 50 rows or groups, one selected with its reading pane open and
+  one checked ([e2e/ux/inbox-long.mjs](e2e/ux/inbox-long.mjs))), the
   repository's Inbox settings, a handler's form under Settings › Inbox, the running plan's
   graph and table, and the one-row plan's graph;
 - Run performance ([#2267](https://github.com/mcbelton/proofkin/issues/2267)), opened with
@@ -12107,7 +12109,8 @@ and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
 - a control that takes the focus, as Tab moves through the screen, is hidden whole under
   something the page draws, such as a sticky footer, or out of view, each time Tab moves to it
   from the control before (WCAG 2.4.11; `e2e/ux/focus-obscured.mjs`, run after the
-  screenshot);
+  screenshot; a scrolling container hides only what is laid out in it, so a pane placed
+  beside the list it sits in, as the Inbox's reading pane is, isn't out of view);
 - on the Inbox's request from outside, whose text holds an `<img onerror>`, a remote Markdown
   image, zero-width and bidi characters, an HTML comment and a link whose text hides its host
   (`UNTRUSTED` in [e2e/agent/seed.mjs](e2e/agent/seed.mjs)): the page sends a request to a

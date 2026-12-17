@@ -320,15 +320,18 @@ async function inboxCases() {
   assert.equal($("#inbox-ignored").hidden, true);
   assert.deepEqual(plain(S.paneSectionState("inbox").on), { source: ["teams"], state: ["ignored"] });
 
-  // A grade that none of them has: a placeholder says the filters hide them.
+  // A grade that none of them has: the Inbox says the filters hide them all, and offers Clear
+  // filters (#2621).
   await fire(chip("inbox", "grade", "right"), "click");
-  assert.deepEqual($("#inbox-list").children.map((li) => li.textContent),
-    ["None shown: the filters hide them. Clear shows them all."]);
-  assert.equal(classes($("#inbox-list").children[0]).includes("empty"), true);
+  assert.deepEqual($("#inbox-list").children, []);
+  assert.equal($("#inbox-no-match").hidden, false);
+  assert.equal($("#inbox-no-match").textContent.replace(/\s+/g, " ").trim(), "No request matches the filters or the find. Clear filters");
+  assert.equal($("#inbox-empty").hidden, true);
 
   // Clear, then a kind and the newest first.
   await fire($("#inbox-filter-clear"), "click");
   assert.equal(win.location.hash, "#tasks");
+  assert.equal($("#inbox-no-match").hidden, true);
   await fire(chip("inbox", "kind", "review"), "click");
   assert.deepEqual(ids("#inbox-list"), ["r1", "r3"]);
   await fire(chip("inbox", "kind", "review"), "click");
@@ -370,17 +373,20 @@ async function inboxDoneElsewhereCases() {
   drawInbox([REQUESTS[0], ...done]);
   assert.equal(host("inbox").hidden, false);
   assert.equal($("#inbox-filter-count").textContent, "1");
-  assert.equal(ids("#inbox-list").length, 7);
+  // Alike, the six fold into one group (#2893), whose rows the find bar reads as the list's own.
+  assert.equal($("#inbox-list").querySelectorAll("li.inbox-group").length, 1);
+  const listed = () => [...ids("#inbox-list").filter(Boolean), ...ids("#inbox-list .inbox-group-rows")];
+  assert.equal(listed().length, 7);
   const input = $("#pane-find-input");
   input.value = "Request";
   await fire(input, "input");
   find.refresh();
-  assert.equal(ids("#inbox-list").length, 7);
+  assert.equal(listed().length, 7);
   assert.match(entry("inbox").textContent, / 1 of 1$/);
   input.value = "Request d1";
   await fire(input, "input");
   find.refresh();
-  assert.deepEqual(ids("#inbox-list"), ["d1"]);
+  assert.deepEqual(listed(), ["d1"]);
   assert.match(entry("inbox").textContent, / 0 of 1$/);
   assert.equal(Boolean(entry("inbox").querySelector("a")), true);
 }

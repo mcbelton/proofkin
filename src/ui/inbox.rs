@@ -1,13 +1,16 @@
 //! The owner's routes for the Inbox (#2192, see [`crate::inbox`]): its requests, where each
-//! was asked with the link there, its triage and why, and its state; ignoring one and having it
-//! triaged again; the owner's grades of triage and how often it was right, per kind; each
+//! was asked with the link there, its triage and why, and its state, and its sources' failed
+//! looks; ignoring one, snoozing it and having it triaged again, one at a time or many in one
+//! call (see [`bulk`]); the owner's grades of
+//! triage and how often it was right, per kind; each
 //! connected repository's Inbox settings; the daily digest; and the handlers the owner
 //! configures for the kinds triage names, with their runs on each request (#2188, see
 //! [`crate::inbox::actions`]). Like every route of the web UI's API but the sign-in ones, they
 //! answer only the owner's own session: no peer, and no agent connected over MCP or A2A, reads
 //! or changes the Inbox. A digital worker has none: its owner's agent has it.
 //!
-//! Nothing here acts on a request: ignoring, triaging again and grading change only the Inbox,
+//! Nothing here acts on a request: ignoring, snoozing, triaging again and grading change only
+//! the Inbox,
 //! and the handlers' settings only the handlers. The handlers act on their own proposals, by
 //! their policies (see [`crate::inbox::actions::policies`]); the owner grades their practice
 //! drafts (see [`grade_proposal`]), edits, signs off or declines the changes that wait for her
@@ -83,16 +86,24 @@ fn inbox_on(profile: &Profile) -> Result<bool, ApiError> {
 /// often triage was right per kind, by the owner's grades; whether the Inbox is on; why a request not triaged yet waits, when the next look can't triage it
 /// (`untriaged`, see [`triage::status`]), and why the last look failed (`triage_error`); and
 /// the kinds a grade may name as right (`kinds`: the actions catalog's, then the verdicts; the
-/// verdicts only, with why, `kinds_error`, when the catalog can't be read).
+/// verdicts only, with why, `kinds_error`, when the catalog can't be read). Those the owner
+/// snoozed are left out of the requests and the counts until their snooze ends, and listed
+/// apart (`snoozed`, #2621). Each source says whether it is on, when it last looked and why
+/// that look failed (`sources`, see [`sources_json`]), so a source that can't be read never
+/// shows as an empty Inbox.
 pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let requests = Requests::load(&profile).map_err(failed)?;
     let domain = inbox::sources::mail::domain(&profile);
-    let listed: Vec<Value> = view::sorted(&requests.requests)
+    let now = crate::runs::unix_now();
+    let (snoozed, shown): (Vec<_>, Vec<_>) = view::sorted(&requests.requests)
         .into_iter()
-        .map(|request| view::request_json(request, false, domain.as_deref()))
-        .collect();
-    let counts = view::counts(&requests.requests);
+        .partition(|request| request.snoozed_at(now).is_some());
+    let json = |request: &inbox::Request| view::request_json(request, false, domain.as_deref());
+    let listed: Vec<Value> = shown.into_iter().map(json).collect();
+    let snoozed: Vec<Value> = snoozed.into_iter().map(json).collect();
+    let counts = view::counts(&requests.requests, now);
+    let (sources, sources_error) = sources_json(&profile);
     let on = inbox_on(&profile)?;
     let status = triage::status::TriageStatus::load(&profile).map_err(failed)?;
     let triage_error = status
@@ -123,7 +134,47 @@ pub(super) async fn list_requests(State(s): State<AppState>) -> Result<Json<Valu
         "triage_error": triage_error,
         "kinds": kinds,
         "kinds_error": kinds_error,
+        "snoozed": snoozed,
+        "sources": sources,
+        "sources_error": sources_error,
     })))
+}
+
+/// Each of the Inbox's sources (#2621), in the order they look: `{source, name, on,
+/// checked_ms, error}`, `checked_ms` when it last looked, and `error`, `{error, at_ms,
+/// partial}`, why that look failed, or read only part of it (`partial`), until a look reads all
+/// of it (see [`inbox::sources::Failing`]). When their settings or checkpoints can't be read,
+/// none, with why (secrets redacted): never an Inbox that seems to read them all.
+fn sources_json(profile: &Profile) -> (Vec<Value>, Option<String>) {
+    use inbox::sources::{SOURCES, Settings, State as Looked};
+    let read = Settings::load(profile).and_then(|settings| Ok((settings, Looked::load(profile)?)));
+    let (settings, looked) = match read {
+        Ok(read) => read,
+        Err(e) => {
+            return (Vec::new(), Some(crate::redact::redact(&format!("{e:#}")).0));
+        }
+    };
+    let listed = SOURCES
+        .into_iter()
+        .map(|source| {
+            let checked = looked.checked(source);
+            let error = checked.failed.map(|failed| {
+                json!({
+                    "error": failed.why,
+                    "at_ms": failed.at.saturating_mul(1000),
+                    "partial": failed.partial,
+                })
+            });
+            json!({
+                "source": source,
+                "name": source.name(),
+                "on": settings.get(source).on,
+                "checked_ms": checked.last.map(|at| at.saturating_mul(1000)),
+                "error": error,
+            })
+        })
+        .collect();
+    (listed, None)
 }
 
 /// One request in full, with its messages, its handlers' runs and their follows, newest first.
@@ -202,6 +253,108 @@ pub(super) async fn retriage(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     change_request(&s, &id, |requests| requests.retriage(&id))
+}
+
+/// The most requests one bulk call acts on.
+const MAX_BULK: usize = 1_000;
+
+/// What a bulk call does to each of its requests, as its single-request route does.
+#[derive(Clone, Copy)]
+enum BulkAction {
+    Ignore,
+    Unignore,
+    Triage,
+    /// Until a time, in seconds since the Unix epoch, or until something new comes.
+    Snooze(Option<u64>),
+    Unsnooze,
+}
+
+/// Acts on the requests a body `{"action": "ignore" | "unignore" | "triage" | "snooze" |
+/// "unsnooze", "ids": [...]}` names (#2893), as their single-request routes do: ignores them,
+/// stops ignoring them (the Inbox's Undo), or has them triaged again. `snooze` (#2621) takes
+/// them out of the Inbox's list until `until`, a time to come in milliseconds since the Unix
+/// epoch, or `"activity"`, until something new comes to each; `unsnooze` (its Undo) brings
+/// them back. Each ID is acted on once, however often it is given, and none but those given.
+/// Answers `{"results": [{"id", "ok", "error"}]}`, one for each ID, in the order first given:
+/// one not in the Inbox, or that can't be so changed (such as one not ignored to stop
+/// ignoring), is refused on its own, with why, and the others go on. Refuses another body,
+/// naming the field, and changes nothing.
+pub(super) async fn bulk(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let fields = object("bulk", &body)?;
+    only("bulk", fields, &["action", "ids", "until"])?;
+    let now = crate::runs::unix_now();
+    let action = match fields.get("action").and_then(Value::as_str) {
+        Some("ignore") => BulkAction::Ignore,
+        Some("unignore") => BulkAction::Unignore,
+        Some("triage") => BulkAction::Triage,
+        Some("snooze") => BulkAction::Snooze(snooze_until(fields.get("until"), now_ms())?),
+        Some("unsnooze") => BulkAction::Unsnooze,
+        _ => {
+            return Err(refused(
+                "action",
+                "action is ignore, unignore, triage, snooze or unsnooze",
+            ));
+        }
+    };
+    if fields.contains_key("until") && !matches!(action, BulkAction::Snooze(_)) {
+        return Err(refused("until", "only snooze takes until"));
+    }
+    let Some(Value::Array(given)) = fields.get("ids") else {
+        return Err(refused("ids", "ids is a list of request IDs"));
+    };
+    let mut ids: Vec<String> = Vec::with_capacity(given.len());
+    for id in given {
+        let id = text("ids", id)?.trim().to_owned();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.len() > MAX_BULK {
+        return Err(refused(
+            "ids",
+            format!("one call acts on {MAX_BULK} requests at most"),
+        ));
+    }
+    let results = Requests::update(&profile, |requests| {
+        let results = ids
+            .iter()
+            .map(|id| {
+                let done = match action {
+                    BulkAction::Ignore => requests.ignore(id),
+                    BulkAction::Unignore => requests.unignore_at(id, now),
+                    BulkAction::Triage => requests.retriage_at(id, now),
+                    BulkAction::Snooze(until) => requests.snooze_at(id, until, now),
+                    BulkAction::Unsnooze => requests.unsnooze_at(id, now),
+                };
+                match done {
+                    Ok(()) => json!({ "id": id, "ok": true, "error": null }),
+                    Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(results)
+    })
+    .map_err(failed)?;
+    Ok(Json(json!({ "results": results })))
+}
+
+/// The end of a bulk snooze, `until` (#2621): a time to come after `now_ms`, in milliseconds
+/// since the Unix epoch, as seconds; or none for `"activity"`, until something new comes.
+fn snooze_until(until: Option<&Value>, now_ms: u64) -> Result<Option<u64>, ApiError> {
+    const WHAT: &str = "until is a time to come, in milliseconds since the Unix epoch, or \
+                        \"activity\"";
+    match until {
+        Some(Value::String(word)) if word == "activity" => Ok(None),
+        Some(Value::Number(ms)) => match ms.as_u64() {
+            Some(ms) if ms > now_ms => Ok(Some(ms.div_ceil(1000))),
+            _ => Err(refused("until", WHAT)),
+        },
+        _ => Err(refused("until", WHAT)),
+    }
 }
 
 /// The owner's Context choice for the request's reply drafts, `{"off": [keys], "left_out":
