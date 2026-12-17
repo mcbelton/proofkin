@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-2810-2",
+      "area": "pull-requests",
+      "claim": "A development lesson can't put a link in the skill by reference either: a link reference definition ([label]: …) where a line of the lesson starts, and a full or collapsed reference link ([…][…], ![…][]), go in code spans before its line is written. The final check renders the lesson's line as a list item and refuses the lesson when it still renders a link, an image, HTML or a link reference definition, or its evidence is no longer plain text at its end (issue #2810).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_lesson_defining_or_using_a_link_reference_is_written_with_it_in_code_spans"
+      ]
+    }
+  ]
+}

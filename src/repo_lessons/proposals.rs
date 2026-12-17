@@ -293,19 +293,29 @@ fn keeps_skills(root: &Path) -> bool {
 pub fn line_of(lesson: &Lesson) -> String {
     let evidence: Vec<String> = lesson.evidence.iter().map(piece).collect();
     let text = spanned(&lesson.text).unwrap_or_else(|_| lesson.text.clone());
-    format!("- {text} (evidence: {})", evidence.join(", "))
+    lesson_line(&text, &evidence.join(", "))
+}
+
+/// A lesson's line in the skill: its `text`, then its `evidence`.
+fn lesson_line(text: &str, evidence: &str) -> String {
+    format!("- {text} (evidence: {evidence})")
 }
 
 /// Lesson `text` as its line renders it in the skill: plain text and code spans only (#2810).
-/// The link, image and HTML syntax it has outside code spans (`[…](…)`, `![…](…)`, `<tag>`)
-/// goes in code spans, each with a fence of more backticks than any run in `text` and taking
-/// in the backticks and code spans right beside it, which would otherwise run into its fence.
-/// Text without such syntax, and the code spans it has, stay as they are. [`LIVE`] when it
-/// can't be put in a code span safely.
+/// The link, image and HTML syntax it has outside code spans (`[…](…)`, `![…](…)`,
+/// `[…][…]`, a `[label]:` that starts a line, `<tag>`) goes in code spans, each with a fence
+/// of more backticks than any run in `text` and taking in the backticks and code spans right
+/// beside it, which would otherwise run into its fence. Text without such syntax, and the code
+/// spans it has, stay as they are. [`LIVE`] when it can't be put in a code span safely, or its
+/// line would still render a link, an image, HTML or a link reference definition.
 pub(super) fn spanned(text: &str) -> Result<String, &'static str> {
     let ranges = live(text);
     if ranges.is_empty() {
-        return Ok(text.to_owned());
+        return if renders_plain(text) {
+            Ok(text.to_owned())
+        } else {
+            Err(LIVE)
+        };
     }
     let bytes = text.as_bytes();
     let longest = (0..bytes.len()).map(|at| run(bytes, at)).max();
@@ -322,11 +332,33 @@ pub(super) fn spanned(text: &str) -> Result<String, &'static str> {
     }
     out.push_str(&text[at..]);
     // What it renders as again: nothing live is left outside a code span.
-    if live(&out).is_empty() {
+    if live(&out).is_empty() && renders_plain(&out) {
         Ok(out)
     } else {
         Err(LIVE)
     }
+}
+
+/// Whether `text`, written as a lesson's line, renders no link, image, HTML or link reference
+/// definition, and leaves its evidence plain text after it: a definition would take the
+/// evidence as its title, and make `[label]` a link anywhere in the skill.
+fn renders_plain(text: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag};
+    const EVIDENCE: &str = "#1 ci-1 abcdef123456";
+    let line = lesson_line(text, EVIDENCE);
+    let mut parser = Parser::new(&line);
+    let mut plain = String::new();
+    for event in parser.by_ref() {
+        match event {
+            Event::Start(Tag::Link { .. } | Tag::Image { .. })
+            | Event::Html(_)
+            | Event::InlineHtml(_) => return false,
+            Event::Text(said) => plain.push_str(&said),
+            _ => {}
+        }
+    }
+    parser.reference_definitions().iter().next().is_none()
+        && plain.ends_with(&format!("(evidence: {EVIDENCE})"))
 }
 
 /// Why a lesson whose text quotes link, image or HTML syntax that can't be put in a code span
@@ -358,14 +390,27 @@ fn live(text: &str) -> Vec<(usize, usize)> {
                 let end = (at + 1..bytes.len()).find(|&end| bytes[end] == b'>');
                 found.push((at, end.map_or_else(|| word_end(at), |end| end + 1)));
             }
-            // A link or an image: from its `[` (and `!`) to the `)` that closes its `(`.
-            b']' if bytes.get(at + 1) == Some(&b'(') => {
+            // A link or an image, inline (`[…](…)`) or by reference (`[…][…]`): from its `[`
+            // (and `!`) to the `)` or `]` that closes the `(` or `[` after it.
+            b']' if matches!(bytes.get(at + 1), Some(b'(' | b'[')) => {
                 let mut start = opening(bytes, at, &prose).unwrap_or(at);
                 if start > 0 && bytes[start - 1] == b'!' && prose(start - 1) {
                     start -= 1;
                 }
-                let end = closing(bytes, at + 1, &prose);
+                let pair = if bytes[at + 1] == b'(' {
+                    (b'(', b')')
+                } else {
+                    (b'[', b']')
+                };
+                let end = closing(bytes, at + 1, pair, &prose);
                 found.push((start, end.map_or_else(|| word_end(at), |end| end + 1)));
+            }
+            // A link reference definition, `[label]:` where a line starts: it would make
+            // `[label]` a link anywhere in the skill, and take the evidence as its title.
+            b']' if bytes.get(at + 1) == Some(&b':') => {
+                if let Some(start) = opening(bytes, at, &prose).filter(|&s| starts_line(bytes, s)) {
+                    found.push((start, at + 2));
+                }
             }
             _ => {}
         }
@@ -416,18 +461,34 @@ fn opening(bytes: &[u8], at: usize, prose: &impl Fn(usize) -> bool) -> Option<us
     None
 }
 
-/// The `)` in `bytes`' prose that closes the `(` at `at`, if one does.
-fn closing(bytes: &[u8], at: usize, prose: &impl Fn(usize) -> bool) -> Option<usize> {
+/// The closing byte of `pair` in `bytes`' prose that closes its opening one at `at`, if one
+/// does.
+fn closing(
+    bytes: &[u8],
+    at: usize,
+    (open, close): (u8, u8),
+    prose: &impl Fn(usize) -> bool,
+) -> Option<usize> {
     let mut depth = 0usize;
     for i in (at..bytes.len()).filter(|&i| prose(i)) {
         match bytes[i] {
-            b'(' => depth += 1,
-            b')' if depth <= 1 => return Some(i),
-            b')' => depth -= 1,
+            b if b == open => depth += 1,
+            b if b == close && depth <= 1 => return Some(i),
+            b if b == close => depth -= 1,
             _ => {}
         }
     }
     None
+}
+
+/// Whether only blanks and list or block quote markers come before `at` on its line of
+/// `bytes`, so that a `[` there can start a link reference definition.
+fn starts_line(bytes: &[u8], at: usize) -> bool {
+    bytes[..at]
+        .iter()
+        .rev()
+        .take_while(|&&b| b != b'\n' && b != b'\r')
+        .all(|&b| b.is_ascii_digit() || b" \t>-*+.)".contains(&b))
 }
 
 /// The code spans of `bytes`, a line of Markdown, as CommonMark finds them: each a run of
@@ -1851,6 +1912,57 @@ mod tests {
             let lesson = waiting(1, text, 0);
             assert!(line_of(&lesson).starts_with(&format!("- {text} (evidence: ")));
         }
+    }
+
+    #[test]
+    fn a_lesson_defining_or_using_a_link_reference_is_written_with_it_in_code_spans() {
+        let cases = [
+            (
+                "[x]: https://example.com/evil",
+                "`[x]:` https://example.com/evil",
+            ),
+            (
+                "Read [x] before you change the docs.",
+                "Read [x] before you change the docs.",
+            ),
+            ("Read [the guide][x] too.", "Read `[the guide][x]` too."),
+            (
+                "> [y]: /docs, and ![a][] too.",
+                "> `[y]:` /docs, and `![a][]` too.",
+            ),
+        ];
+        let mut lines = Vec::new();
+        for (n, (text, written)) in cases.into_iter().enumerate() {
+            let line = line_of(&waiting(n as u64, text, 0));
+            assert_eq!(
+                line,
+                format!(
+                    "- {written} (evidence: #{} ci-1 {})",
+                    20 + n,
+                    "d4".repeat(6)
+                )
+            );
+            lines.push(line);
+        }
+        let skill = with_lessons("# Dev\n\nRun it.\n", &lines);
+        let (live, _, plain) = rendered(&skill);
+        assert!(live.is_empty(), "{live:?} in {skill}");
+        for n in 20..24 {
+            let evidence = format!("(evidence: #{n} ci-1 {})", "d4".repeat(6));
+            assert!(plain.contains(&evidence), "{evidence} not in {plain}");
+        }
+        // As they were, the first lesson defined a link the others used, and the render check
+        // catches such a definition on its own.
+        let raw: Vec<String> = cases
+            .iter()
+            .map(|(text, _)| format!("- {text} (evidence: #1 ci-1)"))
+            .collect();
+        let (live, _, _) = rendered(&raw.join("\n"));
+        assert_eq!(
+            live,
+            ["https://example.com/evil", "https://example.com/evil"]
+        );
+        assert!(!renders_plain("[x]: https://example.com/evil"));
     }
 
     #[test]
