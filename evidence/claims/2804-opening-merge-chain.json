@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PR-OPEN-GOES-ON-FROM-MERGE-CHAIN-2804",
+      "area": "pull-requests",
+      "claim": "A step that tries again to open its pull request goes on from the branch an earlier try pushed when that branch is the signed commit with only plain merges of the base on top, one or several: a merge on another commit, of a base commit the fetched base doesn't have, or whose tree isn't Git's merge of its parents isn't taken as the step's own.",
+      "tests": [
+        "lib::worktree::tests::plain_merges_of_the_base_chained_on_the_signed_commit_are_its_own"
+      ]
+    }
+  ]
+}

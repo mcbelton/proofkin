@@ -161,6 +161,9 @@ pub(crate) struct LateMerge {
     /// What the round's report says of it: the base it took and what its checks found, or why
     /// it left it out.
     pub(crate) note: Option<String>,
+    /// The base commit the merge took: a later try, whose push failed, pushes the same merge
+    /// while the base is still there.
+    pub(crate) base: Option<String>,
 }
 
 /// A review round's reply to one of its threads, kept with its work ([`KeptRound`]).

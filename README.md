@@ -6420,7 +6420,7 @@ ship after ok pr @alice:shop
   not fixed. The round's comment says so (`Merged main at 1a2b3c4 right before the
   push.`). The push leaves main out, and says why, when the merge conflicts (the step's
   conflict round merges it next), when a check fails because of it (an update round
-  merges it and fixes that), when CI failed on main's latest commit, or when main can't be
+  merges it and fixes that) or changes a tracked file, when CI failed on main's latest commit, or when main can't be
   read or merged. Opening on Azure Repos pushes the signed work as it is.
 - While the step merges the base, fixes CI, or addresses review comments, GitHub shows
   a pending `proofkin` status on the pull request's head. It says what the step is

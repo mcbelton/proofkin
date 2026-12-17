@@ -2399,18 +2399,11 @@ async fn files_left(
         Ok((host, slug, creds))
     };
     match host.await {
-        Ok((host, slug, creds)) => {
-            let read = || creds.changed_paths(&host, &slug, ready);
-            let paths = retry_transient(Repeat::Safe, read).await;
-            // A pull request merged or closed meanwhile has no files to read (#2805): a merged
-            // one is cleared, and its merge then finds it merged.
-            if paths.is_err()
-                && let Some(end) = ended(creds.as_ref(), &slug, ready).await
-            {
-                return (end == PullEnd::Closed).then(|| CLOSED_UNMERGED.to_owned());
-            }
-            proofkin_left(paths)
-        }
+        Ok((host, slug, creds)) => match paths_left(creds.as_ref(), (&host, &slug), ready).await {
+            Ok(note) => note,
+            // A merged one is cleared, and its merge then finds it merged.
+            Err(end) => (end == PullEnd::Closed).then(|| CLOSED_UNMERGED.to_owned()),
+        },
         Err(error) => Some(format!(
             "the boss left the merge to you: {}",
             waiting_reason(&error)
@@ -2420,29 +2413,37 @@ async fn files_left(
 
 /// [`files_left`] for the pull request `ready` of repository `slug` on `host`, which the boss
 /// watches without its peer (see [`watch_without_peer`]), through `creds`: none when its owner
-/// asked the boss to merge that head (`released`).
+/// asked the boss to merge that head (`released`), and how it ended when it was merged or
+/// closed meanwhile.
 async fn unattended_left(
     creds: &dyn crate::pulls::MergeHost,
     (host, slug): (&str, &str),
     ready: &ReadyPullRequest,
     released: &BTreeSet<String>,
-) -> Option<String> {
+) -> Option<Result<String, PullEnd>> {
     if released.contains(&ready.head) {
         return None;
     }
-    paths_left(creds, (host, slug), ready).await
+    paths_left(creds, (host, slug), ready).await.transpose()
 }
 
 /// [`proofkin_left`] for the files the ready pull request `ready` of repository `slug` on
 /// `host` changes, read through `creds`: a read that fails for a moment is made again (see
-/// [`retry_transient`]).
+/// [`retry_transient`]). A pull request merged or closed meanwhile has no files to read
+/// (#2805): how it ended then, not a note that leaves its merge to its owner.
 async fn paths_left(
     creds: &dyn crate::pulls::MergeHost,
     (host, slug): (&str, &str),
     ready: &ReadyPullRequest,
-) -> Option<String> {
+) -> Result<Option<String>, PullEnd> {
     let read = || creds.changed_paths(host, slug, ready);
-    proofkin_left(retry_transient(Repeat::Safe, read).await)
+    let paths = retry_transient(Repeat::Safe, read).await;
+    if paths.is_err()
+        && let Some(end) = ended(creds, slug, ready).await
+    {
+        return Err(end);
+    }
+    Ok(proofkin_left(paths))
 }
 
 /// How long the boss waits before it tries again a merge GitHub refused in a way that
@@ -3514,12 +3515,19 @@ pub(super) async fn watch_without_peer(
                     );
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
                     waiting(note.clone(), Waiting::Person, true, None);
-                } else if let Some(note) =
+                } else if let Some(left) =
                     unattended_left(creds.as_ref(), (host, slug), &ready, &released).await
                 {
-                    sent.merge_attempts.insert(ready.head, note.clone());
-                    keep(ctx, &step.id, &sent);
-                    waiting(note, Waiting::Person, true, None);
+                    match left {
+                        Ok(note) => {
+                            sent.merge_attempts.insert(ready.head, note.clone());
+                            keep(ctx, &step.id, &sent);
+                            waiting(note, Waiting::Person, true, None);
+                        }
+                        // Its owner merged or closed it meanwhile (#2805).
+                        Err(PullEnd::Merged) => break (true, false, creds, None),
+                        Err(PullEnd::Closed) => break (false, false, creds, None),
+                    }
                 } else {
                     let merging = agent.run_section().await;
                     sent.merge_attempts.insert(

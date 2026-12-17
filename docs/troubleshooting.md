@@ -941,8 +941,8 @@ update, however long the wait or the round before it took:
   step's conflict round then merges it, with a push of its own. Resolving it in the same round,
   so each round pushes once, is still to come.
 - **The merged result is checked.** The step's own `verify=` checks (such as fmt and clippy)
-  run on it again. If they fail, the round pushes what it had checked, without the base, and
-  says why it didn't take it.
+  run on it again. If they fail, or change a tracked file (as a formatter does), the round
+  pushes what it had checked, without the base, and says why it didn't take it.
 - **A failing base isn't taken.** The agent doesn't merge a base commit whose CI failed, such
   as a red `main` during [Fix main first](fix-main-first.md): the push keeps the base the pull
   request has, and its comment says which commit it left out and why. A base commit whose CI

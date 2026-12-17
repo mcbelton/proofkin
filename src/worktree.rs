@@ -1407,40 +1407,54 @@ impl Worktree {
     }
 
     /// Whether `commit` is a plain merge of a commit of `base`, the fetched base commit, into
-    /// `first` ([`Self::merge_base_into`]): its first parent is `first`, its second is `base`
-    /// or one of its ancestors, and it holds just what Git's merge of the two does. The
-    /// worktree is at `first` after.
+    /// `first` ([`Self::merge_base_into`]), or a chain of them, as tries that each merged the
+    /// base's latest commit before they failed to open the pull request leave: each merge's
+    /// first parent is `first` or the merge before it, its second is `base` or one of its
+    /// ancestors, and it holds just what Git's merge of the two does. The worktree is at one
+    /// of the chain's commits after.
     pub(crate) async fn is_plain_merge_on(
         &mut self,
         commit: &str,
         first: &str,
         base: &str,
     ) -> Result<bool> {
-        let line = git(
-            &self.path,
-            &self.hooks,
-            &["rev-list", "--parents", "-n", "1", commit],
-        )
-        .await?;
-        let parents: Vec<&str> = line.split_whitespace().skip(1).collect();
-        let [parent, merged] = parents[..] else {
-            return Ok(false);
-        };
-        if parent != first || !self.is_ancestor(merged, base).await? {
-            return Ok(false);
+        // More merges than a step's tries to open its pull request make aren't its own.
+        const MAX_MERGES: usize = 20;
+        let mut at = commit.to_owned();
+        for _ in 0..MAX_MERGES {
+            let line = git(
+                &self.path,
+                &self.hooks,
+                &["rev-list", "--parents", "-n", "1", &at],
+            )
+            .await?;
+            let parents: Vec<String> = line.split_whitespace().skip(1).map(str::to_owned).collect();
+            let [parent, merged] = &parents[..] else {
+                return Ok(false);
+            };
+            if !self.is_ancestor(merged, base).await? {
+                return Ok(false);
+            }
+            self.reset_to(parent).await?;
+            let Some(merge) = self.merge_base(merged).await? else {
+                return Ok(false);
+            };
+            let tree = git(
+                &self.path,
+                &self.hooks,
+                &["rev-parse", "--verify", &format!("{at}^{{tree}}")],
+            )
+            .await?;
+            git(&self.path, &self.hooks, &["merge", "--abort"]).await?;
+            if !merge.conflicts.is_empty() || merge.tree != tree.trim() {
+                return Ok(false);
+            }
+            if parent == first {
+                return Ok(true);
+            }
+            at.clone_from(parent);
         }
-        self.reset_to(first).await?;
-        let Some(merge) = self.merge_base(merged).await? else {
-            return Ok(false);
-        };
-        let tree = git(
-            &self.path,
-            &self.hooks,
-            &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
-        )
-        .await?;
-        git(&self.path, &self.hooks, &["merge", "--abort"]).await?;
-        Ok(merge.conflicts.is_empty() && merge.tree == tree.trim())
+        Ok(false)
     }
 
     /// Whether `commit` declares a Rust function `name` (`fn name`) in one of its `.rs` files.
@@ -1583,6 +1597,18 @@ impl Worktree {
                 "-z",
                 &self.base,
             ],
+        )
+        .await?;
+        Ok(paths.split_terminator('\0').map(str::to_owned).collect())
+    }
+
+    /// The tracked files changed in the workspace since they were staged: new files, such as
+    /// build caches, aren't.
+    pub(crate) async fn unstaged_changes(&self) -> Result<Vec<String>> {
+        let paths = git(
+            &self.path,
+            &self.hooks,
+            &["diff", "--name-only", "--no-renames", "-z"],
         )
         .await?;
         Ok(paths.split_terminator('\0').map(str::to_owned).collect())
@@ -3566,6 +3592,89 @@ pub(crate) mod tests {
                 .unwrap()
                 .trim(),
             "ours.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_merges_of_the_base_chained_on_the_signed_commit_are_its_own() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let hooks = repo.path().join("hooks");
+        let branch = "p2p/boss/open";
+        let work = Worktree::create(repo.path(), root.path(), branch)
+            .await
+            .unwrap();
+        write_file(&work.path, "work.txt", "work\n");
+        let (worked, _) = work.commit("Signed work").await.unwrap();
+        let signed = worked.commit.unwrap();
+        drop(work);
+        let head = async || {
+            git(repo.path(), &hooks, &["rev-parse", "HEAD"])
+                .await
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        write_file(repo.path(), "first.txt", "first\n");
+        commit_all(repo.path(), &hooks, "Main moves on").await;
+        let first_base = head().await;
+        let mut wt = Worktree::for_pull_request(repo.path(), root.path(), branch, &signed)
+            .await
+            .unwrap();
+        let merge = async |wt: &mut Worktree, on: &str, base: &str| match wt
+            .merge_base_into(on, base, "Merge main")
+            .await
+            .unwrap()
+        {
+            BaseMerge::Merged(merged) => merged,
+            _ => panic!("the base merges cleanly"),
+        };
+        let once = merge(&mut wt, &signed, &first_base).await;
+        write_file(repo.path(), "second.txt", "second\n");
+        commit_all(repo.path(), &hooks, "Main moves on again").await;
+        let base = head().await;
+        let twice = merge(&mut wt, &once, &base).await;
+
+        for commit in [&once, &twice] {
+            assert!(wt.is_plain_merge_on(commit, &signed, &base).await.unwrap());
+        }
+        // Not on the signed commit, nor a base the fetched base doesn't have.
+        assert!(
+            !wt.is_plain_merge_on(&twice, &first_base, &base)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !wt.is_plain_merge_on(&twice, &signed, &first_base)
+                .await
+                .unwrap()
+        );
+        // A merge whose tree isn't Git's merge of its parents carries other work.
+        let tree = format!("{base}^{{tree}}");
+        let other = git(
+            &wt.path,
+            &hooks,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit-tree",
+                &tree,
+                "-p",
+                &once,
+                "-p",
+                &base,
+                "-m",
+                "Merge main",
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !wt.is_plain_merge_on(other.trim(), &signed, &base)
+                .await
+                .unwrap()
         );
     }
 

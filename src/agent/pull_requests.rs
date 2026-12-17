@@ -835,6 +835,15 @@ impl Inner {
             {
                 let latest = creds.fetch_pr_branch(&repo, &base).await?;
                 if wt.is_plain_merge_on(&pushed, &ask.commit, &latest).await? {
+                    // An earlier try may have opened the pull request at that merge, though
+                    // its answer was lost: the step goes on with that one.
+                    let at_pushed = PullRequestAsk {
+                        commit: pushed.clone(),
+                        ..ask.clone()
+                    };
+                    if let Some(found) = pulls.find(&share.name, &at_pushed).await? {
+                        return Ok(Err((found, pushed)));
+                    }
                     on = pushed;
                 }
             }
@@ -849,15 +858,28 @@ impl Inner {
                 (&repo, &creds),
                 Some(&base),
                 &on,
+                None,
                 pulls.maintenance_check_timeout(),
             ))
             .await?;
             let head = late.commit.or((on != ask.commit).then_some(on));
-            Ok::<_, anyhow::Error>((head, late.note))
+            Ok::<_, anyhow::Error>(Ok((head, late.note)))
         }
         .await;
         let (head, note) = match merged {
-            Ok(merged) => merged,
+            Ok(Ok(merged)) => merged,
+            Ok(Err((found, head))) => {
+                // A later resume of the step goes on from that merge (see `check_own_work`).
+                if let Err(error) =
+                    Self::record_pull_update(&wt, found.number, &ask.commit, &head).await
+                {
+                    eprintln!(
+                        "couldn't advance the local branch of pull request #{}: {error:#}",
+                        found.number
+                    );
+                }
+                return Ok((found, head));
+            }
             Err(error) if error.is::<crate::pulls::maintenance::MachineStop>() => {
                 return Err(error);
             }
@@ -1509,10 +1531,11 @@ impl Inner {
                             asks.update.store(false, Ordering::SeqCst);
                         }
                         can_retry = retry.needs_person;
-                        // A round that pushed nothing, and needs no person, took its time: the
-                        // pull request may have merged or moved meanwhile. It reads it again at
-                        // once, and never reports it ready from what it read before (#2805).
-                        if round_ran && pushed.is_none() && !can_retry {
+                        // A round that pushed nothing took its time: the pull request may have
+                        // merged or moved meanwhile. It reads it again at once, and never
+                        // reports it ready, or waiting for a person, from what it read before
+                        // (#2805). Its try is done: the next look doesn't run it again.
+                        if round_ran && pushed.is_none() {
                             last_wait.clear();
                             poll_after = Duration::ZERO;
                             continue;
@@ -2951,8 +2974,36 @@ impl Inner {
             .as_mut()
             .expect("the round's checked work is kept");
 
+        if let Some(commit) = kept.commit.clone()
+            && !kept.pushed
+        {
+            // A lessons repair pushes only what its rules allow, and replies to nothing when
+            // it doesn't (#2816).
+            let from = kept.merged.as_deref().unwrap_or(&tip.commit);
+            self.check_lessons_round(id, task_id, &wt, from, &commit)
+                .await?;
+            // The base's latest commit goes in right before the push (#2804): a later try,
+            // after a push that failed, merges it again if it moved on.
+            let late = Box::pin(self.merge_base_before_push(
+                id,
+                task_id,
+                Some(opened),
+                kept.access,
+                &active,
+                &mut wt,
+                signed,
+                (&repo, &creds),
+                base,
+                &commit,
+                kept.late.take(),
+                pulls.maintenance_check_timeout(),
+            ))
+            .await?;
+            kept.late = Some(late);
+        }
         // The model's checked work is kept if a call to GitHub fails for a moment now: each is
-        // made again a few times first, and a later try goes on with the work (#1588).
+        // made again a few times first, and a later try goes on with the work (#1588). The
+        // merge's checks took their time too.
         let current =
             retry_transient(Repeat::Safe, || pulls.status(&share.name, opened.number)).await?;
         if current.head.as_ref() != Some(tip) {
@@ -2971,29 +3022,6 @@ impl Inner {
         let mut problems = Vec::new();
         if let Some(commit) = kept.commit.clone() {
             if !kept.pushed {
-                // A lessons repair pushes only what its rules allow, and replies to nothing
-                // when it doesn't (#2816).
-                let from = kept.merged.as_deref().unwrap_or(&tip.commit);
-                self.check_lessons_round(id, task_id, &wt, from, &commit)
-                    .await?;
-                // The base's latest commit goes in right before the push (#2804), once.
-                if kept.late.is_none() {
-                    let late = Box::pin(self.merge_base_before_push(
-                        id,
-                        task_id,
-                        Some(opened),
-                        kept.access,
-                        &active,
-                        &mut wt,
-                        signed,
-                        (&repo, &creds),
-                        base,
-                        &commit,
-                        pulls.maintenance_check_timeout(),
-                    ))
-                    .await?;
-                    kept.late = Some(late);
-                }
                 let merged = kept.merged.as_deref();
                 let late = kept.late.as_ref().and_then(|late| late.commit.as_deref());
                 creds
