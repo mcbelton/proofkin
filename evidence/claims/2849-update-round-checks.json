@@ -3,7 +3,7 @@
     {
       "id": "PR-UPDATE-OWN-CHECKS-2849",
       "area": "pull-requests",
-      "claim": "When the boss's merge queue asks a pull request step's agent to merge the base in and it merges cleanly, the round runs only the step's own verify checks on the merge; it leaves the checks that run the whole test suite and the folder's pull request checks to the pull request's CI, and its comment says which. If the merge breaks one of those checks, the fix commit after the merge runs the same checks.",
+      "claim": "When the boss's merge queue asks a pull request step's agent to merge the base in and it merges cleanly, the round runs only the step's own verify checks on the merge; it leaves the checks that run the whole test suite, where the pull request's CI runs the tests, and the folder's pull request checks to the pull request's CI, and its comment says which. If the merge breaks one of those checks, the fix commit after the merge runs the same checks.",
       "tests": [
         "pull_updates::a_requested_update_runs_only_the_steps_own_checks_and_leaves_the_suite_to_ci",
         "pull_updates::a_requested_update_whose_merge_breaks_its_own_check_pushes_a_fix_commit_checked_alike"

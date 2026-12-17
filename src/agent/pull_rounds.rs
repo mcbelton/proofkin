@@ -474,13 +474,15 @@ fn merge_round_note(run: &[String], left: &[String]) -> Option<String> {
 /// to the pull request's CI: it runs the step's own verify checks, as its signed work ran
 /// them, but the dependency update and the base's hooks, which no round runs; check `changed`
 /// runs the pull request's own tests since the base. It leaves to
-/// that CI each that runs the folder's whole test suite ([`whole_suite`]), each it can't run
-/// without full access or whose command the folder no longer has, and the folder's pull
-/// request checks the step didn't run: CI runs on the merge it pushes.
+/// that CI each that runs the folder's whole test suite ([`whole_suite`]) when that CI runs
+/// the folder's tests (`ci_tests`, see [`ci_runs_tests`]), each it can't run without full
+/// access or whose command the folder no longer has, and the folder's pull request checks
+/// the step didn't run: CI runs on the merge it pushes.
 fn update_round_checks(
     signed: &Evidence,
     share: &Share,
     access: Access,
+    ci_tests: bool,
 ) -> (Vec<String>, Vec<String>) {
     let mut run: Vec<String> = Vec::new();
     let mut left: Vec<String> = Vec::new();
@@ -497,7 +499,7 @@ fn update_round_checks(
                     && share
                         .checks
                         .get(name)
-                        .is_some_and(|command| !whole_suite(name, command))
+                        .is_some_and(|command| !ci_tests || !whole_suite(name, command))
         };
         if runs {
             run.push(name.to_owned());
@@ -2672,7 +2674,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         retry: &mut RetryRound,
         timeout: Duration,
     ) -> Result<CleanMergeChecks> {
-        let (run, mut left) = update_round_checks(signed, share, access);
+        let pull_request_ci = ci_runs_tests(share, &wt.path, &signed.left_to_ci);
+        let (run, mut left) = update_round_checks(signed, share, access, pull_request_ci);
         let checks: Vec<(&String, Option<&String>)> = run
             .iter()
             .map(|name| {
@@ -2704,7 +2707,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     share,
                     start: Some((base, Path::new(""))),
                     defer_to_ci: true,
-                    pull_request_ci: ci_runs_tests(share, &wt.path, &signed.left_to_ci),
+                    pull_request_ci,
                     timeouts_to_ci: false,
                     comparisons: &mut retry.check_comparisons,
                     caused: None,

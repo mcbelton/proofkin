@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PR-UPDATE-SUITE-WITHOUT-CI-2849",
+      "area": "pull-requests",
+      "claim": "When the boss's merge queue asks for an update that merges cleanly in a folder whose pull request CI doesn't run its tests, the round runs the step's own whole-suite check, such as `test`, on the merge as the signed work did, says it ran it, and doesn't say it left it to the pull request's CI.",
+      "tests": [
+        "pull_updates::a_requested_update_runs_the_steps_own_suite_when_ci_runs_no_tests"
+      ]
+    }
+  ]
+}

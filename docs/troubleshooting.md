@@ -956,7 +956,9 @@ Issue [#2849](https://github.com/mcbelton/proofkin/issues/2849). An update round
 the base into the branch cleanly, as the boss's merge queue asked, checks the merge with the
 step's own `verify=` checks, such as `verify=fmt,clippy,changed`, and leaves the rest, the
 whole suite and the folder's pull request checks included, to the pull request's CI, as a CI
-fix does: it runs the failing tests CI named, not the whole suite. A round that resolves
+fix does: it runs the failing tests CI named, not the whole suite. It leaves a whole-suite
+check of the step's own, such as `test`, to that CI only where that CI runs the folder's
+tests; otherwise it runs it on the merge, as the signed work did. A round that resolves
 conflicts checks its resolution as before, with the folder's lint checks and pull request
 checks.
 

@@ -154,8 +154,11 @@ enum Case {
     HeldAudited,
     /// The boss's merge queue asks for main merged in, which merges cleanly: the round runs
     /// the step's own check, and leaves the suite and the folder's pull request check to CI
-    /// (#2849).
+    /// (#2849), whose CI runs the suite.
     UpdateOwnChecks,
+    /// As `UpdateOwnChecks`, but the folder's CI doesn't run its tests: the round runs the
+    /// step's own `test` too, and says so.
+    UpdateSuiteWithoutCi,
     /// As `UpdateOwnChecks`, but the step's own check fails on the worker at main too.
     UpdateWorkerFailure,
     /// As `UpdateOwnChecks`, but the merge breaks the step's own check: a fix commit follows.
@@ -5097,6 +5100,14 @@ fn a_requested_update_runs_only_the_steps_own_checks_and_leaves_the_suite_to_ci(
 }
 
 #[test]
+fn a_requested_update_runs_the_steps_own_suite_when_ci_runs_no_tests() {
+    with_fake_gh_run(
+        "a_requested_update_runs_the_steps_own_suite_when_ci_runs_no_tests",
+        async |gh| run_update(gh, Case::UpdateSuiteWithoutCi).await,
+    );
+}
+
+#[test]
 fn a_requested_update_reports_a_check_that_fails_at_the_base_too_as_the_workers() {
     with_fake_gh_run(
         "a_requested_update_reports_a_check_that_fails_at_the_base_too_as_the_workers",
@@ -5173,9 +5184,10 @@ async fn run_update(gh: &Path, case: Case) {
     };
     let (own_dir, suite_dir, lint_dir) = (dir("own"), dir("suite"), dir("lint"));
     let own = match case {
-        Case::UpdateOwnChecks | Case::OpenMerged | Case::OpenBaseFailed => {
-            logged_check(&own_dir, "false", false)
-        }
+        Case::UpdateOwnChecks
+        | Case::UpdateSuiteWithoutCi
+        | Case::OpenMerged
+        | Case::OpenBaseFailed => logged_check(&own_dir, "false", false),
         Case::UpdateWorkerFailure => logged_check(&own_dir, "false", true),
         // Main moves on again the first time it runs: while the round checks its merge.
         Case::UpdateMainMovesAgain => script_check(
@@ -5218,7 +5230,13 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
         case => panic!("{case:?} isn't an update"),
     };
     // The suite and the folder's pull request check fail, and log that they ran, if they run.
-    let suite = logged_check(&suite_dir, "true", true);
+    // Without a CI that runs the tests, the round runs the suite, which passes.
+    let no_ci = case == Case::UpdateSuiteWithoutCi;
+    let suite = if no_ci {
+        logged_check(&suite_dir, "false", false)
+    } else {
+        logged_check(&suite_dir, "true", true)
+    };
     let lint = logged_check(&lint_dir, "true", true);
     let wt = Worktree::create(&clone, &temp.path().join("worktrees"), BRANCH)
         .await
@@ -5289,6 +5307,13 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
         .shares
         .set_pull_request_checks("app", &["lint".into()])
         .unwrap();
+    if !no_ci {
+        // The pull request's CI runs the suite.
+        worker
+            .shares
+            .set_ci_checks("app", &["test".into()])
+            .unwrap();
+    }
     worker.trust.allow(TrustedPeer {
         name: "requester-alias".into(),
         id: boss_key.public(),
@@ -5563,13 +5588,19 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
         format!("{signed} {base}"),
         "{posted}"
     );
-    // Neither the suite nor the folder's pull request check ran: CI runs them on the merge.
-    assert!(check_runs(&suite_dir).is_empty());
-    assert!(check_runs(&lint_dir).is_empty());
-    assert!(
-        posted.contains(&format!("Checked the merge on this worker with `{CHECK}`.")),
-        "{posted}"
+    // The folder's pull request check didn't run, nor the suite where CI runs it: CI runs
+    // them on the merge.
+    assert_eq!(
+        check_runs(&suite_dir),
+        if no_ci { vec!["baseline"] } else { vec![] }
     );
+    assert!(check_runs(&lint_dir).is_empty());
+    let checked = if no_ci {
+        format!("Checked the merge on this worker with `{CHECK}`, `test`.")
+    } else {
+        format!("Checked the merge on this worker with `{CHECK}`.")
+    };
+    assert!(posted.contains(&checked), "{posted}");
     let short: String = base.chars().take(7).collect();
     let workers = format!(
         "`{CHECK}` fails on this worker at `{short}` too, without the pull request's change, \
@@ -5580,6 +5611,13 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
             assert_eq!(check_runs(&own_dir), ["baseline"]);
             assert!(
                 posted.contains("this round left `test`, `lint` to the pull request's CI"),
+                "{posted}"
+            );
+        }
+        Case::UpdateSuiteWithoutCi => {
+            assert_eq!(check_runs(&own_dir), ["baseline"]);
+            assert!(
+                posted.contains("this round left `lint` to the pull request's CI"),
                 "{posted}"
             );
         }
