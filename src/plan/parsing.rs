@@ -753,7 +753,7 @@ pub(super) const TODO_CLAIM: &str = "What must be true at the end";
 /// Step options (`name=value`, before what to do).
 const STEP_OPTIONS: &[&str] = &[
     "verify", "attempts", "claims", "claim", "apply", "context", "skill", "skills", "mcp", "save",
-    "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin", "os",
+    "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin", "os", "access",
 ];
 
 /// How plan text is written, for a model that writes a plan (see [`crate::plan_draft`]):
@@ -914,6 +914,10 @@ by the system each last reported; it doesn't change where the step runs. The che
 a clear request in what to do (`Run the tests on Linux`, `then build it on macOS`, `once the \
 loops pass on Windows`), but not a system only mentioned (`the test that fails on Windows`, \
 `CI runs on Linux`): give `os=` when the step needs a system its words only name.
+- `access=read`: its task only reads: its member runs its model read-only in the folder, \
+whatever access you have there (read tools, no shell, no writes), and only a member whose \
+release does that runs it. Only on a step a model runs, and not with `verify=`, `attempts=`, \
+`apply=`, `base=` or `mcp=`.
 
 Other kinds of step:
 - `id after x approve @person [claims=ID] [changes=N] [delegate=off] what to approve`: a sign-off: that \
@@ -1271,6 +1275,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let mut base: Option<String> = None;
     let mut pin = Pin::default();
     let mut os: Vec<String> = Vec::new();
+    let mut read_only = false;
     let mut once = std::collections::HashSet::new();
     loop {
         match words.peek().copied() {
@@ -1305,6 +1310,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "approvers"
                         | "move-after"
                         | "pin"
+                        | "access"
                 ) && !once.insert(key)
                 {
                     bail!("{key}= is given twice; a step has one");
@@ -1331,6 +1337,14 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                             );
                         }
                         pin.strict = true;
+                    }
+                    "access" => {
+                        if value != "read" {
+                            bail!(
+                                "access= only takes 'read' (its task only reads its folder); got {value:?}"
+                            );
+                        }
+                        read_only = true;
                     }
                     "delegate" => {
                         if !approve && !pr {
@@ -1693,6 +1707,38 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             }
         );
     }
+    // A step that only reads has its model read its folder (#2618): nothing it would apply,
+    // run or reach beyond it.
+    if read_only {
+        let kind = if approve {
+            Some("is a person's sign-off")
+        } else if pr {
+            Some("opens a pull request with the work before it")
+        } else if team {
+            Some("is a team step: its lead's team plan says who runs what")
+        } else if target == Target::Workiq {
+            Some("is answered by Work IQ")
+        } else if availability.is_some() {
+            Some("changes a peer's availability")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            bail!("access=read is for steps a model runs; step '{id}' {kind}");
+        }
+        let given = [
+            ("verify=", !checks.is_empty()),
+            ("attempts=", attempts.is_some()),
+            ("apply=", !apply.is_empty()),
+            ("base=", base.is_some()),
+            ("mcp=", !mcp.is_empty()),
+        ];
+        if let Some((what, _)) = given.iter().find(|(_, present)| *present) {
+            bail!(
+                "step '{id}' has access=read: its task only reads its folder, so it can't have {what}"
+            );
+        }
+    }
     let step = Step {
         id,
         after,
@@ -1738,6 +1784,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         fallback,
         pin,
         os,
+        read_only,
     };
     if let Some(why) = step.workiq_refusal() {
         bail!("{why}");
@@ -3275,7 +3322,51 @@ p after a pr @bob:app {option}"
         assert!(err.contains("can't have a folder"), "{err}");
     }
 
-    /// The words the parser takes, by where a plan takes them: words of a step line
+    /// Issue #2618: `access=read` marks a step that only reads, on steps a model runs only,
+    /// and never with checks, earlier work or MCP servers: its task gets none of them.
+    #[test]
+    fn access_read_marks_a_step_that_only_reads_on_steps_a_model_runs() {
+        let plan =
+            Plan::parse("ask #devboxes:app timeout=30m access=read What does it do?").unwrap();
+        assert!(plan.steps[0].read_only);
+        assert_eq!(plan.steps[0].prompt, "What does it do?");
+        assert!(!Plan::parse("ask @w1:app What?").unwrap().steps[0].read_only);
+        let err = |text: &str| format!("{:#}", Plan::parse(text).unwrap_err());
+        for (text, why) in [
+            (
+                "ask @w1:app access=write Do it",
+                "access= only takes 'read' (its task only reads its folder); got \"write\"",
+            ),
+            (
+                "ok approve @me access=read Check it",
+                "access=read is for steps a model runs; step 'ok' is a person's sign-off",
+            ),
+            (
+                "lead team @w1:app access=read Do it",
+                "access=read is for steps a model runs; step 'lead' is a team step",
+            ),
+            (
+                "ask @workiq access=read What changed?",
+                "access=read is for steps a model runs; step 'ask' is answered by Work IQ",
+            ),
+            (
+                "fix @w1:app verify=test access=read Fix it",
+                "step 'fix' has access=read: its task only reads its folder, so it can't have \
+                 verify=",
+            ),
+            (
+                "a @w1:app Do it\nb @w1:app apply=a access=read Read it",
+                "so it can't have apply=",
+            ),
+            (
+                "ask @w1:app mcp=docs access=read What?",
+                "so it can't have mcp=",
+            ),
+        ] {
+            let err = err(text);
+            assert!(err.contains(why), "{text}: {err}");
+        }
+    }
     /// (`keywords`), option keys, header lines (`key:`) and targets that are neither a
     /// peer nor a squad.
     struct ParserWords {

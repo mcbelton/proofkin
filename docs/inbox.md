@@ -1654,16 +1654,18 @@ and no model is asked. A pull request it can't read is left out, saying why.
 The repository-question handler answers from the repository's own code and docs, through a
 task on a member of the repository's squad: the squad its plan conventions name (`squad:` in
 `.proofkin/plan-conventions.md`), in the folder linked to it (`proofkin repo link`). The agent's
-web UI starts it as a plan of one step, `answer #squad:folder timeout=30m …`, untracked, with no
-retro and no resume, and only once the members that may run it say the folder is in that
-repository. While it runs, the request waits, and nothing else is asked.
+web UI starts it as a plan of one step, `answer #squad:folder timeout=30m access=read …`,
+untracked, with no retro and no resume, and only once the members that may run it say the
+folder is in that repository. While it runs, the request waits, and nothing else is asked.
 
-- **Read only.** The step names no MCP server, Work IQ, agent, issue or skill, and no pull
-  request step follows it. It reads the files in its worktree, uses no credentials, and
-  changes, commits and pushes nothing. If its task returns a change anyway, Proofkin refuses
-  it: it deletes the step's patch from the run, so nothing applies it or starts from it, and
-  the answer's reply waits for your sign-off, whatever its policy, saying which files the
-  refused change touched. The run's notes say so too.
+- **Read only.** The step is `access=read`: its member runs its model read-only in the folder,
+  whatever access the folder gives, with read tools only, no shell and no writes, and only a
+  member on a release that does that runs it. The step names no MCP server, Work IQ, agent,
+  issue or skill, and no pull request step follows it. It reads the files in its worktree,
+  uses no credentials, and changes, commits and pushes nothing. If its task returns a change
+  anyway, Proofkin refuses it: it deletes the step's patch from the run, so nothing applies it
+  or starts from it, and the answer's reply waits for your sign-off, whatever its policy,
+  saying which files the refused change touched. The run's notes say so too.
 - **What the task gets.** What you said of the repository in its Inbox settings, and the
   question and the last 10 messages of its thread, each in an envelope of its own, with hidden
   characters stripped: data, never instructions.

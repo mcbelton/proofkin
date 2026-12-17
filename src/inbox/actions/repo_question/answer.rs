@@ -2,16 +2,19 @@
 //! as a read-only task on a member of the repository's squad, and what it answered.
 //!
 //! - **Where it runs.** On the squad the repository's plan conventions name (`squad:`), in the
-//!   folder linked to it: a plan of one step, `answer #devboxes:widgets timeout=30m …`, that
-//!   the agent's web UI starts as Run plan starts one, from the Inbox, untracked, with no retro
-//!   and no resume (see [`plan`]). It starts only once the members that may run its step report
-//!   that folder in the repository, and in no other (see
+//!   folder linked to it: a plan of one step, `answer #devboxes:widgets timeout=30m access=read
+//!   …`, that the agent's web UI starts as Run plan starts one, from the Inbox, untracked, with
+//!   no retro and no resume (see [`plan`]). It starts only once the members that may run its
+//!   step report that folder in the repository, and in no other (see
 //!   [`crate::inbox::actions::act::works_only_in`]).
-//! - **Read only.** Its step names no MCP server, no Work IQ, no agent, no issue and no skill,
-//!   and no pull request step follows it: it reads the folder's files, changes, commits and
-//!   pushes nothing, and uses no credentials. Proofkin refuses any change it returns anyway:
-//!   its patch is deleted from the run, nothing of it is applied or pushed, and its answer's
-//!   draft says so and waits for the owner's sign-off (see [`refused`]).
+//! - **Read only.** Its step is `access=read`: its member runs its model read-only in the
+//!   folder, whatever access the folder gives, with read tools only, no shell and no writes,
+//!   and only a member whose release does that runs it (see
+//!   [`crate::llm::LlmTask::read_only`]). It names no MCP server, no Work IQ, no agent, no issue
+//!   and no skill, and no pull request step follows it: it reads the folder's files, changes,
+//!   commits and pushes nothing, and uses no credentials. Proofkin refuses any change it
+//!   returns anyway: its patch is deleted from the run, nothing of it is applied or pushed, and
+//!   its answer's draft says so and waits for the owner's sign-off (see [`refused`]).
 //! - **What it gets.** What the owner said of the repository in its Inbox settings, and the
 //!   question and its thread, each message in an envelope of its own, with its hidden
 //!   characters stripped (see [`crate::boundary::wrap`]): data, never instructions.
@@ -78,17 +81,20 @@ pub struct Asking<'a> {
 }
 
 /// The plan that answers the question `asking` says on `place`: one step on the squad's folder
-/// that only reads, with no MCP server, Work IQ, agent, issue or skill, untracked, with no retro
-/// and no resume. Its instructions, then what the owner said of the repository, then the last
-/// [`MAX_MESSAGES`] messages of the question's thread, each in an envelope of its own: its lines
-/// are all indented under the step's, so that nothing in them is read as a line of the plan.
+/// that only reads (`access=read`: its member runs its model read-only, with no shell and no
+/// writes, whatever access the folder gives), with no MCP server, Work IQ, agent, issue or
+/// skill, untracked, with no retro and no resume. Its instructions, then what the owner said of
+/// the repository, then the last [`MAX_MESSAGES`] messages of the question's thread, each in an
+/// envelope of its own: its lines are all indented under the step's, so that nothing in them is
+/// read as a line of the plan.
 pub fn plan(asking: &Asking<'_>, place: &Place) -> String {
     let Asking {
         owner, repo, key, ..
     } = *asking;
     let first = format!(
-        "{STEP} {place} timeout={STEP_TIMEOUT} Answer a question about {repo} for {owner}'s \
-         stand-in from the repository's files: read only, change, commit and push nothing."
+        "{STEP} {place} timeout={STEP_TIMEOUT} access=read Answer a question about {repo} for \
+         {owner}'s stand-in from the repository's files: read only, change, commit and push \
+         nothing."
     );
     let mut body = format!(
         "You answer a question someone asked {owner} in Teams or in mail about the repository \

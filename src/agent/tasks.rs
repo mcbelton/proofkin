@@ -631,6 +631,9 @@ impl Inner {
         if task.lead.is_some() {
             lead::check(task)?;
         }
+        if task.read_only {
+            check_reads_only(task)?;
+        }
         self.check_repo_access(id, task).await?;
         if task.check_run.is_some() {
             if !self.serve_checks {
@@ -671,8 +674,9 @@ impl Inner {
             bail!("{} does not serve {}", self.name, task.provider);
         }
         let (mut ctx, share) = self.admit_task(id, task, run)?;
-        // A lead turn reads, whatever its requester may do in the folder.
-        if task.lead.is_some() {
+        // A lead turn, and a task that only reads, read, whatever their requester may do in the
+        // folder: read tools only, no shell and no writes.
+        if task.lead.is_some() || task.read_only {
             ctx.access = Access::ReadOnly;
         }
         let question_folder = task
@@ -2729,6 +2733,28 @@ pub(super) fn with_task_notes(mut output: String, notes: &[String]) -> String {
         output += note;
     }
     output
+}
+
+/// Refuses a task that only reads ([`LlmTask::read_only`]) that carries what reading can't
+/// have: another kind of step, MCP servers, checks, or earlier work to apply.
+fn check_reads_only(task: &LlmTask) -> Result<()> {
+    if task.team.is_some()
+        || task.pull_request.is_some()
+        || task.check_run.is_some()
+        || task.lead.is_some()
+        || task.question_only
+        || !task.mcp.is_empty()
+        || !task.checks.is_empty()
+        || !task.left_to_ci.is_empty()
+        || task.patch.is_some()
+        || task.fan_in.is_some()
+    {
+        bail!(
+            "a task that only reads has its model read its folder: no MCP server, checks or \
+             earlier work"
+        );
+    }
+    Ok(())
 }
 
 /// Whether check changed of `task`, whose work goes to a pull request when `defer_to_ci`,

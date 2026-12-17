@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-ACCESS-READ-ENFORCED",
+      "area": "plan",
+      "claim": "A plan step marked access=read (#2618) only reads, and that is enforced, not just asked: the parser takes access=read only on steps a model runs, never with verify=, attempts=, apply=, base= or mcp=; placement sends it only to a member on v0.56.26 or later; and the member runs its task read-only, with read tools only, no shell and no writes, even in a folder its requester has full access to, and refuses one that asks for checks. The Inbox's repository-question answer step is access=read.",
+      "tests": [
+        "lib::plan::parsing::access_read_marks_a_step_that_only_reads_on_steps_a_model_runs",
+        "lib::plan::checking::a_step_that_only_reads_goes_only_to_a_member_that_runs_it_read_only",
+        "agents::a_task_that_only_reads_runs_read_only_where_its_requester_has_full_access"
+      ]
+    }
+  ]
+}

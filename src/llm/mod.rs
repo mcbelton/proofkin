@@ -266,6 +266,12 @@ pub struct LlmTask {
     /// them (see [`crate::protocol::Message::LeadCall`]). Older workers aren't sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<LeadTurn>,
+    /// The task only reads (a plan step's `access=read`, such as an Inbox answer's): the worker
+    /// runs its model read-only in the folder, whatever its requester may do there, with read
+    /// tools only, no shell and no writes, and refuses it with MCP servers, checks or earlier
+    /// work. Workers before [`READ_ONLY_SINCE`] ignore it, so placement doesn't send them one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// Checks run on demand: the worker runs [`LlmTask::checks`] in the folder, on its
     /// default branch or a pull request's branch, with no model, and signs their results
     /// (see [`crate::check_run`]). Older workers aren't sent one.
@@ -285,6 +291,10 @@ pub const KEPT_WORK_SINCE: &str = "0.56.14";
 /// The first release whose workers merge the work of the other steps a fan-in applies onto the
 /// first's ([`LlmTask::fan_in`]): the release after 0.56.16, which shipped without it.
 pub const FAN_IN_SINCE: &str = "0.56.17";
+
+/// The first release whose workers run a task that only reads ([`LlmTask::read_only`])
+/// read-only, whatever their requester may do in its folder.
+pub const READ_ONLY_SINCE: &str = "0.56.26";
 
 /// What a step that applies the work of several earlier steps (`apply=a,b`, #2309) merges onto
 /// the first one's work, [`LlmTask::patch`]: each other step's, in the order the step names
@@ -409,6 +419,7 @@ impl LlmTask {
             skill_sections: Vec::new(),
             shared: Vec::new(),
             lead: None,
+            read_only: false,
             check_run: None,
             images: Vec::new(),
         }

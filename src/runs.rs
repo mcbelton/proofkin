@@ -866,6 +866,7 @@ impl RunRecord {
             fallback: None,
             pin: Default::default(),
             os: Vec::new(),
+            read_only: false,
         };
         // The task as the plan step it amounts to.
         let mut text: String = claims

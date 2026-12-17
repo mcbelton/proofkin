@@ -402,9 +402,10 @@ async fn a_repository_question_is_answered_in_practice_by_a_read_only_task_citin
     assert_eq!(plans.len(), 1, "its task started once");
     assert!(
         plans[0].starts_with(
-            "track: off\nretro: off\nresume: off\nanswer #devboxes:widgets timeout=30m Answer a \
-             question about github.com/contoso-labs/widgets for Alice Smith's stand-in from the \
-             repository's files: read only, change, commit and push nothing.\n"
+            "track: off\nretro: off\nresume: off\nanswer #devboxes:widgets timeout=30m \
+             access=read Answer a question about github.com/contoso-labs/widgets for Alice \
+             Smith's stand-in from the repository's files: read only, change, commit and push \
+             nothing.\n"
         ),
         "{}",
         plans[0]
@@ -413,8 +414,8 @@ async fn a_repository_question_is_answered_in_practice_by_a_read_only_task_citin
     assert_eq!(plan.steps.len(), 1);
     let step = &plan.steps[0];
     assert_eq!(
-        (step.id.as_str(), step.timeout, step.pr),
-        (answer::STEP, Some(30 * 60), false)
+        (step.id.as_str(), step.timeout, step.pr, step.read_only),
+        (answer::STEP, Some(30 * 60), false, true)
     );
     assert!(step.mcp.is_empty() && step.workiq.is_empty() && step.skills.is_empty());
     assert!(step.agent.is_none() && step.issue.is_none() && step.base.is_none());

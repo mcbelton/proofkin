@@ -65,10 +65,12 @@ section is the source.
   text, the thread around it and a failed job's log are untrusted. Each reaches a model only
   inside the external content envelope, as data, with its hidden characters stripped, never as
   the owner's own instructions. The status-question handler asks no model at all: its answer is
-  Proofkin's own words. A repository question is answered by a read-only task on the
-  repository's squad; a change it returns anyway is refused, its patch deleted, and the answer
-  waits for the owner's sign-off. A build-failure plan opens its own pull request, never pushing
-  to the owner's branch, and starts only by its `plan` policy. The server enforces
+  Proofkin's own words. A repository question is answered by a task on the repository's squad
+  that only reads (`access=read`): its member runs its model read-only, with read tools only,
+  no shell and no writes, whatever access the folder gives, and only a member whose release
+  enforces that runs it. A change it returns anyway is refused, its patch deleted, and the
+  answer waits for the owner's sign-off. A build-failure plan opens its own pull request, never
+  pushing to the owner's branch, and starts only by its `plan` policy. The server enforces
   [#2190](https://github.com/mcbelton/proofkin/issues/2190)'s rules for all three kinds, whatever
   the owner set and whatever the model proposes: no approving its own pull request, no going
   past a branch policy, no deploying, no changing permissions or secrets, no deleting anything,
