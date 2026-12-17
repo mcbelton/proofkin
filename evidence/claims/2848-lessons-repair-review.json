@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "NET-REPAIR-KEPT-3",
+      "area": "network",
+      "claim": "A boss whose lessons repair round's worker drops its connection while the boss runs doesn't end the round after the task grace, as it does an ordinary task: it waits for the worker as long as the worker keeps the round for it (2 h) and the task grace more, so no next round starts while the worker may still run this one. Its ordinary tasks still fail after the task grace.",
+      "tests": [
+        "lib::agent::connections::a_boss_waits_for_its_lessons_repairs_worker_as_long_as_the_worker_keeps_them"
+      ]
+    },
+    {
+      "id": "NET-REPAIR-KEPT-4",
+      "area": "network",
+      "claim": "After a restart, the boss rejoins a lessons repair round it sent before on its worker whatever GitHub says of the pull request (waiting for its checks or ready, not only needing a repair), on a worker paused for new work too; and it lets go of a round it named to its worker to keep once the pull request closes or the boss leaves the repair to its owner, so the worker stops it.",
+      "tests": [
+        "lib::repo_lessons::repair::a_round_sent_before_a_restart_is_rejoined_whatever_github_says_even_on_a_paused_worker",
+        "lib::repo_lessons::repair::a_round_kept_for_the_boss_is_let_go_of_once_its_pull_request_closes_or_is_blocked"
+      ]
+    }
+  ]
+}

@@ -546,6 +546,7 @@ async fn tend_asked(
             .pull
             .filter(|open| open.number == pull.number)
             .unwrap_or_else(|| pull.clone());
+        super::repair::closed(&pull, workers);
         said.extend(followed(github, profile, repo, by, &pull, merged.as_deref(), now).await?);
     }
     said.extend(propose(github, profile, repo, by, now).await?);

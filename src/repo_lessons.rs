@@ -79,9 +79,10 @@ pub use proposals::{
     line_of, listing, repair_now, set_on, tend_all,
 };
 pub use repair::{
-    Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES, Repair, RepairAsk,
-    RepairMode, RepairState, Worker, Workers, ended as repair_ended, progress as repair_progress,
-    repair_candidates, repairs_of, set_repairs,
+    AWAY as REPAIR_AWAY, Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES,
+    Repair, RepairAsk, RepairMode, RepairState, Worker, Workers, ended as repair_ended,
+    progress as repair_progress, repair_candidates, repairs_of, set_repairs,
+    waited as waited_repairs,
 };
 pub use scope::{lessons_branch, refusal as repair_refusal, skill_file};
 

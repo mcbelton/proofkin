@@ -16,10 +16,11 @@ use crate::protocol::{Message, Origin, Progress, Rank};
 use crate::shares::ShareInfo;
 
 /// How a task sent to a peer counts as this agent's work while a restart waits (#1800): a
-/// plan step as a step on a peer; any other is part of work that counts already, such as a
-/// chat question or a check run.
+/// plan step, or a lessons repair round (#2848), as a step on a peer; any other is part of
+/// work that counts already, such as a chat question or a check run.
 fn step_on_peer(origin: Option<&Origin>) -> Option<peer_upgrade::WorkKind> {
-    is_plan_step(origin).then_some(peer_upgrade::WorkKind::StepOnPeer)
+    (is_plan_step(origin) || origin.is_some_and(|origin| origin.repair.is_some()))
+        .then_some(peer_upgrade::WorkKind::StepOnPeer)
 }
 /// Sends `TaskCancel` to the peer if a delegated task's future is dropped before
 /// the result arrives (and withdraws a local approval request).
@@ -598,8 +599,10 @@ impl Agent {
     ) -> Delegation {
         self.name_pull_retry_profile(&mut task);
         self.inner.reserve_task_id(task_id);
-        // Its run takes it up: it no longer needs naming to its peer (#1991).
+        // Its run takes it up: it no longer needs naming to its peer (#1991), nor a repair
+        // round the boss rejoins (#2848).
         self.inner.named_steps.lock().unwrap().remove(&task_id);
+        self.inner.named_repairs.lock().unwrap().remove(&task_id);
         let (reply, rx) = oneshot::channel();
         let (progress_tx, progress) = mpsc::unbounded_channel();
         let mut delegation = Delegation {
@@ -657,5 +660,29 @@ impl Agent {
         }
         delegation.guard.armed = true;
         delegation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #2848: a lessons repair round the boss sends counts as a step on a peer while a restart
+    /// waits, as a plan step does; an ordinary task counts as the work it is part of.
+    #[test]
+    fn a_lessons_repair_round_counts_as_a_step_on_a_peer() {
+        let step = Origin {
+            step: Some("build".into()),
+            ..Origin::default()
+        };
+        let repair = Origin {
+            repair: Some(crate::protocol::RepairOrigin { pull: 31, round: 2 }),
+            ..Origin::default()
+        };
+        let step_on = Some(peer_upgrade::WorkKind::StepOnPeer);
+        assert_eq!(step_on_peer(Some(&step)), step_on);
+        assert_eq!(step_on_peer(Some(&repair)), step_on);
+        assert_eq!(step_on_peer(Some(&Origin::default())), None);
+        assert_eq!(step_on_peer(None), None);
     }
 }

@@ -1854,11 +1854,13 @@ async fn start_inner(
             };
             let Some(event) = event else { break };
             match event {
-                Event::PeerConnected { name, .. } => {
+                Event::PeerConnected { name, id } => {
                     pump.system("join", format!("{name} connected"));
                     pump.broadcast_peers();
                     // Live checks may wait for this peer to run a new release.
                     develop::after::soon(&pump);
+                    // A lessons repair round it kept running for this agent's restart (#2848).
+                    repo_lessons::peer_connected(&pump, id);
                 }
                 Event::PeerDisconnected { name, .. } => {
                     pump.system("leave", format!("{name} disconnected"));
@@ -3445,6 +3447,16 @@ pub fn kept_plan_steps(dir: &std::path::Path) -> Vec<(iroh::EndpointId, u64)> {
         .filter_map(|bytes| serde_json::from_slice::<PlanProgress>(&bytes).ok())
         .flat_map(|kept| kept.kept_steps())
         .map(|(_, _, peer, task_id)| (peer, task_id))
+        .collect()
+}
+
+/// The lessons repair rounds `profile`'s lessons pull requests still wait for at peers
+/// (#2848), each with its worker and task id: read as this agent starts, for its agent to name
+/// to each worker as it connects (see [`crate::agent::AgentConfig::kept_repairs`]).
+pub fn kept_lessons_repairs(profile: &Profile) -> Vec<(iroh::EndpointId, u64)> {
+    crate::repo_lessons::waited_repairs(profile, crate::runs::unix_now())
+        .into_iter()
+        .filter_map(|(worker, task)| Some((worker.parse().ok()?, task)))
         .collect()
 }
 

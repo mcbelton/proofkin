@@ -1979,6 +1979,19 @@ async function lessonsCases() {
   await S.loadLessonsPulls();
   assert.equal(words(repairOf("site")[0]), `Repair round 1 of 5: sent to bob, since ${new Date(at * 1000).toISOString()}`);
 
+  // After the boss restarted (#2848): its worker keeps the round running while the boss waits
+  // for it to connect, then the boss rejoins it there.
+  const away = at + 60;
+  pulls = repaired(1, { state: "running", progress: "fixing the failing check", away_unix: away });
+  await S.loadLessonsPulls();
+  assert.equal(words(repairOf("site")[0]), `Repair round 1 of 5: bob repairing it: fixing the failing check · bob keeps it running, waiting for the boss to come back (since ${new Date(away * 1000).toISOString()})`);
+  pulls = repaired(1, { state: "running", progress: "fixing the failing check", rejoined_unix: away + 60 });
+  await S.loadLessonsPulls();
+  assert.equal(words(repairOf("site")[0]), `Repair round 1 of 5: bob repairing it: fixing the failing check · rejoined after the boss restarted, ${new Date((away + 60) * 1000).toISOString()}`);
+  pulls = repaired(1, { state: "waiting", progress: "fixed it", rejoined_unix: away + 60 });
+  await S.loadLessonsPulls();
+  assert.equal(words(repairOf("site")[0]), "Repair round 1 of 5 by bob ended: fixed it", "an ended round says no restart");
+
   // A round that left the head as it was waits before the next, which its row says; under ask
   // the repaired head still needs its owner's approval.
   const retry = Math.ceil(Date.now() / 1000) + 1800;

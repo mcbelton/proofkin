@@ -65,8 +65,9 @@ impl Inner {
     }
 
     /// What this agent's running and resumable work uses: the model sessions of its running
-    /// tasks and of the plan steps whose results wait for their requesters, the branches its
-    /// pull request steps follow, and those its waiting results name.
+    /// tasks and of the plan steps and lessons repairs (#2848) whose results wait for their
+    /// requesters, the branches its pull request steps follow, and those its waiting results
+    /// name.
     pub(super) fn in_use(&self) -> InUse {
         let served = self.served.lock().unwrap();
         let mut in_use = InUse::default();
@@ -79,10 +80,9 @@ impl Inner {
                     .or_insert_with(|| "a running pull request step follows it".to_owned());
             }
         }
-        let waiting = served
-            .recent
-            .values()
-            .filter(|result| result.plan_step && result.is_recent(self.step_retention));
+        let waiting = served.recent.values().filter(|result| {
+            (result.plan_step || result.repair) && result.is_recent(self.step_retention)
+        });
         for result in waiting {
             in_use.sessions.extend(result.sessions.ids());
             let followed = result.task.pull_request.as_ref().map(|ask| &ask.branch);
@@ -95,7 +95,12 @@ impl Inner {
             };
             for branch in followed.into_iter().chain(made) {
                 in_use.branches.entry(branch.clone()).or_insert_with(|| {
-                    "a plan step's result names it, waiting for its requester to resume".to_owned()
+                    if result.plan_step {
+                        "a plan step's result names it, waiting for its requester to resume"
+                    } else {
+                        "a lessons repair's result names it, waiting for its boss to come back"
+                    }
+                    .to_owned()
                 });
             }
         }
