@@ -215,10 +215,56 @@ function resumeRunState(run, tasks = []) {
   };
 }
 
+/** The failed steps of failed step `task`'s run, still going, that offer Try again when the
+ * run stops (#2961), from all tasks (`tasks`), in plan order; `task` among them. */
+function resumeQueueSteps(task, tasks = []) {
+  const run = task.retry?.run ?? task.run;
+  const offered = tasks.filter((s) => s.plan === task.plan && (s.retry?.run ?? s.run) === run && s.retry?.kind === "offer"
+    && (s.status === "failed" || s.status === "cancelled"));
+  return offered.some((s) => s.id === task.id) ? offered : [task, ...offered];
+}
+
+/** Whether failed step `s`'s timeout cancelled it (#2961): its retry carries that timeout, from
+ * which a queued resume's new timeout is written. */
+function resumeQueueTimedOut(s) {
+  return Number(s.retry?.timeout_secs) > 0;
+}
+
+/** Whether failed step `s` may send its work back: its retry names the model steps before it
+ * that made work, which the resume does again (#2961). */
+function resumeQueueSendsBack(s) {
+  return Boolean(s.retry?.send_back?.length);
+}
+
+/** How failed step `s` goes on when the run stops (#2961), from `choices` (by step):
+ * { how: "again" | "send_back", factor }, as its retry suggests unless chosen: a step its
+ * timeout cancelled runs again with twice the time, or as much more as its retry says. */
+function resumeQueueChoice(choices, s) {
+  const suggested = Number(s.retry?.time_factor);
+  const factor = resumeQueueTimedOut(s) ? (suggested > 1 ? suggested : 2) : 1;
+  const how = s.retry?.mode === "send_back" && resumeQueueSendsBack(s) ? "send_back" : "again";
+  return { how, factor, ...(choices?.[s.step] ?? {}) };
+}
+
+/** The body of POST /api/runs/ID/queued-resume for step `s` as `choices` say (#2961), the
+ * body POST /api/runs/ID/resume takes: { steps: { [step]: { how: "send_back" } } }, or
+ * { how: "again" } with, for a step its timeout cancelled, the timeout it ran with times the
+ * factor chosen (at most 7d): the same time included, as the resume would otherwise give it
+ * the plan's timeout, not the more an automatic resume gave it. */
+function resumeQueueAsk(s, choices = {}) {
+  const choice = resumeQueueChoice(choices, s);
+  if (choice.how === "send_back" && resumeQueueSendsBack(s)) return { steps: { [s.step]: { how: "send_back" } } };
+  const factor = Math.max(Number(choice.factor) || 1, 1);
+  const timeout = resumeQueueTimedOut(s)
+    ? resumeTimeoutText(Math.min(Number(s.retry.timeout_secs) * factor, 7 * 86400)) : null;
+  return { steps: { [s.step]: { how: "again", ...(timeout ? { timeout } : {}) } } };
+}
+
 // ---------- the links, the Resume… buttons and the dialog ----------
 /** The Resume… dialog: the run, what resuming it would do (null: it can't be resumed), how
- * each failed step goes on, and what opened it. */
-const resumeDialog = { run: null, preview: null, choices: {}, opener: null };
+ * each failed step goes on, and what opened it. In queue mode (`queue`, #2961) it queues a
+ * resume of a run still going instead: { url, plan, steps }, the failed steps it offers. */
+const resumeDialog = { run: null, preview: null, choices: {}, opener: null, queue: null };
 
 /** A button opening evidence run `id`, read as its id. */
 function resumeRunLink(id) {
@@ -312,9 +358,10 @@ async function openResumeDialog(runId, opener, details = null) {
     }
   }
   const refused = run.resume?.refused ?? null;
-  Object.assign(resumeDialog, { run: runId, preview: refused ? null : run.resume, choices: {}, opener });
+  Object.assign(resumeDialog, { run: runId, preview: refused ? null : run.resume, choices: {}, opener, queue: null });
   $("#resume-form").reset();
   $("#resume-h").textContent = `Resume run ${runId}`;
+  resumeDialogMode(false);
   $("#resume-error").textContent = refused ?? "";
   const submit = $("#resume-submit");
   // Refused, it can't resume: aria-disabled with the reason as its description, so that it
@@ -330,6 +377,136 @@ async function openResumeDialog(runId, opener, details = null) {
   renderResumeLists();
   $("#resume-dialog").showModal();
   ($("#resume-failed input, #resume-failed select") ?? (refused ? $("#resume-cancel") : submit)).focus();
+}
+
+/** The words of the dialog that differ in queue mode (#2961): its intro and its button. */
+function resumeDialogMode(queue) {
+  const intro = $("#resume-intro");
+  resumeDialog.intro ??= intro.textContent;
+  intro.textContent = queue
+    ? "Proofkin resumes the run as soon as its last running step ends. The steps that finished are reused with their signed results and work; the step you choose goes on as you say here, and so do the steps after it."
+    : resumeDialog.intro;
+  $("#resume-submit").textContent = queue ? "Queue retry" : "Resume run";
+}
+
+/** Opens the Resume… dialog in queue mode for failed step `t` (#2961), whose run goes on, from
+ * `opener` (its Try again when the run stops): the step, Run it again or Send its work back,
+ * and more time for a step its timeout cancelled, sent to `choice.url` once chosen. */
+function openQueuedResumeDialog(t, choice, opener) {
+  const steps = resumeQueueSteps(t, state.tasks ?? []);
+  Object.assign(resumeDialog, {
+    run: choice.run ?? t.retry?.run ?? t.run, preview: null, choices: {}, opener,
+    queue: { url: choice.url, plan: t.plan, step: t.step, steps },
+  });
+  $("#resume-form").reset();
+  $("#resume-h").textContent = `Try again when plan ${t.plan}'s run stops`;
+  resumeDialogMode(true);
+  $("#resume-error").textContent = "";
+  const submit = $("#resume-submit");
+  submit.removeAttribute("aria-disabled");
+  submit.removeAttribute("aria-describedby");
+  renderQueueSteps();
+  renderResumeLists();
+  $("#resume-dialog").showModal();
+  $("#resume-failed select, #resume-failed input")?.focus();
+}
+
+/** Queue mode's choices (#2961): the failed step, when the run has more than one, then Run it
+ * again or Send its work back with its result, where a model step before it made work, and
+ * for a step its timeout cancelled, how much more time it gets. */
+function renderQueueSteps() {
+  const { queue, choices } = resumeDialog;
+  const s = queue.steps.find((x) => x.step === queue.step) ?? queue.steps[0];
+  const choice = resumeQueueChoice(choices, s);
+  const pick = queue.steps.length > 1 ? el("label", { class: "field" },
+    el("span", { text: "Step" }),
+    el("select", { id: "resume-queue-step", "aria-describedby": "resume-queue-step-hint" },
+      ...queue.steps.map((x) => el("option", { value: x.step, text: x.step, selected: x.step === s.step }))),
+    el("span", { class: "muted small", id: "resume-queue-step-hint", text: "The failed step that goes on when the run stops." }))
+    : null;
+  const timedOut = resumeQueueTimedOut(s);
+  const more = timedOut ? el("label", { class: "field narrow" },
+    el("span", { text: "Time" }),
+    el("select", {
+      id: "resume-queue-time", "aria-describedby": "resume-queue-time-hint", disabled: choice.how === "send_back",
+    }, ...[[1, "The same time"], [2, "Twice the time"], [3, "Three times the time"], [4, "Four times the time"]]
+      .map(([factor, text]) => el("option", { value: String(factor), text, selected: factor === Number(choice.factor) }))),
+    el("span", {
+      class: "muted small", id: "resume-queue-time-hint",
+      text: "Its timeout cancelled it: it runs again with this much of its timeout. Only the time it runs counts.",
+    }))
+    : null;
+  const legend = el("legend", { text: `Step ${s.step} ${s.status === "cancelled" ? "was cancelled" : "failed"}` });
+  const name = `resume-queue-how-${s.step}`;
+  const how = resumeQueueSendsBack(s) ? [
+    el("label", { class: "check" },
+      el("input", { type: "radio", name, value: "again", checked: choice.how !== "send_back" }),
+      el("span", { text: "Run it again" })),
+    more ? el("div", { class: "team-sub" }, more) : null,
+    el("label", { class: "check" },
+      el("input", { type: "radio", name, value: "send_back", checked: choice.how === "send_back", "aria-describedby": `${name}-hint` }),
+      el("span", { text: "Send its work back with its result" })),
+    el("span", {
+      class: "muted small team-sub", id: `${name}-hint`,
+      text: `The steps before it (${resumeAnd(s.retry.send_back)}) are done again from their earlier work, told what ${s.step} found; then ${s.step} runs again on the new work.`,
+    }),
+  ] : [el("p", { class: "muted small", text: "It runs again: no model step before it made work to send back." }), more];
+  $("#resume-failed").replaceChildren(...[pick, el("fieldset", { class: "field resume-step" }, legend, how)].filter(Boolean));
+  $("#resume-failed").hidden = false;
+}
+
+/** A queue mode choice changed (#2961): the step (its choices drawn again), how it goes on,
+ * or its time. */
+function onQueueChoice(e) {
+  const { queue, choices } = resumeDialog;
+  if (e.target.id === "resume-queue-step") {
+    queue.step = e.target.value;
+    renderQueueSteps();
+    document.getElementById("resume-queue-step")?.focus();
+    return;
+  }
+  const s = queue.steps.find((x) => x.step === queue.step) ?? queue.steps[0];
+  const choice = resumeQueueChoice(choices, s);
+  if (e.target.type === "radio") choice.how = e.target.value;
+  else if (e.target.id === "resume-queue-time") choice.factor = Number(e.target.value);
+  else return;
+  choices[s.step] = choice;
+  const time = document.getElementById("resume-queue-time");
+  if (time) time.disabled = choice.how === "send_back";
+}
+
+/** Queues the resume of the dialog's run, still going (#2961), as its choices say, with Queue
+ * retry busy meanwhile: the card then says so, and the agent's refusal shows in its words. */
+async function submitQueuedResume() {
+  const { queue, choices } = resumeDialog;
+  const s = queue.steps.find((x) => x.step === queue.step) ?? queue.steps[0];
+  const body = resumeQueueAsk(s, choices);
+  const button = $("#resume-submit");
+  if (buttonBusy(button)) return;
+  $("#resume-error").textContent = "";
+  try {
+    const result = await busyButton(button, "Queuing…",
+      () => api(queue.url, { method: "POST", body: JSON.stringify(body) }));
+    // Until the agent's next word on its steps, its card says what was queued.
+    const asked = body.steps[s.step];
+    const mode = asked.how === "send_back" ? "send_back" : "again";
+    const factor = asked.timeout ? Number(resumeQueueChoice(choices, s).factor) || 1 : 1;
+    const next = asked.timeout ? Math.min(Number(s.retry.timeout_secs) * factor, 7 * 86400) : null;
+    const task = (state.tasks ?? []).find((x) => x.id === s.id);
+    if (task) {
+      task.retry = { ...task.retry, kind: "queued", run: resumeDialog.run, mode, time_factor: factor, next_timeout_secs: next };
+    }
+    renderTasks();
+    // Back to the card's Cancel retry, which replaced the button that opened it.
+    const key = `queued:${resumeDialog.run}`;
+    resumeDialog.opener = [...document.querySelectorAll("[data-step-retry]")]
+      .find((b) => b.getAttribute("data-step-retry") === key) ?? null;
+    $("#resume-dialog").close();
+    const what = mode === "send_back" ? `sends step ${s.step}'s work back` : `runs step ${s.step} again`;
+    toast(result?.message ?? `Queued: once plan ${queue.plan}'s run stops, Proofkin resumes it and ${what}.`);
+  } catch (err) {
+    $("#resume-error").textContent = err.message;
+  }
 }
 
 /** Each failed step's choice: Run it again, on where it ran or another place the plan check
@@ -412,7 +589,7 @@ function renderResumeLists() {
   const { preview, choices } = resumeDialog;
   const box = $("#resume-lists");
   box.hidden = !preview;
-  $("#resume-intro").hidden = !preview;
+  $("#resume-intro").hidden = !preview && !resumeDialog.queue;
   $("#resume-note-field").hidden = !preview || !resumeSendsBack(preview, choices);
   if (!preview) {
     box.replaceChildren();
@@ -434,6 +611,7 @@ function renderResumeLists() {
 /** A failed step's choice changed: its place and new timeout are picked only while it runs
  * again, and the lists follow. */
 function onResumeChoice(e) {
+  if (resumeDialog.queue) return onQueueChoice(e);
   const step = e.target.dataset.step;
   if (!step || !resumeDialog.preview) return;
   const choice = resumeChoice(resumeDialog.choices, step);
@@ -459,6 +637,7 @@ function onResumeTimeout(e) {
  * run busy meanwhile (#2670). */
 async function submitResume(e) {
   e.preventDefault();
+  if (resumeDialog.queue) return submitQueuedResume();
   const { run, preview, choices } = resumeDialog;
   if (!preview) return;
   const body = resumeAsk(preview, choices, $("#resume-note").value);

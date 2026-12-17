@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-QUEUED-RESUME-CHECKED-2961",
+      "area": "resume",
+      "claim": "A resume queued while its run goes on is refused at once, while its owner can still choose again, when the resume made once the run ends would refuse it: a failed step moved to another place the plan doesn't let it move to (a sign-off, unless a pull request it opened is recorded), or its work sent back though it never reached a peer and the work before it is committed (issue #2961).",
+      "tests": [
+        "lib::resume::queued::queue_refuses_what_the_resume_would_refuse"
+      ]
+    },
+    {
+      "id": "PROOFKIN-QUEUED-RESUME-KEPT-2961",
+      "area": "resume",
+      "claim": "A queued resume stays queued once its run ends, across a restart of the boss and while the resume is refused for now, until the run that resumes it is kept; a run its owner cancelled drops it (issue #2961).",
+      "tests": [
+        "lib::resume::queued::queued_resume_stays_until_its_resume_is_kept"
+      ]
+    },
+    {
+      "id": "PROOFKIN-RETRY-NEXT-TIMEOUT-2961",
+      "area": "resume",
+      "claim": "A failed step's retry while its run goes on names that run and the timeout the step runs again with: its timeout doubled, at most 7 days, for an automatic resume or an offer, the timeout a queued resume asks, none for a step that sends its work back; the factor it says is that timeout over the one it timed out after (issue #2961).",
+      "tests": [
+        "lib::resume::retries::a_retry_says_the_timeout_it_runs_again_with"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "QUEUED-RESUME-2961",
+      "area": "plans",
+      "claim": "While a run goes on, its owner can queue a resume of a step that failed (issue #2961): POST /api/runs/{id}/queued-resume takes the body POST /api/runs/{id}/resume takes (each step again, with a place or more time, or send_back, and a note), is refused with 400 for a step that hasn't failed or that would send back work no model step before it made, 404 for a run there isn't and 409 once the run has stopped, and answers with the steps the run still waits for. One is kept per run, in the run's folder, replacing an earlier one; GET shows it and DELETE cancels it. When the run's last running step ends, the boss makes that resume as Resume… would, with no one pressing anything, and with the timeout it asked for. It takes the place of the automatic resume: none is pending or made for that run. A run its owner cancels drops its queued resume and isn't resumed. A queued resume is kept across a restart of the boss: the run goes on, and the resume is made once it ends.",
+      "tests": [
+        "ui::queued_resume_runs_when_last_step_ends",
+        "ui::queued_resume_can_be_cancelled",
+        "ui::queued_resume_replaces_automatic_resume",
+        "ui::queued_resume_survives_restart"
+      ]
+    }
+  ]
+}

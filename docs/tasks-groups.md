@@ -12,7 +12,7 @@ In this order:
 
 | Group | What is in it |
 |---|---|
-| **Needs you** | A failed step, unless later plans on its issues passed with their pull requests merged and closed every issue it worked on as completed (its card says *No longer needed*, #2785, #2975; while some are open it stays and says which were finished); or one still going that is paused (by you, or by its peer), has its merge held, waits for a sign-off or question for you, or whose plan's start waits on a failed wait or an overlap with other work. |
+| **Needs you** | A failed step, unless later plans on its issues passed with their pull requests merged and closed every issue it worked on as completed (its card says *No longer needed*, #2785, #2975; while some are open it stays and says which were finished) or its run still goes on and an automatic resume or one you queued follows it (**Try again when the run stops**, #2961); or one still going that is paused (by you, or by its peer), has its merge held, waits for a sign-off or question for you, or whose plan's start waits on a failed wait or an overlap with other work. |
 | **Running** | Work a model or check is doing now. |
 | **Waiting** | Queued, or waiting for other plans, pull requests, GitHub, a free slot or folder. |
 | **Ended** | Done, cancelled or resumed. Work that ended before today (by your clock) is in **Ended before today** inside it. |

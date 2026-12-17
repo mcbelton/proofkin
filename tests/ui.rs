@@ -11063,6 +11063,548 @@ async fn a_manual_resume_takes_over_a_pending_automatic_one_the_state_lists() {
     other.shutdown().await;
 }
 
+/// Fails as a stopped provider does until its provider is back, then does the work.
+struct ProviderBackLater(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl Executor for ProviderBackLater {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        if self.0.load(Ordering::SeqCst) {
+            Ok(Ran::new("done once the provider was back", None))
+        } else {
+            anyhow::bail!("the provider is unavailable")
+        }
+    }
+}
+
+/// A boss's run whose step `work` failed at `worker` while its independent sign-off `review`
+/// still waits for the owner (#2961).
+struct QueuedResumeRun {
+    _home: tempfile::TempDir,
+    profile: Profile,
+    page: ChatPage,
+    server: ui::UiServer,
+    worker: Agent,
+    /// Whether the worker's provider is back.
+    back: Arc<std::sync::atomic::AtomicBool>,
+    plan: Value,
+    id: String,
+}
+
+impl QueuedResumeRun {
+    async fn start() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = ProviderBackLater(back.clone());
+        let (worker, _) =
+            auto_resume_worker(&profile, "worker", SecretKey::generate(), provider).await;
+        let (page, server) = signoff_page(profile.clone(), None).await;
+        connect_resume_worker(&page, "worker", &worker).await;
+        let text = "retro: off\nwork @worker:app Do it\nreview approve @me Review this";
+        let plan = page
+            .call("POST", "/api/plans", Some(json!({ "text": text })))
+            .await;
+        assert_eq!(plan.status, 200, "{}", plan.body);
+        let plan = plan.json();
+        let progress = profile
+            .runs_in_progress_dir()
+            .join(format!("{}.json", plan["plan"]));
+        let kept = || {
+            std::fs::read(&progress)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or_default()
+        };
+        wait_until("work failed while the run goes on", || {
+            kept()["finished"]["work"]["status"] == "failed"
+        })
+        .await;
+        open_signoff(&page).await;
+        let id = kept()["run_id"].as_str().unwrap().to_owned();
+        Self {
+            _home: home,
+            profile,
+            page,
+            server,
+            worker,
+            back,
+            plan,
+            id,
+        }
+    }
+
+    fn path(&self) -> String {
+        format!("/api/runs/{}/queued-resume", self.id)
+    }
+
+    fn stored(&self) -> std::path::PathBuf {
+        self.profile
+            .runs_dir()
+            .join(&self.id)
+            .join("queued-resume.json")
+    }
+
+    fn ticket(&self) -> std::path::PathBuf {
+        self.profile
+            .runs_dir()
+            .join(&self.id)
+            .join("auto-resume.pending")
+    }
+
+    async fn queue(&self, ask: Value) -> Response {
+        self.page.call("POST", &self.path(), Some(ask)).await
+    }
+
+    async fn approve_review(&self) {
+        let review = open_signoff(&self.page).await;
+        let approved = self
+            .page
+            .call("POST", &review, Some(json!({ "approved": true })))
+            .await;
+        assert_eq!(approved.status, 200, "{}", approved.body);
+    }
+
+    /// The run that resumed this one, once it has been saved with every step done.
+    async fn resumed(&self) -> proofkin::runs::RunRecord {
+        let runs = saved_resume_run(&self.page, 2).await;
+        let resumed = runs.iter().find(|r| r["resumes"] == self.id.as_str());
+        let resumed = resumed.unwrap_or_else(|| panic!("{runs:?}"));
+        let record = proofkin::runs::RunRecord::load(
+            &self.profile.runs_dir(),
+            resumed["id"].as_str().unwrap(),
+        )
+        .unwrap();
+        let done = |s: &proofkin::runs::StepRecord| {
+            matches!(s.state, proofkin::plan::StepState::Done { .. })
+        };
+        assert!(record.steps.iter().all(done), "{}", record.verdict_line());
+        record
+    }
+
+    async fn stop(self) {
+        self.page.agent.shutdown().await;
+        self.server.stopped().await.unwrap();
+        self.worker.shutdown().await;
+    }
+}
+
+/// Issue #2961: while a run goes on, its owner queues a resume of a step that failed with the
+/// Resume dialog's choices, here twice the time, which names the step it waits for. It is
+/// refused for a step that hasn't failed and for a run there isn't. When the last running step
+/// ends, the boss resumes the run with the failed step again and its new timeout, with no one
+/// pressing anything; once the run has stopped, a resume is no longer queued but made.
+#[tokio::test]
+async fn queued_resume_runs_when_last_step_ends() {
+    let run = QueuedResumeRun::start().await;
+    let refused = run
+        .queue(json!({ "steps": { "review": { "how": "again" } } }))
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("review hasn't failed"),
+        "{}",
+        refused.body
+    );
+    let missing = run
+        .page
+        .call(
+            "POST",
+            "/api/runs/nope/queued-resume",
+            Some(json!({ "steps": { "work": { "how": "again" } } })),
+        )
+        .await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+    let ask = json!({ "steps": { "work": { "how": "again", "timeout": "2h" } } });
+    let queued = run.queue(ask.clone()).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    let queued = queued.json()["queued"].clone();
+    assert_eq!(queued["ask"], ask, "{queued}");
+    assert_eq!(queued["waits_for"], json!(["review"]), "{queued}");
+
+    run.back.store(true, Ordering::SeqCst);
+    run.approve_review().await;
+    let resumed = run.resumed().await;
+    let work = resumed.steps.iter().find(|s| s.step.id == "work").unwrap();
+    assert_eq!(work.step.timeout, Some(2 * 60 * 60));
+    assert!(!run.stored().exists());
+    let late = run.queue(ask).await;
+    assert_eq!(late.status, 409, "{}", late.body);
+    assert!(late.body.contains("resume it now"), "{}", late.body);
+    run.stop().await;
+}
+
+/// Issue #2961: a queued resume can be cancelled, and a run its owner cancels drops the one
+/// queued for it: the run ends with no resume made. One that sends back the work of a step
+/// with no model work before it is refused at once, not when the run ends.
+#[tokio::test]
+async fn queued_resume_can_be_cancelled() {
+    let run = QueuedResumeRun::start().await;
+    let refused = run
+        .queue(json!({ "steps": { "work": { "how": "send_back" } } }))
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("can't send its work back"),
+        "{}",
+        refused.body
+    );
+    assert!(!run.stored().exists());
+    let ask = json!({ "steps": { "work": { "how": "again", "timeout": "30m" } } });
+    let queued = run.queue(ask.clone()).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    let shown = run.page.call("GET", &run.path(), None).await.json();
+    assert_eq!(shown["queued"]["ask"], ask, "{shown}");
+    let cancelled = run.page.call("DELETE", &run.path(), None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert!(!run.stored().exists());
+    let shown = run.page.call("GET", &run.path(), None).await.json();
+    assert_eq!(shown["queued"], Value::Null, "{shown}");
+    let again = run.page.call("DELETE", &run.path(), None).await;
+    assert_eq!(again.status, 404, "{}", again.body);
+
+    let queued = run
+        .queue(json!({ "steps": { "work": { "how": "again" } } }))
+        .await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    run.back.store(true, Ordering::SeqCst);
+    let task = format!("/api/tasks/{}", run.plan["steps"]["review"]);
+    let ended = run.page.call("DELETE", &task, None).await;
+    assert_eq!(ended.status, 200, "{}", ended.body);
+    assert_eq!(ended.json()["run"], run.id.as_str());
+    wait_until("the cancelled run dropped its queued resume", || {
+        !run.stored().exists()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(saved_resume_run(&run.page, 1).await.len(), 1);
+    assert!(!run.ticket().exists());
+    run.stop().await;
+}
+
+/// Issue #2961: a run whose step stopped on a machine would be resumed automatically a few
+/// minutes after it ends; a resume its owner queued takes its place. It is made at once, as
+/// the owner asked, and no automatic resume is pending or made for the run.
+#[tokio::test]
+async fn queued_resume_replaces_automatic_resume() {
+    let run = QueuedResumeRun::start().await;
+    let queued = run
+        .queue(json!({ "steps": { "work": { "how": "again" } } }))
+        .await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    run.back.store(true, Ordering::SeqCst);
+    run.approve_review().await;
+    let resumed = run.resumed().await;
+    assert_eq!(resumed.automatic_resume, None);
+    assert!(!run.ticket().exists());
+    let state = run.page.call("GET", "/api/state", None).await.json();
+    assert_eq!(state["auto_resumes"], json!([]), "{state}");
+    advance_resume_wait(301).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(saved_resume_run(&run.page, 2).await.len(), 2);
+    run.stop().await;
+}
+
+/// Issue #2961: a queued resume is kept across a restart of the boss: the run goes on after
+/// it, and once its last running step ends the boss makes the resume queued before.
+#[tokio::test]
+async fn queued_resume_survives_restart() {
+    let mut run = QueuedResumeRun::start().await;
+    let ask = json!({ "steps": { "work": { "how": "again", "timeout": "1h" } } });
+    let queued = run.queue(ask.clone()).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    let stored = run.stored();
+    run.page.agent.shutdown().await;
+    run.server.stopped().await.unwrap();
+    assert!(stored.is_file());
+
+    let (page, server) = signoff_page(run.profile.clone(), None).await;
+    connect_resume_worker(&page, "worker", &run.worker).await;
+    (run.page, run.server) = (page, server);
+    let shown = run.page.call("GET", &run.path(), None).await.json();
+    assert_eq!(shown["queued"]["ask"], ask, "{shown}");
+    run.back.store(true, Ordering::SeqCst);
+    run.approve_review().await;
+    let resumed = run.resumed().await;
+    let work = resumed.steps.iter().find(|s| s.step.id == "work").unwrap();
+    assert_eq!(work.step.timeout, Some(60 * 60));
+    assert!(!run.stored().exists());
+    run.stop().await;
+}
+
+/// A worker's provider whose work goes on until `back` is set, then is done.
+struct HangsUntilBack(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl Executor for HangsUntilBack {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        while !self.0.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(Ran::new("done once it could go on", None))
+    }
+}
+
+/// A boss's run whose step `slow` takes longer than its `timeout=1s` at `worker` while its
+/// independent step `hold` goes on there, until `back` is set (#2961).
+struct RetryRun {
+    _home: tempfile::TempDir,
+    profile: Profile,
+    page: ChatPage,
+    server: ui::UiServer,
+    worker: Agent,
+    back: Arc<std::sync::atomic::AtomicBool>,
+    plan: Value,
+    id: String,
+}
+
+impl RetryRun {
+    async fn start() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = HangsUntilBack(back.clone());
+        let (worker, _) =
+            auto_resume_worker(&profile, "worker", SecretKey::generate(), provider).await;
+        let (page, server) = signoff_page(profile.clone(), None).await;
+        connect_resume_worker(&page, "worker", &worker).await;
+        let text = "retro: off\nslow @worker:app timeout=1s Do it\nhold @worker:app Hold on";
+        let plan = page
+            .call("POST", "/api/plans", Some(json!({ "text": text })))
+            .await;
+        assert_eq!(plan.status, 200, "{}", plan.body);
+        let plan = plan.json();
+        let progress = profile
+            .runs_in_progress_dir()
+            .join(format!("{}.json", plan["plan"]));
+        let kept = || {
+            std::fs::read(&progress)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or_default()
+        };
+        wait_until("the run is kept", || kept()["run_id"].is_string()).await;
+        let id = kept()["run_id"].as_str().unwrap().to_owned();
+        Self {
+            _home: home,
+            profile,
+            page,
+            server,
+            worker,
+            back,
+            plan,
+            id,
+        }
+    }
+
+    /// The plan's steps, as `GET /api/state` shows them.
+    async fn steps(&self) -> Vec<Value> {
+        let state = self.page.call("GET", "/api/state", None).await.json();
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["plan"] == self.plan["plan"] && t["step"].is_string())
+            .cloned()
+            .collect()
+    }
+
+    async fn step(&self, id: &str) -> Value {
+        self.steps()
+            .await
+            .into_iter()
+            .find(|t| t["step"] == id)
+            .unwrap()
+    }
+
+    /// Step `slow`'s retry, once it is of `kind`.
+    async fn retry(&self, kind: &str) -> Value {
+        let found = tokio::time::timeout(wait(), async {
+            loop {
+                let slow = self.step("slow").await;
+                if slow["retry"]["kind"] == kind {
+                    return slow["retry"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("slow's retry never became {kind}"))
+    }
+
+    /// The Tasks group the plan is in (ui/task-groups.js), as its steps are now, and as they
+    /// would be with no retry.
+    async fn groups(&self) -> (String, String) {
+        let steps = self.steps().await;
+        let bare: Vec<Value> = steps
+            .iter()
+            .cloned()
+            .map(|mut step| {
+                step.as_object_mut().unwrap().remove("retry");
+                step
+            })
+            .collect();
+        (task_group(&steps), task_group(&bare))
+    }
+
+    async fn stop(self) {
+        self.back.store(true, Ordering::SeqCst);
+        self.page.agent.shutdown().await;
+        self.server.stopped().await.unwrap();
+        self.worker.shutdown().await;
+    }
+}
+
+/// The Tasks group of a plan whose newest run is `steps`, as ui/task-groups.js decides it.
+fn task_group(steps: &[Value]) -> String {
+    use std::io::Write;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/task-groups.js");
+    let mut node = std::process::Command::new("node")
+        .arg("-e")
+        .arg(
+            "const vm = require('node:vm'); const fs = require('node:fs');\
+             const page = vm.createContext({});\
+             vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), page);\
+             process.stdout.write(page.taskGroupOf(JSON.parse(fs.readFileSync(0, 'utf8'))));",
+        )
+        .arg(&script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node must be installed to group the tasks");
+    let input = serde_json::to_vec(steps).unwrap();
+    node.stdin.take().unwrap().write_all(&input).unwrap();
+    let out = node.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Issue #2961: while its run goes on, a step its timeout cancelled says what happens next: the
+/// boss resumes the run by itself once the independent step it waits for ends, the first of two
+/// automatic resumes, running it again with twice the time. So the plan isn't in Needs you
+/// (it would be without that). Once the other step ends, the boss resumes the run a few minutes
+/// later, and the step runs again with `timeout=2s`.
+#[tokio::test]
+async fn timed_out_step_resumes_automatically_when_independent_step_ends() {
+    let run = RetryRun::start().await;
+    let retry = run.retry("automatic").await;
+    assert_eq!(
+        retry,
+        json!({
+            "kind": "automatic",
+            "run": run.id,
+            "waits_for": ["hold"],
+            "mode": "again",
+            "time_factor": 2,
+            "timeout_secs": 1,
+            "next_timeout_secs": 2,
+            "automatic_n": 1,
+            "automatic_of": 2,
+        })
+    );
+    let (group, without) = run.groups().await;
+    assert_ne!(group, "needs");
+    assert_eq!(without, "needs");
+
+    run.back.store(true, Ordering::SeqCst);
+    saved_resume_run(&run.page, 1).await;
+    let ticket = run
+        .profile
+        .runs_dir()
+        .join(&run.id)
+        .join("auto-resume.pending");
+    wait_until("the automatic resume is pending", || ticket.is_file()).await;
+    assert_eq!(run.step("slow").await["retry"], Value::Null);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    advance_resume_wait(301).await;
+    let runs = saved_resume_run(&run.page, 2).await;
+    let resumed = runs.iter().find(|r| r["resumes"] == run.id.as_str());
+    let resumed = resumed.unwrap_or_else(|| panic!("{runs:?}"));
+    let record =
+        proofkin::runs::RunRecord::load(&run.profile.runs_dir(), resumed["id"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(record.automatic_resume.as_ref().unwrap().try_number, 1);
+    let slow = record.steps.iter().find(|s| s.step.id == "slow").unwrap();
+    assert_eq!(slow.step.timeout, Some(2));
+    assert!(
+        matches!(slow.state, proofkin::plan::StepState::Done { .. }),
+        "{}",
+        record.verdict_line()
+    );
+    run.stop().await;
+}
+
+/// Issue #2961: when no automatic resume follows, here as the owner turned automatic resumes
+/// off while the run goes on, a failed step's retry offers a resume and the plan is in Needs
+/// you. A resume its owner queues then takes it out, saying how the step goes on (again, with
+/// three times its timeout); cancelling that resume offers one again. Turning automatic resumes
+/// on again outside the page, as the command line does, has the card say it resumes by itself.
+#[tokio::test]
+async fn retry_offers_queue_when_no_automatic_resume_follows() {
+    let run = RetryRun::start().await;
+    run.retry("automatic").await;
+    let setting = run
+        .page
+        .call(
+            "PUT",
+            "/api/plans/auto-resume",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(setting.status, 200, "{}", setting.body);
+    let offer = json!({
+        "kind": "offer",
+        "run": run.id,
+        "waits_for": ["hold"],
+        "mode": "again",
+        "time_factor": 2,
+        "timeout_secs": 1,
+        "next_timeout_secs": 2,
+    });
+    assert_eq!(run.retry("offer").await, offer);
+    assert_eq!(run.groups().await.0, "needs");
+
+    let path = format!("/api/runs/{}/queued-resume", run.id);
+    let ask = json!({ "steps": { "slow": { "how": "again", "timeout": "3s" } } });
+    let queued = run.page.call("POST", &path, Some(ask)).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    assert_eq!(
+        run.retry("queued").await,
+        json!({
+            "kind": "queued",
+            "run": run.id,
+            "waits_for": ["hold"],
+            "mode": "again",
+            "time_factor": 3,
+            "timeout_secs": 1,
+            "next_timeout_secs": 3,
+        })
+    );
+    assert_ne!(run.groups().await.0, "needs");
+
+    let cancelled = run.page.call("DELETE", &path, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert_eq!(run.retry("offer").await, offer);
+    assert_eq!(run.groups().await.0, "needs");
+
+    // Turned on again outside the page, as `proofkin plan auto-resume on` does: the boss
+    // resumes the run by itself once more, and the card says so.
+    run.profile.set_auto_resume(true).unwrap();
+    assert_eq!(run.retry("automatic").await["automatic_n"], 1);
+    assert_ne!(run.groups().await.0, "needs");
+    run.stop().await;
+}
+
 /// Resume requests for one stopped run that arrive at once start one run: each other request
 /// is refused with 409, naming the run, and the state links the stopped run to that one only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -20462,6 +21004,29 @@ fn resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it
         .arg(&cases)
         .output()
         .expect("node must be installed to run the step timeout tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// A failed step while its run goes on (#2961): its card says when an automatic resume tries
+/// it again, with no action; offers Try again when the run stops, whose Resume… dialog in
+/// queue mode sends the step, how it goes on and its time to POST /api/runs/ID/queued-resume;
+/// and once queued names the steps it waits for and what runs then, with Cancel retry
+/// (DELETE). Its plan leaves Needs you, and its count, while an automatic or queued resume
+/// follows each failed step. The cases (tests/queued_retry.test.cjs) run in node on the small
+/// fake page of tests/fake-page.cjs.
+#[test]
+fn a_failed_step_says_how_it_goes_on_while_its_run_goes_on_and_leaves_needs_you() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queued_retry.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the queued retry tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
