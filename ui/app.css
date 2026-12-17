@@ -3924,6 +3924,19 @@ details.form-section { display: block; }
    Reject, or its fields while it is edited. */
 .standin-learn-run, .standin-learn-review { display: flex; flex-direction: column; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
 .standin-learn-run p, .standin-learn-review p { margin: 0; }
+/* Polls (#2784): a line per kind of unnamed chat and per named place, compact; Show reads…
+   folds the table of the places read, which scrolls sideways on its own where it is wide. */
+.standin-read-lines { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.standin-read-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; }
+.standin-read-toggle { align-self: flex-start; }
+.standin-read-history { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.standin-read-table { max-width: 100%; overflow-x: auto; }
+.standin-read-table table { border-collapse: collapse; font-size: 13px; }
+.standin-read-table caption { text-align: left; padding-bottom: 4px; }
+.standin-read-table th, .standin-read-table td {
+  padding: 3px 8px; text-align: left; vertical-align: baseline; border-bottom: 1px solid var(--border); overflow-wrap: break-word;
+}
+.standin-read-table thead th { color: var(--muted); font-weight: 600; white-space: nowrap; }
 #standin-learn-when:empty { display: none; }
 #standin-learn-stop { align-self: flex-start; }
 .standin-learn-review h4 { margin: 4px 0 0; font-size: 13px; }

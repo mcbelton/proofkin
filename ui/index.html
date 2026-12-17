@@ -2393,10 +2393,13 @@
         </section>
         <section class="form-section" aria-labelledby="standin-read-h">
           <div class="form-section-head">
-            <h3 id="standin-read-h">Last poll</h3>
+            <h3 id="standin-read-h">Polls</h3>
             <p class="form-section-about muted small" id="standin-read-when"></p>
           </div>
-          <ul class="list standin-entries" id="standin-read-list" role="list" aria-labelledby="standin-read-h"></ul>
+          <p class="small" id="standin-read-summary" hidden></p>
+          <ul class="standin-read-lines" id="standin-read-list" role="list" aria-labelledby="standin-read-h"></ul>
+          <button type="button" class="btn small standin-read-toggle" id="standin-read-toggle" aria-expanded="false" aria-controls="standin-read-history" hidden>Show reads…</button>
+          <div class="standin-read-history" id="standin-read-history" hidden></div>
         </section>
       </section>
 

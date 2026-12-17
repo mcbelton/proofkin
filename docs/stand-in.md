@@ -1783,7 +1783,7 @@ and its fields, two to a row where the dialog is wide:
   [Set up answering here](#set-up-answering-here)) and **Add a chat, team or channel**, a
   section of its own that folds (see [The Where it listens tab](#the-where-it-listens-tab));
   then **Learn from this place** (see [Learn from this place](#learn-from-this-place)) and
-  **Last poll**.
+  **Polls**.
 - **Who and limits**: **Never answers** (the subjects as chips, each with a button that removes
   it, after asking, and the field that adds one); **Who it answers** (with the people it answers
   or never replies to); **What it may share** (the sensitivity labels); **Urgent issues** (the
@@ -2047,9 +2047,24 @@ It sets [where the stand-in listens](#where-it-listens), read and saved with `GE
 - **Learn from this place**, a section of its own (see
   [Learn from this place](#learn-from-this-place)); each saved place's row has **Learn FAQ
   entries**, which picks it there.
-- **Last poll** (on the card too): when the agent last polled, and the chats and channels the
-  polls read, last first, each with when, named as `proofkin standin show` names them (see
-  [What `proofkin standin show` says](#what-proofkin-standin-show-says)).
+- **Polls**: when the agent last polled, by whom, and what that poll read ("3 chats read");
+  then what the polls read in the last 24 hours, counted by kind ("29 chats (18 group, 8
+  meeting, 3 1:1) read"), with the gaps when they were due and the agent wasn't running, or,
+  while it still isn't, that no poll came since one was due, and how many were read before
+  then. Under it, one line per kind of chat or channel with no name
+  of its own ("17 group chats", last read when) and one line per place with a name, such as a
+  listed chat or a team's channel ("Design review", Group chat, read when), the place read
+  last first. However many chats a poll reads, these stay a few lines. **Show reads…** opens
+  the reads of the last 24 hours in a table, a row per chat or channel (Place, Kind, Last
+  read, and Found: the questions asked there in those hours that the stand-in's log holds,
+  counted by what became of them, such as "2 questions: 1 answered, 1 skipped", or "No
+  question"; a reply that wasn't posted counts as "not posted (dry run)" or "not posted
+  (posting failed)", not as answered), last first, up to 30 rows, saying how many more were
+  read; **Hide reads** folds
+  it again. Places are named as `proofkin standin show` names them (see
+  [What `proofkin standin show` says](#what-proofkin-standin-show-says)). The card still lists
+  what the last poll read. The polls keep only which chats they read and when, so Found comes
+  from the log, and it says it isn't known while the log can't be read.
 
 **Answering always, labeled AI.** *Any question to the group* and *Always* are marked "labeled
 AI" because there the stand-in answers people who didn't ask the owner by name, or while the
@@ -2074,7 +2089,7 @@ bots or other stand-ins, the log, and `proofkin standin off` stopping it at once
   stand-in's own daily Work IQ budget (600 calls by default, `proofkin standin budget`); when it
   is spent, polling pauses until midnight (see
   [Polling and the Work IQ budget](#polling-and-the-work-iq-budget)).
-- **Last poll** shows what the polls actually read, and when.
+- **Polls** shows what the polls actually read, and when.
 
 **The channels in the tab are `standin channel`'s.** The tab's channels are `channels[]`, the
 ones `proofkin standin channel add`, `remove` and `list` change and show, so the tab and the
@@ -4149,7 +4164,7 @@ What the unit tests prove:
   not even for the chat list), a chat with no setting follows the default, a message naming a
   mention name is answered where it listens when the owner is mentioned, a question with no
   mention where it listens to any question to the group, and where it answers always, while
-  the owner isn't away too, labeled as an AI, with Last poll saying which chats it read and
+  the owner isn't away too, labeled as an AI, with Polls saying which chats it read and
   when. The claim STAND-LISTENING-POLLING names these tests:
   `a_chat_set_to_off_is_never_read`, `a_chat_with_no_setting_follows_the_default`,
   `a_message_naming_a_mention_name_in_a_mentioned_chat_is_answered`,
@@ -4174,7 +4189,10 @@ What the unit tests prove:
 - the Stand-in dialog in the page's own scripts, through `tests/app-loader.cjs` and the fake
   page (the cases in `tests/standin.test.cjs`, each run by a test in `tests/ui.rs`):
   - the **Where it listens** tab (the `listening` cases, against the fake Work IQ CLI's teams
-    and chats): it shows a channel `channel add` watches as the CLI set it and Last poll, finds
+    and chats): it shows a channel `channel add` watches as the CLI set it and Polls (its
+    summary, a line per kind or named place, and Show reads…, whose table of the last 24 hours
+    opens from the keyboard and stays at 30 rows with 50 reads, labeled and in contrast in both
+    themes, #2784), finds
     and adds chats, a team and a channel, sets each one's mode and when, removes one, sets the
     default for chats not listed and the mention names, shows a refused mention name next to
     its field, saving nothing, and saves with the request the API's channel test sends, which

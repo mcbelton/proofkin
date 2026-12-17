@@ -13663,7 +13663,9 @@ opens a dialog that changes everything the commands above change, in five tabs:
   and Teams replies are on) or Paused, with its score under it, what it needs to go live, and,
   for a place a run sent back to Practice, why (see **Practice before going live** below). A
   place you add starts in Practice.
-  **Save changes** saves them all. Last poll says which chats and channels it read and when
+  **Save changes** saves them all. Polls says what the polls read: a count by kind for the
+  last 24 hours, a line per kind of chat and per named place, and **Show reads…**, which
+  opens a table of each chat and channel read, when, and the questions found there
   (see [Where it listens](docs/stand-in.md#where-it-listens)).
 - **Who and limits**: the never-answer subjects (added and removed one by one), the audience
   (everyone, only some people, or everyone but some), the sensitivity labels, the escalation

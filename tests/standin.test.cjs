@@ -82,7 +82,7 @@ vm.runInContext(fs.readFileSync(path.join(ui, "markdown.js"), "utf8"), sandbox, 
 vm.runInContext(fs.readFileSync(path.join(ui, "standin.js"), "utf8"), sandbox, { filename: "standin.js" });
 // Set up answering here, which each place's row in Where it listens opens.
 vm.runInContext(fs.readFileSync(path.join(ui, "standin-setup.js"), "utf8"), sandbox, { filename: "standin-setup.js" });
-const S = vm.runInContext("({ standinState, loadStandin, renderStandinQueue, renderStandinLog, renderStandinDigest, renderStandinListened, el })", sandbox);
+const S = vm.runInContext("({ standinState, loadStandin, renderStandinQueue, renderStandinLog, renderStandinDigest, renderStandinListened, renderStandinRead, el })", sandbox);
 
 // ---------- helpers ----------
 const card = $('section[aria-labelledby="standin-h"]');
@@ -1499,6 +1499,128 @@ async function answerCases() {
 }
 
 // ---------- Where it listens ----------
+/// Polls with a long history (#2784), on the open Where it listens tab, `info` as the agent
+/// gave it: 28 chats with no name of their own (17 group, 8 meeting and 3 1:1 chats, as an
+/// owner's boss held over three days), the listed chat Design review, one chat read over 24 h
+/// ago and a gap. Polls sums them up, gives a line per kind and one to the named chat, and
+/// folds their table behind Show reads…, which opens and folds it from the keyboard and says
+/// whether it is open. `info` is the tab's again after.
+async function pollHistoryCase(info) {
+  const { audit } = auditing();
+  const now = Date.now();
+  const ago = (minutes) => Math.floor((now - minutes * 60_000) / 1000) * 1000;
+  const UNNAMED = { group: "a group chat", meeting: "a meeting chat", "one-on-one": "a 1:1 chat" };
+  const kinds = [...Array(17).fill("group"), ...Array(8).fill("meeting"), ...Array(3).fill("one-on-one")];
+  const listed = { id: "19:design@thread.v2", kind: "group", name: "Design review", at_ms: ago(5) };
+  const unnamed = kinds.map((kind, i) => ({ id: `19:chat${i}@thread.v2`, kind, name: UNNAMED[kind], at_ms: ago(30 + i * 40) }));
+  const old = { id: "19:old@thread.v2", kind: "group", name: "a group chat", at_ms: ago(30 * 60) };
+  const gap = { from_ms: ago(300), to_ms: ago(240) };
+  const polls = {
+    ...info.polls, last_ms: listed.at_ms, service: true, overdue_ms: null,
+    read: [listed, ...unnamed, old], gaps: [gap, { from_ms: ago(50 * 60), to_ms: ago(49 * 60) }],
+  };
+  // What the stand-in's log holds of those places, which Show reads… counts as what the polls
+  // found: the listed chat's questions by its ID in other case, one too old to count, one in an
+  // unnamed chat and a peer's question, which is no chat's.
+  const log = S.standinState.log;
+  S.standinState.log = {
+    ...log,
+    log: [
+      { where: listed.id.toUpperCase(), decision: "answer", at_ms: ago(6) },
+      { where: listed.id, decision: "answer", practice: { answer: "Friday" }, at_ms: ago(7) },
+      { where: listed.id, decision: "skip", at_ms: ago(8) },
+      { where: listed.id, decision: "answer", posting: { result: "dry-run" }, at_ms: ago(10) },
+      { where: listed.id, decision: "answer", posting: { result: "failed", at: ago(11) / 1000, error: "403" }, at_ms: ago(11) },
+      { where: listed.id, decision: "take-message", at_ms: ago(25 * 60) },
+      { where: unnamed[0].id, decision: "take-message", at_ms: ago(31) },
+      { where: "bob", decision: "answer", at_ms: ago(9) },
+    ],
+  };
+  S.standinState.info = { ...info, polls };
+  S.renderStandinRead();
+  const toggle = $("#standin-read-toggle");
+  const history = $("#standin-read-history");
+  assert.equal(textOf("#standin-read-h"), "Polls");
+  assert.equal(textOf("#standin-read-when"), `Last poll ${stamp(listed.at_ms)}, by the agent's sign-in service: 1 chat read.`);
+  assert.equal(textOf("#standin-read-summary"), "Last 24 h: 29 chats (18 group, 8 meeting, 3 1:1) read, not running when polls "
+    + `were due ${stamp(gap.from_ms)} to ${stamp(gap.to_ms)}. 1 more read before then.`);
+  // Three kind lines, each with how many and the newest read, and one for the named chat.
+  assert.deepEqual(document.querySelectorAll("#standin-read-list li").map(words), [
+    `Design review Group chat, read ${stamp(listed.at_ms)}`,
+    `17 group chats last read ${stamp(unnamed[0].at_ms)}`,
+    `8 meeting chats last read ${stamp(unnamed[17].at_ms)}`,
+    `3 1:1 chats last read ${stamp(unnamed[25].at_ms)}`,
+  ]);
+  // Folded, the section is its summary, its lines and the button: no table yet.
+  assert.equal(toggle.localName, "button");
+  assert.equal(toggle.textContent, "Show reads…");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(toggle.getAttribute("aria-controls"), "standin-read-history");
+  assert.ok(history.hidden && history.children.length === 0, "the reads stay folded until Show reads… is pressed");
+  assert.ok(stops($("#standin-panel-listening")).includes(toggle), "the keyboard reaches Show reads…");
+  audit($("#standin-panel-listening"));
+
+  // Opened (Enter or Space on the button, which the browser makes a click): a table of the
+  // last 24 h's reads, a row per place, last first; the focus stays on the button.
+  toggle.focus();
+  await fire(toggle, "click");
+  assert.equal(document.activeElement, toggle);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(toggle.textContent, "Hide reads");
+  assert.ok(!history.hidden);
+  const table = history.querySelector("table");
+  assert.equal(words(table.querySelector("caption")), "Read in the last 24 h, last first");
+  assert.deepEqual(table.querySelectorAll("thead th").map(words), ["Place", "Kind", "Last read", "Found"]);
+  const rows = table.querySelectorAll("tbody tr").map(words);
+  assert.equal(rows.length, 29, "a row for each place read in the last 24 h, none for the one before");
+  assert.equal(rows[0], `Design review Group chat ${stamp(listed.at_ms)} 5 questions: 1 answered, 1 would have answered, `
+    + "1 not posted (dry run), 1 not posted (posting failed), 1 skipped", "a reply that wasn't posted doesn't count as answered");
+  assert.equal(rows[1], `a group chat Group chat ${stamp(unnamed[0].at_ms)} 1 question: 1 message taken`);
+  assert.equal(rows[28], `a 1:1 chat 1:1 chat ${stamp(unnamed[27].at_ms)} No question`);
+  assert.equal(history.querySelector(".standin-read-table").getAttribute("aria-label"), "Chats and channels read in the last 24 h");
+  audit($("#standin-panel-listening"));
+  // Drawn again (a live update) with the focus in the table, the new table keeps it; with the
+  // log not read, what was found isn't known.
+  history.querySelector(".standin-read-table").focus();
+  S.standinState.log = null;
+  S.renderStandinRead();
+  assert.equal(document.activeElement, history.querySelector(".standin-read-table"));
+  assert.equal(words(history.querySelector("tbody tr")), `Design review Group chat ${stamp(listed.at_ms)} Not known: the log isn't read`);
+  S.standinState.log = log;
+  // It stays open as the tab draws again, and folds again with the button.
+  S.renderStandinRead();
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  toggle.focus();
+  await fire(toggle, "click");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(toggle.textContent, "Show reads…");
+  assert.ok(history.hidden && history.children.length === 0);
+
+  // At the most the agent keeps, 50, the table lists 30 and says how many more.
+  const fifty = Array.from({ length: 50 }, (_, i) => ({ id: `19:many${i}@thread.v2`, kind: "meeting", name: "a meeting chat", at_ms: ago(5 + i) }));
+  S.standinState.info = { ...info, polls: { ...polls, read: fifty, gaps: [] } };
+  S.renderStandinRead();
+  assert.equal(textOf("#standin-read-summary"), "Last 24 h: 50 chats (50 meeting) read, no gaps.");
+  // An outage still going on, which joins the gaps only once polls resume, isn't "no gaps".
+  S.standinState.info = { ...info, polls: { ...polls, read: fifty, gaps: [], overdue_ms: ago(20) } };
+  S.renderStandinRead();
+  assert.equal(textOf("#standin-read-summary"), `Last 24 h: 50 chats (50 meeting) read, no poll since one was due ${stamp(ago(20))}.`);
+  S.standinState.info = { ...info, polls: { ...polls, overdue_ms: ago(20) } };
+  S.renderStandinRead();
+  assert.equal(textOf("#standin-read-summary"), `Last 24 h: 29 chats (18 group, 8 meeting, 3 1:1) read, no poll since one was due ${stamp(ago(20))}; `
+    + `not running when polls were due ${stamp(gap.from_ms)} to ${stamp(gap.to_ms)}. 1 more read before then.`);
+  S.standinState.info = { ...info, polls: { ...polls, read: fifty, gaps: [] } };
+  S.renderStandinRead();
+  assert.deepEqual(document.querySelectorAll("#standin-read-list li").map(words), [`50 meeting chats last read ${stamp(fifty[0].at_ms)}`]);
+  await fire(toggle, "click");
+  assert.equal(history.querySelectorAll("tbody tr").length, 30);
+  assert.equal(words(history.querySelector("p")), "And 20 more read earlier in the last 24 h.");
+  await fire(toggle, "click");
+
+  S.standinState.info = info;
+  S.renderStandinRead();
+}
+
 // tests/ui.rs signs alice in to the fake Work IQ CLI in its teams mode (the teams Payments and
 // Platform; the group chats Design review and Megan Bowen, Sam Lee, and the meeting chat
 // Weekly sync), watches the channel Platform / General through `proofkin standin channel
@@ -1524,7 +1646,6 @@ async function listeningCases() {
     li.querySelector("select.standin-listen-when").value,
   ]);
   const found = () => document.querySelectorAll("#standin-find-list li.standin-found .standin-entry-head").map((n) => n.textContent);
-  const readIn = (polls) => polls.read.map((place) => `${place.name} read ${stamp(place.at_ms)}`);
   /// The listed place called `name`, and what it answers from there as the tab shows it.
   const entryOf = (name) => modeOf(name).closest("li.standin-entry");
   const answersOf = (name) => {
@@ -1600,9 +1721,18 @@ async function listeningCases() {
     assert.ok($(`#${control}`).getAttribute("aria-describedby").split(" ").includes(`${control}-error`));
   }
   assert.deepEqual(countOf("standin-channels-0-brief"), ["0 of 1,000 characters", false]);
-  // Last poll, in the tab: when, and each chat and channel read with when.
-  assert.equal(textOf("#standin-read-when"), `${stamp(info.polls.last_ms)}, by an agent you started yourself.`);
-  assert.deepEqual(document.querySelectorAll("#standin-read-list li").map(words), readIn(info.polls));
+  // Polls, in the tab (#2784): the last poll and what it read, the last 24 h in a line, a line per
+  // kind of chat with no name and per named place, and the table of them folded.
+  const readLines = () => document.querySelectorAll("#standin-read-list li").map(words);
+  assert.equal(textOf("#standin-read-when"), `Last poll ${stamp(info.polls.last_ms)}, by an agent you started yourself: 1 chat read.`);
+  assert.equal(textOf("#standin-read-summary"), "Last 24 h: 2 chats (1 group, 1 1:1) and 1 channel read, no gaps.");
+  assert.deepEqual(readLines(), [
+    `1 group chat last read ${stamp(read[0].at_ms)}`,
+    `Platform / General Channel, read ${stamp(read[1].at_ms)}`,
+    `1 1:1 chat last read ${stamp(read[2].at_ms)}`,
+  ]);
+  assert.ok(!$("#standin-read-toggle").hidden && $("#standin-read-history").hidden);
+  await pollHistoryCase(info);
   assert.equal(await submit("#standin-listening-form"), 0, "an unchanged form sends nothing");
   assert.equal(lastToast(), "Nothing to save: no setting changed");
 
@@ -1860,10 +1990,14 @@ async function listeningCases() {
   assert.deepEqual(bodies[sent].mention_names, ["Belton", "BA"]);
   assert.deepEqual(mentionChips(), ["Belton", "BA"]);
 
-  // Last poll now names the chat it read by its name, as it is listed.
+  // Polls now names the chat it read by its name, as it is listed, on a line of its own.
   info = await saved();
   assert.equal(info.polls.read[0].name, "Design review");
-  assert.deepEqual(document.querySelectorAll("#standin-read-list li").map(words), readIn(info.polls));
+  assert.deepEqual(readLines(), [
+    `Design review Group chat, read ${stamp(read[0].at_ms)}`,
+    `Platform / General Channel, read ${stamp(read[1].at_ms)}`,
+    `1 1:1 chat last read ${stamp(read[2].at_ms)}`,
+  ]);
   shown = textOf("#standin");
   assert.ok(shown.includes(`It read, last first: Design review, ${stamp(read[0].at_ms)};`), shown);
 
@@ -3437,7 +3571,7 @@ async function accessibilityCases() {
       ["Places", ["#standin-listened-list"]],
       ["Add a chat, team or channel", ["#standin-find-form", "#standin-find-list"]],
       ["Learn from this place", ["#standin-learn-form", "#standin-learn-run", "#standin-learn-topic", "#standin-learn-drafts"]],
-      ["Last poll", ["#standin-read-list"]],
+      ["Polls", ["#standin-read-list", "#standin-read-toggle", "#standin-read-history"]],
     ],
     "#standin-panel-rules": [
       ["Never answers", ["#standin-never-list", "#standin-never-subject", "#standin-never-submit"]],

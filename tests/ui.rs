@@ -30562,6 +30562,29 @@ fn the_standin_setup_dialog_left_at_a_step_reopens_there_from_the_places_row() {
     );
 }
 
+/// Set up answering here's Done gives the focus back to the place's row already drawn with the
+/// note saying the flow finished, before the stand-in is read again, and that note's ID is the
+/// place's own, so the row drawn again at another index still names a note in the page
+/// (tests/standin_setup.test.cjs, #2778).
+#[test]
+fn the_standin_setup_rows_note_is_there_as_done_gives_the_focus_back_and_keeps_its_id() {
+    standin_setup_case(
+        "Done gives the focus back to a row that already says the flow finished, under a note ID \
+         of its place's own",
+    );
+}
+
+/// However Set up answering here closes (Cancel, Escape, Done), the focus the browser gives
+/// back to the button that opened it, before the dialog's close event, lands on a row that
+/// already says where the flow is (tests/standin_setup.test.cjs, #2778).
+#[test]
+fn the_standin_setup_rows_note_says_where_the_flow_is_as_the_browser_gives_the_focus_back() {
+    standin_setup_case(
+        "However the flow closes, the focus the browser gives back lands on a row that already \
+         says where the flow is",
+    );
+}
+
 /// Set up answering here's Skip this step sends each step's skip, which leaves the place as it
 /// was; the flow says the step was skipped and goes on, past the last step to finished
 /// (tests/standin_setup.test.cjs).
@@ -33468,9 +33491,12 @@ async fn channel_add_topics_picks_the_standins_topics_and_refuses_one_it_lacks()
 /// The Stand-in dialog's Where it listens tab (tests/standin.test.cjs `listening`, on the
 /// page's own scripts against alice's web UI, with Work IQ the fake Work IQ CLI's teams and
 /// chats): it sits between Topics and Who and limits; shows the channel `proofkin standin
-/// channel add` watches as the CLI set it, and Last poll (on the card too) with each chat and
-/// channel the polls read and when; lists and searches the group and meeting chats, the teams
-/// and a team's channels; adds a chat, a team and a channel, sets each one's mode and when it
+/// channel add` watches as the CLI set it, and Polls (the card's Last poll too) with what the
+/// polls read and when, counted by kind with a line per kind or named place, the reads of the
+/// last 24 hours folded behind Show reads… (#2784), a keyboard-reachable button opening a
+/// table of at most 30 rows, named and in contrast in both themes; lists and searches the
+/// group and meeting chats, the teams and a team's channels; adds a chat, a team and a
+/// channel, sets each one's mode and when it
 /// answers, removes one, and sets the default for chats not listed and the mention names;
 /// sets what each place answers from: All topics or a pick of the stand-in's (a channel
 /// showing when it takes its team's, as the team's pick says; the pick read from the

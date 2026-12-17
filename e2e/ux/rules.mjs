@@ -91,6 +91,8 @@ const SETUP_RADIOS = [
   "Set up answering: Sources", "Set up answering: Sources, reopened", "Set up answering: Practice, then go live",
 ];
 const LEFT_AT_A_STEP = "Stand-in dialog: Where it listens, a set-up left at Sources";
+/** Where it listens with a long poll history (#2784), its radios Where it listens' own. */
+const LONG_POLLS = "Stand-in dialog: Where it listens, a long poll history";
 /** The Inbox handler dialog as the screens show it, and with a field it checks or the agent
  * refuses (e2e/ux/inbox-handler.mjs). */
 const INBOX_HANDLER = ["Inbox handler", "Inbox handler: a field it checks", "Inbox handler: the agent's refusal under its field"];
@@ -98,14 +100,14 @@ const INBOX_HANDLER = ["Inbox handler", "Inbox handler: a field it checks", "Inb
 const INBOX_SETTINGS = ["Inbox settings", "Inbox settings, an area path refused", "Inbox settings, a channel added to the stand-in"];
 known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 2, "target-size",
   /^input(\.standin-place-topic)?( in #|#inbox-repo-items-|#inbox-handler-follow$)/, {
-    ...at([...INBOX_SETTINGS, ...INBOX_HANDLER, "Add a handler, the assigned-work handler picked", "Stand-in dialog", "Stand-in dialog: Topics", "Stand-in dialog: Where it listens", "Stand-in dialog: Who and limits", "From an idea"]),
+    ...at([...INBOX_SETTINGS, ...INBOX_HANDLER, "Add a handler, the assigned-work handler picked", "Stand-in dialog", "Stand-in dialog: Topics", "Stand-in dialog: Where it listens", LONG_POLLS, "Stand-in dialog: Who and limits", "From an idea"]),
     "Settings: This agent": [1440, 1920],
     "New from an idea: the idea, filled": null,
     ...at([...SETUP_RADIOS, LEFT_AT_A_STEP]),
   });
 known("Radio buttons and checkboxes are under 24 px, outside a label as big as a chip", 1, "axe",
   /^(input\[|#inbox-repo-items-|#inbox-p-[0-9a-f]+-\d+-grade-|\.standin-place\.standin-entry\[.*\[type="checkbox"\]$)/, {
-    ...at([...INBOX_SETTINGS, "Inbox handler", "Inbox handler: a field it checks", "Settings: This agent", "Stand-in dialog", "Stand-in dialog: Where it listens"]),
+    ...at([...INBOX_SETTINGS, "Inbox handler", "Inbox handler: a field it checks", "Settings: This agent", "Stand-in dialog", "Stand-in dialog: Where it listens", LONG_POLLS]),
     "Inbox: what the handlers did": [390, 1440, 1920],
     ...at(["Inbox handler: the agent's refusal under its field", "Stand-in dialog: Who and limits", "From an idea"], [1024, 1440, 1920]),
     ...at([...SETUP_RADIOS, LEFT_AT_A_STEP]),
