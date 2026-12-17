@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-INHERITED-MAKERS-2899-REVIEW",
+      "area": "plans",
+      "claim": "Of the repository's .proofkin/, the boss lets earlier work change nothing when it can't read back as signed the patch of a step along that work's chain (one not done, or whose kept patch is gone or no longer matches its signed record), so another step's name never covers that step's change (issue #2899). A step that puts back a file its chain changed changed it, a file counts as merged by a fan-in only where the headers of its steps' parts name it, a file is allowed only by a name every step that changed it gave alike, and names and paths are read as the worker reads them, `..` and all.",
+      "tests": [
+        "lib::plan::fan_in::a_step_that_undoes_a_proofkin_file_its_chain_made_changed_it",
+        "lib::plan::fan_in::work_holding_a_step_the_boss_cant_tell_the_work_of_may_change_nothing",
+        "lib::plan::fan_in::a_proofkin_file_two_steps_changed_needs_the_same_name_from_both",
+        "lib::plan::fan_in::a_proofkin_files_name_and_path_are_read_as_the_worker_reads_them",
+        "lib::plan::fan_in::a_fan_in_merges_only_the_files_its_steps_headers_name",
+        "lib::plan::finished_runs::earlier_work_whose_chains_patch_is_gone_or_changed_may_change_nothing"
+      ]
+    }
+  ]
+}

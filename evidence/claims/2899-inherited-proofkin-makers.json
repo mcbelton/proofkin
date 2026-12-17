@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "PROOFKIN-INHERITED-MAKERS-2899",
+      "area": "plans",
+      "claim": "The boss lets a step take earlier work's changes to a file in the repository's .proofkin/ only when a step along that work's own chain both named the file and changed it in the commit the boss recorded for it (issue #2899). What a step changed is read from the boss's own records (the patch it kept of the step's commit, or an earlier run's patch whose hash the signed record checks), never from a worker's claim or the work being applied: each file's part of its patch that isn't a part of the work it started from, each such part once, under every name git may read from the part (a rename's old and new names, a tab between a diff --git line's sides, a GNU diff date or a carriage return after a name). So a step that puts a file back as a step further up its chain left it, or makes a change again, changed that file. A step that names a file but doesn't change it covers no other step's change to that file, and a file several steps changed, not all alike, and a fan-in merges is taken only when every one of them named it; the fan-in's change to a file its steps carry alike is its own.",
+      "tests": [
+        "lib::plan::fan_in::a_name_a_steps_own_work_didnt_use_lets_no_later_step_change_that_file",
+        "lib::plan::fan_in::a_fan_in_takes_a_proofkin_file_every_step_that_changed_it_named",
+        "lib::plan::fan_in::a_steps_own_change_to_a_proofkin_file_needs_its_name_however_its_patch_carries_it"
+      ]
+    }
+  ]
+}
