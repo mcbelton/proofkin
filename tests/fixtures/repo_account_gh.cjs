@@ -226,8 +226,10 @@ function forward() {
 // repos/<owner>/<repo>.
 //
 // Their pull request reviews (#2189) also read a pull request's `title` and `body`, its head's
-// `branch` (feature unless it says otherwise) and its base commit (`baseSha`, b's unless it says
-// otherwise); its `files` (`gh api …/pulls/<n>/files`, each `{ filename, status, additions,
+// `branch` (feature unless it says otherwise) and the repository that branch is in (`headRepo`:
+// `{ full_name }`, the pull request's own unless it says otherwise, or null for a deleted fork),
+// and its base commit (`baseSha`, b's unless it says otherwise); its `files` (`gh api
+// …/pulls/<n>/files`, each `{ filename, status, additions,
 // deletions, patch }`, 100 a page), its conversation's `comments` and its `review_comments`
 // (each `{ user: { login }, body }`, and `path` and `line` for one on its lines); the protection
 // of a base branch (`branches`, by name: its required status checks' `contexts`, unprotected
@@ -289,7 +291,11 @@ function actions(slug, rest, write) {
       draft: found.draft === true,
       title: found.title || "A change",
       body: found.body || null,
-      head: { sha: found.head, ref: found.branch || "feature" },
+      head: {
+        sha: found.head,
+        ref: found.branch || "feature",
+        repo: found.headRepo === undefined ? { full_name: slug } : found.headRepo,
+      },
       base: { ref: found.base || "main", sha: found.baseSha || "b".repeat(40) },
       user: { login: found.author || "ben" },
       additions: found.additions || 0,

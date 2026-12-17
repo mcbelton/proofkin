@@ -6,6 +6,7 @@
 
 use serde_json::Value;
 
+use crate::inbox::WorkItems;
 use crate::inbox::actions::act::{Checks, Repository};
 use crate::inbox::actions::builtin::About;
 
@@ -189,7 +190,8 @@ async fn pull_in(repository: &Repository, number: u64) -> Result<Told, String> {
 /// The release of `repository` on GitHub its commit `sha`, merged at `merged_at`, shipped in:
 /// of its newest [`MAX_RELEASES_LISTED`] published releases, the oldest published since then
 /// that has the commit, as GitHub compares them, asking of at most [`MAX_COMPARES`]; or that it
-/// isn't in one yet, once every release that could have it doesn't.
+/// isn't in one yet, once every release that could have it doesn't. A release since then whose
+/// tag can't be compared (see [`name_ok`]) leaves it unsure.
 async fn shipped(repository: &Repository, sha: &str, merged_at: &str) -> Result<Told, String> {
     let unsure = || Told::unknown("Proofkin can't tell which release it shipped in.");
     if !commit_ok(sha) || merged_at.is_empty() {
@@ -209,17 +211,22 @@ async fn shipped(repository: &Repository, sha: &str, merged_at: &str) -> Result<
     // didn't list may have the commit first.
     let all_listed = listed.len() < MAX_RELEASES_LISTED
         || listed.iter().filter_map(published).any(|at| at < merged_at);
-    let mut since: Vec<(&str, &str, bool)> = listed
+    // A release whose tag can't go in a compare's path is kept, unread: it may have the commit.
+    let mut since: Vec<(Option<&str>, &str, bool)> = listed
         .iter()
         .filter_map(|release| {
             let at = published(release).filter(|at| *at >= merged_at)?;
-            let tag = release["tag_name"].as_str().filter(|tag| name_ok(tag))?;
+            let tag = release["tag_name"].as_str().filter(|tag| name_ok(tag));
             Some((tag, at, release["prerelease"].as_bool() == Some(true)))
         })
         .collect();
     since.sort_by(|a, b| a.1.cmp(b.1));
     let mut missed = false;
     for (tag, at, prerelease) in since.iter().take(MAX_COMPARES) {
+        let Some(tag) = tag else {
+            missed = true;
+            continue;
+        };
         let endpoint = format!("repos/{slug}/compare/{sha}...{tag}");
         let Ok(compared) = repository.github_read(&endpoint).await? else {
             missed = true;
@@ -300,7 +307,8 @@ pub(super) async fn release(about: &About<'_>, repo: &str, version: &str) -> Res
 
 /// What Azure Boards says of work item `id` of the organization `organization` (any, when
 /// none), read with the account of `repo` (`host/slug`), which must be on Azure Repos with the
-/// work item in its project: its state.
+/// work item in the project where it keeps its work items (its own, unless its Inbox settings
+/// name another of its organization): its state.
 pub(super) async fn work_item(
     about: &About<'_>,
     repo: &str,
@@ -320,6 +328,22 @@ pub(super) async fn work_item(
     }
     let Ok(azure) = repository.azure() else {
         return Ok(unread());
+    };
+    let kept_in = match super::work_items_of(about.profile, repo) {
+        Some(WorkItems::AzureBoards {
+            organization,
+            project,
+            ..
+        }) => {
+            if !organization.eq_ignore_ascii_case(&azure.organization) {
+                return Ok(Told::unknown(format!(
+                    "{repo} keeps its work items in another organization, where Proofkin \
+                     doesn't read them yet."
+                )));
+            }
+            project
+        }
+        _ => azure.project.clone(),
     };
     if organization.is_some_and(|org| !org.eq_ignore_ascii_case(&azure.organization)) {
         return Ok(Told::unknown(format!(
@@ -344,9 +368,10 @@ pub(super) async fn work_item(
     };
     let fields = &item["fields"];
     let project = fields["System.TeamProject"].as_str().unwrap_or_default();
-    if !project.eq_ignore_ascii_case(&azure.project) {
+    if !project.eq_ignore_ascii_case(&kept_in) {
         return Ok(Told::unknown(format!(
-            "It isn't in the project of {repo}, where Proofkin reads work items."
+            "It isn't in the project where {repo} keeps its work items, where Proofkin reads \
+             them."
         )));
     }
     let state = fields["System.State"].as_str().unwrap_or_default();

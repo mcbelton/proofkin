@@ -12,10 +12,10 @@
 //!
 //! Before any model is asked, it reads the pull request with the repository's account, and
 //! takes it only when it is open, the owner opened it (see [`super::pr_review`]'s accounts of
-//! the owner) on a branch of their own, not one Proofkin's steps made (`p2p/…`, `proofkin/…`),
-//! and its required checks on its head failed, or, when its base requires none, a check did
-//! (see [`BuildFailure::gather`]). It gives its model the pull request's facts and the checks
-//! that failed, as data.
+//! the owner) on a branch of their own in that repository, not a fork's, nor one Proofkin's
+//! steps made (`p2p/…`, `proofkin/…`), and its required checks on its head failed, or, when
+//! its base requires none, a check did (see [`BuildFailure::gather`]). It gives its model the
+//! pull request's facts and the checks that failed, as data.
 //!
 //! A plan its model proposes is drafted by its own rules (see [`draft`]): Proofkin reads the
 //! pull request again and plans only while it is still one this handler takes. The drafter gets
@@ -32,7 +32,9 @@
 //!
 //! The plan starts by the plan's policy (`practice` starts nothing, `ask` once the owner signs
 //! it off, `auto` only while they are away), checked again just before (see [`start`]). It
-//! opens its own pull request with the fix: Proofkin never pushes to the owner's branch. On
+//! opens its own pull request with the fix: Proofkin never pushes to the owner's branch, and
+//! each of its pull request steps leaves the merge to the owner (`merge=owner`), as Proofkin
+//! checks once it is drafted and again just before it starts, however the owner edited it. On
 //! Azure Repos, reading the build and its logs is left for later.
 
 use std::borrow::Cow;
@@ -49,6 +51,7 @@ use super::limits;
 use super::runs::{On, Proposal, Run};
 use crate::fix_main::evidence;
 use crate::inbox::{Item, Ref, Triage, redacted};
+use crate::plan::Plan;
 use crate::profile::Profile;
 use crate::repo_account::RepoHost;
 
@@ -258,8 +261,8 @@ enum Not {
 
 /// Pull request `number` of `repository`, on GitHub, read now with its account, when it is one
 /// this handler takes (see the module's documentation): open, opened by `profile`'s owner, on a
-/// branch of their own, and with a failed check on its head; or why not. A read that fails,
-/// but for GitHub refusing it however often it is asked, fails.
+/// branch of their own in `repository`, not a fork's, and with a failed check on its head; or
+/// why not. A read that fails, but for GitHub refusing it however often it is asked, fails.
 async fn checked(
     profile: &Profile,
     repository: &Repository,
@@ -290,6 +293,13 @@ async fn checked(
     let mine = super::pr_review::owners_accounts(profile, repository).await;
     if author.is_empty() || !mine.iter().any(|login| login.eq_ignore_ascii_case(author)) {
         return declined("wasn't opened by you".to_owned());
+    }
+    // Its plan starts from its branch on the repository's origin: a fork's branch isn't there.
+    let from = pull["head"]["repo"]["full_name"]
+        .as_str()
+        .unwrap_or_default();
+    if !from.eq_ignore_ascii_case(slug) {
+        return declined(format!("is from a fork's branch, not one of {repo}"));
     }
     let branch = pull["head"]["ref"].as_str().unwrap_or_default();
     if PROOFKIN_BRANCHES
@@ -337,7 +347,8 @@ pub(in crate::inbox::actions) fn drafted(change: &Change) -> bool {
 /// the handler's model proposed (which the drafter read only as data), and the failing jobs
 /// and their logs Proofkin put under one of its steps, as they are there; with the plan as its
 /// text. Or why there is none, in words: the pull request isn't one this handler takes now, or
-/// the drafted plan works elsewhere too, or its logs can't be put under one of its steps.
+/// the drafted plan has a pull request step that doesn't leave its merge to the owner, or works
+/// elsewhere too, or its logs can't be put under one of its steps.
 pub(in crate::inbox::actions) async fn draft(
     acting: &Acting<'_>,
     proposal: &Proposal,
@@ -389,8 +400,10 @@ pub(in crate::inbox::actions) async fn draft(
         "its model drafted a plan, but Proofkin couldn't put the failing jobs and their logs \
          under one of its steps",
     )?;
+    let drafted = |why: String| format!("its model drafted a plan, but {why}");
+    owner_merges(&text).map_err(drafted)?;
     let works = planner.works_in(&text).await?;
-    works_only_in(&works, repo).map_err(|why| format!("its model drafted a plan, but {why}"))?;
+    works_only_in(&works, repo).map_err(drafted)?;
     let mut at = json!({
         "repo": repo,
         "pull": number,
@@ -409,7 +422,8 @@ pub(in crate::inbox::actions) async fn draft(
 /// Starts the plan `change` drafted (see [`draft`]) on the owner's peers through `planner`,
 /// once, checked again just before: its repository is still private, as its account reads it,
 /// its pull request is still one this handler takes, on the head it was drafted for, and the
-/// plan, as the owner may have edited it, still works in that repository alone. A pull request
+/// plan, as the owner may have edited it, still leaves each pull request's merge to the owner
+/// and works in that repository alone. A pull request
 /// whose head moved has the handler run on its request again (see [`Made::Again`]).
 pub(in crate::inbox::actions) async fn start(
     acting: &Acting<'_>,
@@ -457,8 +471,24 @@ async fn still(acting: &Acting<'_>, change: &Change, planner: &dyn Planner) -> R
             "{repo}#{number} moved since its plan was drafted: its head is {now}, not {head}"
         )));
     }
+    owner_merges(&change.text).map_err(failed)?;
     let works = planner.works_in(&change.text).await.map_err(failed)?;
     works_only_in(&works, repo).map_err(failed)
+}
+
+/// Nothing, once each pull request step of the plan `text` leaves its merge to the owner
+/// (`merge=owner`), so that no plan of this handler's merges a pull request, whatever
+/// `plan_merge` says; else why not, in words.
+fn owner_merges(text: &str) -> Result<(), String> {
+    let plan =
+        Plan::parse(text).map_err(|e| format!("it isn't a plan Proofkin can read: {e:#}"))?;
+    match plan.steps.iter().find(|step| step.pr && !step.merge_owner) {
+        Some(step) => Err(format!(
+            "its pull request step '{}' doesn't leave the merge to you (merge=owner)",
+            step.id
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The number of the pull request in `repo` that `proposal` plans a fix for: the one it names,
@@ -536,7 +566,8 @@ fn goal_for(repo: &str, slug: &str, number: u64, pull: &PullAt) -> String {
          checks failed on its head commit {}. The plan's first step that works in a folder \
          starts from that head commit, on `origin/{}`, finds the cause of each failed check and \
          fixes it there. {rules} Leave branch `{}` as it is: the plan's steps change only their \
-         own branches, and its pull request step opens the fix for the owner's review. Steps \
+         own branches, and its pull request step opens the fix for the owner's review and \
+         leaves its merge to them: give every pull request step `merge=owner`. Steps \
          can't run gh: Proofkin puts the failing jobs' names and their failed steps' logs under \
          the plan's first step once it is drafted, so plan no step to read them.",
         goal_in(repo),

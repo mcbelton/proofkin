@@ -1576,7 +1576,7 @@ built-in handlers, each handling the kind of its name:
 | Built-in | Its kind covers | Its actions | What its model gets |
 |---|---|---|---|
 | **repo-question** | A question about one of your repositories on for the Inbox, asked in Teams or mail | `reply` and `reply-mail` | No model of yours is asked: a read-only task on the repository's squad answers it from the repository's files (see below) |
-| **status-question** | A question about where something stands: an issue, a work item or a pull request it names, by its link or by its number alone ("work item 42", "PR #7"), a plan by its ID ("plan 2618-a") or a release by its version ("release v1.4"), asked in Teams or mail | `reply` and `reply-mail` | No model: Proofkin answers from what it knows (below) |
+| **status-question** | A question about where something stands: an issue, a work item or a pull request it names, by its link or by its number alone ("work item 42", "PR #7"), a plan by its ID ("plan 7", "plan 2618-a") or a release by its version ("release v1.4"), asked in Teams or mail | `reply` and `reply-mail` | No model: Proofkin answers from what it knows (below) |
 | **build-failure** | A build or a check that failed on a pull request you opened yourself | `plan`, in the pull request's repository | The pull request's title, branches and head, and the checks that failed on its head |
 
 Make one as any built-in handler, for example:
@@ -1646,10 +1646,11 @@ on the server, whatever you set and whatever its model proposes:
 
 The build-failure handler reads the pull request with its repository's account before any model
 is asked. It takes it only when it is open, you opened it (as one of your accounts, as
-[pull request reviews](#pull-request-reviews) tell them) on a branch of your own, not one
-Proofkin's steps made (`p2p/…`, `proofkin/…`), and a check failed on its head: its required
-checks, or every check when its base requires none. Otherwise its run is refused, saying why,
-and no model is asked. A pull request it can't read is left out, saying why.
+[pull request reviews](#pull-request-reviews) tell them) on a branch of your own in its
+repository, not a fork's, nor one Proofkin's steps made (`p2p/…`, `proofkin/…`), and a check
+failed on its head: its required checks, or every check when its base requires none. Otherwise
+its run is refused, saying why, and no model is asked. A pull request it can't read is left
+out, saying why.
 
 The repository-question handler answers from the repository's own code and docs, through a
 task on a member of the repository's squad: the squad its plan conventions name (`squad:` in
@@ -1677,11 +1678,13 @@ folder is in that repository. While it runs, the request waits, and nothing else
   the `reply` or `reply-mail` policy, with the AI label, ending with the files it read: "From
   the repository's files: `README.md`, `docs/build.md`." No reply goes where replying is off:
   then no task starts.
-- **When it can't.** A repository with no linked folder or no squad in its conventions, a web UI
-  that isn't running, or a task that failed, ran over 6 hours or answered nothing usable declines the
-  request, saying why, with no reply. A later triage asks again.
-- **What is kept.** `inbox/questions.json`, owner-only: each answer, by request and revision,
-  with the plan it ran in and how it ended, for the Inbox's retention.
+- **When it can't.** A repository no longer connected and on for the Inbox, one with no linked
+  folder or no squad in its conventions, a web UI that isn't running, or a task that failed,
+  ran over 6 hours or answered nothing usable declines the request, saying why, with no reply.
+  A later triage asks again.
+- **What is kept.** `inbox/questions.json`, owner-only: each answer, by request, revision and
+  repository, with the plan it ran in and how it ended, for the Inbox's retention. A request
+  triaged again about another repository gets an answer of its own.
 
 The status-question handler asks no model. It answers from what Proofkin already knows, at most
 5 things a question asks about, in the repository triage named. A number alone names a thing of
@@ -1693,8 +1696,11 @@ it reads, with the repository's account:
 - a pull request: open (or a draft), merged and when, or closed without being merged; how its
   checks stand on its head (its required checks, or every check when its base requires none);
   and once merged, the release it shipped in: the first published release since the merge that
-  has its merge commit, as GitHub compares them, or that no published release has it yet;
-- a work item in Azure Boards, for a repository on Azure Repos: its state;
+  has its merge commit, as GitHub compares them, or that no published release has it yet. A
+  release since the merge whose tag it can't compare (one with a `/`, say) leaves it saying it
+  can't tell;
+- a work item in Azure Boards, for a repository on Azure Repos: its state, in the project where
+  the repository keeps its work items (its Inbox settings' project, in its organization);
 - a release: when it was published, as a pre-release or not, or that it is a draft or that
   there is no such release;
 - Proofkin's plans, going on or saved on this agent, that work on it (they track it, a step
@@ -1721,7 +1727,9 @@ that text: what CI printed (a `git push --force` or a `deploy` in a log) isn't t
 for it. The plan starts by its policy: never in `practice`, at `ask` once you sign it off, and
 at `auto` only while you are away. Just before it starts, Proofkin checks the pull request
 again. If its head moved since the plan was drafted, the handler runs on the request again. The
-plan opens its own pull request with the fix: Proofkin never pushes to your branch.
+plan opens its own pull request with the fix and leaves its merge to you: every pull request
+step of it must say `merge=owner`, when it is drafted and again just before it starts, edited
+or not, or it doesn't start. Proofkin never pushes to your branch.
 
 Not yet: answering a status question that names what it asks about only in words ("the passkey
 fix") without its number or link, the status of pull requests on Azure Repos and of Azure Boards

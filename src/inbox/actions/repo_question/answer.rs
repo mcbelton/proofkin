@@ -24,10 +24,11 @@
 //!   holds (see [`Question::key`]), so a block in the answer's shape that the question's own
 //!   text holds never counts.
 //! - **What is kept** (`inbox/questions.json`, owner-only, see [`Questions`]): each answer to a
-//!   request at a revision, the plan it runs in, and how it ended. A request waits while its
-//!   answer runs (see [`waiting`]); one that ran longer than [`MAX_ANSWER_SECS`] counts as
-//!   failed. A failed one is forgotten once its request's run says why, so a later triage asks
-//!   again.
+//!   request at a revision, about the repository triage named, the plan it runs in, and how it
+//!   ended. A request waits while its answer runs (see [`waiting`]); one that ran longer than
+//!   [`MAX_ANSWER_SECS`] counts as failed. A failed one is forgotten once its request's run says
+//!   why, so a later triage asks again. One about another repository, which triage named before
+//!   it named the request again, counts for nothing: a new answer starts in its place.
 
 use std::path::{Path, PathBuf};
 
@@ -355,9 +356,15 @@ pub struct Question {
 }
 
 impl Question {
-    /// Whether it is the answer to `request` at `revision`.
-    pub fn of(&self, request: &str, revision: u32) -> bool {
+    /// Whether it is an answer to `request` at `revision`, about whichever repository.
+    fn at(&self, request: &str, revision: u32) -> bool {
         self.request == request && self.revision == revision
+    }
+
+    /// Whether it is the answer to `request` at `revision` about `repo` (`host/slug`): one about
+    /// another repository, which triage named before it named the request again, isn't.
+    pub fn of(&self, request: &str, revision: u32, repo: &str) -> bool {
+        self.at(request, revision) && self.repo.eq_ignore_ascii_case(repo)
     }
 
     /// In words: "the answer to the question about github.com/contoso-labs/widgets".
@@ -423,12 +430,19 @@ pub enum Stand {
     Failed(String),
 }
 
-/// How `profile`'s answer to `request` at `revision` stands at `now`: as its plan run's record
-/// says, once it ended; failed once it ran longer than [`MAX_ANSWER_SECS`].
-pub fn stand(profile: &Profile, request: &str, revision: u32, now: u64) -> anyhow::Result<Stand> {
+/// How `profile`'s answer to `request` at `revision` about `repo` (`host/slug`) stands at `now`:
+/// as its plan run's record says, once it ended; failed once it ran longer than
+/// [`MAX_ANSWER_SECS`]. None has started when the only one is about another repository.
+pub fn stand(
+    profile: &Profile,
+    request: &str,
+    revision: u32,
+    repo: &str,
+    now: u64,
+) -> anyhow::Result<Stand> {
     Questions::update(profile, |questions| {
         let mut found = questions.questions.iter_mut().rev();
-        let Some(question) = found.find(|kept| kept.of(request, revision)) else {
+        let Some(question) = found.find(|kept| kept.of(request, revision, repo)) else {
             return Ok(Stand::None);
         };
         if question.state == State::Running {
@@ -472,39 +486,41 @@ pub fn stand(profile: &Profile, request: &str, revision: u32, now: u64) -> anyho
     })
 }
 
-/// Keeps `question`, which started, in place of one for the same request at the same revision.
+/// Keeps `question`, which started, in place of any for the same request at the same revision,
+/// about whichever repository.
 pub fn keep(profile: &Profile, question: Question) -> anyhow::Result<()> {
     Questions::update(profile, |questions| {
         let (request, revision) = (&question.request, question.revision);
         questions
             .questions
-            .retain(|kept| !kept.of(request, revision));
+            .retain(|kept| !kept.at(request, revision));
         questions.questions.push(question);
         Ok(())
     })
 }
 
-/// Forgets `profile`'s answer to `request` at `revision`, which failed, so that a later triage
-/// starts another.
+/// Forgets `profile`'s answers to `request` at `revision`, once one failed, so that a later
+/// triage starts another.
 pub fn forget(profile: &Profile, request: &str, revision: u32) -> anyhow::Result<()> {
     Questions::update(profile, |questions| {
         questions
             .questions
-            .retain(|kept| !kept.of(request, revision));
+            .retain(|kept| !kept.at(request, revision));
         Ok(())
     })
 }
 
 /// Why the handler's run on `request` waits at `now`, in seconds since the Unix epoch, if it
-/// does: the answer to its revision runs (its plan run's record isn't kept yet), for at most
-/// [`MAX_ANSWER_SECS`]. It reads only `profile`'s files.
+/// does: the answer to its revision about the repository its triage names runs (its plan run's
+/// record isn't kept yet), for at most [`MAX_ANSWER_SECS`]. It reads only `profile`'s files.
 pub fn waiting(profile: &Profile, request: &Request, now: u64) -> Option<String> {
+    let repo = request.triage.as_ref()?.repo.as_deref()?;
     let questions = Questions::load(profile).ok()?;
     let question = questions
         .questions
         .iter()
         .rev()
-        .find(|kept| kept.of(&request.id, request.revision))?;
+        .find(|kept| kept.of(&request.id, request.revision, repo))?;
     let runs = question.state == State::Running
         && now.saturating_sub(question.started) <= MAX_ANSWER_SECS
         && !run_ended(profile, &question.run);

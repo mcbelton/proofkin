@@ -13,6 +13,7 @@ use super::acting::Plans;
 use super::assigned_work::{on_for_inbox, serve};
 use super::reviewing::{WebUi, link, plan_ends};
 use super::*;
+use crate::inbox::WorkItems;
 use crate::inbox::actions::act::Planner;
 use crate::inbox::actions::policies::{self as by_policy, NOT_AWAY};
 use crate::inbox::actions::repo_question::{RepoQuestion, answer};
@@ -265,6 +266,7 @@ fn triage_names_the_question_and_build_failure_kinds_only_as_their_rules_allow()
 
     for text in [
         "Where does plan 2618-a stand?",
+        "Where does plan 7 stand?",
         "Is release v1.4.0 out yet?",
         "Where is work item 42?",
         &format!("Is {} merged?", widgets_pr(7)),
@@ -613,6 +615,93 @@ async fn a_questions_reply_acts_on_its_own_only_while_away_and_only_in_a_reposit
     assert_eq!(still.status, Status::Asking);
 }
 
+/// A question triage names again about another repository, at the same revision, isn't
+/// answered with the answer to the one it named before: a new answer starts for that
+/// repository, here declined since no squad answers there, and nothing replies.
+#[tokio::test]
+async fn a_question_triaged_again_about_another_repository_doesnt_reuse_the_first_ones_answer() {
+    let alice = alice();
+    alice.connect(GADGETS, octo());
+    alice.github(json!({
+        "contoso-labs/widgets": { "private": true },
+        "contoso-labs/gadgets": { "private": true },
+    }));
+    on_for_inbox(&alice, GADGETS, RepoChange::default());
+    let web = Arc::new(WebUi::default());
+    let builtins = answering(&alice, &web, HandlerChange::default());
+    let reply = Fake::new(ActionKind::Reply);
+    let actions: Vec<Arc<dyn Action>> = vec![reply.clone()];
+    let model = Model::new(vec![]);
+    let item = teams("q1", ADA, CHAT, "How do I build it?", alice.now());
+    let id = alice.ask(item, Verdict::Act, Some(repo_question::KIND), Some(WIDGETS));
+    alice
+        .look_acting(&model, &builtins, &actions, &no_env)
+        .await;
+    answer_ends(&alice, &web, 1, "Run cargo build.", &["README.md"], "");
+
+    let now = alice.now();
+    Requests::update(&alice.profile, |requests| {
+        requests.retriage_at(&id, now)?;
+        let revision = requests.get(&id).unwrap().revision;
+        let again = triaged(
+            Verdict::Act,
+            Some(repo_question::KIND),
+            Some(GADGETS),
+            revision,
+            now,
+        );
+        requests.record_triage(&id, again)
+    })
+    .unwrap();
+    alice
+        .look_acting(&model, &builtins, &actions, &no_env)
+        .await;
+
+    let run = run_on(&alice, &id);
+    assert!(run.proposals.is_empty(), "{run:?}");
+    assert!(
+        run.why.starts_with("its answer can't start: ") && run.why.contains(GADGETS),
+        "{}",
+        run.why
+    );
+    assert_eq!(web.plans().len(), 1, "widgets' answer started once");
+    assert!(reply.made().is_empty());
+}
+
+/// A question about a repository turned off for the Inbox after triage named it starts no
+/// answer: the request is declined, saying why, and nothing replies.
+#[tokio::test]
+async fn a_question_about_a_repository_turned_off_for_the_inbox_starts_no_answer() {
+    let alice = alice();
+    let web = Arc::new(WebUi::default());
+    let builtins = answering(&alice, &web, HandlerChange::default());
+    let reply = Fake::new(ActionKind::Reply);
+    let actions: Vec<Arc<dyn Action>> = vec![reply.clone()];
+    let model = Model::new(vec![]);
+    let item = teams("q1", ADA, CHAT, "How do I build it?", alice.now());
+    let id = alice.ask(item, Verdict::Act, Some(repo_question::KIND), Some(WIDGETS));
+    let off = RepoChange {
+        on: Some(false),
+        ..RepoChange::default()
+    };
+    repos::set(&alice.profile, &repo_ref(WIDGETS), off).unwrap();
+    alice
+        .look_acting(&model, &builtins, &actions, &no_env)
+        .await;
+
+    assert!(web.plans().is_empty(), "no answer started");
+    let run = run_on(&alice, &id);
+    assert!(run.proposals.is_empty(), "{run:?}");
+    assert_eq!(
+        run.why,
+        format!(
+            "its answer can't start: {WIDGETS} isn't a connected repository on for the Inbox: \
+             this handler answers only about one"
+        )
+    );
+    assert!(reply.made().is_empty());
+}
+
 /// The status-question handler answers "where is work item 42?" with no model, from what
 /// Proofkin knows: widgets keeps its work items as its own issues, so it reads issue 42 on
 /// GitHub, open, and finds plan 7, going on, whose step works on it, with where each of its
@@ -672,12 +761,72 @@ async fn a_status_question_on_a_work_item_answers_its_state_and_its_plans_steps_
     assert!(reply.made().is_empty(), "a practice reply makes nothing");
 }
 
+/// The status-question handler reads "work item 42" of an Azure Repos repository in the Azure
+/// Boards project its Inbox settings name, not the repository's own: its state there is told,
+/// and a work item of the repository's own project isn't, saying so.
+#[tokio::test]
+async fn a_status_question_reads_work_items_in_the_project_the_repositorys_settings_name() {
+    let alice = Alice::new(600);
+    alice.connect(APP, ada());
+    let boards = WorkItems::AzureBoards {
+        organization: "acme".into(),
+        project: "boards".into(),
+        area_paths: Vec::new(),
+    };
+    let change = RepoChange {
+        work_items: Some(Some(boards)),
+        ..RepoChange::default()
+    };
+    on_for_inbox(&alice, APP, change);
+    alice.chat(CHAT, &[(OWNER, TENANT), (ADA, TENANT)]);
+    let item = |id: u64, project: &str, state: &str| {
+        json!({
+            "id": id, "type": "User Story", "title": "A story", "state": state,
+            "project": project,
+        })
+    };
+    let items = [item(42, "boards", "Active"), item(43, "app", "Closed")];
+    alice.azure(json!({ "user": "ada@contoso.com", "boards": { "items": items } }));
+    let reply = Fake::new(ActionKind::Reply);
+    let actions: Vec<Arc<dyn Action>> = vec![reply.clone()];
+    let builtins = made_from(&alice, status_question::NAME, HandlerChange::default());
+    let model = Model::new(vec![]);
+    let text = "Where are work item 42 and work item 43?";
+    let item = teams("s1", ADA, CHAT, text, alice.now());
+    let id = alice.ask(item, Verdict::Act, Some(status_question::KIND), Some(APP));
+
+    alice
+        .look_acting(&model, &builtins, &actions, &no_env)
+        .await;
+    let run = run_on(&alice, &id);
+    assert_eq!(run.proposals.len(), 1, "{run:?}");
+    let lines: Vec<&str> = run.proposals[0].text.lines().collect();
+    let told = |id: &str| {
+        let line = lines.iter().find(|line| line.contains(id));
+        *line.unwrap_or_else(|| panic!("{lines:?}"))
+    };
+    assert!(
+        told("42").contains("Its state in Azure Boards is `Active`."),
+        "{lines:?}"
+    );
+    let other = told("43");
+    assert!(
+        other.contains(&format!(
+            "It isn't in the project where {APP} keeps its work items, where Proofkin reads \
+             them."
+        )) && !other.contains("Closed"),
+        "{lines:?}"
+    );
+}
+
 /// The status-question handler answers "did the passkey fix ship?" with no model, from what
 /// GitHub and Proofkin's runs say: pull request 7 merged, its checks passed, and it shipped in
 /// v1.4.0, the first release since its merge that has its merge commit, not v1.5.0 after it;
 /// plan 5, which ended, opened it. Where it doesn't know, it says so, and that Alice will
-/// answer: plan 12 isn't one of hers. Pull request 8, merged but in no release yet, is told so,
-/// not guessed.
+/// answer: plan 12 isn't one of hers. Pull request 8, merged, isn't in the releases Proofkin
+/// compared, but `widgets/v1.4.1`, whose tag it can't compare, may have it: Proofkin says it
+/// can't tell, never that no release has it; without that release, it is told it is in none
+/// yet.
 #[tokio::test]
 async fn a_status_question_on_a_fix_answers_its_checks_and_release_and_says_what_it_doesnt_know() {
     let alice = alice();
@@ -694,6 +843,7 @@ async fn a_status_question_on_a_fix_answers_its_checks_and_release_and_says_what
             "checkRuns": { head.clone(): success },
             "releases": { "contoso-labs/widgets": [
                 { "tag": "v1.5.0", "published_at": "2026-12-09T10:00:00Z", "commits": [merged] },
+                { "tag": "widgets/v1.4.1", "published_at": "2026-12-05T10:00:00Z", "commits": [later] },
                 { "tag": "v1.4.0", "published_at": "2026-12-02T10:00:00Z", "commits": [merged] },
                 { "tag": "v1.3.0", "published_at": "2026-11-20T10:00:00Z", "commits": [] },
             ] },
@@ -766,6 +916,25 @@ async fn a_status_question_on_a_fix_answers_its_checks_and_release_and_says_what
     );
     let run = ask("s2", "Did PR #8 ship yet?").await;
     assert!(model.prompts().is_empty(), "no model is asked");
+    assert_eq!(
+        run.proposals[0].text,
+        format!(
+            "{}\n- pull request {WIDGETS}#8: It was merged on 2026-12-01. None is required, and \
+             its checks passed: `build`. Proofkin can't tell which release it shipped in. No \
+             plan of Proofkin's here works on it.\n\nWhere Proofkin doesn't know, it doesn't \
+             guess: Alice Smith will answer that.",
+            status_question::ANSWER
+        )
+    );
+
+    serve(
+        &alice,
+        json!({ "releases": { "contoso-labs/widgets": [
+            { "tag": "v1.5.0", "published_at": "2026-12-09T10:00:00Z", "commits": [merged] },
+            { "tag": "v1.4.0", "published_at": "2026-12-02T10:00:00Z", "commits": [merged] },
+        ] } }),
+    );
+    let run = ask("s3", "Did PR #8 ship yet?").await;
     assert_eq!(
         run.proposals[0].text,
         format!(
@@ -945,13 +1114,13 @@ fn failed_log() -> String {
     log
 }
 
-/// Alice's planner, which drafts a plan that fixes the build and opens its pull request, and
-/// the actions with the plan it drafts and starts.
+/// Alice's planner, which drafts a plan that fixes the build and opens its pull request, leaving
+/// its merge to her, and the actions with the plan it drafts and starts.
 fn planning() -> (Arc<Plans>, Vec<Arc<dyn Action>>) {
     let plans = Arc::new(Plans::default());
     *plans.drafts.lock().unwrap() = Some(
         "fix @alice:widgets Fix what made the build fail.\n  Run the build to tell.\n\
-         ship after fix pr @alice:widgets\n"
+         ship after fix pr @alice:widgets merge=owner\n"
             .to_owned(),
     );
     let planner: Arc<dyn Planner> = plans.clone();
@@ -1191,4 +1360,119 @@ async fn the_build_failure_handler_plans_nothing_for_a_plans_own_pull_request_no
     let calls = alice.gh_calls();
     let read = |call: &Vec<String>| call.iter().any(|arg| arg == "--log-failed");
     assert!(!calls.iter().any(read), "{calls:?}");
+}
+
+/// The build-failure handler plans nothing for Alice's own pull request from a fork's branch,
+/// or a deleted fork's, which isn't on the repository's origin its plan starts from: no model is
+/// asked. Nor does a plan of its merge a pull request, whatever `plan_merge` says: a drafted
+/// plan whose pull request step doesn't leave the merge to her (`merge=owner`) isn't drafted,
+/// and one she edits to drop it doesn't start when she signs it off.
+#[tokio::test]
+async fn the_build_failure_handler_plans_nothing_from_a_fork_and_only_plans_that_leave_the_merge_to_the_owner()
+ {
+    let alice = alice();
+    let head = failing_build(&alice, &[], &failed_log());
+    let pull = |branch: &str, from: Value| {
+        json!({
+            "head": head, "branch": branch, "author": "octo", "title": PULL_TITLE,
+            "headRepo": from,
+        })
+    };
+    let own = json!({ "full_name": "contoso-labs/widgets" });
+    serve(
+        &alice,
+        json!({ "pulls": {
+            "contoso-labs/widgets#7": pull("fix-cache", own.clone()),
+            "contoso-labs/widgets#8": pull("fix-more", own),
+            "contoso-labs/widgets#13": pull("fix-cache", json!({ "full_name": "octo/widgets" })),
+            "contoso-labs/widgets#14": pull("fix-cache", Value::Null),
+        }}),
+    );
+    let (plans, actions) = planning();
+    let asking = HandlerChange {
+        mode: Some(Mode::Live),
+        actions: Some(BTreeMap::from([(
+            ActionKind::Plan,
+            ActionPolicy::of(Policy::Ask),
+        )])),
+        ..HandlerChange::default()
+    };
+    let builtins = made_from(&alice, build_failure::NAME, asking);
+    let fix = "Fix the failing build: the cache test expects the old key format.";
+    let model = Model::new(vec![proposes("plan", "T1", fix); 2]);
+    let ask = async |number: u64| {
+        let item = notified(WIDGETS, number, alice.now());
+        let id = alice.ask(item, Verdict::Act, Some(build_failure::KIND), Some(WIDGETS));
+        alice
+            .look_acting(&model, &builtins, &actions, &no_env)
+            .await;
+        (id.clone(), run_on(&alice, &id))
+    };
+
+    for number in [13, 14] {
+        let (_, run) = ask(number).await;
+        let why = format!(
+            "pull request {WIDGETS}#{number} is from a fork's branch, not one of {WIDGETS}: this \
+             handler plans fixes only for your own"
+        );
+        assert_eq!(
+            (run.outcome, run.why.as_str()),
+            (Outcome::Refused, why.as_str())
+        );
+    }
+    assert!(model.prompts().is_empty());
+    assert!(plans.drafted.lock().unwrap().is_empty());
+
+    let drafts = plans.drafts.lock().unwrap().clone().unwrap();
+    let merging = drafts.replace(" merge=owner", "");
+    *plans.drafts.lock().unwrap() = Some(merging);
+    let (_, run) = ask(7).await;
+    let not = acted(&run, 1);
+    assert_eq!(
+        (not.status, not.why.as_str()),
+        (
+            Status::Failed,
+            "its plan couldn't be drafted: its model drafted a plan, but its pull request step \
+             'ship' doesn't leave the merge to you (merge=owner)"
+        )
+    );
+    assert!(not.change.is_none(), "nothing of it was drafted");
+
+    *plans.drafts.lock().unwrap() = Some(drafts);
+    let (id, run) = ask(8).await;
+    let waiting = acted(&run, 1);
+    assert_eq!(waiting.status, Status::Asking, "{waiting:?}");
+    let drafted = waiting.change.unwrap().text;
+    assert!(
+        drafted.contains("pr @alice:widgets merge=owner"),
+        "{drafted}"
+    );
+    let edit = by_policy::Edit {
+        title: None,
+        text: Some(drafted.replace(" merge=owner", "")),
+    };
+    by_policy::edit(&alice.profile, &run.id, 1, &edit).unwrap();
+    let edited = acted(&run_on(&alice, &id), 1).change.unwrap();
+    let tools = alice.tools(&builtins, &actions, &no_env);
+    by_policy::sign_off(
+        &alice.profile,
+        Some(&alice.client),
+        &tools,
+        &run.id,
+        1,
+        &edited.digest(),
+    )
+    .await
+    .unwrap();
+    let signed = acted(&run_on(&alice, &id), 1);
+    assert_eq!(
+        (signed.status, signed.ended.unwrap().text),
+        (
+            Status::Failed,
+            "Not made: the plan didn't start: its pull request step 'ship' doesn't leave the \
+             merge to you (merge=owner)"
+                .to_owned()
+        )
+    );
+    assert!(plans.started.lock().unwrap().is_empty(), "nothing started");
 }

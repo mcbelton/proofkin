@@ -158,7 +158,8 @@ impl BuiltIn for RepoQuestion {
         };
         let (profile, request, now) = (about.profile, about.request, about.now);
         let kept = |e: anyhow::Error| format!("the answers couldn't be kept: {e:#}");
-        let stand = answer::stand(profile, &request.id, request.revision, now).map_err(kept)?;
+        let stand =
+            answer::stand(profile, &request.id, request.revision, repo, now).map_err(kept)?;
         match stand {
             Stand::None => Ok(match self.start(about, repo, to).await {
                 Ok(why) => Gathered::Waiting { why, until: None },
@@ -183,10 +184,16 @@ impl BuiltIn for RepoQuestion {
 
 impl RepoQuestion {
     /// Starts the answer to the question the item `to` among those `about` gives asks about
-    /// `repo`, on the repository's squad (see [`answer`]): what it waits on, in words; or why it
-    /// can't start.
+    /// `repo`, on the repository's squad (see [`answer`]), while `repo` is still connected and
+    /// on for the Inbox: what it waits on, in words; or why it can't start.
     async fn start(&self, about: &About<'_>, repo: &str, to: usize) -> Result<String, String> {
         let profile = about.profile;
+        if !limits::on_for_inbox(profile, repo) {
+            return Err(format!(
+                "{repo} isn't a connected repository on for the Inbox: this handler answers \
+                 only about one"
+            ));
+        }
         let planner = self.planner(profile)?;
         let no_squad = format!(
             "no squad answers questions about {repo}: name one in its plan conventions (squad:)"

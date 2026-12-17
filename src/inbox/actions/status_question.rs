@@ -97,9 +97,10 @@ impl fmt::Display for Subject {
     }
 }
 
-/// A plan named by its ID, which has a digit: "plan 2618-a", "plan #42".
+/// A plan named by its ID, which has a digit: "plan 7", "plan 2618-a", "plan #42".
 static PLAN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bplan\s+#?([a-z0-9][a-z0-9-]*[0-9][a-z0-9-]*)\b").expect("a valid pattern")
+    Regex::new(r"(?i)\bplan\s+#?([0-9][a-z0-9-]*|[a-z0-9][a-z0-9-]*[0-9][a-z0-9-]*)\b")
+        .expect("a valid pattern")
 });
 /// A release named by its version: "release v1.4", "release 2.0.1-rc.1".
 static RELEASE: LazyLock<Regex> = LazyLock::new(|| {
