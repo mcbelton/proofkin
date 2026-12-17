@@ -9,6 +9,28 @@
         "lib::plan::conventions::the_plan_check_warns_where_a_hand_written_plan_departs_from_its_folders_conventions",
         "ui::the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_conventions"
       ]
+    },
+    {
+      "id": "PLAN-CONVENTIONS-CHECK-2",
+      "area": "plans",
+      "claim": "Issue #2890: the plan check's squad warning offers Run on #squad:folder, which moves the folder's steps without a fallback squad to the conventions' squad. Where the folder's conventions ship its work through pull requests (checks: ci or pr_labels:) and no step opens one there, the check warns that the work stays on the workers' branches, with a fix that adds a pull request step after the plan's last steps, on the conventions' squad, with their pr_labels. Each warning that applying the conventions resolves also offers Apply the conventions, which replaces the plan, if it is still the text the check read, with the plan the drafter's apply step gives (squad, verify=, checks:, and the pull request step with its labels),       a plan that departs from nothing; with peers named by their shown-as names, it replaces the plan as the page sent it.",
+      "tests": [
+        "lib::plan::conventions::apply_the_conventions_fixes_a_plan_it_plan_that_runs_on_any_and_opens_no_pull_request",
+        "lib::plan::conventions::a_plan_that_opens_no_pull_request_where_its_conventions_ship_through_them_is_warned",
+              "lib::ui::ops::apply_the_conventions_replaces_the_plan_as_sent_with_peers_shown_by_another_name",
+        "ui::the_plan_check_warns_where_a_plan_departs_from_its_folders_plan_conventions",
+        "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    },
+    {
+      "id": "PLAN-CONVENTIONS-CHECK-3",
+      "area": "plans",
+      "claim": "Issue #2890: Board items' Plan it applies the plan conventions of its steps' folders to the plan it writes, through POST /api/plans/conventions, the routine the plan check's Apply the conventions uses: in a folder whose conventions name a squad, checks: ci, verify: and pr_labels:, its step runs on #squad:folder with the verify= checks, the plan gets checks: ci and ends with one pull request step after it on the squad with the labels, and the plan check finds no plan conventions warning in it: it is the plan the check's Apply the conventions gives for the plan Plan it wrote before. A folder without conventions keeps the plan Plan it writes today. The toast still asks to check who does each step and how it is checked, with the agent's notes after it, and a failed request shows its error in the item's row and keeps the dialog open.",
+      "tests": [
+        "ui::plan_it_applies_the_folders_plan_conventions_as_it_writes_the_plan",
+        "ui::the_plan_editor_keeps_plans_valid",
+        "ui::board_items_show_each_issues_sub_issue_tree_with_statuses_and_needs"
+      ]
     }
   ]
 }

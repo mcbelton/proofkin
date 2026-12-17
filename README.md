@@ -4516,8 +4516,9 @@ behind, names the commit in the draft's first lines
 ([where it finds them](docs/plan-conventions.md#where-the-drafter-finds-them)), and applies
 them to every plan for their folders, so a goal needs no conventions note. The plan check
 warns, without refusing it, where a plan you write by hand departs from them, naming the
-convention
-([docs/plan-conventions.md](docs/plan-conventions.md)). Their `pr_labels:` go on the pull
+convention, or opens no pull request where they ship work through them, and offers **Apply
+the conventions**, which fixes it all at once
+([docs/plan-conventions.md](docs/plan-conventions.md#how-the-plan-check-warns)). Their `pr_labels:` go on the pull
 request steps of their folders in plans you write by hand too: the boss adds them when it
 sends the step ([labels](#pull-request-labels)). What to write in them comes from the runs:
 each run's [bottleneck flags](docs/plan-conventions.md#what-a-runs-bottleneck-flags-suggest)
@@ -4581,6 +4582,28 @@ lists those that make it wait first, then the shared docs, apart.
     answer. The drafter keeps each as your decision and writes it
     in the plan as a `// decision:` line, which every later redraft keeps ([Decisions the
     plan keeps](#draft-decisions)). So an answer from round 1 still holds in round 3.
+  - **A clear break starts a new session** (issue #2894). Answers belong to one piece of
+    work, so **Describe** drops the earlier ones, and sends no `earlier_answers`, only on a
+    clear break:
+    - the issue field names another issue, or is cleared;
+    - the goal is emptied before you type a new one;
+    - you press **Start over**, the button in **Describe** that starts a new drafting
+      session by hand and drops the earlier answers. It shows once a draft has asked you
+      something or you have earlier answers.
+
+    Editing the goal's words keeps the earlier answers, and so does an issue field that names
+    no issue or work item, such as a typo that **Draft plan** refuses. When answers are dropped,
+    **Describe** says so in a status line: *Your answers to the draft for #N aren't sent
+    with this one*, or *Your answers to the earlier draft aren't sent with this one* when
+    there is no issue. The line stays until the next draft. So replacing the plan in the
+    editor with a draft for another issue never sends the first issue's answers, and the new
+    plan carries none of them as `// decision:` lines. That holds too for a break while a
+    draft is still being written: the questions it comes back with belong to the session
+    that ended, so the next draft sends none of their answers.
+  - **Discard matches the editor as it opened.** After **Back to the conversation** ›
+    **Discard changes**, the draft the browser keeps matches the plan editor as it opened,
+    so **Describe** opens on the issue the editor opened with (from **Board items** or an
+    issue), or with no issue. It never brings back an older kept issue.
   - **Closing the editor ends the session.** The answers live only in the open editor's
     memory: closing it clears them, and Proofkin keeps them nowhere else, not in the
     browser's storage or cookies and not on the agent. Opening it again starts a new session
@@ -9075,8 +9098,8 @@ just that issue's open tree and what it needs. **Plan it** starts a plan on an
 item, of the kind its labels say (`bug`, `feature`, `enhancement`, `documentation` or
 `task`). With open sub-issues, the run is tracked on the item. It gets a step for each open
 issue at the bottom of the item's open sub-issue tree, each with `issue=` on `#any:<folder>`
-(the first folder a worker shares with you, else `#any`). An issue with open sub-issues is
-worked through them, and closed issues are left out with everything under them.
+(the first folder a worker shares with you, else `#any`), then applies that folder's plan
+conventions (below). An issue with open sub-issues is worked through them, and closed issues are left out with everything under them.
 Otherwise the step names the item with `issue=#N`, and `track:` names its parent if it has
 one. A step runs `after` the steps for the issues it needs, or that an issue above it
 needs (see *What an item holds and needs* below). Needing an issue with open sub-issues
@@ -9093,6 +9116,15 @@ What its issues need must not go round in a cycle. **Plan it** refuses one, nami
 issues (*#836 needs #837 and #837 needs #836*), in the item's row. It reads three levels of
 sub-issues and makes at most 20 steps, the ones that run first. The comment says what it
 left out. **Plan it** keeps the plan in the item's repository even for a task plan.
+Then **Plan it** applies the [plan conventions](docs/plan-conventions.md) of each step's
+folder, as the drafter does (#2890): the steps move to the conventions' squad
+(`#devboxes:app`), model steps get their `verify=` checks, the plan gets their `checks:` line,
+and where they ship work through pull requests (`checks: ci` or `pr_labels:`) it ends with one
+`ship after … pr #devboxes:app labels=… <title>` step. A folder without conventions keeps
+the plan above ([docs/board-items.md](docs/board-items.md#plan-it-and-the-plan-conventions)).
+Its button stays busy (it ignores another click) while the agent applies them, and the toast
+still asks you to check who does each step and how it is checked, with any notes after it,
+such as a squad the conventions name that the profile doesn't have.
 **Draft with a model…** has your profile's model draft the plan from the issue's text. It
 also gets the item's tree and needs as **Plan it** reads them, with what **Plan it** would
 make of them, as external content of at most 12,000 characters (**Plan › From an
@@ -10982,7 +11014,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   you changed hasn't run or been scheduled, the editor's footer says **Unsaved changes to
   this plan**, the browser asks before the tab closes or reloads, and leaving the editor
   (its **Back**, the browser's Back, another screen) asks **Discard your changes to the plan?**:
-  **Keep editing** stays, **Discard changes** puts the plan back as it opened. The kept plan
+  **Keep editing** stays, **Discard changes** puts the plan back as it opened, Describe's
+  fields too. A draft started from Board items opens on that item's issue, so Discard keeps
+  it, and never brings back the issue of an older kept draft (#2894). The kept plan
   is forgotten once it runs, is scheduled or is discarded; a run that fails keeps it, and the
   page stays, saying so.
   As you type a plan, in Plan mode and in the editor's Text view, each part has its color:

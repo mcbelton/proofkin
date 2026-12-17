@@ -192,7 +192,72 @@ pub(super) async fn check_plan(
 ) -> Json<Value> {
     s.agent.settle_peers().await;
     let text = s.shown_names().real_targets(&body.text);
-    Json(plan_check(&s, &text).await)
+    let mut checked = plan_check(&s, &text).await;
+    replaces_as_sent(&mut checked, &text, &body.text);
+    Json(checked)
+}
+
+/// The fixes of plan check `checked` that replace the whole plan (**Apply the conventions**,
+/// #2890), made from `read`, the plan the check read, as replacing `sent`, the plan as the page
+/// sent it, peers named by their shown-as names. The page replaces only the plan the fix was
+/// made from, so with peers shown by another name the fix would otherwise do nothing.
+fn replaces_as_sent(checked: &mut Value, read: &str, sent: &str) {
+    if read == sent {
+        return;
+    }
+    let edits = checked
+        .get_mut("problems")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|problem| problem.get_mut("fixes").and_then(Value::as_array_mut))
+        .flatten()
+        .filter_map(|fix| fix.get_mut("edits").and_then(Value::as_array_mut))
+        .flatten();
+    for edit in edits {
+        if edit["do"] == "set_text" && edit["from"] == read {
+            edit["from"] = sent.into();
+        }
+    }
+}
+
+/// Plan `text` with its folders' plan conventions applied, as the plan check's **Apply the
+/// conventions** applies them ([`crate::plan::conventions::Linked::apply_all`]): what Board
+/// items' **Plan it** writes (#2890). Its folders' clones are read as the check reads them,
+/// brought up to date first, so the plan it gives departs from none of their conventions.
+/// Answers `{text, notes}`, the notes saying what couldn't be applied; a plan that doesn't
+/// parse comes back as it is, for the check to say why.
+pub(super) async fn apply_plan_conventions(
+    State(s): State<AppState>,
+    Json(body): Json<PlanBody>,
+) -> Json<Value> {
+    if Plan::parse(&body.text).is_err() {
+        return Json(json!({ "text": body.text, "notes": [] }));
+    }
+    s.agent.settle_peers().await;
+    // Its peers by their real names, as the check reads the plan.
+    let text = s.shown_names().real_targets(&body.text);
+    let Ok(plan) = Plan::parse(&text) else {
+        return Json(json!({ "text": body.text, "notes": [] }));
+    };
+    let squads = s.squads.lock().unwrap().clone();
+    let profile = s.profile_now();
+    let peers = s.agent.peers();
+    plan_clones(&s, &profile, &plan, &peers, &squads).await;
+    let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
+    let conventions = crate::plan::conventions::Linked::of(&profile);
+    let applied = conventions.apply_all(&text, "", &peers, &squads, tracker_repo.as_deref());
+    let mut notes = applied.notes;
+    for why in &conventions.left_out {
+        notes.push(format!("Plan conventions left out: {why}"));
+    }
+    // A plan they change nothing in comes back as it was sent.
+    let text = if applied.text == text {
+        body.text
+    } else {
+        applied.text
+    };
+    Json(json!({ "text": text, "notes": notes }))
 }
 
 /// What's wrong with plan `text` before it runs: its syntax, and the peers, folders,
@@ -250,19 +315,20 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     );
     let tracker_repo = tracker::plans_repository(&profile, &plan).ok().flatten();
     // Where it departs from its folders' plan conventions: warnings, each naming the
-    // convention, and its overlaps say when the conventions make a plan wait for them. A plan
-    // that hasn't started makes none wait (#1593).
+    // convention, with the fix that applies them all (#2890), and its overlaps say when the
+    // conventions make a plan wait for them. A plan that hasn't started makes none wait (#1593).
+    // It includes its steps that run the whole suite where the conventions leave it to CI
+    // (#2835), and the pull requests it doesn't open where they ship through them.
     let mut conventions = crate::plan::conventions::Linked::of(&profile);
     conventions.unstarted = s.starting.lock().unwrap().clone();
-    problems.extend(conventions.departures(
-        &plan,
+    problems.extend(conventions.check(
+        text,
         &peers,
         &squads,
         &skills,
         profile.config.plan_checks,
+        tracker_repo.as_deref(),
     ));
-    // Its steps that run the whole suite where the conventions leave it to CI (#2835).
-    problems.extend(conventions.suite_runs(&plan, text, &peers, &squads));
     // Its steps that change a shared doc their repository's branch doesn't have (#2487).
     if let Ok(store) = crate::github::RepoStore::load(&profile.repos_path()) {
         conventions.read_missing_docs(&store).await;
@@ -540,4 +606,36 @@ pub(super) async fn improve_plan(
         plan_improve::activity(&improved, &factory::owner(&s)),
     );
     Ok(Json(improved))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::replaces_as_sent;
+
+    /// Issue #2890: where the plan names a peer by its shown-as name, the check reads it with
+    /// the real name, and its Apply the conventions fix replaces the plan as the page sent it,
+    /// which is the text the page compares before replacing it. Other edits stay as they are.
+    #[test]
+    fn apply_the_conventions_replaces_the_plan_as_sent_with_peers_shown_by_another_name() {
+        let sent = "fix @Office 2:app Change it";
+        let read = "fix @belton-devbox-office2:app Change it";
+        let applied = "checks: ci\nfix #devboxes:app Change it";
+        let check = |from: &str| {
+            json!({ "ok": true, "problems": [{ "fixes": [
+                { "label": "Set checks: ci",
+                  "edits": [{ "do": "set_header", "header": "checks", "value": "ci" }] },
+                { "label": "Apply the conventions",
+                  "edits": [{ "do": "set_text", "from": from, "text": applied }] },
+            ] }] })
+        };
+        let mut checked = check(read);
+        replaces_as_sent(&mut checked, read, sent);
+        assert_eq!(checked, check(sent));
+
+        let mut same = check(sent);
+        replaces_as_sent(&mut same, sent, sent);
+        assert_eq!(same, check(sent));
+    }
 }

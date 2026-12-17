@@ -3340,6 +3340,7 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
   .pv-svg .pv-act[aria-disabled="true"] .pv-act-text { fill: GrayText; }
 }
 #plan-draft-status:empty,
+#plan-draft-session-note:empty,
 #plan-draft-list-error:empty { display: none; }
 .plan-builder {
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px 6px 8px 2px;

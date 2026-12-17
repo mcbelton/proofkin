@@ -1571,8 +1571,9 @@
           <details class="draft-earlier" id="plan-draft-earlier" hidden>
             <summary id="plan-draft-earlier-summary">Your earlier answers</summary>
             <ol class="draft-earlier-list" id="plan-draft-earlier-list"></ol>
-            <p class="muted small" id="plan-draft-earlier-hint">Draft plan sends these again with every draft, as your decisions, so the plan keeps them. Closing the plan editor forgets them.</p>
+            <p class="muted small" id="plan-draft-earlier-hint">Draft plan sends these again with every draft, as your decisions, so the plan keeps them. Closing the plan editor, naming another issue or clearing it, emptying the goal or pressing Start over forgets them.</p>
           </details>
+          <p class="muted small" id="plan-draft-session-note" role="status" aria-live="polite"></p>
           <div class="field" id="plan-draft-note-field" hidden>
             <label for="plan-draft-note">What should change?</label>
             <textarea id="plan-draft-note" rows="3" maxlength="4000" placeholder="e.g. add a review by #qa before the sign-off…" aria-describedby="plan-draft-note-hint"></textarea>
@@ -1611,6 +1612,7 @@
           <p class="muted small" id="plan-draft-status" role="status" aria-live="polite"></p>
           <p class="form-error" id="plan-draft-error" role="alert"></p>
           <div class="dialog-actions">
+            <button type="button" class="btn" id="plan-draft-restart" title="Starts a new drafting session: your answers so far aren't sent with the next draft" hidden>Start over</button>
             <button type="button" class="btn" id="plan-draft-cancel">Cancel</button>
             <button type="submit" class="btn primary" id="plan-draft-submit" disabled data-icon="sparkle">Draft plan</button>
           </div>

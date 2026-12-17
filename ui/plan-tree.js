@@ -294,7 +294,9 @@ const planTree = (() => {
   /** The plan text Plan it puts in the composer for issue `item`, or { error }: comments
    * that say its waves, its open needs outside the plan and what it leaves out, then its
    * tracking, its `kind` if given, and a step per open issue at the bottom of the tree on
-   * `target` (`#any:folder`). `claimed` and `only` as for build. */
+   * `target` (`#any:folder`). `claimed` and `only` as for build. It is the plan before the
+   * folder's plan conventions, which the agent applies to it (POST /api/plans/conventions):
+   * a folder without them keeps it as it is. */
   function plan(item, all, { repo, target, kind = null, claimed = null, only = null }) {
     const built = build(item, all, repo, { claimed, only });
     if (built.error) return built;
