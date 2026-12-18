@@ -3031,6 +3031,7 @@ pub(crate) async fn run_plan_reporting(
                     // Its timeout counts from when its member says its task runs (#1629).
                     clock = StepClock::at_member(step.timeout);
                     let progress = clock.clone().reporting(progress);
+                    let delegation = delegation.keeping_logs();
                     // Moved, a pull request step's peer hands on a round in progress (#1600).
                     let (hand_over, handing_over) = hand_over_channel(step);
                     let work: Work = match handing_over {

@@ -1264,7 +1264,16 @@ impl Inner {
             .get(&(*peer, task_id))
             .cloned();
         if let Some(last) = last {
-            self.send_progress(peer, task_id, Progress { log, ..last });
+            let log_only = true;
+            self.send_progress(
+                peer,
+                task_id,
+                Progress {
+                    log,
+                    log_only,
+                    ..last
+                },
+            );
         }
     }
 
@@ -1312,6 +1321,8 @@ impl Inner {
                 lesson_fact: None,
                 output: None,
                 notice: None,
+                // A reconnect gets it as a report of its own.
+                log_only: false,
                 ..progress.clone()
             };
             self.last_progress

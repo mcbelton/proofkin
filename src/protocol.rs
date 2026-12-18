@@ -1955,6 +1955,10 @@ pub struct Progress {
     /// don't send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<Box<crate::step_activity::RoundLog>>,
+    /// Its last progress sent again only to carry its `log` (#2783): not a report of its own,
+    /// whose text a requester that doesn't keep logs shows or counts once more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_only: bool,
 }
 
 /// How much of its `timeout=` a step has used (see [`Progress::timeout`]).

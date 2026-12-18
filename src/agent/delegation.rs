@@ -178,6 +178,9 @@ pub struct Delegation {
     pub(super) progress: mpsc::UnboundedReceiver<Progress>,
     pause: Option<watch::Receiver<bool>>,
     hand_over: Option<oneshot::Receiver<()>>,
+    /// Whether its caller keeps its attempts' activity logs (#2783), so it is given what its
+    /// peer sends only to carry one too.
+    logs: bool,
 }
 
 /// How often a paused pull request step tells its peer again that it is paused (or, once
@@ -211,6 +214,15 @@ impl Delegation {
         self
     }
 
+    /// A task whose caller keeps its attempts' activity logs (#2783): [`Delegation::finish`]
+    /// gives it too the progress its peer sends again only to carry one
+    /// ([`Progress::log_only`]), which it leaves out otherwise.
+    #[must_use]
+    pub fn keeping_logs(mut self) -> Self {
+        self.logs = true;
+        self
+    }
+
     /// Waits for the result, giving `on_progress` what the peer reports meanwhile.
     pub async fn finish(mut self, mut on_progress: impl FnMut(Progress)) -> Result<Delivered> {
         let mut run = self.guard.pull_run();
@@ -241,13 +253,16 @@ impl Delegation {
         let mut resend = tokio::time::interval(PULL_PAUSE_RESEND);
         let mut hand_over = self.hand_over.take();
         let mut handing: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let logs = self.logs;
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => break result,
                 Some(progress) = self.progress.recv() => {
                     watch = watch.or_else(|| keep(&progress));
                     self.guard.pull_notice(&progress);
-                    on_progress(progress);
+                    if logs || !progress.log_only {
+                        on_progress(progress);
+                    }
                 }
                 _ = retry.tick(), if watch.is_some() => {
                     if let Some(watch) = &watch && watch.asked() && self.guard.send_pull_retry() {
@@ -314,7 +329,9 @@ impl Delegation {
         while let Ok(progress) = self.progress.try_recv() {
             watch = watch.or_else(|| keep(&progress));
             self.guard.pull_notice(&progress);
-            on_progress(progress);
+            if logs || !progress.log_only {
+                on_progress(progress);
+            }
         }
         self.guard.armed = false;
         reply_result(result)
@@ -555,6 +572,7 @@ impl Agent {
             progress,
             pause: None,
             hand_over: None,
+            logs: false,
         })
     }
 
@@ -616,6 +634,7 @@ impl Agent {
             progress,
             pause: None,
             hand_over: None,
+            logs: false,
         };
         let work = match self.admit_work(step_on_peer(origin.as_ref())) {
             Ok(work) => work,

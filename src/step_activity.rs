@@ -441,7 +441,8 @@ impl RunActivity {
 
     /// `report`, keeping first the activity log in what `peer`, which runs step `step`, reports
     /// of it, with `peer`, and leaving it out of what goes on: kept as it comes, even when the
-    /// run takes in the step's end before its last progress.
+    /// run takes in the step's end before its last progress. What `peer` sent only to carry its
+    /// log goes no further.
     pub(crate) fn keeping<F>(
         &self,
         step: &str,
@@ -456,7 +457,9 @@ impl RunActivity {
             if let Some(log) = progress.log.take() {
                 activity.saw(&step, Some(&peer), *log);
             }
-            report(progress);
+            if !progress.log_only {
+                report(progress);
+            }
         }
     }
 

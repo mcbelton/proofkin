@@ -453,7 +453,9 @@ pub(super) fn rejoin(
     agent.keep_on_exit(sent.task_id);
     let work: Work = match (sent.work, peer) {
         (SentWork::Task { task, origin, .. }, Some(peer)) => {
-            let delegation = agent.rejoin_task(peer, sent.task_id, *task, origin);
+            let delegation = agent
+                .rejoin_task(peer, sent.task_id, *task, origin)
+                .keeping_logs();
             // It doesn't keep this agent from restarting again while it waits (#1800).
             agent.keep_through_restart(sent.task_id);
             let report = retro.clone().reporting(step.to_owned(), progress.clone());
