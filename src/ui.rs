@@ -2816,6 +2816,7 @@ async fn start_inner(
         )
         .route("/api/standin/queue", get(standin::queue_list))
         .route("/api/standin/queue/{id}/done", post(standin::queue_done))
+        .route("/api/standin/queue/{id}/react", post(standin::queue_react))
         .route("/api/standin/queue/{id}/draft", post(standin::queue_draft))
         .route(
             "/api/standin/queue/{id}/context",

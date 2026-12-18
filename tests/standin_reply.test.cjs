@@ -928,3 +928,242 @@ atEachWidth("A reply's topics follow the topics added and removed while it is wr
   assert.ok(!part("m1m1m1m1", "save").checked);
   assert.deepEqual(posts(), []);
 });
+
+// ---------- a draft's suggested kind of response (#3044) and its questions (#3045) ----------
+
+/// Routes the draft of message `id` to `answers` in turn, one per request.
+function drafts(id, ...answers) {
+  routes[`POST /api/standin/queue/${id}/draft`] = () => answers.shift() ?? assert.fail("one draft too many");
+}
+/// The draft requests' bodies, in order.
+const draftBodies = () => posts().filter((r) => r.path.endsWith("/draft")).map((r) => r.body);
+/// The question boxes of the reply to `id`: each question's label, answer and From hint.
+function questionsOf(id) {
+  return part(id, "questions-list").querySelectorAll("textarea").map((box) => ({
+    question: said($(`label[for="${box.id}"]`)),
+    answer: box.value,
+    from: $(`#${box.id}-from`) ? said($(`#${box.id}-from`)) : null,
+  }));
+}
+
+atEachWidth("A draft says which kind of response it suggests and why, above Your answer, with that kind's action", async () => {
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  assert.ok(part("m4m4m4m4", "kind").hidden, "no suggestion before a draft");
+  assert.ok(part("m4m4m4m4", "questions").hidden, "no questions before a draft");
+  drafts("m4m4m4m4",
+    { kind: "confirm", why: "they only ask whether the notes are where they were", answer: "Yes, still in the wiki.", sources: [] },
+    { kind: "answer", why: "you asked for a reply", answer: "The notes are in the wiki, under Release.", sources: [] });
+  part("m4m4m4m4", "draft").focus();
+  await fire(part("m4m4m4m4", "draft"), "click");
+  // The suggestion and why show above Your answer, and a written kind fills it.
+  const fields = replyOf("m4m4m4m4").children;
+  assert.ok(fields.indexOf(part("m4m4m4m4", "kind")) < fields.indexOf(part("m4m4m4m4", "text").parentNode));
+  assert.ok(shows(part("m4m4m4m4", "kind")));
+  assert.equal(words(part("m4m4m4m4", "kind-body").querySelector("p")), "Suggested: Confirm in writing.");
+  assert.equal(said(part("m4m4m4m4", "kind-why")), "Why: They only ask whether the notes are where they were.");
+  assert.equal(part("m4m4m4m4", "text").value, "Yes, still in the wiki.");
+  assert.equal(focused(), part("m4m4m4m4", "text"));
+  assert.equal(toasts.at(-1), "Drafted your answer: read it before you send it");
+  assert.equal(said(part("m4m4m4m4", "kind-send")), "Send");
+  assert.equal(said(part("m4m4m4m4", "anyway")), "Draft a reply anyway");
+  assert.equal(part("m4m4m4m4", "react"), null);
+  assert.equal(part("m4m4m4m4", "kind-done"), null);
+  for (const name of ["kind-send", "anyway"]) {
+    assert.equal(part("m4m4m4m4", name).getAttribute("aria-describedby"), "standin-compose-m4m4m4m4-kind-why");
+    assert.ok(!part("m4m4m4m4", name).className.split(" ").includes("primary"), "the form keeps one primary button");
+  }
+  // Draft a reply anyway asks for an answer in writing.
+  part("m4m4m4m4", "anyway").focus();
+  await fire(part("m4m4m4m4", "anyway"), "click");
+  assert.deepEqual(draftBodies(), [{}, { kind: "answer" }]);
+  assert.equal(words(part("m4m4m4m4", "kind-body").querySelector("p")), "Suggested: Answer in writing.");
+  assert.equal(part("m4m4m4m4", "text").value, "The notes are in the wiki, under Release.");
+  // Undo brings back the confirmation and its suggestion.
+  await fire(part("m4m4m4m4", "undo"), "click");
+  assert.equal(part("m4m4m4m4", "text").value, "Yes, still in the wiki.");
+  assert.equal(words(part("m4m4m4m4", "kind-body").querySelector("p")), "Suggested: Confirm in writing.");
+  // Its Send sends Your answer to the asker.
+  routes["POST /api/standin/queue/m4m4m4m4/answer"] = ({ text }) => {
+    const m4 = agent.queue.find((e) => e.id === "m4m4m4m4");
+    const answered = agentDone("m4m4m4m4", { ...m4, waits: false, done_ms: AT, answers: [{ text, at_ms: AT, sent: { at: SECS, result: "posted" } }] });
+    return { queue: agent.queue, answered };
+  };
+  part("m4m4m4m4", "kind-send").focus();
+  await fire(part("m4m4m4m4", "kind-send"), "click");
+  assert.deepEqual(posts().at(-1).body, { text: "Yes, still in the wiki.", send: true, topic: null, drafted: true });
+  assert.equal(toasts.at(-1), "Sent your answer to Nestor Wilke");
+});
+
+atEachWidth("An FYI leaves Your answer empty, whatever advice the model wrote, and Mark done marks the message done", async () => {
+  await open("m1m1m1m1");
+  await press("m1m1m1m1", ".standin-answer");
+  drafts("m1m1m1m1",
+    { kind: "fyi", why: "Megan only shares the new date", answer: "No reply needed: just note the date.", sources: [] },
+    { kind: "fyi", why: "Megan only shares the new date (the model wrote no reply, though you asked for one)", answer: "Skip the reply here", sources: [] });
+  part("m1m1m1m1", "draft").focus();
+  await fire(part("m1m1m1m1", "draft"), "click");
+  assert.equal(part("m1m1m1m1", "text").value, "", "advice about replying never reaches Your answer");
+  assert.equal(words(part("m1m1m1m1", "kind-body").querySelector("p")), "Suggested: Nothing needed: it's for your information.");
+  assert.equal(said(part("m1m1m1m1", "kind-done")), "Mark done");
+  assert.equal(part("m1m1m1m1", "kind-send"), null);
+  assert.equal(focused(), part("m1m1m1m1", "kind-done"));
+  assert.equal(toasts.at(-1), "The stand-in suggests: Nothing needed: it's for your information");
+  // Draft a reply anyway, when the model still suggests an FYI, leaves Your answer as it was.
+  await type(part("m1m1m1m1", "text"), "Noted, thanks");
+  await fire(part("m1m1m1m1", "anyway"), "click");
+  assert.deepEqual(draftBodies(), [{}, { kind: "answer" }]);
+  assert.equal(part("m1m1m1m1", "text").value, "Noted, thanks", "the advice never takes the place of the owner's words");
+  assert.equal(words(part("m1m1m1m1", "kind-body").querySelector("p")), "Suggested: Nothing needed: it's for your information.");
+  assert.equal(toasts.at(-1), "The model still suggests: Nothing needed: it's for your information. Write the reply yourself, or draft again");
+  routes["POST /api/standin/queue/m1m1m1m1/done"] = () => {
+    const m1 = agent.queue.find((e) => e.id === "m1m1m1m1");
+    const done = agentDone("m1m1m1m1", { ...m1, waits: false, done_ms: AT });
+    return { queue: agent.queue, done };
+  };
+  await fire(part("m1m1m1m1", "kind-done"), "click");
+  assert.deepEqual(posts().map((r) => r.path), ["/api/standin/queue/m1m1m1m1/draft", "/api/standin/queue/m1m1m1m1/draft", "/api/standin/queue/m1m1m1m1/done"]);
+  assert.equal(toasts.at(-1), "Marked done: Megan Bowen's question");
+  assert.deepEqual(rows(), ["m2m2m2m2", "m3m3m3m3", "m4m4m4m4"]);
+  assert.equal(S.standinState.selected, "m2m2m2m2", "the next message that waits shows");
+  assert.ok(cardOf("m2m2m2m2").contains(focused()));
+  assert.deepEqual(unsent(), [], "the reply went with the message");
+});
+
+atEachWidth("A reaction is added with React, or stays a suggestion where reactions are refused, saying why", async () => {
+  await open("m1m1m1m1");
+  await press("m1m1m1m1", ".standin-answer");
+  drafts("m1m1m1m1", { kind: "react", why: "a thumbs-up is all this needs", emoji: "thumbs-up", answer: "", sources: [] });
+  await fire(part("m1m1m1m1", "draft"), "click");
+  assert.equal(words(part("m1m1m1m1", "kind-body").querySelector("p")),
+    "Suggested: React with an emoji instead of replying: 👍 (acknowledged).");
+  assert.equal(said(part("m1m1m1m1", "react")), "React 👍");
+  assert.equal(focused(), part("m1m1m1m1", "react"));
+  assert.equal(part("m1m1m1m1", "text").value, "");
+  routes["POST /api/standin/queue/m1m1m1m1/react"] = () => ({ reacted: false, why: "reactions are off for this chat" });
+  await fire(part("m1m1m1m1", "react"), "click");
+  assert.equal(part("m1m1m1m1", "kind-status").getAttribute("role"), "status");
+  assert.equal(said(part("m1m1m1m1", "kind-status")), "Not added: the reaction 👍 stays a suggestion. Reactions are off for this chat.");
+  assert.equal(said(part("m1m1m1m1", "kind-error")), "");
+  // A refusal of the request shows in the server's words.
+  routes["POST /api/standin/queue/m1m1m1m1/react"] = undefined;
+  await fire(part("m1m1m1m1", "react"), "click");
+  stray.length = 0;
+  assert.equal(said(part("m1m1m1m1", "kind-error")), "no route POST /api/standin/queue/m1m1m1m1/react");
+  assert.equal(said(part("m1m1m1m1", "react")), "React 👍");
+  // A reaction added marks the message done: the reply goes with it, and the next one shows.
+  routes["POST /api/standin/queue/m1m1m1m1/react"] = () => {
+    const m1 = agent.queue.find((e) => e.id === "m1m1m1m1");
+    const entry = agentDone("m1m1m1m1", { ...m1, waits: false, done_ms: AT });
+    return { reacted: true, entry, queue: agent.queue };
+  };
+  await fire(part("m1m1m1m1", "react"), "click");
+  assert.equal(toasts.at(-1), "Reacted with 👍 to Megan Bowen's message, and marked it done");
+  assert.deepEqual(posts().filter((r) => r.path.endsWith("/react")).map((r) => r.body),
+    [{ emoji: "thumbs-up" }, { emoji: "thumbs-up" }, { emoji: "thumbs-up" }]);
+  assert.deepEqual(rows(), ["m2m2m2m2", "m3m3m3m3", "m4m4m4m4"]);
+  assert.equal(S.standinState.selected, "m2m2m2m2", "the next message that waits shows");
+  assert.ok(cardOf("m2m2m2m2").contains(focused()));
+  assert.deepEqual(unsent(), [], "the reply went with the message");
+});
+
+atEachWidth("A held draft that sends no text shows its suggestion, not the model's advice, and offers no Send", async () => {
+  agentChanges("m2m2m2m2", (e) => ({
+    ...e, draft: { kind: "owner", why: "it asks you to commit to a date", answer: "Tell Adele you'll check.", topic: "release", sources: [] },
+    held_draft: { text: "Tell Adele you'll check.", topic: "release", sources: [] },
+  }));
+  await refresh();
+  await open("m2m2m2m2");
+  const draft = cardOf("m2m2m2m2").querySelector(".standin-draft");
+  assert.equal(said(draft.querySelector(".standin-draft-kind")), "Suggested: Only you can decide. It asks you to commit to a date.");
+  assert.ok(!said(draft).includes("Tell Adele"), "the advice isn't shown as an answer");
+  assert.equal(cardOf("m2m2m2m2").querySelector(".standin-draft-send"), null);
+  await press("m2m2m2m2", ".standin-answer");
+  assert.equal(part("m2m2m2m2", "text").value, "");
+  assert.ok(shows(part("m2m2m2m2", "kind")));
+  assert.equal(words(part("m2m2m2m2", "kind-body").querySelector("p")), "Suggested: Only you can decide.");
+  assert.deepEqual(part("m2m2m2m2", "kind-body").querySelectorAll("button").map(said), ["Draft a reply anyway"]);
+  assert.deepEqual(posts(), []);
+});
+
+atEachWidth("The stand-in's questions show with where each comes from; Draft again sends the answers given, Skip and draft none", async () => {
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  const asked = [
+    { question: "Which release does Nestor mean?", from: "Nestor Wilke in Design review" },
+    { question: "Are the notes final?", from: "Megan Bowen's earlier message" },
+  ];
+  drafts("m4m4m4m4",
+    { kind: "answer", why: "Nestor asks for a link", answer: "", questions: asked, kept_answers: [], sources: [] },
+    {
+      kind: "answer", why: "Nestor asks for a link", answer: "The 2.0 notes are in the wiki.", questions: [asked[1]],
+      kept_answers: [{ question: asked[0].question, from: "", answer: "The 2.0 release" }], sources: [],
+    },
+    { kind: "answer", why: "Nestor asks for a link", answer: "The notes are in the wiki.", sources: [] });
+  await fire(part("m4m4m4m4", "draft"), "click");
+  assert.equal(toasts.at(-1), "The stand-in asks you first: answer its questions, then Draft again");
+  const fields = replyOf("m4m4m4m4").children;
+  assert.ok(fields.indexOf(part("m4m4m4m4", "questions")) < fields.indexOf(part("m4m4m4m4", "text").parentNode));
+  assert.ok(shows(part("m4m4m4m4", "questions")));
+  assert.equal(said(part("m4m4m4m4", "questions").querySelector("legend")), "The stand-in's questions for you");
+  assert.deepEqual(questionsOf("m4m4m4m4"), [
+    { question: asked[0].question, answer: "", from: "From: Nestor Wilke in Design review" },
+    { question: asked[1].question, answer: "", from: "From: Megan Bowen's earlier message" },
+  ]);
+  assert.equal(focused(), part("m4m4m4m4", "question-0"), "focus goes to the first question");
+  assert.equal(part("m4m4m4m4", "question-0").getAttribute("aria-describedby"),
+    "standin-compose-m4m4m4m4-question-0-from standin-compose-m4m4m4m4-questions-hint");
+  // Draft again sends the answers given; the empty one stays open.
+  await type(part("m4m4m4m4", "question-0"), "  The 2.0 release ");
+  part("m4m4m4m4", "again").focus();
+  await fire(part("m4m4m4m4", "again"), "click");
+  assert.deepEqual(draftBodies()[1], { answers: [{ question: asked[0].question, answer: "The 2.0 release" }] });
+  assert.equal(part("m4m4m4m4", "text").value, "The 2.0 notes are in the wiki.");
+  assert.deepEqual(questionsOf("m4m4m4m4"), [
+    { question: asked[1].question, answer: "", from: "From: Megan Bowen's earlier message" },
+    { question: asked[0].question, answer: "  The 2.0 release ", from: null },
+  ], "a question answered stays, with its answer, to change");
+  assert.equal(focused(), part("m4m4m4m4", "text"));
+  assert.equal(toasts.at(-1), "Drafted your answer: read it before you send it");
+  // Skip and draft drafts an answer without them.
+  await fire(part("m4m4m4m4", "skip"), "click");
+  assert.deepEqual(draftBodies()[2], { kind: "answer" });
+  assert.equal(part("m4m4m4m4", "text").value, "The notes are in the wiki.");
+  assert.ok(shows(part("m4m4m4m4", "questions")), "a draft that says nothing of questions keeps them");
+});
+
+atEachWidth("The stand-in's open questions and your kept answers come back with the message after a reload", async () => {
+  agentChanges("m4m4m4m4", (e) => ({
+    ...e,
+    questions: [{ question: "Are the notes final?", from: "Megan Bowen's earlier message" }],
+    kept_answers: [{ question: "Which release does Nestor mean?", answer: "The 2.0 release" }],
+  }));
+  await refresh();
+  // A reload: no reply is kept on the page.
+  vm.runInContext("standinComposers.clear();", sandbox);
+  S.renderStandinQueue();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  assert.deepEqual(questionsOf("m4m4m4m4"), [
+    { question: "Are the notes final?", answer: "", from: "From: Megan Bowen's earlier message" },
+    { question: "Which release does Nestor mean?", answer: "The 2.0 release", from: null },
+  ]);
+  assert.ok(shows(part("m4m4m4m4", "questions")));
+  assert.deepEqual(posts(), []);
+});
+
+atEachWidth("Clearing a kept answer opens its question again, and each answer box takes what Draft takes", async () => {
+  const kept = "Which release does Nestor mean?";
+  agentChanges("m4m4m4m4", (e) => ({ ...e, questions: [], kept_answers: [{ question: kept, answer: "The 2.0 release" }] }));
+  await refresh();
+  vm.runInContext("standinComposers.clear();", sandbox);
+  S.renderStandinQueue();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  assert.equal(part("m4m4m4m4", "question-0").getAttribute("maxlength"), "1000", "the agent takes at most 1,000 characters an answer");
+  drafts("m4m4m4m4", { kind: "owner", why: "Waits for your answer", answer: "", questions: [{ question: kept, from: "the question" }], kept_answers: [], sources: [] });
+  await type(part("m4m4m4m4", "question-0"), "");
+  await fire(part("m4m4m4m4", "again"), "click");
+  assert.deepEqual(draftBodies(), [{ answers: [{ question: kept, answer: "" }] }], "the cleared answer is sent empty, so the agent drops it");
+  assert.deepEqual(questionsOf("m4m4m4m4"), [{ question: kept, answer: "", from: "From: the question" }], "the old answer doesn't come back");
+});

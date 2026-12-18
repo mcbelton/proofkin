@@ -251,6 +251,27 @@ pub struct Entry {
     /// any other entry, and in entries logged before the log kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_by: Option<Held>,
+    /// For a question waiting in the queue, the questions the stand-in's draft asked the owner
+    /// about it, oldest first, each with the owner's answer once given (see
+    /// [`super::drafting`]); kept across drafts until the question is answered or done, then
+    /// dropped (see [`keep_asked`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_owner: Vec<AskedOwner>,
+}
+
+/// A question the stand-in's draft asked the owner about a message in the queue, before
+/// drafting a response to it (see [`super::drafting`]), and the owner's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedOwner {
+    /// The question, on one line.
+    pub question: String,
+    /// The message it comes from, as the draft's prompt shows it, like `[before] Megan
+    /// Bowen`, or `the question`; empty for a question the owner gave.
+    #[serde(default)]
+    pub from: String,
+    /// The owner's answer, their own words; none while the question is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
 }
 
 /// The owner's mark on an answer the stand-in gave (see [`mark`]).
@@ -384,6 +405,7 @@ impl Entry {
                 .as_ref()
                 .and_then(|draft| draft.held_by.clone())
                 .map(redacted_held),
+            asked_owner: Vec::new(),
         }
     }
 
@@ -889,6 +911,26 @@ pub(super) fn add_model_use(profile: &Profile, id: &str, used: &ModelUse) -> Res
     })
 }
 
+/// Keeps `asked`, the questions a draft asked the owner about the question `id` in
+/// `profile`'s queue and the owner's answers (see [`Entry::asked_owner`]), with secrets
+/// redacted, in place of those it had; nothing for a question already done, whose questions
+/// are dropped. Returns the entry as changed.
+pub(super) fn keep_asked(profile: &Profile, id: &str, asked: &[AskedOwner]) -> Result<Entry> {
+    change(profile, id, |entry| {
+        if entry.done.is_none() {
+            entry.asked_owner = asked
+                .iter()
+                .map(|asked| AskedOwner {
+                    question: redacted(&asked.question),
+                    from: redacted(&asked.from),
+                    answer: asked.answer.as_deref().map(redacted),
+                })
+                .collect();
+        }
+        Ok(())
+    })
+}
+
 /// Changes the draft held for the owner in the entry `id` of `profile`'s stand-in log with
 /// `edit`, holding the log's lock, then redacts secrets from what it changed. Fails for an
 /// entry without a draft. Returns the entry as changed; when `edit` fails, nothing is saved.
@@ -968,7 +1010,8 @@ pub(super) fn all(profile: &Profile) -> Result<Vec<Entry>> {
 }
 
 /// Changes the entry `id` (trimmed) in `profile`'s stand-in log with `edit`, holding the log's
-/// lock. Returns it as changed; when `edit` fails, nothing is saved.
+/// lock; an entry it leaves done (answered or marked done) drops the questions its drafts
+/// asked the owner. Returns it as changed; when `edit` fails, nothing is saved.
 fn change(
     profile: &Profile,
     id: &str,
@@ -987,6 +1030,9 @@ fn change(
         .find(|entry| entry.id == id)
         .ok_or_else(missing)?;
     edit(entry)?;
+    if entry.done.is_some() {
+        entry.asked_owner.clear();
+    }
     let entry = entry.clone();
     write(&path, &entries)?;
     Ok(entry)

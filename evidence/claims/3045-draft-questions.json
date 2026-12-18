@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-DRAFT-QUESTIONS",
+      "area": "stand-in",
+      "claim": "Where the conversation leaves something only the owner can say, such as a guess about what they did, a draft of the owner's answer to a question in the stand-in's queue asks the owner up to 3 short questions first, each naming the message it comes from (the question itself when the model names none), each once, and gives no draft text, with the kind owner, whatever text the model wrote (#3045). The questions are kept with the question in the stand-in's log. Draft a reply anyway asks no questions, dropping any the model gives, and drafts the written answer.",
+      "tests": [
+        "lib::standin::drafting::a_guess_about_what_the_owner_did_gives_questions_naming_their_messages_and_no_text",
+        "lib::standin::drafting::draft_a_reply_anyway_asks_no_questions"
+      ]
+    },
+    {
+      "id": "STANDIN-DRAFT-OWNER-ANSWERS",
+      "area": "stand-in",
+      "claim": "The owner's answers to a draft's questions go to the model in a section of their own as the owner's facts, after the thread and the material, which stay data, each question in an envelope of its own; the next draft can confirm the answer and cite it as a source of kind owner. An empty answer leaves its question open: the prompt lists it as unanswered and never to be guessed. The answers stay with the question across reloads of the queue, and a failed send, and are dropped once it is answered or done. POST /api/standin/queue/{id}/draft takes them as answers, a list of {question, answer}, and returns them, as does the queue listing: kept_answers for the answered ones and questions for those still open. Too many answers, one naming no question, too long a question or answer, and answers of another shape are refused naming the field answers, without asking the model and changing nothing.",
+      "tests": [
+        "lib::standin::drafting::with_the_owners_answer_the_next_draft_confirms_it_citing_their_answer",
+        "lib::standin::drafting::an_empty_answer_leaves_its_question_open",
+        "lib::standin::drafting::the_answers_survive_a_reload_and_are_dropped_once_the_question_is_done",
+        "lib::standin::drafting::answers_with_no_question_or_too_long_are_refused",
+        "ui::the_standin_api_drafts_with_the_owners_answers_and_lists_them_with_the_question"
+      ]
+    }
+  ]
+}

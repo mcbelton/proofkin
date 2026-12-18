@@ -1159,9 +1159,18 @@ fn with_writing(value: &mut Value) {
 /// [`teams_html::question_html`]), for the reading pane to show inert, or null for a question
 /// in plain text; and the stand-in's draft answer when it still waits for the owner
 /// (`held_draft`: its `text`, its sanitized Teams HTML `html`, which Send posts, its `topic`
-/// and `sources`), which the answer dialog opens with.
+/// and `sources`), which the answer dialog opens with; and the questions the stand-in's drafts
+/// asked the owner about it (see [`drafting`]), those still open (`questions`, each with
+/// `question` and `from`) and those answered (`kept_answers`, each with its `answer`), for the
+/// dialog to refill.
 fn entry_of(entry: &Entry, now: u64) -> Value {
     let mut value = json!(entry);
+    let (kept, open): (Vec<_>, Vec<_>) = entry
+        .asked_owner
+        .iter()
+        .partition(|asked| asked.answer.is_some());
+    value["questions"] = json!(open);
+    value["kept_answers"] = json!(kept);
     value["question_shown"] = json!(entry.question_shown());
     value["question_html"] = json!(
         entry
@@ -1363,24 +1372,39 @@ pub(super) async fn queue_context(
 }
 
 /// Drafts the owner's answer to the question `id` waiting in the queue with the stand-in's
-/// model, `{"note", "text", "context"}` all optional, as `proofkin standin queue draft <id>`
-/// does (see [`drafting`]): from the question, understood with its thread, the topic's
+/// model, `{"note", "text", "context", "kind"}` all optional, as `proofkin standin queue draft
+/// <id>` does (see [`drafting`]): from the question, understood with its thread, the topic's
 /// knowledge, its searches and MCP tools, and the owner's earlier answers, as `note` asks; or,
 /// given `text` and `note`, rewrites the text as the note asks. `context` is the owner's
 /// choice of what it reads (`off`, `left_out` and `added`, see [`drafting::context`]'s keys).
-/// One call of the stand-in's model, on the running agent's executor when it runs that
-/// provider (else one started for the draft). Nothing is sent. Answers the draft (`text`,
-/// `sources`, each with `shown`, `left_out`, `used`, `model` and `model_use`). Refuses what
-/// can't be drafted, in its words, naming the field (`id`, `note`, `text`, `context`, or
-/// `never` for a question about a subject the stand-in never answers), without asking the
-/// model; a model call that fails is answered 502 with its error, changing nothing.
+/// `kind`, only `"answer"`, asks for a written answer whatever kind of response the message
+/// needs (Draft a reply anyway), and asks the owner no questions. `answers`, a list of
+/// `{"question", "answer"}`, gives the owner's answers to the questions drafts asked them
+/// (see [`drafting::Answering`]): kept with the question until it is answered or done, and
+/// given to the model as the owner's own facts; an empty answer leaves its question open. One
+/// call of the stand-in's model, on the running agent's executor when it runs that provider
+/// (else one started for the draft). Nothing is sent.
+/// Answers the suggestion: its `kind` (answer, confirm, ack, react, fyi or owner, see
+/// [`drafting::Kind`]), `why` in one line, the `emoji` of a react (with `emoji_shown`, the
+/// character, and `emoji_means`), and the draft (`answer`, also as `text`, empty for a kind
+/// that sends no text and while it asks questions), the questions for the owner still open
+/// (`questions`, each with `question` and `from`, the message it comes from) and the answers
+/// kept (`kept_answers`, each with its `answer` too), its `sources`, each with `shown`,
+/// `left_out`, `used`, `model` and `model_use`. Refuses what can't be drafted, in its words,
+/// naming the field (`id`, `note`, `text`, `context`, `kind`, `answers`, or `never` for a
+/// question about a subject the stand-in never answers), without asking the model; a model
+/// call that fails is answered 502 with its error, changing nothing.
 pub(super) async fn queue_draft(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let body = object("draft", &body)?;
-    only("draft", body, &["note", "text", "context"])?;
+    only(
+        "draft",
+        body,
+        &["note", "text", "context", "kind", "answers"],
+    )?;
     let given = |field: &str| -> Result<Option<String>, ApiError> {
         match body.get(field) {
             None | Some(Value::Null) => Ok(None),
@@ -1388,6 +1412,17 @@ pub(super) async fn queue_draft(
         }
     };
     let (note, text) = (given("note")?, given("text")?);
+    let written = match given("kind")? {
+        None => false,
+        Some(kind) if drafting::Kind::of(&kind) == Some(drafting::Kind::Answer) => true,
+        Some(_) => {
+            return Err(refused(
+                "kind",
+                "kind is \"answer\", to draft a written answer whatever the message needs, or \
+                 left out",
+            ));
+        }
+    };
     let choice = match body.get("context") {
         None | Some(Value::Null) => crate::draft_context::Choice::default(),
         Some(given) => serde_json::from_value(given.clone()).map_err(|e| {
@@ -1398,11 +1433,22 @@ pub(super) async fn queue_draft(
         })?,
     };
     choice.check().map_err(|why| refused("context", why))?;
+    let answers: Vec<drafting::Answering> = match body.get("answers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(given) => serde_json::from_value(given.clone()).map_err(|e| {
+            refused(
+                "answers",
+                format!("answers is a list of {{\"question\", \"answer\"}}, each text: {e}"),
+            )
+        })?,
+    };
     let profile = s.profile_now();
     let now = crate::runs::unix_now();
     let request = drafting::request(&profile, &id, note.as_deref(), text.as_deref(), now)
+        .and_then(|request| request.answering(answers))
         .map_err(draft_refusal)?
         .choosing(choice);
+    let request = if written { request.written() } else { request };
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let drafted = match (standin.answerer(&profile), &s.executor) {
         (Ok(answerer), Some(executor)) if executor.providers().contains(&answerer.provider) => {
@@ -1425,6 +1471,68 @@ pub(super) async fn queue_draft(
         }
     }
     answer["model_use"]["shown"] = json!(drafted.model_use.describe());
+    answer["answer"] = json!(drafted.text);
+    if let Some(emoji) = drafted.emoji {
+        answer["emoji_shown"] = json!(emoji.character());
+        answer["emoji_means"] = json!(emoji.means());
+    }
+    Ok(Json(answer))
+}
+
+/// Reacts to the question `id` waiting in the queue instead of replying, with `{"emoji",
+/// "why"}` both optional (see [`answers::react`]): `emoji` (the character, such as "👍", or
+/// its name, such as "thumbs-up", one of the stand-in's reactions) is the draft's suggestion
+/// the owner chose; without it, the reaction the stand-in suggested for the question. It adds
+/// the reaction to the question's Teams message through Work IQ as the owner, logs it on the
+/// entry, where the digest counts it, and marks the question done. Where Work IQ refuses
+/// reactions, nothing is added: the reaction stays a suggestion and the question waits.
+/// Refuses what can't be done as asked, in its words, naming the field (`id`, `emoji`, `why`
+/// or `react`), changing nothing; a reaction that fails otherwise is logged and answered 502,
+/// naming `react`. Answers whether it was added (`reacted`), why not (`why`), the entry as
+/// changed (`entry`) and the queue now.
+pub(super) async fn queue_react(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, ApiError> {
+    let body = body.map_or(Value::Null, |Json(body)| body);
+    let (emoji, why) = match &body {
+        Value::Null => (None, None),
+        body => {
+            let body = object("react", body)?;
+            only("react", body, &["emoji", "why"])?;
+            let given = |field: &str| -> Result<Option<String>, ApiError> {
+                match body.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(given) => Ok(Some(self::text(field, given)?)),
+                }
+            };
+            let emoji = match given("emoji")? {
+                None => None,
+                Some(emoji) => Some(drafting::emoji_of(&emoji).ok_or_else(|| {
+                    refused(
+                        "emoji",
+                        "emoji is one of the stand-in's reactions: 👀, 👍, ✅, 🙏 or 🎉",
+                    )
+                })?),
+            };
+            (emoji, given("why")?)
+        }
+    };
+    let profile = s.profile_now();
+    let now = crate::runs::unix_now();
+    let connect = || answers::connect(&profile);
+    let reacting = answers::react(&profile, &id, emoji, why.as_deref(), connect, now)
+        .await
+        .map_err(refusal_of)?;
+    let mut answer = json!({
+        "reacted": reacting.reacted,
+        "entry": entry_of(&reacting.entry, now),
+        "queue": queue_of(&profile, now)?,
+    });
+    if let Some(why) = reacting.why {
+        answer["why"] = json!(why);
+    }
     Ok(Json(answer))
 }
 

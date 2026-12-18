@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-DRAFT-CLEARED-ANSWER-UI-3045",
+      "area": "stand-in",
+      "claim": "In the Stand-in's answer reply (issue #3045, ui/standin.js, tests/standin_reply.test.cjs, each case at a desktop width and at 390 px, every request stubbed), clearing an answer the agent kept for one of the stand-in's questions and pressing Draft again sends that question with an empty answer, so the agent opens it again and the old answer doesn't come back in its box; each answer box takes at most 1,000 characters, as Draft's answers do.",
+      "tests": [
+        "ui::clearing_a_kept_standin_answer_opens_its_question_again"
+      ]
+    }
+  ]
+}

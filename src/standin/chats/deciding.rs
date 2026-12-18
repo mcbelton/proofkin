@@ -458,7 +458,7 @@ impl NotPosted {
     }
 
     /// Whether the tenant's Work IQ refused the post (HTTP 403).
-    fn refused(self) -> bool {
+    pub(in crate::standin) fn refused(self) -> bool {
         matches!(self.failure, Failure::Policy | Failure::Status(403))
     }
 
@@ -561,6 +561,25 @@ pub(super) async fn post_reaction(
     let change = reactions::set_reaction(&asked.chat, asked.thread.as_ref(), &asked.id, emoji)
         .ok_or(NotPosted::of(Failure::Failed))?;
     post_change(client, &context, &change).await.map(|_| ())
+}
+
+/// Adds `emoji` to the message `message` in the chat `chat`, or in `thread` of the channel
+/// `chat`, as [`post_reaction`] adds one, but as a command the owner gives (on the profile's
+/// budget): their choice to react to a question in the queue instead of replying (see
+/// [`super::super::answers::react`]). It is sent once and never retried.
+pub(in crate::standin) async fn post_owner_reaction(
+    client: Option<&Client>,
+    chat: &str,
+    thread: Option<&Thread>,
+    message: &str,
+    emoji: Emoji,
+) -> Result<(), NotPosted> {
+    let client = client.ok_or(NotPosted::of(Failure::Connect))?;
+    let change = reactions::set_reaction(chat, thread, message, emoji)
+        .ok_or(NotPosted::of(Failure::Failed))?;
+    post_change(client, &CallContext::command(), &change)
+        .await
+        .map(|_| ())
 }
 
 /// Posts `body` in `thread` of the channel `channel`, with Work IQ's `create_entity`

@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-DRAFT-KIND",
+      "area": "stand-in",
+      "claim": "A draft of the owner's answer to a question in the stand-in's queue names first the kind of response the message needs (answer, confirm, ack, react, fyi or owner) with a one-line why, the emoji for react (one of the stand-in's reactions, given as the character or its name), and text only for answer, confirm and ack (#3044). The prompt lists the kinds and the reactions, and says advice about whether to reply goes in why, never in the answer: text the model wrote for fyi, react or owner is dropped, an unknown kind without text and a reaction outside the set are left to the owner, and a draft without a kind but with text is an answer. queue draft prints the suggestion first, and for a kind without text says to mark the question done, which takes it out of the queue. Draft a reply anyway (kind answer in the request) tells the model the owner chose to reply in writing; where the model still suggests fyi, the draft stays fyi with no text, whatever the model wrote in its answer, and its why says the model wrote no reply.",
+      "tests": [
+        "lib::standin::drafting::an_fyi_message_gets_fyi_no_text_and_can_be_marked_done",
+        "lib::standin::drafting::thanks_that_worked_gets_a_thumbs_up_reaction",
+        "lib::standin::drafting::a_request_to_confirm_in_writing_gets_confirm_with_its_text",
+        "lib::standin::drafting::a_real_question_gets_answer",
+        "lib::standin::drafting::a_message_that_says_someone_will_look_gets_fyi_or_ack_never_advice",
+        "lib::standin::drafting::advice_in_the_answer_with_kind_fyi_is_shown_as_fyi_with_an_empty_answer"
+      ]
+    },
+    {
+      "id": "STANDIN-QUEUE-REACT",
+      "area": "stand-in",
+      "claim": "The owner reacts to a question in the stand-in's queue instead of replying, through POST /api/standin/queue/{id}/react, on the owner's page only: the chosen emoji (or the one the stand-in suggested) is added to the question's Teams message once with Graph's setReaction through Work IQ, logged on the entry, where the digest counts reactions, and the question is marked done. Where Work IQ refuses it (403), or refused reactions before, the reaction is logged as a suggestion saying why, the question still waits, and later reactions send nothing. An emoji outside the stand-in's set, no emoji where none was suggested, a peer's question, one that doesn't wait and an unknown field are refused naming the field, changing nothing.",
+      "tests": [
+        "lib::standin::answers::react_posts_the_reaction_or_keeps_the_suggestion_where_refused_and_logs_it",
+        "ui::the_standin_api_reacts_to_a_queued_question_or_keeps_the_suggestion_where_refused"
+      ]
+    }
+  ]
+}
