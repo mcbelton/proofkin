@@ -250,7 +250,7 @@ const tick = async () => {
 const card = (id) => $(`[data-chat-action="${id}"]`);
 const turns = () => $("#ask-feed").querySelectorAll(".ask-turn");
 const steps = (turn) => turn.querySelectorAll(".chat-action").map((c) => c.getAttribute("data-chat-action"));
-const badge = (id) => card(id).querySelector(".chat-action-top .status").textContent;
+const badge = (id) => card(id).querySelector(".chat-action-top .tag").textContent;
 const rows = (id) => {
   const change = card(id).querySelector("dl.chat-action-change");
   const terms = change.querySelectorAll("dt");

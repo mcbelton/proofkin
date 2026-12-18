@@ -719,6 +719,8 @@ pub(super) fn standalone_task(
         asked_again: None,
         restart: None,
         retry: None,
+        outcome: None,
+        cancelling: false,
     }
 }
 
@@ -739,6 +741,7 @@ pub(super) fn finish_task(shared: &Shared, id: u64, settled: Settled) {
             }
             Err(e) => {
                 t.status = "failed";
+                t.outcome = Some(Status::of_error(&e));
                 t.output = Some(format!("{e:#}"));
             }
         }
@@ -1018,6 +1021,7 @@ pub(super) async fn cancel_running(
         }
     };
     if let Some(mut saved) = saved {
+        mark_cancelling(shared, id);
         // Wait for the runner to save the evidence and link the tasks before acknowledging.
         let end = saved
             .wait_for(Option::is_some)
@@ -1047,6 +1051,27 @@ pub(super) async fn cancel_running(
 pub(super) fn cancelled_by(shared: &Shared, by: &str, why: Option<&str>) -> String {
     let who = if by == shared.agent.name() { "you" } else { by };
     crate::plan::cancellation_text(who, why)
+}
+
+/// A cancel of the plan task `id` belongs to (or is) was asked for: its unfinished tasks say
+/// Cancelling until its runner has told their peers to stop and they end (#2620).
+fn mark_cancelling(shared: &Shared, id: u64) {
+    let ids: Vec<u64> = {
+        let tasks = shared.tasks.lock().unwrap();
+        let plan = tasks
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.plan)
+            .unwrap_or(id);
+        tasks
+            .iter()
+            .filter(|t| !t.finished() && (t.id == id || t.plan == Some(plan)))
+            .map(|t| t.id)
+            .collect()
+    };
+    for id in ids {
+        shared.update_task(id, |t| t.cancelling = true);
+    }
 }
 
 /// The finished plans and tasks `DELETE /api/tasks` clears, by ID: a plan with all its
@@ -1288,6 +1313,58 @@ mod tests {
             .unwrap();
         forget_images_of_others(&store, &[task(12, "done", None)]);
         assert_eq!(store.messages().unwrap(), ["12"]);
+    }
+
+    /// Issue #2620: the page gets each task's `state` in the closed set of statuses: a step
+    /// that waits while its plan is paused is Paused, one whose owner gives its approval needs
+    /// them, one whose plan's cancel was asked for is Cancelling until it ends, and a failed
+    /// task whose peer went away lost contact.
+    #[test]
+    fn a_tasks_state_tells_paused_needs_you_cancelling_and_lost_contact_apart() {
+        let state = |t: &TaskView| serde_json::to_value(t).unwrap()["state"].clone();
+        let pause = PauseView {
+            by: "boss".into(),
+            at_ms: 1,
+        };
+        let paused = TaskView {
+            paused: StepPauses {
+                plan: Some(pause.clone()),
+                ..Default::default()
+            },
+            ..task(1, "waiting", Some(10))
+        };
+        assert_eq!(state(&paused), "paused");
+        assert_eq!(serde_json::to_value(&paused).unwrap()["status"], "waiting");
+        let running = TaskView {
+            paused: paused.paused.clone(),
+            ..task(2, "running", Some(10))
+        };
+        assert_eq!(state(&running), "running", "a running step runs on");
+        assert_eq!(state(&task(3, "skipped", Some(10))), "skipped");
+
+        let approval = |owner| TaskView {
+            approval: true,
+            approval_wait: Some(ApprovalWait::Answer { owner }),
+            ..task(4, "waiting", Some(10))
+        };
+        assert_eq!(state(&approval(true)), "needs_you");
+        assert_eq!(state(&approval(false)), "waiting");
+
+        let mut cancelling = TaskView {
+            cancelling: true,
+            ..task(5, "running", Some(10))
+        };
+        assert_eq!(state(&cancelling), "cancelling");
+        cancelling.status = "cancelled";
+        assert_eq!(state(&cancelling), "cancelled");
+
+        let mut gone = task(6, "running", None);
+        gone.status = "failed";
+        gone.outcome = Some(Status::of_error(&anyhow::Error::new(
+            crate::agent::PeerGone("w1 is not connected".into()),
+        )));
+        assert_eq!(state(&gone), "lost_contact");
+        assert_eq!(state(&task(7, "failed", None)), "failed");
     }
 
     fn resume_step(

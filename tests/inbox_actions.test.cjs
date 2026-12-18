@@ -843,7 +843,8 @@ const PR_REVIEW = {
   assert.equal(follows().querySelector("ul").getAttribute("aria-labelledby"), "inbox-handler-item-pr-review-follows-h");
   assert.deepEqual(follows().querySelectorAll("[data-follow]").map((li) => li.dataset.follow), ["5e6f7a8b"]);
   assert.equal(words(followed().querySelector(".inbox-follow-what")), `Pull request ${APP}#12, until its pull request is approved`);
-  assert.equal(words(followed().querySelector(".status")), "Following");
+  assert.equal(words(followed().querySelector(".status")), "Waiting");
+  assert.equal(words(followed().querySelector(".status-detail")), "Following");
   assert.deepEqual(followed().querySelectorAll("p").filter((p) => p.textContent).map(words), [
     "1 of 5 runs · 3 looks · looks next at 5000 · last looked at 4000 · stops by at 2000000", "Its review of head 4f2a9c1 runs on #devboxes.",
   ]);

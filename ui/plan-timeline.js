@@ -22,6 +22,10 @@ const planTimeline = (() => {
     skipped: "Skipped",
     cancelled: "Cancelled",
     resumed: "Resumed",
+    timed_out: "Timed out",
+    lost_contact: "Lost contact",
+    needs_you: "Needs you",
+    cancelling: "Cancelling…",
   };
   /// What a wait of each kind (a step card's waits[].kind, docs/plan-view-data.md) is for, as
   /// said after how long it lasted: "5 min for a free slot".
@@ -40,7 +44,7 @@ const planTimeline = (() => {
     other: "for something else",
   };
   /// The statuses of a step that hasn't ended: its bar goes on to now.
-  const GOING = new Set(["waiting", "running", "paused"]);
+  const GOING = new Set(["waiting", "running", "paused", "needs_you", "lost_contact", "cancelling"]);
   /// The least time a plan that goes is drawn over (ms), so that one that just started doesn't
   /// stretch its first seconds over the whole width.
   const LEAST = 60_000;
@@ -114,7 +118,7 @@ const planTimeline = (() => {
       });
     }
     const took = going ? `${soFar(to - from)} so far` : ended != null ? spanText(to - from) : "";
-    const label = [word, s.peer, took, status === "failed" ? s.failure : "", waitWords(waits)].filter(Boolean).join(" · ");
+    const label = [word, s.peer, took, ["failed", "timed_out", "lost_contact"].includes(status) ? s.failure : "", waitWords(waits)].filter(Boolean).join(" · ");
     return {
       id,
       status,

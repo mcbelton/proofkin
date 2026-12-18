@@ -108,7 +108,7 @@ function workerNode(w) {
       text: workerState.profile ? `digital worker of ${workerState.profile}` : undefined,
     }, workerOnline(w)),
     el("div", { class: "who" },
-      el("span", { class: "worker-head" }, el("span", { class: "name", text: w.name }), el("span", { class: `status ${kind}`, text })),
+      el("span", { class: "worker-head" }, el("span", { class: "name", text: w.name }), el("span", { class: `tag ${kind}`, text })),
       workerOnline(w) && w.paused ? el("span", { class: "role", text: "Paused: not taking new work" }) : null,
       w.role ? el("span", { class: "role", text: w.role }) : null,
       release ? el("span", { class: "sub", text: `Runs release ${release.version} of factory agent ${release.agent}${release.state === "running" ? "" : ` (${release.state})`}` }) : null,

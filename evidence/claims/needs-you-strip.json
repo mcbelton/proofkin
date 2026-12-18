@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "NEEDS-YOU-STRIP",
+      "area": "web ui",
+      "claim": "The web UI pins a Needs you strip at the top of the tasks pane, above the approvals, the Inbox and Tasks (#2619), headed \"N need you\". It lists what waits on the owner: approvals waiting for them (sign-offs, peers' pull request approvals, knowledge shares), merge holds and merges the boss left to them, pull request steps that need a person, and Inbox requests waiting for an answer, an Inbox action's sign-off or a practice draft's grade. A step's own sign-off is listed once, as its approval. What failed, timed out, lost contact or ended, and requests done elsewhere, ignored or snoozed, aren't listed. Sign-offs and merges come first, then questions, then grading, each oldest first; past five, the rest fold under \"N more\". Each row says what, where, why and since when, with the Needs you chip of the closed set and never Failed; its button goes to the step in Tasks, the approval's card or the request in the Inbox. It has no dismiss and no collapse: a row stays until what it names is resolved, and the strip hides with the last. A status line outside the strip says what entered and left it. Each approval request carries when it was asked (asked_ms), so its row says since when it waits.",
+      "tests": [
+        "ui::the_needs_you_strip_lists_what_waits_on_the_owner_and_nothing_that_failed",
+        "ui::the_needs_you_strip_says_what_where_why_and_since_when_and_stays_until_resolved",
+        "ui::the_layout_controls_are_buttons_that_change_show_and_save_the_layout",
+        "lib::agent::knowledge_shares::a_knowledge_approval_says_since_when_it_waits",
+        "lib::agent::peer_approvals::asked_approvals_wait_for_the_owner_and_turning_approving_off_declines_them"
+      ]
+    }
+  ]
+}

@@ -198,23 +198,49 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
     the rest are. `tests/button_icons.test.cjs` fails on a name the stylesheet doesn't draw
     (which would show a filled square), on an icon nothing uses, and on an icon on a words-only
     button.
-- **Status chips** (`.status`): Running, Waiting, Done or Passed, Failed, Paused or
-  Skipped, Cancelled. Text always, color second. Running means work happens for it now
-  (a model or a check). A step that hasn't started says Waiting in gray. When a step
-  is underway but only waits, its badge and the chip's accessible name say what it waits
-  for: teal for GitHub, the merge, a retry, another peer, or a free slot; amber for a
-  person or a sign-off. The badge's tooltip keeps the details.
+- **Status chips** (`.status`, drawn only by `statusNode()` in `ui/app/12-status.js`): each
+  is an icon and its status's word, in its color. Text always, color second. Running means
+  work happens for it now (a model or a check). A step that hasn't started says Waiting in
+  gray. When a step is underway but only waits, the words beside its chip
+  (`.status-detail`) say what it waits for: GitHub, the merge, a retry, another peer, or a
+  free slot. The chip's tooltip keeps the details. A label that isn't a status (a check's
+  result, a kind, an access level) is a `.tag`, never a `.status`.
   - **One closed vocabulary.** Keep what a part is doing (its lifecycle: Waiting, Running,
     Paused) apart from how it ended (its outcome: Done, Failed, Skipped, Cancelled), with one
     word, one icon and one color per state, the same on a card, the summary strip, the graph
     and the feed. A new word is a new state, never a synonym: two words make the owner wonder
-    whether they are two states. *To follow:* Paused (it
-    resumes) and Skipped (it won't run) share a chip today; give them their own, and add
-    **Needs you**, **Timed out**, **Cancelling** and **Lost contact**. Lost contact is never
-    Failed: the work may be running still, and calling it failed invites a second run.
+    whether they are two states. The server gives each task, graph step and run summary its
+    `state` in this set (`src/status.rs`), and a run's steps rolled up as `{worst, text}`;
+    the page defines it once (`statusSet()` in `ui/app/12-status.js`), worst first:
+
+    | State | Word | Icon | Color | It means |
+    |---|---|---|---|---|
+    | `failed` | Failed | ✕ | danger | It ended with an error of its own. |
+    | `timed_out` | Timed out | ◔ | danger | Its `timeout=` stopped it. Never shown as Failed. |
+    | `lost_contact` | Lost contact | ↯ | warn | Its peer went away (the connection dropped, or it stopped or went offline), and the work may be running still. Never shown as Failed. |
+    | `needs_you` | Needs you | ! | warn | It waits for its owner: a sign-off, a person's look at its pull request, a merge left to them, a question. |
+    | `cancelling` | Cancelling… | ◌ | warn | A stop was asked for and the peers running its work haven't all confirmed it. |
+    | `paused` | Paused | ‖ | warn | It doesn't run now and resumes: its owner paused it or its plan, or it waits for its peer to resume. |
+    | `running` | Running | ▸ | accent | Work happens for it now (a model or a check). |
+    | `waiting` | Waiting | ⋯ | gray | It hasn't started, or it is underway but only waits (GitHub, a slot, a peer). |
+    | `resumed` | Resumed | ↻ | info | The page's own: a later run of its plan took the step up. |
+    | `cancelled` | Cancelled | ⊘ | warn | A person or its plan stopped it. |
+    | `skipped` | Skipped | » | gray | It won't run: a step it needed didn't succeed. |
+    | `done` | Done | ✓ | success | It finished. |
+
+    Paused (it resumes) and Skipped (it won't run) are two chips. Timed out and Lost contact
+    are never Failed: lost contact means the work may be running still, and calling it failed
+    invites a second run. The chip's tooltip keeps the details. In forced colors a chip keeps
+    its icon, its word and a border: the text and the icon stay when the colors go. The
+    status in Tasks, the feed, the Inbox and the step and plan cards is always this chip. The
+    UX check's rule 7 (`e2e/ux/status-vocabulary.mjs`) gates: it fails a chip whose state
+    isn't in the set, whose words aren't its state's word or whose icon isn't its state's, a
+    word drawn in two colors or with two icons on one screen, and two words sharing an icon.
   - **Roll up to the worst child, in words, most severe first.** A plan's card says "1 failed
-    · 2 need sign-off · 5 done", not "Running" because one part is. A count with no word,
-    or only a color, says nothing to a screen reader or a colorblind owner.
+    · 2 need you · 5 done", not "Running" because one part is (`statusRollUp()` on the page,
+    `roll_up()` in `src/status.rs` on the server). The parts are counted in the table's
+    order, worst first. A count with no word, or only a color, says nothing to a screen reader
+    or a colorblind owner.
   - **Failures first, recovery beside them.** A plan that finished or paused opens with its
     failed and needs-action steps expanded and the passed ones collapsed. Each failed step
     shows its error, one recovery button and a link to itself, so the owner can paste it to
@@ -225,11 +251,11 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
     keeps moving can't be read, and one that keeps the wheel traps the page.
   - **Cancel, Hold and Re-run are staged.** Say what stops and what is kept, and offer the
     gentler option first (**Hold** before **Cancel**). A stop that has to reach several
-    peers reads "Cancelling…" per part until each confirms, names those still stopping, and
-    offers **Force stop** after a stated time. Resume says what it keeps: "Resume from
-    step 4 · 3 finished steps kept". Why: a stop that says "Cancelled" while a peer still works
-    invites a second run. *To follow:* the per-part "Cancelling…" and **Force
-    stop**.
+    peers reads "Cancelling…" (its status chip) until each confirms, names those still
+    stopping, and offers **Force stop** after a stated time. Resume says what it keeps:
+    "Resume from step 4 · 3 finished steps kept". Why: a stop that says "Cancelled" while a
+    peer still works invites a second run. *To follow:* naming the parts still stopping, and
+    **Force stop**.
   - **An approval gate shows its policy, its reason, its consequence and its lifecycle
     before its buttons.** Name the buttons by their outcome ("Approve and merge"), show a
     deadline or "no deadline", and then say "Timed out" when it
@@ -582,11 +608,15 @@ what the page shows true, still while someone reads it, and honest when it can't
   comes from `busyButton()` and stays the same across retries until one succeeds. The agent
   acts once for a key: a repeat with it gets the first answer, and one sent while the first
   still runs is refused with 409 (`src/ui/idempotency.rs`).
-- **Needs you is a state of its own.** *To follow:* work that waits for the owner is pinned
-  above everything else, says in itself what it is, where, why, since when and what to
-  decide, and can't be dismissed until it is resolved. Tasks groups it under **Needs you**
-  today; the follow-up makes it a lifecycle state and a strip. Why: what waits for the owner
-  is the one thing the page must not let them miss.
+- **Needs you is a state of its own.** Its chip says **Needs you** wherever the work waits for
+  the owner. The **Needs you** strip (`ui/app/27-needs-you.js`, #2619) pins it at the top of
+  the tasks pane, above the approvals, the Inbox and Tasks, headed "N need you": approvals,
+  merge holds and merges left to you, steps that need a person, and Inbox requests, sign-offs
+  and drafts to grade. Each row says what, where, why and since when, with the Needs you chip
+  (never Failed), and goes to it; sign-offs and merges first, then questions, then grading,
+  each oldest first, and past five the rest fold under "N more". It has no dismiss and no
+  collapse: a row goes once it is resolved. Tasks still groups such work under **Needs you**.
+  Why: what waits for the owner is the one thing the page must not let them miss.
 - **Layer background completion, quietly.** An in-page summary first; a count in the tab's
   title while the tab is hidden; a system notification only for **Needs you** and for work
   that finished, with permission asked from a click, never on load. Hidden tabs close the
@@ -600,21 +630,26 @@ what the page shows true, still while someone reads it, and honest when it can't
   approval changes while it is open, say "Updated 12:04 · Review changes" and don't swap it
   silently: a click on the old button must not approve the new content (the Inbox's sign-off
   already names the change's SHA-256 and refuses another).
-- **A real pause for live updates.** *To follow:* a **Pause live updates** button
-  (`aria-pressed`) that covers the feed, Tasks and the run stats, and reads "Paused · 3
-  updates waiting" (WCAG 2.2.2: information that updates by itself for more than 5 seconds
-  needs a way to pause it).
+- **A real pause for live updates.** The top bar's **Pause live updates** button
+  (`aria-pressed`) holds what the event stream brings the feed, Tasks and the evidence runs,
+  a reconnect's new state too, and stops the Tasks pane's running times; while it is pressed,
+  the bar and each part read "Paused · 3 updates waiting". The owner's own message and the Ask
+  conversation still show. Resume applies what waited in the order it came, with no toasts
+  (WCAG 2.2.2: information that updates by itself for more than 5 seconds needs a way to
+  pause it).
 - **Announce transitions, not ticks.** A polite status says only that a part finished or
   failed, that something entered or left **Needs you**, or that the connection was lost or
   came back, and joins a burst ("4 steps finished"). A live region holds no elapsed time, no
   percentage and no button. A newest-first feed is `role="feed"`. Why: a screen reader that
   says every tick can't say anything else.
-- **Stale data and a lost connection are visible states.** Show how fresh a view is ("Live ·
-  updated 12:04:31"). On a lost event stream keep the cards, mark them "last seen" and show
-  one banner, "Reconnecting…", that clears itself (the header's connection pill says
-  "Reconnecting…" today). Work out elapsed time from timestamps, not from a counter that
-  stopped with the stream. Why: an old view that looks live is believed. *To follow:* the
-  "last seen" marks and the freshness stamp.
+- **Stale data and a lost connection are visible states.** Show how fresh a view is: the
+  feed, Tasks and Evidence runs each say "Live · updated just now", then the time (through
+  `stamp()`), and a hidden tab shown again reads its state and says "updated just now". On a
+  lost event stream keep the cards, mark them "Last seen 12:04" and show one banner, with the
+  **Lost contact** status (never Failed) and "Reconnecting…", that clears itself once the page
+  has the agent's state again (the header's connection pill announces the change; the banner
+  isn't a second live region). Work out elapsed time from timestamps, not from a counter that
+  stopped with the stream. Why: an old view that looks live is believed.
 - **Reduce motion without freezing the "alive" signal.** Under `prefers-reduced-motion`, a
   running part shows a still icon and ticking elapsed text rather than nothing. Keep about
   3 animations running on a screen at most. Why: a still screen reads as a stuck run.
@@ -625,7 +660,8 @@ The Inbox ([docs/inbox.md](inbox.md)) is a queue of what people ask the owner fo
 risk is a queue that hides what matters or looks emptier than it is.
 
 - **Queue by who must act.** Sections: **Needs you**, **Handlers working**, **Snoozed**,
-  **Ignored**. Only **Needs you** drives badges and the tab title. Rank it by what it blocks:
+  **Ignored**. Only **Needs you** drives badges and the tab title, and it is also in the "N
+  need you" strip above the Inbox (see [Live data](#live-data)). Rank it by what it blocks:
   sign-offs and merges, then replies, then grading. A request done elsewhere has left
   **Needs you**: it shows an outcome chip with its reason ("Done elsewhere: merged") and
   counts in no badge or count. Why: a badge that counts everything stops meaning
@@ -1039,9 +1075,9 @@ WCAG 2.2 AA criteria this guide must name, and what each asks of Proofkin:
   and the designer's on the focused graph or node. A shortcut that works
   anywhere on the page needs a switch (see [Inbox and triage](#inbox-and-triage)).
 - **2.2.2 Pause, stop, hide (A):** what moves or updates by itself for more than 5 seconds
-  (the feed, a running part's animation, live stats) can be paused, stopped or hidden. The
-  pause is *to follow* (see [Live data](#live-data)); reduced motion is the floor, not the
-  answer.
+  (the feed, a running part's animation, live stats) can be paused, stopped or hidden: the
+  top bar's **Pause live updates** (see [Live data](#live-data)); reduced motion is the floor,
+  not the answer.
 - **2.4.11 Focus not obscured (minimum):** a focused control is never entirely hidden by
   something sticky or floating: the form footer, a toast, the sticky header of the table, an
   open dialog. Give scrolling areas `scroll-padding` for what sticks over them, and test
@@ -1060,9 +1096,11 @@ WCAG 2.2 AA criteria this guide must name, and what each asks of Proofkin:
   remembering, transcribing or solving something. Allow paste and a password manager in
   those fields. The keys and tokens typed into Settings for other services stay
   `autocomplete="off"` (see [Forms](#forms)): they aren't the owner's own sign-in.
-- The e2e UX check (`e2e/ux/`) checks what it can by machine, including rule 12 (untrusted
-  rendering, see [Security-sensitive UX](#security-sensitive-ux)), which gates. The rest is
-  checked by hand against the definition of done below.
+- The e2e UX check (`e2e/ux/`) checks what it can by machine. These rules gate: rule 5 (the
+  pause for live updates) and rule 11 (stale and disconnected states, see
+  [Live data](#live-data); `e2e/ux/live-data.mjs`), rule 7 (status vocabulary, see [Components](#components)) and
+  rule 12 (untrusted rendering, see [Security-sensitive UX](#security-sensitive-ux)). The rest
+  is checked by hand against the definition of done below.
 
 ## Security and trust in the UI
 
@@ -1273,7 +1311,7 @@ inline **Restore** and **Undo**.
       sent", and what was posted says by whom and when, with its AI label.
 - [ ] Live data doesn't move under the pointer, focus or an open decision, and announces
       transitions, not ticks. Anything that updates itself for more than 5 seconds can be
-      paused once the pause exists, and keeps a still signal under reduced motion.
+      paused with **Pause live updates**, and keeps a still signal under reduced motion.
 - [ ] Errors, warnings and completions are on the page, not only in a toast; a toast lasts at
       least 7 seconds and pauses on hover and focus.
 - [ ] Text from a request, a message or a peer is rendered with `textContent` and shown as

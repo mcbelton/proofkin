@@ -232,12 +232,12 @@ function countsCases() {
   ];
   const run = (more) => tasks.map((t) => ({ ...t, plan_run: { started_ms: start, ...more } }));
   const page = pageOf(run({}), { resumedIn: (t) => (t.step === "k" ? 30 : null) });
-  // The steps counted by status, in words, in the order the parts' headers count them.
+  // The steps counted by status, in words, worst first, as the parts' headers count them.
   const counts = page.box.querySelector(".psum-counts");
   assert.equal(counts.getAttribute("aria-label"), "Steps by status");
   assert.deepEqual(counts.children.map((li) => [li.getAttribute("data-status"), li.textContent]), [
-    [null, "11 steps"], ["done", "2 done"], ["running", "2 running"], ["paused", "1 paused"], ["waiting", "2 waiting"],
-    ["failed", "1 failed"], ["skipped", "1 skipped"], ["cancelled", "1 cancelled"], ["resumed", "1 resumed"],
+    [null, "11 steps"], ["failed", "1 failed"], ["paused", "1 paused"], ["running", "2 running"], ["waiting", "2 waiting"],
+    ["resumed", "1 resumed"], ["cancelled", "1 cancelled"], ["skipped", "1 skipped"], ["done", "2 done"],
   ]);
   // As many as the segments of each status, each count with its segments' swatch and icon.
   for (const li of counts.children.slice(1)) {
@@ -262,7 +262,7 @@ function countsCases() {
   assert.equal(time.textContent, "Took 1 h 5 min");
   assert.equal(time.getAttribute("title"), `Started ${stamp(start)}, ended ${stamp(start + 65 * 60_000)}`);
   assert.ok(running.hidden && running.textContent === "", "nothing runs");
-  assert.deepEqual(counts.children.map((li) => li.textContent), ["11 steps", "7 done", "1 failed", "1 skipped", "1 cancelled", "1 resumed"]);
+  assert.deepEqual(counts.children.map((li) => li.textContent), ["11 steps", "1 failed", "1 resumed", "1 cancelled", "1 skipped", "7 done"]);
   page.box.remove();
   // From an agent that keeps no plan_run yet: when its first step's task started, as its
   // card's title says; counts that agree.

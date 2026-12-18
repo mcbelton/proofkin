@@ -99,9 +99,8 @@ function promptNode(t) {
   return el("div", { class: "task-prompt-box" }, text, more);
 }
 const openPlans = new Map();
-const STATUS_TEXT = {
-  running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled", waiting: "Waiting", skipped: "Skipped",
-};
+// Each status's word by its key, from the one set (ui/app/12-status.js).
+const STATUS_TEXT = statusWords();
 // What a running step waits for outside its peer (`progress.waiting`), for the badge's title.
 const WAITING_ON = {
   github: "Waiting on GitHub: its checks, a review or what it reports",
@@ -120,10 +119,6 @@ const WAITING_ON = {
  * running. */
 function shownStatus(t) {
   return t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued") ? "waiting" : t.status;
-}
-
-function waitKind(t) {
-  return taskWait(t)?.kind ?? null;
 }
 
 function taskWait(t) {
@@ -151,14 +146,16 @@ function waitingTitle(progress) {
   return WAITING_ON[progress?.waiting] ?? "Waiting for something outside its peer";
 }
 
-function statusNode(status, label = STATUS_TEXT[status] ?? status, title = undefined, wait = null) {
-  return el("span", { class: `status ${status}`, title, "data-wait": wait },
-    status === "running" ? el("span", { class: "spinner", "aria-hidden": "true" }) : null, label);
+function taskStatusText(t) {
+  return taskWait(t)?.text ?? statusEntry(statusOfTask(t)).word;
 }
 
-function taskStatusText(t) {
-  const status = shownStatus(t);
-  return taskWait(t)?.text ?? STATUS_TEXT[status] ?? status;
+/** What task `t` waits for, beside its status chip, which says only its status ("on GitHub"
+ * beside Waiting), after a space so the card's text reads as one ("Waiting on GitHub"); null
+ * when it waits for nothing more than its chip says. */
+function statusDetailNode(t) {
+  const text = taskWait(t)?.text.replace(/^Waiting (?=on |to |for )/, "");
+  return text && text !== "for you" ? [" ", el("span", { class: "status-detail", text })] : null;
 }
 
 const openRounds = new Set();
@@ -1174,8 +1171,9 @@ function taskNode(t, planGoing = false) {
         text: t.redo ? (t.evidence === "verified" ? "Signed (earlier result)" : "Unverified (earlier result)")
           : t.evidence === "verified" ? "Signed ✓" : "Unverified ✗",
       }) : null,
-      retry?.kind === "resumed" ? statusNode("resumed", "Resumed")
-        : statusNode(status, taskStatusText(t), status === t.status ? undefined : waitingTitle(t.progress), waitKind(t))),
+      retry?.kind === "resumed" ? statusNode("resumed")
+        : statusNode(statusOfTask(t), status === t.status ? undefined : waitingTitle(t.progress)),
+      retry?.kind === "resumed" ? null : statusDetailNode(t)),
     promptNode(t),
     // The images sent with it (#1401), each opening full size.
     t.images?.length ? imageShownList(t.images, `Images sent with ${t.step ? `step ${t.step}` : `task #${t.id}`}`, `task-${t.id}-image`) : null,
@@ -1486,29 +1484,28 @@ function cancellationLine(output) {
 function planNode(planId, steps, plans = null) {
   const fam = plans?.get(planId) ?? null;
   const child = fam?.parent != null;
-  // Running steps that only wait for something outside their peers count as waiting.
-  const statusOf = (s) => (fam ? planFamilyStatus(s, fam, shownStatus) : shownStatus(s));
-  const count = (status) => steps.filter((s) => statusOf(s) === status).length;
-  const [done, running, waiting] = [count("done"), count("running"), count("waiting")];
-  const ended = !running && !waiting;
+  // Each step's status in the closed set (ui/app/12-status.js); a running step that only waits
+  // for something outside its peer is Waiting.
+  const statusOf = (s) => (fam ? planFamilyStatus(s, fam, statusOfTask) : statusOfTask(s));
+  const going = (s) => s.status === "running" || s.status === "waiting";
+  const ended = !steps.some(going);
   const lead = steps.find((s) => s.for_peer)?.for_peer;
-  const words = [
-    `${done} of ${steps.length} step${steps.length === 1 ? "" : "s"} done`,
-    running ? `${running} running` : "", waiting ? `${waiting} waiting` : "",
-    ...["failed", "skipped", "cancelled", "resumed"].map((s) => (count(s) ? `${count(s)} ${s}` : "")),
-  ].filter(Boolean).join(" · ");
+  // Its steps rolled up, worst first: "1 failed · 2 need you · 5 done".
+  const words = statusRollUp(steps.map(statusOf))?.text ?? "No steps";
   // A family's outer card shows its newest run's state; its resumes, their own words.
   const newest = fam && !child && fam.children.length ? planFamilyNewest(plans, planId) : null;
   const barSteps = newest?.steps ?? steps;
-  const barCount = (status) => barSteps.filter((s) => (newest ? planFamilyStatus(s, newest, shownStatus) : statusOf(s)) === status).length;
-  const summary = newest ? planFamilySummary(plans, planId, shownStatus) : words;
+  const barCount = (status) => barSteps.filter((s) => (newest ? planFamilyStatus(s, newest, statusOfTask) : statusOf(s)) === status).length;
+  const summary = newest ? planFamilySummary(plans, planId, statusOfTask) : words;
   const bar = child ? null : el("div", {
     class: "plan-bar", role: "progressbar", "aria-label": lead ? `Team run for ${lead}` : "Plan progress",
     "aria-valuemin": "0", "aria-valuemax": String(barSteps.length),
-    "aria-valuenow": String(barSteps.length - barCount("running") - barCount("waiting")),
+    "aria-valuenow": String(barSteps.length - barSteps.filter(going).length),
     "aria-valuetext": summary,
   });
-  for (const status of ["done", "failed", "skipped", "cancelled", "running", "waiting"]) {
+  // The steps that ended first, best first, then those still going.
+  const order = [...statusSet().filter((s) => s.ended).reverse(), ...statusSet().filter((s) => !s.ended)];
+  for (const { key: status } of order) {
     if (!bar || !barCount(status)) continue;
     const seg = el("span", { class: `seg ${status}` });
     seg.style.flexGrow = String(barCount(status));
@@ -1549,7 +1546,6 @@ function planNode(planId, steps, plans = null) {
         const reveal = goesOn && typeof taskGroupsReveal === "function";
         const chip = el("button", {
           type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
-          "data-wait": waitKind(s),
           title: s.approval_wait ? chipText : detail || s.prompt,
           "aria-label": `${[s.step, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
           onclick: reveal ? () => taskGroupsReveal(`plan:${resumedIn}`) : () => showStep(s.id),
@@ -2349,6 +2345,8 @@ function renderTasks() {
   // The counts show on the pane's head and rail too: changed in place, the list hidden or not.
   $("#task-count").textContent = state.tasks.length;
   if (typeof layoutCounts === "function") layoutCounts();
+  // What waits on you, pinned above Tasks (ui/app/27-needs-you.js).
+  if (typeof renderNeedsYou === "function") renderNeedsYou();
   drawTaskList();
   // Each peer's load badge says its counts in place (#2332).
   for (const p of state.peers) {

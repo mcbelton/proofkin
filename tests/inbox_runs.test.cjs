@@ -55,7 +55,11 @@ const rowOf = (id) => panel.querySelector(`[data-request="${id}"]`);
 const control = (key) => panel.querySelector(`[data-inbox-focus="${key}"]`);
 const card = (key) => panel.querySelector(`[data-proposal="${key}"]`);
 const followCard = (id) => panel.querySelector(`[data-follow="${id}"]`);
-const chip = (node) => words(node.querySelector(".status"));
+/// A card's status chip's word and, after " · ", the inbox's own words beside it, if any.
+const chip = (node) => {
+  const detail = node.querySelector(".status-detail");
+  return detail ? `${words(node.querySelector(".status"))} · ${words(detail)}` : words(node.querySelector(".status"));
+};
 const lines = (node) => node.querySelectorAll("p").filter((p) => p.textContent).map(words);
 const buttons = (node) => node.querySelector(".inbox-answer-buttons")?.children.map(words) ?? [];
 const deferred = () => {
@@ -190,8 +194,8 @@ const kept = (changed, n) => {
   // Where each stands, with its runs and looks, its next look and its deadline, or how it ended.
   let following = followCard("5e6f7a8b");
   assert.equal(words(following.querySelector(".inbox-follow-what")), `review follows pull request ${APP}#12 until its pull request is approved`);
-  assert.equal(chip(following), "Following");
-  assert.equal(following.querySelector(".status").getAttribute("data-wait"), "external");
+  assert.equal(chip(following), "Waiting · Following");
+  assert.equal(following.querySelector(".status").getAttribute("data-status"), "waiting");
   assert.deepEqual(lines(following), ["1 of 10 runs · 3 looks · looks next at 5000 · last looked at 4000 · stops by at 2000000"]);
   assert.deepEqual(buttons(following), ["Extend…", "Stop"]);
   const ended = followCard("6f7a8b9c");
@@ -227,8 +231,8 @@ const kept = (changed, n) => {
   // SHA-256, and Grade….
   let drafted = card("0c1d2e3f-1");
   assert.equal(words(drafted.querySelector(".inbox-proposal-title")), "Comment");
-  assert.equal(chip(drafted), "Waits for your grade");
-  assert.equal(drafted.querySelector(".status").getAttribute("data-wait"), "person");
+  assert.equal(chip(drafted), "Needs you · Waits for your grade");
+  assert.equal(drafted.querySelector(".status").getAttribute("data-status"), "needs_you");
   assert.deepEqual(lines(drafted), [
     `Issue ${APP}#3 · in ${APP}`,
     "Policy practice.",
@@ -244,8 +248,8 @@ const kept = (changed, n) => {
   // button that signs it off, named for what it does.
   let signing = card("0c1d2e3f-2");
   assert.equal(words(signing.querySelector(".inbox-proposal-title")), "Reply in Teams");
-  assert.equal(chip(signing), "Waits for your sign-off");
-  assert.equal(signing.querySelector(".status").getAttribute("data-wait"), "person");
+  assert.equal(chip(signing), "Needs you · Waits for your sign-off");
+  assert.equal(signing.querySelector(".status").getAttribute("data-status"), "needs_you");
   assert.deepEqual(lines(signing), [
     "The Teams thread of item 1",
     "Policy ask, not its own auto: you aren't away, and this handler acts on its own only while you are: it asks you",
@@ -322,7 +326,7 @@ const kept = (changed, n) => {
   assert.equal(requests.splice(0).length, 1);
   assert.equal(form(), null);
   drafted = card("0c1d2e3f-1");
-  assert.equal(chip(drafted), "Graded");
+  assert.equal(chip(drafted), "Done · Graded");
   assert.equal(words(drafted.querySelector(".inbox-proposal-said")), `Your grade: small edits, at 12000; as you edited it: ${edited}`);
   assert.equal(document.activeElement, control("0c1d2e3f-1-grade"));
   assert.equal(control("0c1d2e3f-1-grade").getAttribute("aria-expanded"), "false");
@@ -433,7 +437,7 @@ const kept = (changed, n) => {
   release(kept(declined, 5));
   await retried;
   assert.equal(control("0c1d2e3f-5-retry"), null);
-  assert.equal(chip(card("0c1d2e3f-5")), "Declined");
+  assert.equal(chip(card("0c1d2e3f-5")), "Cancelled · Declined");
   assert.equal(words(card("0c1d2e3f-5").querySelector(".inbox-proposal-said")), "Declined by you: nothing was made.");
   assert.deepEqual(buttons(card("0c1d2e3f-5")), []);
   assert.equal(document.activeElement, card("0c1d2e3f-5").querySelector(".inbox-proposal-said"));
@@ -458,7 +462,7 @@ const kept = (changed, n) => {
   confirmWith(true);
   await undoing;
   assert.deepEqual(requests.splice(0), ["POST /api/inbox/runs/0c1d2e3f/proposals/3/undo"]);
-  assert.equal(chip(card("0c1d2e3f-3")), "Undone");
+  assert.equal(chip(card("0c1d2e3f-3")), "Cancelled · Undone");
   assert.equal(words(card("0c1d2e3f-3").querySelector(".inbox-proposal-said")), "Undone.");
   assert.deepEqual(buttons(card("0c1d2e3f-3")), []);
 
@@ -537,7 +541,7 @@ const kept = (changed, n) => {
   release({ body: { follow: stopped } });
   await stopping;
   following = followCard("5e6f7a8b");
-  assert.equal(chip(following), "Stopped");
+  assert.equal(chip(following), "Cancelled · Stopped");
   assert.deepEqual(lines(following), ["1 of 15 runs · 3 looks · ended at 20000", "Stopped by you."]);
   assert.deepEqual(buttons(following), []);
   assert.equal(document.activeElement, following.querySelector(".inbox-follow-what"));

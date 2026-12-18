@@ -50,6 +50,8 @@ const planGraph = (() => {
     availability: "Availability step",
     workiq: "Microsoft 365 step",
   };
+  /// Each status's word, as the one set says it (ui/app/12-status.js; tests/status_set.test.cjs
+  /// holds them to it).
   const STATUSES = {
     waiting: "Waiting",
     running: "Running",
@@ -59,13 +61,18 @@ const planGraph = (() => {
     skipped: "Skipped",
     cancelled: "Cancelled",
     resumed: "Resumed",
+    timed_out: "Timed out",
+    lost_contact: "Lost contact",
+    needs_you: "Needs you",
+    cancelling: "Cancelling…",
   };
   /// The zoom levels + and − go through: never below 100%, so no text is under 12 px.
   const ZOOMS = [1, 1.25, 1.5, 2, 3];
   /// The width a graph is laid out for while its view can't be measured (it isn't shown yet).
   const WIDTH = 760;
   /// A status's icon beside its word, in 12 × 12: a check, a cross, a play mark, a clock, a
-  /// pause mark, a skip mark, a struck circle, a turning arrow, and a dot for any other.
+  /// pause mark, a skip mark, a struck circle, a turning arrow, an hourglass, a broken line, an
+  /// exclamation mark, a circle with a bar, and a dot for any other.
   const ICONS = {
     done: "M2.5 6.5 L5 9 L9.5 3.5",
     failed: "M3 3 L9 9 M9 3 L3 9",
@@ -75,6 +82,10 @@ const planGraph = (() => {
     skipped: "M2.5 3 L5.5 6 L2.5 9 M6.5 3 L9.5 6 L6.5 9",
     cancelled: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M2.8 9.2 L9.2 2.8",
     resumed: "M10 6 A4 4 0 1 1 8.8 3.2 M9.2 1 V3.6 H6.6",
+    timed_out: "M3 1.5 H9 M3 10.5 H9 M3.5 1.5 L8.5 10.5 M8.5 1.5 L3.5 10.5",
+    lost_contact: "M7 1.5 L4 6 H8 L5 10.5",
+    needs_you: "M6 2 V7.5 M6 9.5 V10",
+    cancelling: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M4 6 H8",
     other: "M5 6 H7",
   };
   /// How CI stands on a pull request's head (a step's card.pull.ci), in words.
@@ -85,7 +96,7 @@ const planGraph = (() => {
   /// How each check of a step under way is going (its progress's activity.checks).
   const CHECKING = { running: "running", passed: "passed", failed: "failed", no_result: "no result" };
   /// The statuses of a step that hasn't ended: the steps after it wait for it.
-  const GOING = new Set(["waiting", "running", "paused"]);
+  const GOING = new Set(["waiting", "running", "paused", "needs_you", "lost_contact", "cancelling"]);
   /// What a step under way only waits for (the kind of its card's last wait, or what its
   /// progress says), as its card says it: `t` is its task.
   const WAITS = {
@@ -292,15 +303,17 @@ const planGraph = (() => {
       checks: s.checks ?? [],
       after: s.after ?? [],
       apply: s.apply ?? null,
-      status: s.status ?? null,
+      status: s.state ?? s.status ?? null,
       activity: s.activity ?? null,
       issue: s.issue ?? null,
     })));
   }
 
-  /// Where a running plan's step is, as its card shows it: a step its paused peer holds
-  /// back is paused, and one that only waits for something outside its peer is waiting.
+  /// Where a running plan's step is, as its card shows it (its status in the one set,
+  /// ui/app/12-status.js): a step its paused peer holds back is paused, and one that only waits
+  /// for something outside its peer is waiting.
   function liveStatus(t) {
+    if (typeof statusOfTask === "function") return statusOfTask(t);
     if (t.status === "waiting" && t.progress?.phase === "peer_paused") return "paused";
     if (t.status === "running" && (t.progress?.waiting || t.progress?.phase === "queued")) return "waiting";
     return t.status;
@@ -422,7 +435,7 @@ const planGraph = (() => {
   /// still hold it, else for the steps before it that haven't ended. One whose merge is held
   /// says who held it, since when, and what then merges it (`then`, #2424).
   function waitOf(t, status, statuses) {
-    if (status !== "waiting") return null;
+    if (!["waiting", "needs_you", "paused"].includes(status)) return null;
     if (t.approval_wait?.kind === "redo" && t.approval_wait.text) return { text: `Waiting: it ${t.approval_wait.text}`, since: null };
     const last = t.card?.waits?.at(-1);
     const open = last && last.until_ms == null ? last : null;
@@ -509,10 +522,14 @@ const planGraph = (() => {
       const took = n.startedMs != null && n.finishedMs != null ? ` in ${span(n.finishedMs - n.startedMs)}` : "";
       return { text: `${word}${where}${took}`, timed: false };
     }
-    if (n.status === "failed" && n.failure) return { text: `${word}: ${n.failure}`, timed: false };
-    if (n.status === "waiting" && n.wait) {
+    if (["failed", "timed_out", "lost_contact"].includes(n.status) && n.failure) return { text: `${word}: ${n.failure}`, timed: false };
+    if (["waiting", "needs_you", "paused"].includes(n.status) && n.wait) {
       const since = n.wait.since != null ? ` for ${elapsed(now - n.wait.since)}` : "";
-      return { text: `${n.wait.text}${since}${n.wait.then ? `: ${n.wait.then}` : ""}`, timed: Boolean(since) };
+      // Under a chip other than Waiting, its word leads: "Paused: alice paused it".
+      const said = n.status === "waiting" ? n.wait.text
+        : n.wait.text.startsWith("Waiting: ") ? `${word}: ${n.wait.text.slice(9)}`
+        : `${word} · ${n.wait.text.charAt(0).toLowerCase()}${n.wait.text.slice(1)}`;
+      return { text: `${said}${since}${n.wait.then ? `: ${n.wait.then}` : ""}`, timed: Boolean(since) };
     }
     return { text: word, timed: false };
   }
@@ -582,7 +599,7 @@ const planGraph = (() => {
   /// step that ended without one, or, for a done step whose record didn't keep its number (a
   /// run saved before #2468), how it ended, if its card says.
   function notOpen(n) {
-    if (["failed", "skipped", "cancelled"].includes(n.status)) return "No pull request opened";
+    if (["failed", "timed_out", "lost_contact", "skipped", "cancelled"].includes(n.status)) return "No pull request opened";
     if (n.status !== "done") return "Pull request not open yet";
     return `Pull request ${pullWords(n) ?? "ended"}, its number not kept`;
   }

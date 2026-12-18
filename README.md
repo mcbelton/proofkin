@@ -10615,6 +10615,18 @@ Finish editing first, or choose **Reload** and confirm that you want to discard 
 A restart on the same version refreshes the tab's state without reloading the page.
 Tabs opened before this feature was added need one manual reload to get it.
 
+**Pause live updates, and how fresh the page is**
+([#2619](https://github.com/mcbelton/proofkin/issues/2619)). **Pause live updates**, at the
+top right, holds what comes in for the feed, Tasks and Evidence runs, so the lists stay still
+while you read them; the running times in Tasks stop too. While it is pressed, the button and
+each of those parts say how many updates wait (*Paused · 3 updates waiting*). Your own message
+in the feed and the Ask conversation still show. Press it again to resume: what waited shows,
+in the order it came. The pause is the tab's own and ends when the page reloads. Unpaused, each
+part says when it last changed (*Live · updated just now*, then the time). When the page loses
+its connection to the agent, the cards stay, each part says *Last seen* with the time, and a
+banner under the top bar says **Lost contact** and *Reconnecting…*; the agent's tasks haven't
+failed. The banner goes once the page has the agent's state again.
+
 **A button stays busy, or says the browser is waiting for a free connection**
 ([#2020](https://github.com/mcbelton/proofkin/issues/2020)):
 
@@ -10813,8 +10825,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   first line, cut at a word). A pull request step that waits for GitHub, the merge, a person
   or a sign-off names the wait, shows when it began, and folds its **Last maintenance
   round**; plan cards count it as waiting, as they do for an availability step while its
-  peer finishes its work. Plan step badges and chips are teal for waits like GitHub checks
-  or a free slot, amber for a person or sign-off, and gray for steps that haven't started.
+  peer finishes its work. Every status chip is one of a closed set, each with one word, one
+  icon and one color: **Failed**, **Timed out**, **Lost contact**, **Needs you**,
+  **Cancelling…**, **Paused**, **Running**, **Waiting**, **Resumed**, **Cancelled**,
+  **Skipped** and **Done** (see [UX design guidelines](docs/ux-guidelines.md#components)).
+  What a waiting step waits for (GitHub, a free slot, a person) is in words beside its chip.
 - **Chat**: **All Peers** is public to you and your currently connected, allowlisted peers,
   not to the internet. This conversation is the activity feed, which also shows joins,
   leaves, refused connections (with **Allowlist…** for a teammate who allowlisted you first),
@@ -11104,6 +11119,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   and qualifiers such as `is:failed`, `peer:`, `plan:` or `since:2d`, says how many match in
   each section with a link to it, and is kept in the address (`#tasks?q=…`) and the browser's
   storage: see [Finding in the Tasks pane](docs/tasks-find.md).
+  The **Needs you** strip, pinned at the top of the pane above everything else, lists what
+  waits on you in one place, headed *2 need you*: approvals waiting for you, merge holds and
+  merges left to you, pull request steps that need a person, and Inbox requests waiting for
+  an answer, a sign-off or a draft's grade. Each row says what, where, why and since when,
+  and its link goes to the step, the approval or the request. Sign-offs and merges come
+  first, then questions, then grading, oldest first; past five, the rest fold under *N more*.
+  It can't be dismissed: a row goes once it is resolved, and the strip with the last one.
+  What failed, timed out or lost contact isn't in it.
   **Evidence runs** and the **Audit log** are searched on the server: their filter chips and
   the find bar ask `GET /api/runs` and `GET /api/audit`, each holds the newest page with a
   count of how many match (*20 of 57*), and **Load older** pages back to the first (see
@@ -11118,6 +11141,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   priority, a pull request and a held merge, and sorts within each group; the find bar
   applies on top, and **Select failed** and **Clear finished** act on the cards shown: see
   [Tasks by status](docs/tasks-groups.md).
+  A strip above **Tasks** and the **Inbox**, "2 need you", pins what waits for you (a sign-off,
+  a merge hold, a question): each item says what, where, why and since when, and stays until
+  you resolve it. **Pause live updates** (`aria-pressed`) pauses the feed, Tasks and the run
+  stats, and reads "Paused · 3 updates waiting" while nothing moves. Each live region says "Live ·
+  updated 12:04:31"; when the event stream drops, the cards stay, marked "last seen", under one
+  "Reconnecting…" banner that clears itself, and a part whose peer was lost says **Lost
+  contact**, never **Failed** (see [Live data](docs/ux-guidelines.md#live-data)).
   **Waiting for your approval**, **Waiting to start** and **From an idea** sort oldest or
   newest first, and the **Inbox** filters by source, state (**Ignored** lists the ignored
   requests with the rest), kind and triage grade and sorts by triage, newest or oldest.
@@ -12227,10 +12257,26 @@ and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
   it doesn't count; one that does is aborted), the request's row shows no count of its hidden
   characters (such as "6 hidden characters") without a click, or the page's
   Content-Security-Policy header is missing or has no `img-src 'self' data:`
-  (`e2e/ux/untrusted.mjs`).
+  (`e2e/ux/untrusted.mjs`);
+- a status chip (`.status`) has a state the page's set (`statusSet()` in
+  `ui/app/12-status.js`) doesn't have, words other than its state's word, or an icon other
+  than its state's; one word is drawn in two colors or with two icons on one screen; or two
+  words draw one icon (`e2e/ux/status-vocabulary.mjs`; rule 7);
+- the **Pause live updates** control (`aria-pressed`) is missing; pressed, it doesn't say
+  "Paused · N updates waiting", the feed, Tasks or the evidence runs still change (a message,
+  a task, a running time, or the runs read again) while the event stream brings news, or
+  Resume doesn't show what waited (rule 5); or a live part's stamp doesn't say "Live · updated
+  …", still says "just now" long after the page last heard from the agent, or, a hidden tab
+  shown again, doesn't read the agent again; when the event stream drops, a part doesn't keep
+  its cards and say "Last seen …" under one "Reconnecting…" banner with the Lost contact
+  status, lost contact shows as Failed, or the banner doesn't clear when the agent is back
+  (rule 11; `e2e/ux/live-data.mjs`, in the `live-data` project below).
 
 The checks are rules of #2565 ([e2e/ux/rules.mjs](e2e/ux/rules.mjs)): axe's WCAG 2.2 AA and
-best practice issues are rule 1, small targets rule 2, a hidden focus rule 3, the request from
+best practice issues are rule 1, small targets rule 2, a hidden focus rule 3, the pause for
+live updates rule 5 ([#2619](https://github.com/mcbelton/proofkin/issues/2619)), the status
+chips rule 7 ([#2620](https://github.com/mcbelton/proofkin/issues/2620)), stale and
+disconnected states rule 11 (#2619), the request from
 outside rule 12 ([#2624](https://github.com/mcbelton/proofkin/issues/2624)), and a finding of
 the checks above at 390 px rule 15. Each finding is one of three kinds, and the test's output
 says which: a gating rule's finding fails the test; a **known finding**, one a gating rule
@@ -12298,6 +12344,11 @@ in one browser context, one shown and four hidden and then all shown, each save 
 sharing and hold one live stream at most; a hidden tab closes its stream and, shown again,
 shows a change made meanwhile, in its open private chat too; and a save the agent never
 answers gives its button back with the message once the page's clock passes 15 s.
+The `live-data` project (`e2e/tests/live-data.spec.mjs`) checks rules 5 and 11 on the test
+agent at 1440 px: it presses **Pause live updates**, brings the page a peer's message, a step
+that finished and new evidence runs on its event stream, and resumes; then it drops the
+stream while the agent doesn't answer, lets the agent answer again, and hides the tab for 90 s
+of the page's clock before showing it.
 The `dialogs` project (`e2e/tests/dialog-contract.spec.mjs`) checks the dialog contract
 (#2565), with friction by how recoverable an action is (#2672). Rule 8 reads every
 confirmation in the scripts the page serves and sorts it into a tier

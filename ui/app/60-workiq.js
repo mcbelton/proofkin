@@ -118,7 +118,7 @@ function renderWorkiqChecks() {
     el("ul", { class: "workiq-check-list" }, ...report.checks.map((c) => {
       const [cls, label] = WORKIQ_RESULT[c.result] ?? ["skipped", c.result];
       return el("li", { class: "workiq-check" },
-        el("span", { class: `status ${cls}`, text: label }),
+        el("span", { class: `tag ${cls}`, text: label }),
         el("span", { class: "mono", text: c.name }),
         el("span", { class: "workiq-detail", text: c.detail }),
         c.fix ? el("span", { class: "workiq-fix", text: `Fix (${WORKIQ_FIXER[c.fix.who] ?? c.fix.who}): ${c.fix.action}` }) : null);
@@ -1849,7 +1849,7 @@ function auditItem(e) {
   return el("li", { class: "audit-item" },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", text: `${e.peer} · ${draft ? "Plan draft" : `#${e.task_id}`} · ${e.team ? "Team step" : providerLabel(e.provider)}${e.model ? ` · ${e.model}` : ""}` }),
-      el("span", { class: `status ${OUTCOME_CLASS[e.outcome] ?? ""}`, text: OUTCOME_TEXT[e.outcome] ?? e.outcome })),
+      el("span", { class: `tag ${OUTCOME_CLASS[e.outcome] ?? ""}`, text: OUTCOME_TEXT[e.outcome] ?? e.outcome })),
     el("div", { class: "task-meta", text: `${stamp(e.ts_ms)} · ${access} · ${duration(e.duration_ms)} · ${e.prompt_chars} chars, sha256 ${e.prompt_sha256.slice(0, 10)}` }),
     e.usage ? el("div", { class: "task-meta", title: "As its provider reported it", text: `Used ${usageText(e.usage)}` }) : null,
     e.origin ? el("div", { class: "task-meta", text: origin }) : null,

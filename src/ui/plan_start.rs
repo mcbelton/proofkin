@@ -129,6 +129,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
     if state.finished() {
         t.clear_review();
     }
+    t.outcome = state.finished().then(|| Status::of_step(state));
     match state {
         // A step its owner stopped, or held while it waited for its peer, waits again (#1035).
         StepState::Waiting => {
@@ -415,6 +416,8 @@ pub(super) fn step_view(
         asked_again: None,
         restart: None,
         retry: None,
+        outcome: None,
+        cancelling: false,
     }
 }
 

@@ -107,6 +107,8 @@ pub const OWNER: &str = "you";
 #[derive(Debug, Default)]
 pub(super) struct KnowledgeAsks {
     open: BTreeMap<u64, KnowledgeAsk>,
+    /// When each open one was asked, in Unix milliseconds.
+    since: BTreeMap<u64, u64>,
     answered: BTreeMap<u64, (KnowledgeAsk, KnowledgeAnswer)>,
 }
 
@@ -173,6 +175,7 @@ impl Agent {
         }
         let id = self.inner.next_task_id.fetch_add(1, Ordering::Relaxed);
         asks.open.insert(id, ask.clone());
+        asks.since.insert(id, crate::check_history::now_ms());
         drop(asks);
         let _ = self.inner.events.send(Event::ApprovalRequested {
             id,
@@ -208,6 +211,7 @@ impl Agent {
                 .collect();
             for id in &closed {
                 asks.open.remove(id);
+                asks.since.remove(id);
             }
             closed
         };
@@ -245,6 +249,7 @@ impl Agent {
                 .open
                 .remove(&id)
                 .ok_or_else(|| anyhow!("there is no open approval to share knowledge {id}"))?;
+            asks.since.remove(&id);
             asks.answered.insert(id, (ask.clone(), answer));
             ask
         };
@@ -285,19 +290,21 @@ impl Agent {
 
     /// The open knowledge approvals as the approvals list shows them.
     pub(super) fn knowledge_approval_infos(&self) -> Vec<ApprovalInfo> {
-        self.knowledge_asks()
-            .into_iter()
+        let asks = self.inner.knowledge_asks.lock().unwrap();
+        asks.open
+            .iter()
             .map(|(id, ask)| ApprovalInfo {
-                id,
+                id: *id,
                 from: self.inner.name.clone(),
                 title: ask.title(),
                 text: ask.text(),
+                asked_ms: asks.since.get(id).copied().unwrap_or_default(),
                 preview: None,
                 plan_signoff: false,
                 changes: false,
                 delegation_error: None,
                 pull_request: None,
-                knowledge: Some(ask),
+                knowledge: Some(ask.clone()),
             })
             .collect()
     }
@@ -575,6 +582,47 @@ mod tests {
         let plain = LlmTask::new(Provider::Copilot, "Do it");
         assert!(!inner.hold_lesson(&boss, 90, &plain, &lesson(90)));
         assert!(!inner.hold_lesson(&owner, 91, &task, &lesson(91)));
+        agent.shutdown().await;
+    }
+
+    /// A knowledge approval says since when it waits, as the web UI's Needs you strip shows it
+    /// (#2619), and its time goes with it once it is answered.
+    #[tokio::test]
+    async fn a_knowledge_approval_says_since_when_it_waits() {
+        let mut config = AgentConfig::new("boss", iroh::SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, _events) = Agent::bind(config).await.unwrap();
+        let ask = KnowledgeAsk {
+            run: "r1".into(),
+            step: "draft".into(),
+            kind: Kind::Topic,
+            name: "glossary".into(),
+            scope: "own".into(),
+            chars: 23,
+            sha256: "ab".repeat(32),
+            peer: "ada".into(),
+            peer_id: "ada-key".into(),
+            why: "the step reads it".into(),
+        };
+        let before = crate::check_history::now_ms();
+        assert_eq!(agent.knowledge_approval(&ask), None);
+        let after = crate::check_history::now_ms();
+        let asked = agent
+            .approvals()
+            .into_iter()
+            .find(|a| a.knowledge.is_some());
+        let asked = asked.expect("the approval waits");
+        assert!((before..=after).contains(&asked.asked_ms), "{asked:?}");
+        let answer = KnowledgeAnswer {
+            share: true,
+            by: OWNER.into(),
+            widened: None,
+            stop: false,
+        };
+        agent.answer_knowledge(asked.id, answer).unwrap();
+        assert!(agent.approvals().is_empty());
+        assert!(agent.inner.knowledge_asks.lock().unwrap().since.is_empty());
         agent.shutdown().await;
     }
 }

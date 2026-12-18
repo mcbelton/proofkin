@@ -47,6 +47,173 @@ function checkUiUpdate(version) {
   return false;
 }
 
+// How fresh the live parts are, and their pause (#2619). The feed, Tasks and the evidence runs
+// each say how fresh they are ("Live · updated just now"); Pause live updates holds what the
+// stream brings them until the owner resumes ("Paused · 3 updates waiting", WCAG 2.2.2). A lost
+// stream keeps what they show, says "Last seen 12:04" on each, and one banner says the page is
+// reconnecting, until a new state has loaded.
+/** The live parts' state, made on first use: a function, so the page's other functions reach it
+ * wherever they run. */
+function live() {
+  live.state ??= {
+    paused: false, pausedAt: 0, held: [], heard: 0, lost: false, delayed: false, shown: new Set(),
+  };
+  return live.state;
+}
+
+/** The time the page last heard from the agent: a state, an event or a keepalive. */
+function liveHeard(part = null) {
+  live().heard = Date.now();
+  if (part) live().shown.add(part);
+  renderLive();
+}
+
+/** What Pause holds for `part`, counted as updates. */
+function liveWaiting(part = null) {
+  return live().held.filter((op) => !part || op.part === part).reduce((n, op) => n + op.count, 0);
+}
+
+function liveWaitingText(part = null) {
+  const n = liveWaiting(part);
+  return `Paused · ${n ? `${n} update${n === 1 ? "" : "s"}` : "no updates"} waiting`;
+}
+
+/** Holds the stream's change `op` ({ part, count, ... }) while live updates are paused: true if
+ * held. A part's new state stands for its changes held before it; the runs are read once. */
+function liveHold(op) {
+  if (!live().paused) return false;
+  const runs = op.part === "runs" && live().held.find((h) => h.part === "runs");
+  if (runs) {
+    runs.count = Math.max(runs.count, op.count);
+    renderLive();
+    return true;
+  }
+  if (op.snapshot) live().held = live().held.filter((h) => h.part !== op.part);
+  live().held.push(op);
+  renderLive();
+  return true;
+}
+
+/** How many of `next`'s entries are new or changed against `shown`, and, with `gone`, gone from
+ * it: 0 if the same. An entry with an id (a task, a feed item) is the same entry changed, not
+ * one gone and one new. The feed drops its oldest items as it grows: those aren't news. */
+function liveChanges(shown, next, gone = true) {
+  const keyed = (list) => new Map((list ?? []).map((item) => {
+    const text = JSON.stringify(item);
+    return [item?.id ?? text, text];
+  }));
+  const was = keyed(shown);
+  const now = keyed(next);
+  let n = 0;
+  for (const [key, text] of now) if (was.get(key) !== text) n++;
+  if (gone) for (const key of was.keys()) if (!now.has(key)) n++;
+  return n;
+}
+
+/** Pauses or resumes live updates. Resuming applies what was held, in the order it came. */
+function setLivePaused(paused) {
+  if (paused === live().paused) return;
+  live().paused = paused;
+  live().pausedAt = Date.now();
+  if (!paused) liveRelease();
+  renderLive();
+}
+
+/** Applies the held changes (of `part`, else all) in the order they came, then draws the parts
+ * that changed once. A task that finished meanwhile gets no toast: the owner asked for quiet. */
+function liveRelease(part = null) {
+  const held = live().held.filter((op) => !part || op.part === part);
+  if (!held.length) return;
+  live().held = live().held.filter((op) => part && op.part !== part);
+  for (const op of held) {
+    if (op.feed) state.feed = op.feed;
+    else if (op.item && !state.ignored.includes(op.item.peer)) state.feed.push(op.item);
+    else if (op.tasks) state.tasks = op.tasks;
+    else if (op.task) {
+      const i = state.tasks.findIndex((t) => t.id === op.task.id);
+      if (i < 0) state.tasks.push(op.task);
+      else state.tasks[i] = op.task;
+    }
+  }
+  const parts = new Set(held.map((op) => op.part));
+  if (parts.has("feed")) {
+    renderFeed();
+    liveHeard("feed");
+  }
+  if (parts.has("tasks")) {
+    renderTasks();
+    syncAskTurns();
+    liveHeard("tasks");
+  }
+  if (parts.has("runs")) liveRuns().catch((err) => toast(err.message, "error"));
+}
+
+/** The evidence runs read again, and their stamp says so. */
+async function liveRuns() {
+  await loadRuns();
+  liveHeard("runs");
+}
+
+/** The stream is lost (`lost`) or back with a new state: the banner, the stamps and the marks. */
+function setLiveLost(lost) {
+  if (lost === live().lost) return;
+  live().lost = lost;
+  renderLive();
+}
+
+/** The pause button, the stamps, the lost-contact banner and the lists' marks, as they are. */
+function renderLive(now = Date.now()) {
+  const say = (node, text) => {
+    if (node && node.textContent !== text) node.textContent = text;
+  };
+  const button = $("#live-pause");
+  if (button) {
+    if (button.getAttribute("aria-pressed") !== String(live().paused)) {
+      button.setAttribute("aria-pressed", String(live().paused));
+    }
+    const waiting = $("#live-paused");
+    if (waiting.hidden === live().paused) waiting.hidden = !live().paused;
+    say(waiting, live().paused ? liveWaitingText() : "");
+  }
+  // Paused, the page shows what it had when the owner paused.
+  const seen = live().paused ? Math.min(live().pausedAt, live().heard || live().pausedAt) : live().heard;
+  const parts = { feed: "#feed-live", tasks: "#tasks-live", runs: "#runs-live" };
+  for (const [part, sel] of Object.entries(parts)) {
+    const node = $(sel);
+    if (!node) continue;
+    if (node.hidden === live().shown.has(part)) node.hidden = !live().shown.has(part);
+    let text;
+    if (live().lost) text = `Last seen ${stamp(seen)}`;
+    else if (live().paused) text = liveWaitingText(part);
+    else {
+      const when = now - live().heard < 60000 ? "just now" : stamp(live().heard);
+      text = live().delayed ? `Updated ${when}` : `Live · updated ${when}`;
+    }
+    say(node, text);
+    const mark = live().lost ? "lost" : live().paused ? "paused" : "live";
+    if (node.dataset.live !== mark) node.dataset.live = mark;
+  }
+  for (const sel of ["#feed", "#task-list", "#runs-list"]) {
+    const list = $(sel);
+    if (!list?.dataset || (list.dataset.live === "lost") === live().lost) continue;
+    if (live().lost) list.dataset.live = "lost";
+    else list.removeAttribute("data-live");
+  }
+  const banner = $("#live-banner");
+  if (!banner) return;
+  if (banner.hidden !== !live().lost) {
+    banner.hidden = !live().lost;
+    banner.replaceChildren();
+    if (live().lost) {
+      banner.append(statusNode("lost_contact"), el("span", { class: "live-banner-text", id: "live-banner-text" }));
+    }
+  }
+  if (live().lost) {
+    say($("#live-banner-text"),
+      `Reconnecting… What the page shows is from ${stamp(seen)}, and updates once the agent answers again.`);
+  }
+}
+
 let stateRequest = 0;
 async function loadState() {
   const request = ++stateRequest;
@@ -56,24 +223,47 @@ async function loadState() {
     throw err;
   });
   if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return;
+  // Paused, the feed's, the tasks' and the runs' new state waits for Resume, if it changed.
+  const paused = live().paused;
+  if (paused) {
+    const feed = liveChanges(state.feed, s.feed, false);
+    if (feed) liveHold({ part: "feed", snapshot: true, feed: s.feed, count: feed });
+    const tasks = liveChanges(state.tasks, s.tasks);
+    if (tasks) liveHold({ part: "tasks", snapshot: true, tasks: s.tasks, count: tasks });
+  }
   Object.assign(state, {
-    me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, feed: s.feed, tasks: s.tasks,
+    me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads,
+    ...(paused ? {} : {
+      feed: s.feed, tasks: s.tasks,
+      runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
+    }),
     ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
     approvals: s.approvals, builtinChecks: s.builtin_checks ?? [],
-    runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
   });
+  live().delayed = !!delayedRefresh;
+  setLiveLost(false);
   renderMe();
   if (delayedRefresh) showStreamDelayed();
   renderPlanDraftModels();
   renderPeers();
   if (typeof renderProjects === "function") renderProjects();
   if (typeof startRender === "function") startRender();
-  renderFeed();
-  renderTasks();
-  syncAskTurns();
+  if (!paused) {
+    renderFeed();
+    renderTasks();
+  }
+  // The Ask conversation's turns follow their tasks, paused or not.
+  syncAskTurns(paused ? s.tasks : undefined);
   renderApprovals();
+  if (!paused) {
+    live().shown.add("feed");
+    live().shown.add("tasks");
+  }
+  liveHeard();
   releaseHeldEvents(s.seq);
-  await Promise.all([loadAudit(), loadRuns(), loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadLessonsPulls(), loadDepsPulls(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
+  // A new state may or may not have new runs: they are read on Resume, not counted as waiting.
+  const runs = paused ? (liveHold({ part: "runs", count: 0 }), null) : liveRuns();
+  await Promise.all([loadAudit(), runs, loadOps(), loadSchedules(), loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(), loadMergeFreezeSetting(), loadLessonsPulls(), loadDepsPulls(), loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits(), loadPeerReviews(), loadTools(), loadWorkers(), loadConnect(), loadFactory(), loadInvites(),
     loadChats(), loadChatSettings(), loadChatMemory(),
     typeof loadFactoryCatalog === "function" ? loadFactoryCatalog() : null,
     typeof loadStandin === "function" ? loadStandin() : null,
@@ -136,9 +326,13 @@ function connectEvents() {
   };
   source.onmessage = (e) => {
     watchStream(source, STREAM_SILENCE);
+    live().heard = Date.now();
     receiveEvent(JSON.parse(e.data));
   };
-  source.addEventListener("keepalive", () => watchStream(source, STREAM_SILENCE));
+  source.addEventListener("keepalive", () => {
+    watchStream(source, STREAM_SILENCE);
+    liveHeard();
+  });
   // The private chat's messages come on this stream too, so a tab holds one stream (#2020).
   source.addEventListener("private-chat", (e) => {
     watchStream(source, STREAM_SILENCE);
@@ -162,6 +356,7 @@ function connectEvents() {
       const pill = $("#net-status");
       pill.dataset.state = "offline";
       pill.querySelector(".label").textContent = "Reconnecting…";
+      setLiveLost(true);
     }
     // EventSource can't see status codes; probe once to tell "agent down" from "token rejected".
     fetch("/api/state", { cache: "no-store", headers: { Authorization: `Bearer ${token}` } })
@@ -229,6 +424,7 @@ function endStreamDelay() {
   if (!delayedRefresh) return;
   clearInterval(delayedRefresh);
   delayedRefresh = null;
+  live().delayed = false;
   const pill = $("#net-status");
   pill.dataset.state = "online";
   pill.title = "";
@@ -237,6 +433,7 @@ function endStreamDelay() {
 }
 
 function showStreamDelayed() {
+  live().delayed = true;
   const pill = $("#net-status");
   pill.dataset.state = "delayed";
   pill.querySelector(".label").textContent = "Live updates delayed: refreshing every 10 s";
@@ -251,28 +448,50 @@ function refreshWhileDelayed() {
     const pill = $("#net-status");
     pill.dataset.state = "offline";
     pill.querySelector(".label").textContent = "Reconnecting…";
+    setLiveLost(true);
   });
   // The private chat's messages are held back with the stream.
   api(PRIVATE_CHAT).then(rememberPrivate).catch(() => {});
 }
 
 function applyEvent(msg) {
-  if (msg.type === "feed") appendFeed(msg.item);
-  else if (msg.type === "task") upsertTask(msg.task);
+  if (msg.type === "feed") {
+    // The owner's own message shows at once, after what the feed held back.
+    if (msg.item.self) liveRelease("feed");
+    if (msg.item.self || !liveHold({ part: "feed", item: msg.item, count: 1 })) {
+      appendFeed(msg.item);
+      liveHeard("feed");
+    }
+  }
+  else if (msg.type === "task") {
+    if (liveHold({ part: "tasks", task: msg.task, count: 1 })) syncAskTurn(msg.task);
+    else {
+      upsertTask(msg.task);
+      liveHeard("tasks");
+    }
+  }
   else if (msg.type === "tasks") {
-    state.tasks = msg.tasks;
-    renderTasks();
-    syncAskTurns();
+    if (live().paused) {
+      liveHold({ part: "tasks", snapshot: true, tasks: msg.tasks, count: Math.max(1, liveChanges(state.tasks, msg.tasks)) });
+      syncAskTurns(msg.tasks);
+    } else {
+      state.tasks = msg.tasks;
+      renderTasks();
+      syncAskTurns();
+      liveHeard("tasks");
+    }
   }
   else if (msg.type === "audit") loadAudit().catch((err) => toast(err.message, "error"));
-  else if (msg.type === "runs") loadRuns().catch((err) => toast(err.message, "error"));
+  else if (msg.type === "runs") {
+    if (!liveHold({ part: "runs", count: 1 })) liveRuns().catch((err) => toast(err.message, "error"));
+  }
   else if (msg.type === "schedules") loadSchedules().catch((err) => toast(err.message, "error"));
   else if (msg.type === "keep-awake") showKeepAwake(msg.keep_awake);
   else if (msg.type === "limits") loadAgentLimits();
   else if (msg.type === "plan-settings") {
     loadAutoResume();
     // Pending automatic resumes follow the owner's setting.
-    loadRuns().catch((err) => toast(err.message, "error"));
+    if (!liveHold({ part: "runs", count: 1 })) liveRuns().catch((err) => toast(err.message, "error"));
     loadDelegateSetting();
     loadMergeSetting();
     loadMergeQueueSetting();
@@ -781,6 +1000,7 @@ function init() {
   $("#invite-form").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
   $("#invite-form").addEventListener("submit", submitInvite);
   $("#invite-copy").addEventListener("click", copyInviteCommand);
+  $("#live-pause").addEventListener("click", () => setLivePaused(!live().paused));
   elapsedTicker = setInterval(() => tickTimers(), 1000);
 
   startSession();
@@ -788,19 +1008,26 @@ function init() {
 
 /** The page's timers, each second: how long each running task has run, each question has waited
  * for its answer and each step's progress line has gone on, in place (#2332): only the words that
- * moved on change, never the card or the section they are in. */
+ * moved on change, never the card or the section they are in. While live updates are paused, the
+ * Tasks pane's stand still (#2619); the live parts' stamps say how fresh they are. */
 function tickTimers(now = Date.now()) {
   const say = (node, text) => {
     if (node.textContent !== text) node.textContent = text;
   };
+  const paused = live().paused;
+  const held = (span) => paused && span.closest("#tasks-pane");
   for (const span of document.querySelectorAll(".elapsed[data-start]")) {
+    if (held(span)) continue;
     const so = duration(now - Number(span.dataset.start));
     say(span, span.hasAttribute("data-waiting") ? `${so} so far` : `running ${so}`);
   }
   for (const span of document.querySelectorAll(".ask-elapsed[data-start]")) {
     say(span, duration(now - Number(span.dataset.start)));
   }
-  for (const span of document.querySelectorAll(".progress-time[data-since]")) progressTimeTick(span, now);
+  for (const span of document.querySelectorAll(".progress-time[data-since]")) {
+    if (!held(span)) progressTimeTick(span, now);
+  }
+  renderLive(now);
 }
 
 // The page's scripts are deferred and run in ui/index.html's order, those after this one

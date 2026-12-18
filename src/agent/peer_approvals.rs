@@ -288,6 +288,7 @@ impl Inner {
                         from: name.to_owned(),
                         title: title.clone(),
                         text: text.chars().take(MAX_APPROVAL_TEXT).collect(),
+                        asked_ms: crate::check_history::now_ms(),
                         preview: None,
                         plan_signoff: false,
                         changes: false,
@@ -614,6 +615,10 @@ mod tests {
         until("the approval request", || waiting(&ada).is_some()).await;
         let request = waiting(&ada).unwrap();
         assert_eq!(request.title, "Approve acme/app#7 for boss?");
+        assert!(
+            request.asked_ms > 0,
+            "it says since when it waits: {request:?}"
+        );
         assert!(ada.is_pull_approval(request.id));
         for line in [
             "✓ 1. requester and head",

@@ -1,5 +1,6 @@
 // What the UX check finds on a screen: the page's own measurements (checks.mjs), its targets'
-// size (target-size.mjs, rule 2 of #2565), in the screen's frame too if it draws one, the
+// size (target-size.mjs, rule 2 of #2565), in the screen's frame too if it draws one, its status
+// chips (status-vocabulary.mjs, rule 7), the
 // screen's own assertions (`measure`, run in the page on its root, and `frameMeasure`, run in its
 // frame on the frame's body), and the serious and critical issues axe finds (rule 1: WCAG 2.2 AA
 // and best practice). focusFailures then focuses each control (focus-obscured.mjs, rule 3).
@@ -7,6 +8,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { runChecks } from "./checks.mjs";
 import { targetSize } from "./target-size.mjs";
+import { statusVocabulary } from "./status-vocabulary.mjs";
 import { focusNotObscured } from "./focus-obscured.mjs";
 import { ruleName } from "./rules.mjs";
 
@@ -52,6 +54,7 @@ export async function uxFailures(page, { root, frame = null, measure = null, fra
   if (measure) failures.push(...(await page.evaluate(measure, { root })));
   // runChecks already says when the root isn't on the page.
   failures.push(...(await inPageAndFrame(page, root, frame, targetSize)).filter((f) => f.check !== "screen"));
+  failures.push(...(await page.evaluate(statusVocabulary, { root })).filter((f) => f.check !== "screen"));
   const axe = await new AxeBuilder({ page }).include(root).withTags(AXE_TAGS).analyze();
   for (const v of axe.violations.filter((v) => strict === "all" || FAILING_IMPACTS.includes(v.impact))) {
     const rule = v.tags.some((t) => WCAG21_TAGS.includes(t)) ? {} : { rule: 1 };

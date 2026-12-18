@@ -895,7 +895,7 @@ function waitsCases() {
   page.box.remove();
   // Its owner paused the plan.
   page = liveBox([task(53, "later", "waiting", { plan: 8, paused: { plan: { by: "alice", at_ms: ago(9) } } })]);
-  assert.equal(page.said("later", "status"), "Waiting: alice paused the plan");
+  assert.equal(page.said("later", "status"), "Paused: alice paused the plan");
   page.box.remove();
 
   // Each step under way that only waits says what for, and since how long where known.
@@ -956,20 +956,23 @@ function waitsCases() {
     review: "Waiting for impl and docs to finish",
     queued: "Waiting for a free slot on w1 for 3 min",
     ci: "Waiting for CI for 7 min",
-    person: "Waiting for a person for 25 min",
+    person: "Needs you · waiting for a person for 25 min",
     merge: "Waiting to merge for 1 min",
     "held-merge": "Merge held by you for 1 min: the boss merges it once the hold is released and CI is green",
     carol: "Waiting for carol's approval for 1 h 5 min",
-    mine: "Waiting for your approval for 2 min",
+    mine: "Needs you · waiting for your approval for 2 min",
     redo: "Waiting: it asks carol again once impl is redone (round 1 of 2)",
-    held: "Waiting: alice paused it",
+    held: "Paused: alice paused it",
     github: "Waiting on GitHub for 4 min",
     slot: "Waiting for a free slot on w4 for 2 min",
     checks: "Waiting for CI",
   });
+  // Each in its status: one that waits for its owner needs them, and a paused one is paused.
+  const statusOf = { person: "needs_you", mine: "needs_you", held: "paused" };
   for (const t of waiting) {
-    assert.equal(page.card(t.step).getAttribute("data-status"), "waiting", `${t.step} waits`);
-    assert.equal(page.card(t.step).querySelector(".pg-icon").getAttribute("data-status"), "waiting", `${t.step} has the waiting icon`);
+    const status = statusOf[t.step] ?? "waiting";
+    assert.equal(page.card(t.step).getAttribute("data-status"), status, `${t.step} is ${status}`);
+    assert.equal(page.card(t.step).querySelector(".pg-icon").getAttribute("data-status"), status, `${t.step} has the ${status} icon`);
   }
   // With what its peer says, under it, and in its accessible name.
   assert.equal(page.said("ci", "now"), "waiting for CI on #66");

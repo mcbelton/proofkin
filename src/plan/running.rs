@@ -289,6 +289,10 @@ pub async fn run_plan(
 /// peer stays connected on the same release (its install may have failed).
 const UPGRADE_RETRY: Duration = Duration::from_secs(5);
 
+/// How long a cancelled run waits for the peers told to stop its steps to answer that they
+/// stopped, its steps saying Cancelling… meanwhile (#2620), before it ends without them.
+const STOP_CONFIRM_WAIT: Duration = Duration::from_secs(20);
+
 /// A step its peer refused while it installs a Proofkin upgrade (#1264): it waits for the
 /// peer to come back, up to the grace a lost connection gets, and is then sent again.
 struct UpgradeWait {
@@ -4279,6 +4283,10 @@ pub(crate) async fn run_plan_reporting(
         // Drop the outstanding delegations (sending TaskCancel or withdrawing sign-offs).
         // Results not yet taken by the runner cannot change the run after this point.
         running.shutdown().await;
+        // Its steps say Cancelling… until each peer told to stop them answers (#2620).
+        if let Some(run) = &ctx.run_id {
+            agent.stops_confirmed(run, STOP_CONFIRM_WAIT).await;
+        }
         for (id, state) in states.iter_mut() {
             if !state.finished() {
                 let peer = match state {

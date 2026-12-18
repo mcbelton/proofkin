@@ -227,12 +227,12 @@ function showChecksDetectResults(res) {
     if (!r) continue;
     const ran = res.here ? "" : ` (${res.worker} ran ${r.command})`;
     if (r.passed) {
-      row.result.replaceChildren(el("span", { class: "status done", text: "Passed" }), ` ${r.outcome}${ran}`);
+      row.result.replaceChildren(el("span", { class: "tag done", text: "Passed" }), ` ${r.outcome}${ran}`);
       continue;
     }
     row.keep.checked = false;
     row.result.replaceChildren(
-      el("span", { class: "status failed", text: "Failed" }),
+      el("span", { class: "tag failed", text: "Failed" }),
       ` on the default branch: ${r.outcome}${ran}. It is left out unless you tick it again.`,
       r.output ? el("details", {}, el("summary", { text: "Output" }),
         el("pre", { class: "mono checks-detect-output", text: r.output })) : null);
@@ -840,7 +840,15 @@ function renderApprovals() {
   // Its toolbar (ui/pane-sections.js) sorts them; each card carries what the find bar reads.
   const shown = typeof paneSectionShow === "function" ? paneSectionShow("approvals", approvals, renderApprovals) : approvals;
   const found = (node, a) => (typeof paneFindTag === "function" ? paneFindTag(node, paneFindApprovalRecord(a)) : node);
-  list.replaceChildren(...shown.map((a) => found(approvalItem(a), a)));
+  // Each card is where the Needs you strip's item for it goes (ui/app/27-needs-you.js).
+  const card = (a) => {
+    const node = found(approvalItem(a), a);
+    node.setAttribute("data-approval", String(a.id));
+    node.setAttribute("tabindex", "-1");
+    return node;
+  };
+  list.replaceChildren(...shown.map(card));
+  if (typeof renderNeedsYou === "function") renderNeedsYou();
 }
 
 /** Approval request `a`'s card in Waiting for your approval. */
@@ -890,7 +898,7 @@ function approvalItem(a) {
   return el("li", { class: `task approval${pull ? " pull-approval" : ""}` },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", text: `${a.title} · from ${a.from}` }),
-      el("span", { class: "status waiting", text: "Needs you" })),
+      statusNode("needs_you")),
     pull ? el("p", { class: "task-meta" }, externalLink(a.pull_request, "Pull request", `The pull request ${a.from} asks you to approve`)) : null,
     el("p", {
       id: `approval-review-error-${a.id}`, class: "warn-text small",
@@ -963,7 +971,7 @@ function runCard(r) {
       // What it was about is prose: its id only when it has no title.
       el("span", { class: r.title ? "task-title run-title" : "task-title", text: r.title || r.id }),
       " ",
-      el("span", { class: `status ${status}`, text: verdict })),
+      el("span", { class: `tag ${status}`, text: verdict })),
     el("div", { class: "task-meta" }, `${r.plan != null ? `Plan ${r.plan} · ` : ""}${stamp(r.started_unix * 1000)} · ${r.proven}/${r.claims} claims proven · ${r.steps_done}/${r.steps} steps done`, ...links));
   // What the pane's find bar (ui/pane-find.js) reads of it.
   return typeof paneFindTag === "function" ? paneFindTag(card, paneFindRunRecord(r, status)) : card;

@@ -30,6 +30,9 @@ pub struct ApprovalInfo {
     pub from: String,
     pub title: String,
     pub text: String,
+    /// When it came, in Unix milliseconds: the web UI's Needs you strip says since when it
+    /// waits (#2619).
+    pub asked_ms: u64,
     /// It comes with something to preview: "prototype" or "review pack" (see
     /// [`Agent::approval_preview`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -729,6 +732,7 @@ impl Inner {
                         from: from.clone(),
                         title: title.chars().take(200).collect(),
                         text: text.chars().take(MAX_APPROVAL_TEXT).collect(),
+                        asked_ms: crate::check_history::now_ms(),
                         preview: crate::preview::label(&preview),
                         plan_signoff: steps.is_some(),
                         changes,

@@ -18424,6 +18424,119 @@ fn the_page_timer_changes_running_times_in_place_without_drawing_tasks_again() {
     hidden_sections_cases("timers");
 }
 
+/// Runs one section of the closed set of statuses' cases (tests/status_set.test.cjs, #2620) in
+/// node, which loads app.js's functions (tests/app-loader.cjs) and the plan graph's scripts, as
+/// the page does, on the small fake page of tests/fake-page.cjs.
+fn status_set_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/status_set.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the status set's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The page defines its statuses once (ui/app/12-status.js, #2620), and they are the server's
+/// (src/status.rs): its keys in its order, worst first, its words and its outcomes, with the
+/// page's own Resumed. Each word is one or two words, no two statuses share a word or an icon,
+/// Paused and Skipped have their own, and the plan graph and its layout and timeline say the
+/// same words.
+#[test]
+fn the_page_defines_one_closed_set_of_statuses_as_the_server_does() {
+    status_set_cases("set");
+}
+
+/// A task's chip shows the server's `state`, so Timed out and Lost contact never read as
+/// Failed; from an older boss it keeps Paused apart from Skipped and says Needs you and Lost
+/// contact (#2620). A chip is its status's one icon and its word, a status the set doesn't
+/// have shows as Waiting, and a roll-up names the worst first with counts in words ("1 failed
+/// · 2 need you · 5 done").
+#[test]
+fn status_chips_come_from_the_set_and_roll_up_worst_first_in_words() {
+    status_set_cases("chips");
+}
+
+/// Runs one section of the live parts' pause and freshness cases (tests/live_data.test.cjs,
+/// #2619) in node: app.js's live updates on the small fake page of tests/fake-page.cjs, with
+/// ui/index.html's top bar, banners, feed bar, Tasks and Evidence runs.
+fn live_data_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_data.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the live data's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Runs one section of the Needs you strip's cases (tests/needs_you.test.cjs, #2619) in node,
+/// on ui/index.html's strip, approvals and Inbox panels, with app.js's functions, ui/layout.js
+/// and ui/inbox.js.
+fn needs_you_cases(section: &str) {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/needs_you.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the Needs you strip's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Pause live updates (#2619, WCAG 2.2.2) is one toggle (aria-pressed) that holds the feed's,
+/// the tasks' and the evidence runs' changes from the stream and from a reconnect, and says
+/// "Paused · N updates waiting" on itself and on each part; the Ask conversation and the
+/// owner's own message still show. Resume applies what was held in order, draws each part
+/// once, reads the runs once and makes no toasts.
+#[test]
+fn pause_live_updates_holds_the_feed_tasks_and_runs_and_counts_what_waits() {
+    live_data_cases("pause");
+}
+
+/// The feed, Tasks and Evidence runs each say how fresh they are ("Live · updated just now",
+/// then the time through stamp()). A lost stream keeps their cards, marks them "Last seen", and
+/// shows one banner with the Lost contact chip, never Failed, and "Reconnecting…", which clears
+/// itself once the state loads again; a hidden tab shown again says "updated just now" (#2619).
+#[test]
+fn live_parts_say_how_fresh_they_are_and_a_lost_stream_shows_last_seen_under_one_banner() {
+    live_data_cases("stale");
+}
+
+/// The Needs you strip lists what waits on the owner (#2619): approvals waiting for them,
+/// merge holds and merges left to them, pull request steps that need a person, and Inbox
+/// requests waiting for an answer, a sign-off or a draft's grade. A step's own sign-off isn't
+/// listed twice, and what failed, timed out, lost contact or ended, and requests done
+/// elsewhere, ignored or snoozed, aren't listed. Sign-offs and merges come first, then
+/// questions, then grading, each oldest first.
+#[test]
+fn the_needs_you_strip_lists_what_waits_on_the_owner_and_nothing_that_failed() {
+    needs_you_cases("items");
+}
+
+/// The Needs you strip is headed "N need you", and each row says what, where, why and since
+/// when, with the Needs you chip only and no dismiss; past five the rest fold under "N more".
+/// Its status line says what entered and left it, a row stays until it is resolved, the strip
+/// hides with the last, and each row's button goes to its step, approval or request (#2619).
+#[test]
+fn the_needs_you_strip_says_what_where_why_and_since_when_and_stays_until_resolved() {
+    needs_you_cases("strip");
+}
+
 /// Runs one section of the plan view's summary strip cases (tests/plan_summary.test.cjs,
 /// #1399) in node, which loads ui/plan-text.js, ui/plan-layout.js, ui/plan-summary.js and
 /// ui/plan-graph.js after app.js's functions (tests/app-loader.cjs), as the page does, on the

@@ -234,7 +234,7 @@ async function barsCases() {
     design: ["done", 0, 25],
     impl: ["failed", 25, 25],
     review: ["running", 75, 25],
-    ship: ["waiting", 50, 50],
+    ship: ["needs_you", 50, 50],
   });
   // Colored by its status as the cards' stripes are: done green, failed red, running in the
   // accent, paused amber, resumed teal, and waiting, skipped and cancelled gray.
@@ -252,7 +252,7 @@ async function barsCases() {
     "Done · w1 · 20 min · waited 5 min for a free slot",
     "Failed · w2 · 20 min · check lint failed",
     "Running · w3 · 20 min so far",
-    "Waiting · w · 40 min so far · waited 15 min for CI, waiting for a person for 25 min",
+    "Needs you · w · 40 min so far · waited 15 min for CI, waiting for a person for 25 min",
   ]);
   assert.equal(row("impl").textContent, "implFailed · w2 · 20 min · check lint failed");
   for (const id of ["design", "impl", "review", "ship"]) {
@@ -445,7 +445,7 @@ async function waitingCases() {
     docs: "Waiting for impl to finish",
     review: "Waiting for impl and docs to finish",
     notes: "Waiting to start",
-    held: "Waiting: alice paused it",
+    held: "Paused: alice paused it",
     dropped: "Skipped",
     gone: "Cancelled",
   });
@@ -485,7 +485,7 @@ async function waitingCases() {
   // Its owner paused the plan.
   const paused = pageOf([task(51, "later", "waiting", { paused: { plan: { by: "alice", at_ms: ago(9) } } })]);
   await paused.open();
-  assert.equal(paused.row("later").querySelector(".ptl-not-started").textContent, "Waiting: alice paused the plan");
+  assert.equal(paused.row("later").querySelector(".ptl-not-started").textContent, "Paused: alice paused the plan");
   paused.box.remove();
 }
 

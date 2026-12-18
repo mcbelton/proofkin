@@ -104,7 +104,7 @@ function renderSchedules(schedules) {
       const [cls, label] = LAST_STATUS[s.last_status] ?? ["skipped", s.last_status];
       last = el("div", { class: "last-run" },
         el("span", { class: "muted small", text: "Last run" }),
-        el("span", { class: `status ${cls}`, text: label }),
+        el("span", { class: `tag ${cls}`, text: label }),
         s.last_run_unix ? el("span", { class: "muted small" }, timeEl(s.last_run_unix, fromNow(s.last_run_unix))) : null,
         s.last_run_id ? el("button", { type: "button", class: "btn link small", onclick: () => openRun(s.last_run_id) }, "Open run") : null);
       const detail = (s.last_result ?? "").replace(/^(not run yet \(trying again\)|missed|cancelled):\s*/, "");
@@ -115,7 +115,7 @@ function renderSchedules(schedules) {
     const card = el("li", { class: "task schedule", "data-schedule": s.name },
       el("div", { class: "task-top" },
         el("span", { class: "task-title", text: s.name }),
-        el("span", { class: `status ${status[0]}`, text: status[1] })),
+        el("span", { class: `tag ${status[0]}`, text: status[1] })),
       el("div", { class: "task-meta", text: meta }),
       next, last, why,
       el("details", {}, el("summary", { text: "Plan" }), el("pre", { text: s.plan })),

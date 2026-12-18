@@ -1,0 +1,188 @@
+
+// ---------- needs you ----------
+// The Needs you strip (#2619), pinned at the top of the tasks pane, above the approvals, the
+// Inbox and Tasks: everything that waits on the owner, in one place. Sign-offs (the approvals
+// waiting for you, and Inbox actions' changes to sign off), merge holds and merges left to you,
+// pull request steps that need a person, and requests and drafts in the Inbox. Each item says
+// what, where, why and since when, with the closed set's Needs you chip (ui/app/12-status.js),
+// never Failed: what failed, timed out or lost contact doesn't wait on you here. No item has a
+// dismiss: it goes once it is resolved, and the strip with the last of them.
+
+/** How many items the strip lists before it folds the rest under "N more". */
+function needsYouShownAtFirst() {
+  return 5;
+}
+
+/** Why task or step `t` (GET /api/state's tasks) waits on the owner, if it does and the strip
+ * lists it for itself: { rank, why, since_ms }, else null. A sign-off isn't: its approval is in
+ * the strip already (state.approvals, the same request). */
+function needsYouTaskWhy(t) {
+  if (t.status !== "running" && t.status !== "waiting") return null;
+  const p = t.progress ?? {};
+  const since = t.waiting_since_ms ?? p.since_ms ?? t.started_ms ?? null;
+  if (p.waiting === "merge" && t.paused?.merge) {
+    const by = t.paused.merge.by;
+    return { rank: 0, why: `Its merge is held${by ? ` by ${by}` : ""}: release the hold to merge it`, since_ms: t.paused.merge.at_ms ?? since };
+  }
+  if (t.status !== "running") return null;
+  if (p.merge_left) return { rank: 0, why: "The boss left its merge to you", since_ms: since };
+  if (p.retry) return { rank: 1, why: "A maintenance round of its pull request didn't succeed: it needs you", since_ms: since };
+  if (p.waiting === "person") return { rank: 1, why: p.text ? `Waits for a person: ${p.text}` : "Waits for a person", since_ms: since };
+  return null;
+}
+
+/** Approval request `a` (state.approvals) as the strip says why it waits on the owner. */
+function needsYouApprovalWhy(a) {
+  if (a.delegation_error) return delegationErrorText(a.delegation_error);
+  if (a.knowledge) return "A step waits for you to share your knowledge beyond its scope";
+  if (a.pull_request) return `${peerShown(a.from)} asks you to approve its pull request with your GitHub account`;
+  if (a.plan_signoff) return "A plan waits for your sign-off";
+  return "Waits for your approval";
+}
+
+/** The Inbox's requests that wait on the owner (`inbox`, ui/inbox.js's inboxState), each as
+ * { r, rank, why }: one waiting for an answer, or one whose Inbox actions wait for a sign-off or
+ * a practice draft's grade. Those done elsewhere, ignored or snoozed don't. */
+function needsYouInbox(inbox) {
+  const requests = inbox?.info?.requests ?? [];
+  const asking = new Map();
+  const drafts = new Map();
+  for (const run of inbox?.runs ?? []) {
+    for (const p of run.proposals ?? []) {
+      if (p.acted?.status === "asking") asking.set(run.request, (asking.get(run.request) ?? 0) + 1);
+      else if (p.acted?.status === "practice" && !p.acted.graded) drafts.set(run.request, (drafts.get(run.request) ?? 0) + 1);
+    }
+  }
+  const out = [];
+  for (const r of requests) {
+    if (r.state === "done_elsewhere" || r.state === "ignored" || r.snoozed) continue;
+    const signOffs = asking.get(r.id) ?? 0;
+    const grades = drafts.get(r.id) ?? 0;
+    if (signOffs) {
+      out.push({ r, rank: 0, why: signOffs === 1 ? "An Inbox action's change waits for your sign-off"
+        : `${signOffs} Inbox action changes wait for your sign-off` });
+    } else if (r.state === "waiting") {
+      const reason = typeof INBOX_ASKS === "object" && Object.hasOwn(INBOX_ASKS, r.ask ?? "") ? INBOX_ASKS[r.ask] : null;
+      out.push({ r, rank: 1, why: reason ? `${reason}: it waits for your answer` : "It waits for your answer" });
+    } else if (grades) {
+      out.push({ r, rank: 2, why: grades === 1 ? "A practice draft waits for your grade" : `${grades} practice drafts wait for your grade` });
+    }
+  }
+  return out;
+}
+
+/** Everything that waits on the owner, in the order the strip lists it: what it blocks first
+ * (sign-offs and merges, then questions and replies, then grading), then oldest first. Each is
+ * { key, rank, what, where, why, since_ms, go }: `go` names what the item's button goes to
+ * ({ kind: "task" | "approval" | "inbox", id }). From `tasks` (state.tasks), `approvals`
+ * (state.approvals) and `inbox` (ui/inbox.js's inboxState, or null). */
+function needsYouItems(tasks, approvals, inbox) {
+  const items = [];
+  for (const a of approvals ?? []) {
+    items.push({
+      key: `approval:${a.id}`, rank: 0, what: a.title, where: `From ${peerShown(a.from)}`,
+      why: needsYouApprovalWhy(a), since_ms: a.asked_ms || null, go: { kind: "approval", id: a.id },
+    });
+  }
+  for (const t of tasks ?? []) {
+    const wait = needsYouTaskWhy(t);
+    if (!wait) continue;
+    items.push({
+      key: `task:${t.id}`, rank: wait.rank,
+      what: t.plan != null && t.step ? `Step ${t.step} of plan ${t.plan}` : `Task ${t.id}`,
+      where: `On ${peerTargetText(t.target)}`, why: wait.why, since_ms: wait.since_ms ?? null,
+      go: { kind: "task", id: t.id },
+    });
+  }
+  for (const { r, rank, why } of needsYouInbox(inbox)) {
+    const place = typeof inboxNewestPlace === "function" ? inboxNewestPlace(r) : null;
+    items.push({
+      key: `inbox:${r.id}`, rank, what: r.headline || "No subject",
+      where: place ? `${place.source_name || place.source} in ${place.where}` : "In the Inbox",
+      why, since_ms: r.asked_ms ?? null, go: { kind: "inbox", id: r.id },
+    });
+  }
+  const at = (item) => (Number.isFinite(item.since_ms) ? item.since_ms : Infinity);
+  return items.sort((a, b) => a.rank - b.rank || at(a) - at(b));
+}
+
+/** Opens card `card` of the tasks pane (its heading's id less "-h") if it is collapsed. */
+function needsYouOpenCard(card) {
+  if (typeof setLayout !== "function" || typeof paneLayout === "undefined") return;
+  if (paneLayout.cards.includes(card)) setLayout(layoutToggleCard(paneLayout, card));
+}
+
+/** Goes to what item `go` names ({ kind, id }): its step or task in Tasks, its approval's card,
+ * or its request in the Inbox, open, in view and focused. */
+function needsYouGo(go) {
+  if (go.kind === "task") {
+    showStep(go.id);
+    return;
+  }
+  if (go.kind === "approval") {
+    needsYouOpenCard("approvals");
+    const card = $(`#approvals-list [data-approval="${go.id}"]`);
+    card?.scrollIntoView?.({ block: "nearest" });
+    (card ?? $("#approvals-h"))?.focus();
+    return;
+  }
+  needsYouOpenCard("inbox");
+  if (typeof inboxSelect === "function") inboxSelect(go.id);
+  const row = $(`#inbox-panel [data-row="${go.id}"]`);
+  row?.scrollIntoView?.({ block: "nearest" });
+  (row ?? $("#inbox-h"))?.focus();
+}
+
+/** Item `item`'s row: its Needs you chip, a button that goes to it saying what it is, where,
+ * why, and since when. */
+function needsYouRow(item) {
+  return el("li", { class: "needs-you-item", "data-needs-you": item.key },
+    statusNode("needs_you"),
+    el("button", {
+      type: "button", class: "btn link needs-you-what", "data-needs-you-go": item.key,
+      title: "Go to it", onclick: () => needsYouGo(item.go),
+    }, item.what),
+    el("span", { class: "needs-you-where", text: item.where }),
+    Number.isFinite(item.since_ms) ? el("span", { class: "needs-you-since", text: `Since ${stamp(item.since_ms)}` }) : null,
+    el("span", { class: "needs-you-why", text: item.why }));
+}
+
+/** What entered and left the strip, from the keys and words it listed (`before`) to those it
+ * lists now (`now`), each a Map of key to what: the line its status says, or "". */
+function needsYouChanges(before, now) {
+  const came = [...now].filter(([key]) => !before.has(key)).map(([, what]) => what);
+  const went = [...before].filter(([key]) => !now.has(key)).map(([, what]) => what);
+  return [
+    came.length ? `Needs you now: ${came.join("; ")}.` : "",
+    went.length ? `No longer needs you: ${went.join("; ")}.` : "",
+  ].filter(Boolean).join(" ");
+}
+
+/** Draws the strip from what the page knows (state.tasks, state.approvals, the Inbox), hidden
+ * while nothing waits on the owner. Once it has been drawn, its status line says what entered
+ * or left it. A button that had focus keeps it when the strip is drawn again. */
+function renderNeedsYou() {
+  const strip = $("#needs-you");
+  if (!strip || typeof state === "undefined") return;
+  const inbox = typeof inboxState === "object" && inboxState?.available !== false ? inboxState : null;
+  const items = needsYouItems(state.tasks, state.approvals, inbox);
+  const seen = renderNeedsYou.seen;
+  const now = new Map(items.map((i) => [i.key, i.what]));
+  const said = JSON.stringify(items.map(({ go, ...shown }) => shown));
+  if (said === renderNeedsYou.said) return;
+  renderNeedsYou.said = said;
+  renderNeedsYou.seen = now;
+  if (seen) $("#needs-you-status").textContent = needsYouChanges(seen, now);
+  strip.hidden = !items.length;
+  $("#needs-you-h").textContent = statusCounted("needs_you", items.length);
+  const focused = strip.contains(document.activeElement) ? document.activeElement.dataset?.needsYouGo : null;
+  const first = needsYouShownAtFirst();
+  const more = items.slice(first);
+  const fold = more.length ? el("details", {
+    class: "needs-you-more", open: Boolean(renderNeedsYou.moreOpen),
+    ontoggle: (e) => { renderNeedsYou.moreOpen = e.currentTarget.open; },
+  }, el("summary", { text: `${more.length} more` }), el("ol", { class: "needs-you-list" }, ...more.map(needsYouRow))) : null;
+  $("#needs-you-list").replaceChildren(...items.slice(0, first).map(needsYouRow));
+  $("#needs-you-fold").replaceChildren(...(fold ? [fold] : []));
+  if (focused) [...strip.querySelectorAll("[data-needs-you-go]")].find((b) => b.dataset.needsYouGo === focused)?.focus();
+}

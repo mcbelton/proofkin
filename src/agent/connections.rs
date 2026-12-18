@@ -654,7 +654,11 @@ impl Inner {
         {
             self.kept.lock().unwrap().remove(&task_id);
             let _ = task.reply.send(result);
+            return;
         }
+        drop(pending);
+        // The answer to a task this agent told to stop says that it has (#2620).
+        self.stop_answered(peer, task_id);
     }
 
     /// What `peer` says of task `task_id`, which this agent gave it: for the task's
@@ -3002,6 +3006,63 @@ pub(super) mod tests {
             ..Origin::default()
         };
         (task, Some(origin))
+    }
+
+    /// Issue #2620: a cancelled run's step says Cancelling… until its peer confirms the stop.
+    /// The boss tells the peer to stop it and waits for its answer: another peer's answer, or
+    /// another run's, doesn't end the wait; a peer that went away isn't waited for; and the
+    /// wait has a limit.
+    #[tokio::test]
+    async fn a_cancelled_runs_steps_wait_for_their_peers_to_confirm_the_stop() {
+        let (boss, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let peer = SecretKey::generate().public();
+        let mut sent = connected_peer(&boss, peer, 1);
+        let mut stop = || {
+            let (task, origin) = step_task("work", None);
+            let task_id = boss.send_task(peer, task, origin).unwrap().task_id();
+            assert!(
+                std::iter::from_fn(|| sent.try_recv().ok())
+                    .any(|m| matches!(m, Message::TaskCancel { task_id: id } if id == task_id)),
+                "the peer is told to stop it"
+            );
+            task_id
+        };
+        let waiting = |wait| {
+            let boss = boss.clone();
+            tokio::spawn(async move { boss.stops_confirmed("r1", wait).await })
+        };
+
+        let task_id = stop();
+        let confirmed = waiting(Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!confirmed.is_finished(), "it waits for the peer's answer");
+        boss.inner
+            .complete_pending(&SecretKey::generate().public(), task_id, Err("x".into()));
+        boss.stops_confirmed("r2", Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!confirmed.is_finished(), "only its own peer answers for it");
+        boss.inner
+            .complete_pending(&peer, task_id, Err("task cancelled by boss".into()));
+        tokio::time::timeout(Duration::from_secs(5), confirmed)
+            .await
+            .expect("the peer's answer ends the wait")
+            .unwrap();
+
+        // Unanswered, it waits as long as its limit, then forgets the stop.
+        stop();
+        let started = tokio::time::Instant::now();
+        boss.stops_confirmed("r1", Duration::from_millis(800)).await;
+        assert!(started.elapsed() >= Duration::from_millis(800));
+        assert!(boss.inner.stopping.lock().unwrap().is_empty());
+
+        // A peer that went away can't answer: it isn't waited for.
+        stop();
+        let confirmed = waiting(Duration::from_secs(60));
+        let _ = boss.inner.unregister(peer, 1);
+        tokio::time::timeout(Duration::from_secs(5), confirmed)
+            .await
+            .expect("a gone peer isn't waited for")
+            .unwrap();
     }
 
     /// The plan step notes `events` has for the feed, as (warn, text), sorted.

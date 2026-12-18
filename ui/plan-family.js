@@ -158,18 +158,21 @@ function planFamilyStatus(s, p, statusOf = (t) => t.status) {
   return p?.children.length && (s.status === "failed" || s.status === "cancelled") ? "resumed" : statusOf(s);
 }
 
-/** What the outer card of the family `root` starts says: its newest run's state, as
- * "3 of 4 steps done · ship running in plan 71" (steps named, up to 3 a state). */
+/** What the outer card of the family `root` starts says: its newest run's state, worst first,
+ * as "ship running · 3 of 4 steps done in plan 71" (steps named, up to 3 a status; statuses
+ * from the one set, ui/app/12-status.js). */
 function planFamilySummary(plans, root, statusOf = (t) => t.status) {
   const newest = planFamilyNewest(plans, root);
   const steps = newest.steps;
   const status = (s) => planFamilyStatus(s, newest, statusOf);
   const named = (state) => steps.filter((s) => status(s) === state).map((s) => s.step);
-  const parts = [`${named("done").length} of ${steps.length} step${steps.length === 1 ? "" : "s"} done`];
-  for (const state of ["running", "waiting", "failed", "cancelled", "skipped"]) {
-    const names = named(state);
-    if (names.length) parts.push(names.length > 3 ? `${names.length} ${state}` : `${resumeAnd(names)} ${state}`);
+  const parts = [];
+  for (const { key } of statusSet()) {
+    const names = key === "done" ? [] : named(key);
+    const counted = names.length ? statusCounted(key, names.length) : "";
+    if (names.length) parts.push(names.length > 3 ? counted : `${resumeAnd(names)} ${counted.replace(/^\d+ /, "")}`);
   }
+  parts.push(`${named("done").length} of ${steps.length} step${steps.length === 1 ? "" : "s"} done`);
   return `${parts.join(" · ")} in plan ${newest.id}`;
 }
 

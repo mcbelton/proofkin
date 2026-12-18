@@ -153,7 +153,7 @@ function partsCases() {
     const heads = laid.parts.map((p) => p.header);
     assert.ok(heads[0].y < heads[1].y && heads[1].y < heads[2].y, `${at}: the parts go down the page in plan order`);
     assert.deepEqual(plain(heads.map((h) => h.label)), [
-      "Part 1 of 3 · pull request layout-pr: 7 steps · 2 done, 1 running, 4 waiting",
+      "Part 1 of 3 · pull request layout-pr: 7 steps · 1 running, 4 waiting, 2 done",
       "Part 2 of 3 · pull request draw-pr: 6 steps · after part 1 · 6 waiting",
       "Part 3 of 3 · pull request wire-pr: 6 steps · after part 2 · 6 waiting",
     ]);

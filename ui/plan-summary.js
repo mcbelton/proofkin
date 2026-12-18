@@ -12,8 +12,8 @@
 "use strict";
 
 const planSummary = (() => {
-  /// The statuses a step shows, in words, in the order the strip counts them (any other after
-  /// them, in its own word).
+  /// The statuses a step shows, in words, for a page without the one set (ui/app/12-status.js),
+  /// which says them and the order the strip counts them in.
   const STATUSES = {
     done: "done",
     running: "running",
@@ -34,7 +34,8 @@ const planSummary = (() => {
   const hasOwn = (table, key) => typeof key === "string" && Object.hasOwn(table, key);
 
   /// `status` in words ("done"), or itself when the strip doesn't know it.
-  const wordOf = (status) => (hasOwn(STATUSES, status) ? STATUSES[status] : String(status));
+  const wordOf = (status) => (hasOwn(STATUSES, status) ? STATUSES[status]
+    : typeof statusEntry === "function" && statusEntry(status) ? statusEntry(status).word.toLowerCase() : String(status));
 
   /// Step `s`'s name for its segment: its step and its status in words, as its card says it
   /// (else the status's own word).
@@ -90,10 +91,13 @@ const planSummary = (() => {
   /// - `time`: { text, title }, when it started or how long it took, or null.
   function of(steps, run = null) {
     const statuses = steps.map((s) => s.status).filter((s) => s != null);
-    const order = [...Object.keys(STATUSES), ...new Set(statuses.filter((s) => !hasOwn(STATUSES, s)))];
+    // Worst first, as every roll-up of statuses (ui/app/12-status.js; any other after them).
+    const known = typeof statusSet === "function" ? statusSet().map((s) => s.key) : Object.keys(STATUSES);
+    const order = [...known, ...new Set(statuses.filter((s) => !known.includes(s)))];
     const counts = order.map((status) => {
       const count = statuses.filter((s) => s === status).length;
-      return { status, count, text: `${count} ${wordOf(status)}` };
+      const text = typeof statusCounted === "function" && known.includes(status) ? statusCounted(status, count) : `${count} ${wordOf(status)}`;
+      return { status, count, text };
     }).filter((c) => c.count);
     return {
       segments: steps.map((s) => ({ id: s.id, status: s.status ?? null, label: labelOf(s) })),

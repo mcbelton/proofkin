@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "LIVE-DATA-PAUSE-AND-STALE",
+      "area": "web ui",
+      "claim": "The web UI's live parts can be paused and say how fresh they are (#2619). One Pause live updates button in the top bar (aria-pressed, WCAG 2.2.2) holds what the event stream and a reconnect bring the feed, Tasks and the evidence runs, and the running times in the Tasks pane stand still; while it is pressed, the bar and each part say \"Paused · N updates waiting\". The Ask conversation still follows its tasks, and the owner's own message shows at once, after the feed's held messages. Resume applies what was held in the order it came, draws each part once, reads the runs once and makes no toasts. Each part says how fresh it is (\"Live · updated just now\", then the time as stamp() says it), and a hidden tab shown again says \"updated just now\". A lost stream keeps the cards, marks the parts \"Last seen\" with the time, and shows one banner with the Lost contact status, never Failed, and \"Reconnecting…\", which clears itself once the page has loaded the agent's state again.",
+      "tests": [
+        "ui::pause_live_updates_holds_the_feed_tasks_and_runs_and_counts_what_waits",
+        "ui::live_parts_say_how_fresh_they_are_and_a_lost_stream_shows_last_seen_under_one_banner"
+      ]
+    }
+  ]
+}

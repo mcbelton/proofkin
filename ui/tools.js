@@ -386,7 +386,7 @@ function offeredItem(sh, s) {
   item.append(...[
     el("div", { class: "task-top" },
       el("span", { class: "task-title mono", text: s.name }),
-      el("span", { class: `status ${status[0]}`, text: status[1] })),
+      el("span", { class: `tag ${status[0]}`, text: status[1] })),
     s.description ? el("div", { class: "task-meta", text: s.description }) : null,
     el("div", { class: "task-meta" }, el("code", { class: "mono", text: s.describe })),
     s.preset ? el("div", { class: "task-meta", text: `Built in: ${s.preset}` }) : null,

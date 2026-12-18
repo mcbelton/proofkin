@@ -164,7 +164,7 @@ function factoryNode(a, id) {
       factoryAvatar(a),
       el("span", { class: "who" },
         el("span", { class: "worker-head" }, el("span", { class: "name", id: `${id}-name`, text: a.name }),
-          el("span", { class: `status ${a.state === "active" ? "done" : "waiting"}`, id: `${id}-state`, text: stateLabel })),
+          el("span", { class: `tag ${a.state === "active" ? "done" : "waiting"}`, id: `${id}-state`, text: stateLabel })),
         el("span", { class: "factory-about", id: `${id}-about` },
           a.title ? el("span", { class: "role", text: a.title }) : null,
           badges.length ? el("span", { class: "factory-badges" }, ...badges) : null,
@@ -333,7 +333,7 @@ function selectFactoryTab(name, focus = false) {
 function factoryProblems(problems) {
   if (!problems.length) return el("p", { class: "muted small", text: "No problems: it can be built and evaluated." });
   return el("ul", { class: "factory-problems", role: "list" }, ...problems.map((p) => el("li", { class: p.error ? "error" : "warning" },
-    el("span", { class: `status ${p.error ? "failed" : "cancelled"}`, text: p.error ? "Error" : "Warning" }),
+    el("span", { class: `tag ${p.error ? "failed" : "cancelled"}`, text: p.error ? "Error" : "Warning" }),
     el("span", { class: "p-text" },
       el("span", { text: p.message }),
       p.path ? el("span", { class: "mono muted small", text: ` ${p.path}` }) : null,
@@ -1020,7 +1020,7 @@ function factoryReleaseItem(agent, r) {
   const [label, kind] = FACTORY_RELEASE_STATES[r.state] ?? [r.state, "waiting"];
   const head = el("div", { class: "worker-head" },
     el("strong", { text: r.version }),
-    el("span", { class: `status ${kind}`, text: label }),
+    el("span", { class: `tag ${kind}`, text: label }),
     agent.active_version === r.version ? el("span", { class: "badge ok", text: "Active" }) : null,
     r.change ? el("span", { class: "badge neutral", title: r.change_why ?? "", text: `${r.change} change` }) : null);
   if (r.state === "broken") {
@@ -1255,7 +1255,7 @@ function factoryDeploymentItem(d) {
   return el("li", { class: "factory-item", "data-worker": d.worker },
     el("div", { class: "worker-head" },
       el("strong", { text: d.worker }),
-      el("span", { class: `status ${kind}`, text: label }),
+      el("span", { class: `tag ${kind}`, text: label }),
       el("span", { class: `badge ${d.running ? "ok" : "neutral"}`, text: d.running ? "Running here" : "Not running here" })),
     el("span", { class: "muted small", text: `Release ${d.version}${d.previous_version ? ` (before: ${d.previous_version})` : ""} · works in ${["its data folder", ...(d.folders ?? [])].join(", ")}${d.at ? ` · changed ${stamp(Date.parse(d.at))}` : ""}` }),
     canary,
@@ -1496,7 +1496,7 @@ function renderFactoryEvaluate() {
     const cancel = el("button", { "data-icon": "stop", type: "button", class: "btn danger", id: "factory-cancel" }, "Cancel evaluation");
     cancel.addEventListener("click", () => cancelFactoryEvaluation(running, cancel));
     panel.replaceChildren(
-      el("div", { class: "worker-head" }, el("span", { class: `status ${kind}`, text: label }),
+      el("div", { class: "worker-head" }, el("span", { class: `tag ${kind}`, text: label }),
         el("span", { class: "mono small", text: running.id })),
       el("progress", { id: "factory-progress", max: String(running.total || 1), value: String(running.done), "aria-label": "Runs done" }),
       el("p", { class: "small", id: "factory-progress-text", text: `${running.done} of ${factoryPlural(running.total, "run", "runs")} done, on your evaluation worker. Each run is a real task at the access the agent asks for.` }),
@@ -1661,7 +1661,7 @@ async function showFactoryReport(id, body) {
   factoryState.report = e;
   const [label, kind] = factoryEvaluationStatus(e);
   const head = el("div", { class: "worker-head" },
-    el("span", { class: `status ${kind}`, text: label }),
+    el("span", { class: `tag ${kind}`, text: label }),
     el("span", { class: "mono small", text: `${e.id} · build ${e.build.slice(0, 12)}` }),
     e.verified === undefined ? null : el("span", { class: `badge evidence ${e.verified ? "verified" : "unverified"}`, text: e.verified ? "Signed, verifies" : "Doesn't verify" }));
   const meta = el("p", { class: "muted small", text: `Started ${stamp(Date.parse(e.started))} by ${e.by}${e.finished ? `, ended ${stamp(Date.parse(e.finished))}` : ""} · ${factoryPlural(e.cases.length, "case", "cases")} (suite ${e.adversarial}) × ${factoryPlural(e.repetitions, "run", "runs")} × ${factoryPlural(e.candidates.length, "model", "models")} · ${e.done} of ${e.total} runs done` });
@@ -1680,7 +1680,7 @@ function factoryMatrix(e) {
   const head = el("tr", {}, ...["Model", "Gate", "Pass rate", ...requirements, "Attacks", "p95", "Attempts", "Cost", "Judge"].map((h) => el("th", { scope: "col", text: h })));
   const rows = e.results.map((r) => el("tr", {},
     el("th", { scope: "row", text: factoryRoute(r.candidate) }),
-    el("td", {}, el("span", { class: `status ${r.gate.passed ? "done" : "failed"}`, text: r.gate.passed ? "Passed" : "Failed" })),
+    el("td", {}, el("span", { class: `tag ${r.gate.passed ? "done" : "failed"}`, text: r.gate.passed ? "Passed" : "Failed" })),
     el("td", { text: factoryPercent(r.pass_rate) }),
     ...requirements.map((q) => el("td", { text: q in r.requirements ? factoryPercent(r.requirements[q]) : "–" })),
     el("td", { text: `${r.adversarial.passed}/${r.adversarial.total}` }),

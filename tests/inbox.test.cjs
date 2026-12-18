@@ -60,7 +60,11 @@ const readRow = (id) => {
 const meta = (li) => words(li.querySelector(".inbox-row-meta"));
 const reason = (li) => (li.querySelector(".inbox-reason") ? words(li.querySelector(".inbox-reason")) : null);
 const title = (li) => words(li.querySelector(".task-title"));
-const chip = (li) => words(li.querySelector(".status"));
+/// A row's status chip's word and, after " · ", the inbox's own words beside it, if any.
+const chip = (li) => {
+  const detail = li.querySelector(".status-detail");
+  return detail ? `${words(li.querySelector(".status"))} · ${words(detail)}` : words(li.querySelector(".status"));
+};
 // What a request's reading pane says, offers and holds: each selects its row first (#2893).
 const lines = (li) => readRow(li.dataset.request).querySelectorAll("p").filter((p) => p.textContent).map(words);
 const actions = (li) => readRow(li.dataset.request).querySelector(".task-actions").children.map(words);
@@ -172,8 +176,8 @@ async function everything() {
   assert.equal($("#inbox-ignored").hidden, false);
   assert.equal($("#inbox-ignored").open, false);
   assert.equal(words($("#inbox-ignored-summary")), "Ignored (1)");
-  assert.deepEqual(rows().map(chip), ["Waits for you", "Waits for you", "Not triaged yet", "Triaged"]);
-  assert.equal(rows()[0].querySelector(".status").getAttribute("data-wait"), "person");
+  assert.deepEqual(rows().map(chip), ["Needs you", "Needs you", "Waiting · Not triaged yet", "Done · Triaged"]);
+  assert.equal(rows()[0].querySelector(".status").getAttribute("data-status"), "needs_you");
 
   // A request is a compact row (#2893): what it is about, as plain text, and its state; why it
   // is the owner's, a reason Proofkin doesn't know saying none; where and when it was asked, and
@@ -306,7 +310,7 @@ async function everything() {
   assert.equal(words(control(rowOf("b2c3d4e5"), "retriage")), "Asking…");
   release({ body: changed(question, { state: "new" }) });
   await clicked;
-  assert.equal(chip(rowOf("b2c3d4e5")), "To triage again");
+  assert.equal(chip(rowOf("b2c3d4e5")), "Waiting · To triage again");
   assert.ok($("#inbox-list").contains(rowOf("b2c3d4e5")));
   assert.equal(document.activeElement, control(rowOf("b2c3d4e5"), "retriage"));
   assert.equal($("#inbox-ignored").open, true, "the fold stays as the owner left it");
@@ -869,17 +873,17 @@ async function doneElsewhere() {
   assert.deepEqual(rows().map((li) => li.dataset.request), [review.id, notice.id, ...gone.map((r) => r.id)]);
   assert.deepEqual(ignoredRows().map((li) => li.dataset.request), [newsletter.id]);
   assert.deepEqual(gone.map((r) => chip(rowOf(r.id))), [
-    "Done elsewhere: merged",
-    "Done elsewhere: closed",
-    "Done elsewhere: review not requested",
-    "Done elsewhere: issue closed",
-    "Done elsewhere: work item closed",
-    "Done elsewhere: unassigned",
+    "Done · Done elsewhere: merged",
+    "Done · Done elsewhere: closed",
+    "Done · Done elsewhere: review not requested",
+    "Done · Done elsewhere: issue closed",
+    "Done · Done elsewhere: work item closed",
+    "Done · Done elsewhere: unassigned",
   ]);
   for (const r of gone) {
     const status = rowOf(r.id).querySelector(".status");
     assert.equal(status.className, "status done");
-    assert.equal(status.getAttribute("data-wait"), null);
+    assert.equal(status.getAttribute("data-status"), "done");
     assert.ok(rowOf(r.id).hasAttribute("data-find-uncounted"), "the find bar counts it in none of its counts");
   }
   assert.equal(rowOf(review.id).hasAttribute("data-find-uncounted"), false);
@@ -913,7 +917,7 @@ async function doneElsewhere() {
   assert.deepEqual(requests.splice(0), [`POST /api/inbox/requests/${merged.id}/retriage`]);
   release({ body: changed(merged, { state: "new", triage: null, done_elsewhere: null }) });
   await clicked;
-  assert.equal(chip(rowOf(merged.id)), "Not triaged yet");
+  assert.equal(chip(rowOf(merged.id)), "Waiting · Not triaged yet");
   assert.ok(!lines(rowOf(merged.id)).some((line) => line.startsWith("Done elsewhere")));
   assert.equal(words($("#inbox-count")), "1 waiting · 2 to sign off");
   const counts = vm.runInContext("inboxState.info.counts", sandbox);
@@ -1054,7 +1058,7 @@ async function groups() {
   // others stay rows.
   assert.equal(panel.querySelectorAll("li.inbox-group").length, 1);
   assert.equal(words(group().querySelector(".task-title")), "110 review requests in widgets · no handler takes pull request reviews there");
-  assert.equal(words(group().querySelector(".status")), "Waits for you");
+  assert.equal(words(group().querySelector(".status")), "Needs you");
   assert.deepEqual(groupButtons().map(words), ["Add a pr-review handler for widgets…", "Snooze all 110…", "Ignore all 110"]);
   assert.equal(group().getAttribute("aria-labelledby"), toggle().querySelector(".task-title").id);
   for (const b of groupButtons()) assert.equal(b.getAttribute("aria-describedby"), toggle().querySelector(".task-title").id);
@@ -1595,8 +1599,8 @@ async function snoozing() {
   assert.equal(words($("#inbox-snoozed-summary")), "Snoozed (2)");
   assert.deepEqual($("#inbox-snoozed-list").children.map((li) => li.dataset.request).sort(), [napping.id, dozing.id].sort());
   assert.equal(inList(napping.id), null);
-  assert.equal(chip(inSnoozed(napping.id)), "Snoozed until at 50000");
-  assert.equal(chip(inSnoozed(dozing.id)), "Snoozed until there's new activity");
+  assert.equal(chip(inSnoozed(napping.id)), "Paused · Snoozed until at 50000");
+  assert.equal(chip(inSnoozed(dozing.id)), "Paused · Snoozed until there's new activity");
   assert.equal(words($("#inbox-count")), "5 waiting");
   // A snoozed request offers Stop snoozing in Snooze's place; the others Snooze… before Ignore.
   assert.deepEqual(actions(inSnoozed(dozing.id)).slice(0, 2), ["Stop snoozing", "Ignore"]);

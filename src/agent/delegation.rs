@@ -159,14 +159,120 @@ impl Drop for CancelOnDrop {
         if kept && *self.inner.shutdown.borrow() {
             return;
         }
-        self.inner.pending.lock().unwrap().remove(&self.task_id);
+        let run = self
+            .inner
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&self.task_id)
+            .and_then(|task| match task.request {
+                Some(Message::TaskRequest {
+                    origin: Some(origin),
+                    ..
+                }) => origin.run,
+                _ => None,
+            });
         if self.peer == self.inner.endpoint.id() {
             self.inner.withdraw_approval(&self.peer, self.task_id);
-        } else if let Some(handle) = self.inner.peers.lock().unwrap().get(&self.peer) {
-            let _ = handle.tx.send(Message::TaskCancel {
-                task_id: self.task_id,
-            });
+            return;
         }
+        let told = self
+            .inner
+            .peers
+            .lock()
+            .unwrap()
+            .get(&self.peer)
+            .is_some_and(|handle| {
+                handle
+                    .tx
+                    .send(Message::TaskCancel {
+                        task_id: self.task_id,
+                    })
+                    .is_ok()
+            });
+        // A run's step says Cancelling… until its peer answers that it stopped (#2620).
+        if told && let Some(run) = run {
+            self.inner.stop_told(self.task_id, self.peer, run);
+        }
+    }
+}
+
+/// A run's step this agent told its peer to stop, which the peer hasn't answered yet (#2620).
+#[derive(Debug)]
+pub(super) struct Stopping {
+    peer: EndpointId,
+    run: String,
+    told: std::time::Instant,
+}
+
+/// How long a stop told to a peer is remembered while nobody waits for its answer.
+const STOP_KEPT: Duration = Duration::from_secs(600);
+
+impl Inner {
+    /// Task `task_id` of run `run` was told to stop at `peer`.
+    fn stop_told(&self, task_id: u64, peer: EndpointId, run: String) {
+        let mut stopping = self.stopping.lock().unwrap();
+        stopping.retain(|_, s| s.told.elapsed() < STOP_KEPT);
+        stopping.insert(
+            task_id,
+            Stopping {
+                peer,
+                run,
+                told: std::time::Instant::now(),
+            },
+        );
+    }
+
+    /// `peer` answered task `task_id` after it was told to stop: it has stopped.
+    pub(super) fn stop_answered(&self, peer: &EndpointId, task_id: u64) {
+        let mut stopping = self.stopping.lock().unwrap();
+        if stopping.get(&task_id).is_some_and(|s| &s.peer == peer) {
+            stopping.remove(&task_id);
+            drop(stopping);
+            self.stops.send_replace(());
+        }
+    }
+}
+
+impl Agent {
+    /// Waits, at most `wait`, until every peer this agent told to stop a step of run `run` has
+    /// answered that it stopped (#2620): until then the step says Cancelling…. A peer that is no
+    /// longer connected can't answer, so it isn't waited for. Then forgets the run's stops.
+    pub async fn stops_confirmed(&self, run: &str, wait: Duration) {
+        let mut wake = self.inner.stops.subscribe();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let peers: Vec<EndpointId> = self
+                .inner
+                .stopping
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|s| s.run == run)
+                .map(|s| s.peer)
+                .collect();
+            let waits = {
+                let connected = self.inner.peers.lock().unwrap();
+                peers.iter().any(|peer| connected.contains_key(peer))
+            };
+            if !waits {
+                break;
+            }
+            // A peer that goes away doesn't wake this: look again now and then.
+            let look = tokio::time::Instant::now() + Duration::from_millis(500);
+            if tokio::time::timeout_at(look.min(deadline), wake.changed())
+                .await
+                .is_err()
+                && tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
+        }
+        self.inner
+            .stopping
+            .lock()
+            .unwrap()
+            .retain(|_, s| s.run != run);
     }
 }
 

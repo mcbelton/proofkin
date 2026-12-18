@@ -149,6 +149,22 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 .status-pill[data-state="online"] .dot { background: var(--success); }
 .status-pill[data-state="offline"], .status-pill[data-state="delayed"] { background: var(--warn-soft); color: var(--warn); }
 .status-pill[data-state="offline"] .dot, .status-pill[data-state="delayed"] .dot { background: var(--warn); }
+/* Pause live updates (#2619): the toggle and, while it is pressed, how many updates wait. */
+.live-control { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; align-self: center; }
+.live-control #live-paused[hidden] { display: none; }
+/* How fresh a live part is: plain text, never a live region (it ticks). */
+.live-stamp { margin: 0; white-space: nowrap; }
+.live-stamp[hidden] { display: none; }
+p.live-stamp { margin: 0 0 6px; }
+/* A lost stream: the parts keep what they last showed, marked as such, under one banner that
+   clears itself once the page has the agent's state again. */
+.live-banner {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  padding: 8px 20px; background: var(--warn-soft); border-bottom: 1px solid var(--border);
+}
+.live-banner[hidden] { display: none; }
+.live-banner-text { overflow-wrap: anywhere; }
+:is(#feed, #task-list, #runs-list)[data-live="lost"] { outline: 1px dashed var(--warn); outline-offset: 4px; }
 
 .theme-switch, .segmented, .feed-filter {
   display: inline-flex; padding: 3px; gap: 2px;
@@ -460,9 +476,10 @@ textarea { resize: vertical; }
 .feed:focus-visible { outline-offset: -2px; }
 /* What the conversation shows: everything, messages or activity (only over the public feed),
    and the button that makes the conversation fill the page. */
-.feed-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 18px 0; }
+.feed-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 18px 0; }
 .feed-bar #main-max { margin-right: auto; }
 .feed-bar:has(+ .chat-view #feed[hidden]) .feed-filter { display: none; }
+.feed-bar:has(+ .chat-view #feed[hidden]) .live-stamp { display: none; }
 .feed-filter button { padding: 3px 10px; font-size: 12.5px; min-height: 24px; }
 .msg { display: flex; gap: 10px; max-width: 78%; margin: 4px 0; }
 .msg-body { min-width: 0; }
@@ -630,8 +647,8 @@ textarea { resize: vertical; }
 .chat-action p { margin: 0; }
 .chat-action-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .chat-action-top h4 { margin: 0; font-size: 13.5px; font-weight: 600; }
-.chat-action-top .status, .chat-action-top .badge { flex: none; white-space: nowrap; }
-.chat-action .status.warn { background: var(--warn-soft); color: var(--warn); }
+.chat-action-top .tag, .chat-action-top .badge { flex: none; white-space: nowrap; }
+.chat-action .tag.warn { background: var(--warn-soft); color: var(--warn); }
 .chat-action-target { font-size: 12.5px; color: var(--muted); }
 .chat-action-change {
   margin: 0; padding: 8px 10px; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px;
@@ -1041,16 +1058,37 @@ textarea { resize: vertical; }
 /* About 4 lines, fading out so it's clear the text goes on (line-clamp doesn't work on block children). */
 .task-prompt.clamped { max-height: 5.9em; line-height: 1.45; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, #000 60%, transparent); mask-image: linear-gradient(to bottom, #000 60%, transparent); }
 .task-meta { font-size: 12px; color: var(--muted); }
-.status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; }
-.status.running { background: var(--accent-soft); color: var(--accent); }
-.status.done { background: var(--success-soft); color: var(--success); }
-.status.failed { background: var(--danger-soft); color: var(--danger); }
-.status.cancelled { background: var(--warn-soft); color: var(--warn); }
-.status.waiting, .status.skipped { background: var(--surface-2); color: var(--muted); }
-.status.waiting[data-wait="external"] { background: var(--info-soft); color: var(--info); }
-.status.waiting[data-wait="person"] { background: var(--warn-soft); color: var(--warn); }
-/* A failed step a later run of its plan took up (ui/plan-family.js). */
+/* A status chip (ui/app/12-status.js): its icon and its word, one colour a status, whatever
+   it is in. */
+.status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1px solid transparent; }
+.status-icon { display: inline-block; min-width: 1em; text-align: center; line-height: 1; font-weight: 700; }
+.status-icon::before { content: attr(data-glyph) / ""; }
+.status.failed, .status.timed_out { background: var(--danger-soft); color: var(--danger); }
+.status.lost_contact, .status.needs_you, .status.cancelling, .status.paused, .status.cancelled { background: var(--warn-soft); color: var(--warn); }
+/* A resumed step goes on in a later run (ui/plan-family.js). */
 .status.resumed { background: var(--info-soft); color: var(--info); }
+.status.running { background: var(--accent-soft); color: var(--accent); }
+.status.waiting, .status.skipped { background: var(--surface-2); color: var(--muted); }
+.status.done { background: var(--success-soft); color: var(--success); }
+/* What a step waits for, beside its chip. */
+.status-detail { font-size: 12px; color: var(--muted); }
+/* In forced colours the chips' backgrounds go: each keeps its border, icon and word. */
+@media (forced-colors: active) {
+  .status { border-color: CanvasText; color: CanvasText; forced-color-adjust: none; background: Canvas; }
+}
+/* A label that isn't a step's, task's or plan's status (a check's result, a schedule's or a
+   tool's state...): it looks like a status chip but says its own words. */
+.tag { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; }
+.tag.running { background: var(--accent-soft); color: var(--accent); }
+.tag.done { background: var(--success-soft); color: var(--success); }
+.tag.failed { background: var(--danger-soft); color: var(--danger); }
+.tag.cancelled { background: var(--warn-soft); color: var(--warn); }
+.tag.waiting, .tag.skipped { background: var(--surface-2); color: var(--muted); }
+.tag.waiting[data-wait="external"] { background: var(--info-soft); color: var(--info); }
+.tag.waiting[data-wait="person"] { background: var(--warn-soft); color: var(--warn); }
+@media (forced-colors: active) {
+  .tag { border: 1px solid CanvasText; }
+}
 .who .role { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 /* Peer cards and allowlist rows: a title line (name, what it's doing), meta lines, then actions. */
 .list li.peer { align-items: flex-start; }
@@ -1192,7 +1230,7 @@ textarea { resize: vertical; }
 .factory-requirements { margin: 0; padding-left: 20px; font-size: 13px; display: grid; gap: 4px; }
 .factory-problems, .factory-failing, .factory-grants { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; font-size: 13px; }
 .factory-problems li { display: flex; gap: 8px; align-items: flex-start; }
-.factory-problems .status { flex: none; }
+.factory-problems .tag { flex: none; }
 .factory-problems .p-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .factory-problems .p-fix { color: var(--muted); }
 .factory-failing > li { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
@@ -1450,9 +1488,26 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .badge.evidence.verified { background: var(--success-soft); color: var(--success); }
 .badge.evidence.unverified { background: var(--danger-soft); color: var(--danger); }
 .task-top .badge.evidence { margin-left: auto; }
-.task-top .badge, .task-top .status { flex: none; white-space: nowrap; }
+.task-top .badge, .task-top .status, .task-top .tag { flex: none; white-space: nowrap; }
 .approvals-panel { border: 1px solid var(--warn); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; background: var(--warn-soft); }
 .approvals-panel > p, .approvals-panel > .card-body > p { margin: 0 0 8px; }
+/* The Needs you strip (ui/app/27-needs-you.js, #2619), pinned at the top of the tasks pane:
+   each row its chip, what (a link to it), where, why and since when, wrapping as it must. */
+.needs-you-strip { border: 1px solid var(--warn); border-left-width: 4px; border-radius: var(--radius); padding: 8px 12px; margin-bottom: 12px; }
+.needs-you-strip[hidden] { display: none; }
+.needs-you-head { margin: 0 0 6px; font-size: 14px; }
+.needs-you-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.needs-you-item { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.needs-you-item .status { flex: none; }
+.needs-you-what { min-height: 24px; text-align: left; font-weight: 600; overflow-wrap: anywhere; }
+.needs-you-where, .needs-you-since { color: var(--muted); font-size: 12px; }
+.needs-you-why { flex-basis: 100%; }
+.needs-you-more { margin-top: 6px; }
+.needs-you-more > summary { cursor: pointer; min-height: 24px; font-size: 13px; }
+.needs-you-more > .needs-you-list { margin-top: 6px; }
+@media (forced-colors: active) {
+  .needs-you-strip { border-color: CanvasText; }
+}
 /* Plans a lead kept with run_plan_after (develop.js), above Tasks while any waits. */
 .develop-after-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
 .develop-after-panel > p, .develop-after-panel > .card-body > p { margin: 0 0 8px; }
@@ -1482,13 +1537,13 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-row-open[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent); }
 .inbox-row-top, .inbox-row-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
 .inbox-row-open .task-title { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
-.inbox-row-open :is(.status, .badge) { flex: none; white-space: nowrap; }
+.inbox-row-open :is(.status, .status-detail, .badge) { flex: none; white-space: nowrap; }
 .inbox-row-meta { flex: 1 1 10rem; min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 /* A wide list: each row on one line, its state last. */
 @container inbox-rows (min-width: 560px) {
   .inbox-row-open { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
   .inbox-row-top, .inbox-row-sub { display: contents; }
-  .inbox-row-open .status { order: 1; }
+  .inbox-row-open :is(.status, .status-detail) { order: 1; }
 }
 .inbox-reading { margin-top: 4px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
 .inbox-reading:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -1518,7 +1573,7 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-group-toggle::before { content: "▾" / ""; display: inline-block; width: 1em; color: var(--muted); transition: transform 0.15s; }
 .inbox-group-toggle[aria-expanded="false"]::before { transform: rotate(-90deg); }
 .inbox-group-toggle .task-title { flex: 1 1 12rem; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
-.inbox-group-toggle .status { flex: none; white-space: nowrap; }
+.inbox-group-toggle :is(.status, .status-detail) { flex: none; white-space: nowrap; }
 .inbox-group-head .task-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
 .inbox-group > .form-error { margin: 4px 0 0; }
 .inbox-group-rows { margin: 4px 0 0 12px; padding: 0; }
@@ -1646,7 +1701,7 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-request :is(.inbox-run, .inbox-follow, .inbox-proposal) p { margin: 0; }
 .inbox-follow-top, .inbox-proposal-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .inbox-follow-what, .inbox-proposal-title { flex: 1 1 12rem; min-width: 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
-.inbox-follow-top .status, .inbox-proposal-top .status { flex: none; white-space: nowrap; }
+.inbox-follow-top :is(.status, .status-detail), .inbox-proposal-top :is(.status, .status-detail) { flex: none; white-space: nowrap; }
 .inbox-proposal-target { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
 .inbox-proposal-change { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .inbox-proposal-change-title { font-size: 13px; overflow-wrap: anywhere; }
@@ -1868,7 +1923,7 @@ a.btn { text-decoration: none; }
   font-family: inherit; font-weight: 600; min-width: 0;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
 }
-.run-open .status { flex: none; white-space: nowrap; }
+.run-open .tag { flex: none; white-space: nowrap; }
 dialog.wide { width: min(920px, calc(100vw - 32px)); }
 dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap: 10px; max-height: calc(100vh - 64px); }
 #run-report { overflow: auto; padding: 2px 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); }
@@ -2129,11 +2184,12 @@ mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radiu
 .plan-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--surface-3); }
 .plan-bar .seg { min-width: 6px; }
 .plan-bar .seg.done { background: var(--success); }
-.plan-bar .seg.failed { background: var(--danger); }
-.plan-bar .seg.cancelled { background: var(--warn); }
+.plan-bar .seg.failed, .plan-bar .seg.timed_out { background: var(--danger); }
+.plan-bar .seg.cancelled, .plan-bar .seg.lost_contact, .plan-bar .seg.needs_you, .plan-bar .seg.cancelling { background: var(--warn); }
 .plan-bar .seg.skipped { background: var(--muted); }
 .plan-bar .seg.running { background: var(--accent); }
-.plan-bar .seg.waiting { background: transparent; }
+.plan-bar .seg.paused { background: var(--warn); }
+.plan-bar .seg.waiting, .plan-bar .seg.resumed { background: transparent; }
 /* Columns side by side line up at their first steps' tops (#1395), and the arrow into a column
    points at its first step's middle (a chip is at least 28 px tall). */
 .plan-graph { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 18px; }
@@ -2150,19 +2206,17 @@ mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radiu
 .step-chip.has-review { border-radius: var(--radius-sm); }
 /* What it waits for or its review, on a line of its own under the name. */
 .step-chip .chip-review { flex: 1 1 100%; padding-left: 14px; color: var(--muted); overflow-wrap: anywhere; }
-.step-chip:hover, .step-chip.waiting[data-wait]:hover { border-color: var(--accent); }
+.step-chip:hover { border-color: var(--accent); }
 .step-chip .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--muted); }
 .step-chip.running .dot { background: var(--accent); }
 .step-chip.done .dot { background: var(--success); }
-.step-chip.failed .dot { background: var(--danger); }
-.step-chip.cancelled .dot { background: var(--warn); }
+.step-chip.failed .dot, .step-chip.timed_out .dot { background: var(--danger); }
+.step-chip.cancelled .dot, .step-chip.lost_contact .dot, .step-chip.needs_you .dot { background: var(--warn); }
+.step-chip.cancelling .dot { background: transparent; border: 2px solid var(--warn); }
+.step-chip.paused .dot { background: var(--warn); }
 /* A step that goes on in a later run (#2785): no dot of its own on the old card, only a ring. */
 .step-chip.resumed .dot { background: transparent; border: 1px solid var(--muted); }
 .step-chip.waiting .dot { background: transparent; border: 1px solid var(--muted); }
-.step-chip.waiting[data-wait="external"] { border-color: color-mix(in srgb, var(--info) 55%, var(--border)); }
-.step-chip.waiting[data-wait="person"] { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
-.step-chip.waiting[data-wait="external"] .dot { background: var(--info-soft); border: 2px solid var(--info); }
-.step-chip.waiting[data-wait="person"] .dot { background: var(--warn-soft); border: 2px solid var(--warn); }
 .step-chip .chip-who { color: var(--muted); white-space: nowrap; }
 /* A step its owner paused (#1035): the plan's warn tone, and "Paused" on it. */
 .step-chip.paused { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
@@ -3079,15 +3133,15 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .pg-bar { fill: var(--border); }
 .pg-icon { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; color: var(--muted); }
 .pg-node[data-status="done"] .pg-bar { fill: var(--success); }
-.pg-node[data-status="failed"] .pg-bar { fill: var(--danger); }
+.pg-node[data-status="failed"] .pg-bar, .pg-node[data-status="timed_out"] .pg-bar { fill: var(--danger); }
 .pg-node[data-status="running"] .pg-bar { fill: var(--accent); }
-.pg-node[data-status="paused"] .pg-bar { fill: var(--warn); }
+.pg-node[data-status="paused"] .pg-bar, .pg-node[data-status="lost_contact"] .pg-bar, .pg-node[data-status="needs_you"] .pg-bar, .pg-node[data-status="cancelling"] .pg-bar { fill: var(--warn); }
 .pg-node[data-status="resumed"] .pg-bar { fill: var(--info); }
 .pg-node[data-status="waiting"] .pg-bar, .pg-node[data-status="skipped"] .pg-bar, .pg-node[data-status="cancelled"] .pg-bar { fill: var(--muted); }
 .pg-icon[data-status="done"] { color: var(--success); }
-.pg-icon[data-status="failed"] { color: var(--danger); }
+.pg-icon[data-status="failed"], .pg-icon[data-status="timed_out"] { color: var(--danger); }
 .pg-icon[data-status="running"] { color: var(--accent); }
-.pg-icon[data-status="paused"] { color: var(--warn); }
+.pg-icon[data-status="paused"], .pg-icon[data-status="lost_contact"], .pg-icon[data-status="needs_you"], .pg-icon[data-status="cancelling"] { color: var(--warn); }
 .pg-icon[data-status="resumed"] { color: var(--info); }
 .pg-node[data-status="running"] .pg-bar { animation: pg-pulse 1.6s ease-in-out infinite; }
 @keyframes pg-pulse { 50% { opacity: 0.35; } }
@@ -3201,9 +3255,12 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .psum-swatch .psum-icon { width: 10px; height: 10px; }
 /* The same colors as the cards' status stripes. */
 .psum-seg[data-status="done"], .psum-swatch[data-status="done"] { background: var(--success); border-color: var(--success); color: var(--surface); }
-.psum-seg[data-status="failed"], .psum-swatch[data-status="failed"] { background: var(--danger); border-color: var(--danger); color: var(--surface); }
+.psum-seg[data-status="failed"], .psum-swatch[data-status="failed"], .psum-seg[data-status="timed_out"], .psum-swatch[data-status="timed_out"] { background: var(--danger); border-color: var(--danger); color: var(--surface); }
 .psum-seg[data-status="running"], .psum-swatch[data-status="running"] { background: var(--accent); border-color: var(--accent); color: var(--surface); }
-.psum-seg[data-status="paused"], .psum-swatch[data-status="paused"] { background: var(--warn); border-color: var(--warn); color: var(--surface); }
+.psum-seg[data-status="paused"], .psum-swatch[data-status="paused"],
+.psum-seg[data-status="lost_contact"], .psum-swatch[data-status="lost_contact"],
+.psum-seg[data-status="needs_you"], .psum-swatch[data-status="needs_you"],
+.psum-seg[data-status="cancelling"], .psum-swatch[data-status="cancelling"] { background: var(--warn); border-color: var(--warn); color: var(--surface); }
 .psum-seg[data-status="resumed"], .psum-swatch[data-status="resumed"] { background: var(--info); border-color: var(--info); color: var(--surface); }
 .psum-seg[data-status="skipped"], .psum-swatch[data-status="skipped"],
 .psum-seg[data-status="cancelled"], .psum-swatch[data-status="cancelled"] { background: var(--muted); border-color: var(--muted); color: var(--surface); }
@@ -3249,9 +3306,9 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .ptl-bar { position: absolute; top: 0; bottom: 0; min-width: 4px; overflow: hidden; border-radius: 3px; background: var(--muted); }
 /* The same colors as the cards' status stripes. */
 .ptl-bar[data-status="done"] { background: var(--success); }
-.ptl-bar[data-status="failed"] { background: var(--danger); }
+.ptl-bar[data-status="failed"], .ptl-bar[data-status="timed_out"] { background: var(--danger); }
 .ptl-bar[data-status="running"] { background: var(--accent); }
-.ptl-bar[data-status="paused"] { background: var(--warn); }
+.ptl-bar[data-status="paused"], .ptl-bar[data-status="lost_contact"], .ptl-bar[data-status="needs_you"], .ptl-bar[data-status="cancelling"] { background: var(--warn); }
 .ptl-bar[data-status="resumed"] { background: var(--info); }
 .ptl-bar[data-status="waiting"], .ptl-bar[data-status="skipped"], .ptl-bar[data-status="cancelled"] { background: var(--muted); }
 /* A wait: its bar's color in stripes, apart from the solid work. */
@@ -3352,9 +3409,9 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .pv-svg .pv-wait[data-state="met"], .pv-svg .pv-wait[data-state="dropped"] { fill: var(--muted); }
 .pv-seg { fill: var(--surface); stroke: var(--muted); stroke-width: 1; }
 .pv-seg[data-status="done"] { fill: var(--success); stroke: var(--success); }
-.pv-seg[data-status="failed"] { fill: var(--danger); stroke: var(--danger); }
+.pv-seg[data-status="failed"], .pv-seg[data-status="timed_out"] { fill: var(--danger); stroke: var(--danger); }
 .pv-seg[data-status="running"] { fill: var(--accent); stroke: var(--accent); }
-.pv-seg[data-status="paused"] { fill: var(--warn); stroke: var(--warn); }
+.pv-seg[data-status="paused"], .pv-seg[data-status="lost_contact"], .pv-seg[data-status="needs_you"], .pv-seg[data-status="cancelling"] { fill: var(--warn); stroke: var(--warn); }
 .pv-seg[data-status="resumed"] { fill: var(--info); stroke: var(--info); }
 .pv-seg[data-status="skipped"], .pv-seg[data-status="cancelled"] { fill: var(--muted); stroke: var(--muted); }
 .pv-node[data-ended="true"] .pg-box { fill: var(--surface-2); stroke-dasharray: 5 4; }

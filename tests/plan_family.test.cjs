@@ -98,7 +98,7 @@ function helperCases() {
   assert.equal(F.planFamilyTitle(plans.get(20)), "Resumed automatically · try 1 of 2 · plan 20 · resumes plan 10");
   assert.equal(F.planFamilyTitle(plans.get(30)), "Resumed manually · plan 30 · resumes plan 20");
   assert.equal(F.planFamilyTitle({ ...plans.get(30), how: null }), "Resumed · plan 30 · resumes plan 20");
-  assert.equal(F.planFamilySummary(plans, 10), "1 of 2 steps done · b running in plan 30");
+  assert.equal(F.planFamilySummary(plans, 10), "b running · 1 of 2 steps done in plan 30");
   // A failed step a later run took up shows resumed; the newest run's own failure doesn't.
   assert.equal(F.planFamilyStatus(plans.get(10).steps[1], plans.get(10)), "resumed");
   assert.equal(F.planFamilyStatus(plans.get(10).steps[0], plans.get(10)), "done");
@@ -160,7 +160,7 @@ async function cardCases() {
   show({ tasks: first(), runs: [{ id: "r10" }], runLinks: [] });
   assert.equal(list.children.length, 1);
   assert.equal(title(10), "Plan 10 · started T1011");
-  assert.equal(line(10), "1 of 2 steps done · 1 failed");
+  assert.equal(line(10), "1 failed · 1 done");
   assert.equal(resumeButtons(10).length, 1);
   assert.ok(!resumeButtons(10)[0].disabled);
 
@@ -174,11 +174,11 @@ async function cardCases() {
   assert.equal(children.children[0], card(20));
   assert.equal(title(20), "Resumed automatically · try 1 of 2 · plan 20 · resumes plan 10");
   // The outer card sums up the newest run; its own bar is the newest run's.
-  assert.equal(line(10), "1 of 2 steps done · b failed in plan 20");
+  assert.equal(line(10), "b failed · 1 of 2 steps done in plan 20");
   const bar = card(10).querySelector(".plan-bar");
-  assert.equal(bar.getAttribute("aria-valuetext"), "1 of 2 steps done · b failed in plan 20");
+  assert.equal(bar.getAttribute("aria-valuetext"), "b failed · 1 of 2 steps done in plan 20");
   assert.equal(card(20).querySelector(".plan-bar"), null, "a resume has its words, not a second bar");
-  assert.equal(line(20), "1 of 2 steps done · 1 failed");
+  assert.equal(line(20), "1 failed · 1 done");
   // The earlier run's failed step shows resumed, linking to the run that took it up.
   assert.match(chip(10, "b").className, /\bresumed\b/);
   assert.doesNotMatch(chip(10, "b").className, /\bfailed\b/);
@@ -262,7 +262,7 @@ async function cardCases() {
   assert.deepEqual(list.children.map((c) => c.getAttribute("data-plan")), ["10"]);
   assert.ok(list.querySelector('[data-plan="10"] .plan-children [data-plan="20"] .plan-children [data-plan="30"]'));
   assert.equal(title(30), "Resumed manually · plan 30 · resumes plan 20");
-  assert.equal(line(10), "1 of 2 steps done · b running in plan 30");
+  assert.equal(line(10), "b running · 1 of 2 steps done in plan 30");
   // The Tab order follows the nesting: a run's own controls, then its resumes'.
   const buttons = list.querySelectorAll("button");
   const evidence = (plan) => buttons.indexOf(head(plan).querySelector('button[aria-label="Open the plan\'s evidence run"]'));
@@ -326,7 +326,7 @@ async function resumedOnceCases() {
   }
   // The line under the title says the newest run's state.
   show(fixture("running"));
-  assert.equal(line(10), "1 of 2 steps done · b running in plan 20");
+  assert.equal(line(10), "b running · 1 of 2 steps done in plan 20");
   // The link shows plan 20's card.
   const clicked = await fire(resumedLinks(10)[0], "click");
   assert.ok(clicked.defaultPrevented);
@@ -334,7 +334,7 @@ async function resumedOnceCases() {
 
   // Plan 20 stopped: its card offers Resume…, the only one; plan 10 still only links to it.
   show(fixture("failed"));
-  assert.equal(line(10), "1 of 2 steps done · b failed in plan 20");
+  assert.equal(line(10), "b failed · 1 of 2 steps done in plan 20");
   assert.deepEqual(allResume(), resumeButtons(20));
   assert.equal(allResume().length, 1);
   assert.ok(!resumeButtons(20)[0].disabled);

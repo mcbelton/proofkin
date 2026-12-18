@@ -337,7 +337,7 @@ function knowledgeApprovalItem(a) {
   return el("li", { class: "task approval knowledge-approval" },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", text: a.title }),
-      el("span", { class: "status waiting", text: "Needs you" })),
+      statusNode("needs_you")),
     el("dl", { class: "facts knowledge-facts" },
       el("dt", { text: kind }), el("dd", { class: "mono", text: k.name }),
       el("dt", { text: "Its scope" }), el("dd", { text: sharingScopeWords(k.scope) }),

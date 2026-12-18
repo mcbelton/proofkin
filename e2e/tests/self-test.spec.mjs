@@ -13,6 +13,7 @@ import { planEditorFooter } from "../ux/plan-editor.mjs";
 import { standinLayout } from "../ux/standin.mjs";
 import { boardItemsFlow } from "../ux/board-items.mjs";
 import { cspFailures, hiddenMarker, outboundFailures, watchOutbound } from "../ux/untrusted.mjs";
+import { PARTS, PAUSE_NAME, liveView, pauseFindings, staleFindings, waitingCount } from "../ux/live-data.mjs";
 
 test.use({ viewport: { width: 1024, height: 768 } });
 
@@ -172,6 +173,198 @@ test.describe("target size (rule 2)", () => {
   });
 });
 
+test.describe("status vocabulary (rule 7)", () => {
+  /** A page whose set has Failed (✕), Running (▸) and Done (✓), drawn as ui/app.css draws
+   * them, and the chips `chips` ({ key, word, icon, style }). */
+  async function chips(page, list) {
+    const chip = ({ key, word, icon, style = "" }) => `<span class="status ${key}" data-status="${key}" style="${style}">`
+      + `<span class="status-icon" data-glyph="${icon}" aria-hidden="true"></span>${word}</span> `;
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title>
+      <style>body { font: 16px/1.4 sans-serif; margin: 8px; }
+        .status { display: inline-flex; gap: 5px; padding: 1px 8px; }
+        .status-icon::before { content: attr(data-glyph) / ""; }
+        .status.failed { color: #a00; } .status.running { color: #005; } .status.done { color: #060; }</style>
+      <script>function statusSet() { return [
+        { key: "failed", word: "Failed", glyph: "✕" }, { key: "running", word: "Running", glyph: "▸" },
+        { key: "done", word: "Done", glyph: "✓" },
+      ]; }</script></head><body><main>${list.map(chip).join("")}</main></body></html>`);
+    const { failures } = await uxFailures(page, { root: "body" });
+    return failures.filter((f) => f.rule === 7);
+  }
+
+  test("passes chips that each say their status's word and draw its icon", async ({ page }) => {
+    expect(await chips(page, [
+      { key: "failed", word: "Failed", icon: "✕" }, { key: "running", word: "Running", icon: "▸" },
+      { key: "done", word: "Done", icon: "✓" }, { key: "done", word: "Done", icon: "✓" },
+    ])).toEqual([]);
+  });
+
+  test("catches a status the set doesn't have, a synonym, a wrong icon and an icon two words share", async ({ page }) => {
+    const failures = await chips(page, [
+      { key: "passed", word: "Passed", icon: "✓" },
+      { key: "done", word: "Finished", icon: "✓" },
+      { key: "running", word: "Running", icon: "✕" },
+      { key: "failed", word: "Failed", icon: "✕" },
+    ]);
+    expect(failures.map((f) => f.check).sort()).toEqual(["status-icon", "status-shared", "status-unknown", "status-word"]);
+    expect(failures.find((f) => f.check === "status-unknown").measurement).toContain('data-status "passed" isn');
+    expect(failures.find((f) => f.check === "status-word").measurement).toBe('says "Finished", not "Done"');
+    expect(failures.find((f) => f.check === "status-icon").measurement).toBe('draws "✕", not Running\'s "▸"');
+    expect(failures.find((f) => f.check === "status-shared").measurement).toBe('Failed and Running both draw "✕"');
+  });
+
+  test("catches one word drawn in two colors on one screen", async ({ page }) => {
+    const failures = await chips(page, [
+      { key: "done", word: "Done", icon: "✓" }, { key: "done", word: "Done", icon: "✓", style: "color: #a00" },
+    ]);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ check: "status-look", rule: 7 });
+    expect(failures[0].measurement).toMatch(/^Done is drawn with 2 colors on this screen: /);
+  });
+});
+
+test.describe("live data (rules 5 and 11)", () => {
+  const LIVE_NOW = "Live · updated just now";
+  const part = (stamp, { list = "One Two", cards = 2, failed = 0 } = {}) => ({ list, cards, failed, stamp });
+  /** A view as liveView reads it: every part with `stamp`, unless `parts` says otherwise. */
+  const viewOf = ({ pressed = "false", waiting = null, stamp = LIVE_NOW, parts = {}, banners = [] } = {}) => ({
+    control: { pressed, waiting },
+    parts: { feed: part(stamp), Tasks: part(stamp), "evidence runs": part(stamp), ...parts },
+    banners,
+  });
+  const BANNER = {
+    element: "div#live-banner.live-banner", statuses: ["lost_contact"],
+    text: "Lost contact Reconnecting… What the page shows is from 12:00, and updates once the agent answers again.",
+  };
+  const checks = (findings) => findings.map((f) => `${f.check} ${f.element}`).sort();
+
+  test("reads the pause, each part's stamp, cards and Failed chips, and a banner once with its parts", async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body><main>
+      <button aria-pressed="true" aria-describedby="waiting">Pause live updates</button>
+      <span id="waiting">Paused · 3 updates waiting</span>
+      <p id="feed-live">Paused · 1 update waiting</p>
+      <div id="feed"><div>One</div> <div>Two <span class="status failed" data-status="failed">Failed</span></div></div>
+      <p id="tasks-live" hidden>Live · updated just now</p><ol id="task-list"></ol>
+      <div class="live-banner" id="live-banner"><span class="status lost_contact" data-status="lost_contact">Lost contact</span>
+        <span class="live-banner-text">Reconnecting… What the page shows is from 12:00.</span></div>
+      <div class="other-banner" hidden>Reconnecting…</div>
+    </main></body></html>`);
+    const read = await page.evaluate(liveView, { parts: PARTS, name: PAUSE_NAME });
+    expect(read.control).toEqual({ pressed: "true", waiting: "Paused · 3 updates waiting" });
+    expect(read.parts.feed).toEqual({ list: "One Two Failed", cards: 2, failed: 1, stamp: "Paused · 1 update waiting" });
+    expect(read.parts.Tasks).toEqual({ list: "", cards: 0, failed: 0, stamp: null });
+    expect(read.parts["evidence runs"]).toEqual({ list: null, cards: 0, failed: 0, stamp: null });
+    expect(read.banners).toEqual([{
+      element: "div#live-banner.live-banner", statuses: ["lost_contact"],
+      text: "Lost contact Reconnecting… What the page shows is from 12:00.",
+    }]);
+    expect(waitingCount("Paused · no updates waiting")).toBe(0);
+    expect(waitingCount("Paused · 12 updates waiting")).toBe(12);
+    expect(waitingCount(LIVE_NOW)).toBeNull();
+  });
+
+  const pause = {
+    start: viewOf(),
+    pressed: viewOf({ pressed: "true", waiting: "Paused · no updates waiting", stamp: "Paused · no updates waiting" }),
+    held: viewOf({ pressed: "true", waiting: "Paused · 2 updates waiting", stamp: "Paused · 1 update waiting" }),
+    resumed: viewOf({ parts: { feed: part(LIVE_NOW, { list: "One Two A message that waited", cards: 3 }) } }),
+    runsReadPaused: 0, runsReadResumed: 1, sent: { count: 2, feedText: "A message that waited" },
+  };
+
+  test("rule 5 passes a pause that holds every part, counts what waits and shows it on Resume", () => {
+    expect(pauseFindings(pause)).toEqual([]);
+  });
+
+  test("rule 5 catches a page with no pause, or one that isn't pressed", () => {
+    expect(pauseFindings({ start: { ...viewOf(), control: null } })).toMatchObject([
+      { check: "pause-control", rule: 5, element: 'button "Pause live updates"' },
+    ]);
+    expect(checks(pauseFindings({ ...pause, pressed: viewOf({ pressed: "false" }) }))).toEqual([
+      'pause-control button "Pause live updates"', 'paused-count button "Pause live updates"',
+    ]);
+  });
+
+  test("rule 5 catches a part that moved or was read while paused, and a count short of what came", () => {
+    const findings = pauseFindings({
+      ...pause,
+      held: viewOf({
+        pressed: "true", waiting: "Paused · 1 update waiting", stamp: "Paused · 1 update waiting",
+        parts: { Tasks: part("Live · updated just now", { list: "One Two running 5s" }) },
+      }),
+      runsReadPaused: 1,
+    });
+    expect(checks(findings)).toEqual([
+      "moved-while-paused #runs-list", "moved-while-paused #task-list", "paused-count #tasks-live",
+      'paused-count button "Pause live updates"',
+    ]);
+    expect(findings.find((f) => f.element === "#task-list").measurement)
+      .toBe('the Tasks changed while paused: "One Two" became "One Two running 5s"');
+  });
+
+  test("rule 5 catches a Resume that leaves the page paused or doesn't show what waited", () => {
+    const findings = pauseFindings({
+      ...pause,
+      resumed: viewOf({ pressed: "true", waiting: "Paused · 2 updates waiting", parts: { feed: part("Paused · 1 update waiting") } }),
+      runsReadResumed: 0,
+    });
+    expect(checks(findings)).toEqual([
+      "resume #feed", "resume #feed-live", "resume #runs-list", 'resume button "Pause live updates"',
+      'resume button "Pause live updates"',
+    ]);
+  });
+
+  const stale = {
+    live: viewOf(),
+    lost: viewOf({ stamp: "Last seen 12:00", banners: [BANNER] }),
+    back: viewOf(),
+    stale: viewOf({ stamp: "Live · updated 12:00" }),
+    returned: viewOf(),
+    refetched: true,
+  };
+
+  test("rule 11 passes stamps that say how fresh each part is, Last seen under one Reconnecting… banner, and its end", () => {
+    expect(staleFindings(stale)).toEqual([]);
+  });
+
+  test("rule 11 catches lost contact shown as Failed, two banners, a missing Last seen and cards that went", () => {
+    const failedBanner = { element: "div.toast-banner", statuses: ["failed"], text: "Failed Reconnecting…" };
+    const findings = staleFindings({
+      ...stale,
+      lost: viewOf({
+        stamp: "Last seen 12:00", banners: [BANNER, failedBanner],
+        parts: {
+          feed: part(LIVE_NOW),
+          Tasks: part("Last seen 12:00", { cards: 1 }),
+          "evidence runs": part("Last seen 12:00", { failed: 1 }),
+        },
+      }),
+    });
+    expect(checks(findings)).toEqual([
+      "last-seen #feed-live", "last-seen #task-list", "lost-as-failed #runs-list", "lost-as-failed div.toast-banner",
+      "lost-banner div.toast-banner", "lost-banner div.toast-banner",
+    ]);
+    expect(findings.every((f) => f.rule === 11)).toBe(true);
+    expect(staleFindings({ ...stale, lost: viewOf({ stamp: "Last seen 12:00" }) })).toMatchObject([
+      { check: "lost-banner", element: "the page", measurement: "the stream lost, no banner says Reconnecting…" },
+    ]);
+  });
+
+  test("rule 11 catches a banner that stays, a stale just now and a hidden tab that doesn't read again", () => {
+    const findings = staleFindings({
+      ...stale,
+      live: viewOf({ parts: { Tasks: part(null) } }),
+      back: viewOf({ banners: [BANNER], parts: { feed: part("Last seen 12:00") } }),
+      stale: viewOf({ parts: { "evidence runs": part(LIVE_NOW) }, stamp: "Live · updated 12:00" }),
+      returned: viewOf({ parts: { Tasks: part("Live · updated 12:00") } }),
+      refetched: false,
+    });
+    expect(checks(findings)).toEqual([
+      "banner-stays #feed-live", "banner-stays div#live-banner.live-banner", "hidden-return #tasks-live",
+      "hidden-return the page", "live-stamp #runs-live", "live-stamp #tasks-live",
+    ]);
+  });
+});
+
 test.describe("focus not obscured (rule 3)", () => {
   /** A pane 200 px tall that scrolls under its sticky footer (60 px), with `css` of its own, a
    * field at its top and one under the footer. */
@@ -283,6 +476,15 @@ test.describe("rules: what fails, what is known and what only reports", () => {
     const sorted = classify([], where, { known: [pin] });
     expect(sorted.failing).toEqual([]);
     expect(describeNotFailing(sorted, "Tasks at 390 px, light")).toMatch(/^known finding not seen, rule 2, Tasks at 390 px, light: Pin is 16 px\./);
+  });
+
+  test("rules 5 and 11 gate: their findings fail the check", () => {
+    const live = { screen: "Live data: stale and lost", width: 1440, theme: "light" };
+    const findings = [
+      { ...live, check: "moved-while-paused", rule: 5, element: "#feed", measurement: "the feed changed while paused" },
+      { ...live, check: "lost-as-failed", rule: 11, element: "#runs-list", measurement: "shows 1 Failed, not 0" },
+    ];
+    expect(classify(findings, live).failing).toEqual(findings);
   });
 });
 

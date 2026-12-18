@@ -77,6 +77,9 @@ pub struct GraphStep {
     pub apply: Vec<String>,
     /// "waiting", "paused", "running", "done", "failed", "skipped" or "cancelled".
     pub status: &'static str,
+    /// Its status in the closed set (#2620), which tells Needs you, Timed out and Lost contact
+    /// apart from what `status` says.
+    pub state: crate::status::Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +201,10 @@ pub struct RunSummary {
     pub plan: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resumes_plan: Option<u64>,
+    /// Its steps' statuses rolled up (#2620): the worst, and how many are in each, in words.
+    /// None for a run with no steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<crate::status::RollUp>,
 }
 
 /// How resumes link a run (see [`crate::resume`]): the run it resumes and the runs that resume
@@ -680,6 +687,11 @@ impl RunRecord {
             resumed_by: Vec::new(),
             plan: self.plan,
             resumes_plan: self.resumes_plan,
+            state: crate::status::roll_up(
+                self.steps
+                    .iter()
+                    .map(|s| crate::status::Status::of_step(&s.state)),
+            ),
         }
     }
 
@@ -736,6 +748,7 @@ impl RunRecord {
                     after: step.after.clone(),
                     apply: step.apply.clone(),
                     status,
+                    state: crate::status::Status::of_step(&s.state),
                     activity: activity.filter(|a| !a.is_empty()),
                     issue: self
                         .tracked
@@ -2363,6 +2376,71 @@ mod tests {
         assert_eq!(json["kind"], "squad");
         assert_eq!(json["apply"], "impl");
         assert_eq!(json["checks"], serde_json::json!(["test"]));
+    }
+
+    /// Issue #2620: the page's graph gives each step its status in the closed set, which
+    /// tells a step its timeout stopped and one whose peer went away apart from one that
+    /// failed, and a paused step apart from a skipped one; a run's summary rolls its steps up
+    /// worst first, in words.
+    #[test]
+    fn a_runs_graph_and_summary_use_the_closed_set_of_statuses() {
+        let text = "a @w Do a\nb @w Do b\nc @w Do c\nd @w Do d\ne @w Do e\nf after e @w Do f";
+        let plan = Plan::parse(text).unwrap();
+        let timed_out = crate::plan::TimedOut {
+            timeout: 600,
+            ran: None,
+            waited: None,
+        };
+        let mut states = BTreeMap::new();
+        states.insert("a".to_owned(), done("fine", None, false));
+        states.insert(
+            "b".to_owned(),
+            StepState::failed(Some("w".into()), timed_out.to_string()),
+        );
+        let mut gone = StepState::failed(Some("w".into()), "w is not connected".into());
+        if let StepState::Failed { machine_stop, .. } = &mut gone {
+            *machine_stop = Some("w is not connected".into());
+        }
+        states.insert("c".to_owned(), gone);
+        states.insert(
+            "d".to_owned(),
+            StepState::WaitingForPeer {
+                progress: crate::protocol::Progress::new(
+                    crate::protocol::Phase::PeerPaused,
+                    "w is paused",
+                ),
+            },
+        );
+        states.insert("e".to_owned(), StepState::failed(None, "boom".into()));
+        states.insert(
+            "f".to_owned(),
+            StepState::Skipped {
+                reason: "e failed".into(),
+            },
+        );
+        let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
+        let shown: Vec<String> = run
+            .graph()
+            .iter()
+            .map(|g| format!("{} {} {}", g.id, g.status, g.state.key()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "a done done",
+                "b failed timed_out",
+                "c failed lost_contact",
+                "d paused paused",
+                "e failed failed",
+                "f skipped skipped",
+            ]
+        );
+        let summary = serde_json::to_value(run.summary()).unwrap();
+        assert_eq!(summary["state"]["worst"], "failed");
+        assert_eq!(
+            summary["state"]["text"],
+            "1 failed · 1 timed out · 1 lost contact · 1 paused · 1 skipped · 1 done"
+        );
     }
 
     /// Issue #2309: the page's graph of a run gives a fan-in step every step whose work it

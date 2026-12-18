@@ -1863,8 +1863,10 @@ on one line, or on two at most on a narrow pane:
   or "Message to you";
 - where it was asked (a place by its chat's topic or channel's name, never its ID, as
   [Requests](#requests) says), when, in your local time, and how many messages it holds;
-- an **outcome chip**, its state or what became of it: "Waits for you", "Not triaged yet",
-  "To triage again", "Triaged", "Snoozed until 14:00", "Ignored", or "Done elsewhere: merged".
+- an **outcome chip**, its state or what became of it, a status chip from the
+  [closed set](ux-guidelines.md#components) with the Inbox's own words beside it:
+  **Needs you** ("Waits for you"),   **Waiting** ("Not triaged yet" or "To triage again"), **Done** ("Triaged" or
+  "Done elsewhere: merged"), **Paused** ("Snoozed until 14:00") or **Skipped** ("Ignored").
 
 Both chips are words, never only a color. A row carries a checkbox (see
 [Selecting and acting on many](#selecting-and-acting-on-many)) and opens in the
@@ -1924,6 +1926,14 @@ why, and keeps those selected so you can try again. Its buttons are `aria-disabl
 what they are doing ("Ignoring…") while the call runs, keeping their focus.
 
 ### Long lists and live updates
+
+The "N need you" strip above the Inbox and **Tasks** pins the requests that wait for you, and
+the changes that wait for your sign-off, each saying what, where, why and since when; one stays
+until it is resolved ([#2619](https://github.com/mcbelton/proofkin/issues/2619),
+[Tasks by status](tasks-groups.md#what-needs-you-the-strip)). **Pause live updates** holds the
+feed, Tasks and the evidence runs ("Paused · 3 updates waiting"), not the Inbox, whose list
+waits for you as below. A dropped event stream shows one "Reconnecting…" banner, and the parts
+it holds say "Last seen" with the time.
 
 The list shows the first 50 rows or groups, then **Show 50 more**; focus stays on the button
 (or goes to the first new row) as it adds them, and nothing already shown moves. A look that
