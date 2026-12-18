@@ -1,4 +1,5 @@
 use super::*;
+use proofkin::settings_history::Origin;
 
 #[derive(Subcommand)]
 pub(super) enum WorkerCommand {
@@ -107,7 +108,7 @@ pub(super) fn run_worker(command: WorkerCommand) -> Result<()> {
                 workiq,
             };
             let created = workers::create(&owner, addr, &trust, &spec)?;
-            owner.update_trust(|trust| {
+            owner.update_trust_from(&Origin::cli(), |trust| {
                 trust.allow(created.entry);
                 Ok(())
             })?;

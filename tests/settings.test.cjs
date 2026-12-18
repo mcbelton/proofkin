@@ -2,7 +2,7 @@
 // the main page, the Settings page and the dialogs its sections open load as the browser parses
 // ui/index.html, on a small fake page (tests/fake-page.cjs), with the page's own scripts: the
 // parts of ui/app.js these controls use (with app.js's own wiring of them), ui/standin.js,
-// ui/workers.js, ui/connect.js, ui/inbox.js and ui/settings.js. The API is a fake that records each request,
+// ui/workers.js, ui/connect.js, ui/devices.js, ui/inbox.js, ui/settings-history.js and ui/settings.js. The API is a fake that records each request,
 // so a case sees the method, path and body each control sends, as the agent would get them.
 //
 //   node tests/settings.test.cjs <sections|routes|main|…|events>
@@ -76,6 +76,12 @@
 //   "Discard …?" before Escape or its Cancel closes it: Keep editing (focused) goes back to the
 //   field, Discard closes it; unchanged, or a dialog that isn't a form, it closes at once. The
 //   tiers (#2672): what can be undone asks nothing; what can't, or leads to a merge, asks.
+// devices:  Remote access › Signed-in devices (#2622), read as Settings opens: each device the
+//   agent lists, with its name, how it signed in and when it was first and last seen, "This
+//   device" marked and without a Revoke; Revoke on another asks first (on Cancel, naming it),
+//   is busy while it sends, and the list then shows what the agent says is left, a refusal
+//   under it in the agent's words; Revoke all others asks, naming how many, and leaves this
+//   device; a tab signed in with the link says it isn't one of them.
 // busy:     a setting's button while it saves (#2670): aria-disabled, not disabled, it keeps its
 //   focus (Pause and the CI's checks menu in the button drawn again), says "Saving…" (the menu
 //   named so too), ignores a second click, and is as it was once saved or refused.
@@ -87,6 +93,21 @@
 //   the events heard, or Looking with why, gh's words and gh extension install cli/gh-webhook
 //   where the extension is missing; none now and an agent that doesn't report them each say so
 //   in the card, and a failed read keeps what loaded, with no toast.
+// origins:  where an overridable setting's value comes from (#2622): Where CI's checks run and
+//   each folder's, each allowlist grant and each Inbox handler's policy, in each repository,
+//   says its default, "Set for this …" with what Reset gives it and a Modified badge, or
+//   "Inherited from …"; each set one has its own Reset, which applies at once when it lowers
+//   what is allowed and asks first, naming the effect, when it raises it, then keeps the focus
+//   on that setting's line; Modified only shows the modified settings, with a search too, and
+//   says how many or that none is.
+// history:  the settings history (#2622): an Inbox handler's policies, the stand-in's settings
+//   and an allowlisted peer each show their last change in words ("Changed by you yesterday,
+//   09:00 · web UI"), read as the page opens and again once a card draws a change; History…
+//   lists the changes newest first with what each changed, and Restore previous value only on
+//   the one that still holds ("Restoring…" meanwhile, the cards updated after), the others
+//   saying why not; a refusal shows in the dialog in the agent's words, a peer's restore asks
+//   first where it lets another person's peer act as you, and Close and Escape close it, the
+//   focus back on History….
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -95,7 +116,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
 const { app, functions, loadApp, parts, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "dialogs", "busy", "workers", "events"];
+const PARTS = ["sections", "routes", "main", "limits", "reviews", "proposals", "approve", "approve-policy", "merging", "held", "rules", "knowledge", "name", "fix-main", "cancel-plan", "lessons", "lessons-repair", "deps", "dialogs", "devices", "busy", "workers", "events", "origins", "history"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: settings.test.cjs <${PARTS.join("|")}>`);
 
@@ -138,7 +159,7 @@ mount(index, "section", 'class="settings-page"');
 const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog", "standin-setup-dialog",
   "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog",
   "cancel-plan-dialog", "inbox-handler-dialog", "board-add-dialog", "lessons-repair-dialog", "lessons-repair-confirm-dialog",
-  "activity-dialog"];
+  "activity-dialog", "settings-history-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
@@ -293,6 +314,8 @@ answer("GET /api/inbox/actions", {
 });
 // The assigned-work handler's settings (#2193): as they come, following nothing.
 answer("GET /api/inbox/assigned-work", { settings: { work_repositories_only: false, me: {}, members: {} }, error: null, follows: [] });
+// The settings history (#2622): no change kept yet.
+answer("GET /api/settings/history", { keep: 20, settings: [] });
 const workers = { can_own: true, profile: "boss", owner: null, workers: [], signed_in: [{ provider: "copilot", account: "ada" }], folders: [] };
 answer("GET /api/workers", workers);
 answer("GET /api/workers?accounts=true", { ...workers, gh_accounts: [] });
@@ -305,6 +328,18 @@ answer("GET /api/tunnel", {
   port: 7420, fixed_port: true, tunnel: null, hosted: false, hosting: { running: false, restarts: 0 }, check: null,
   log: "C:/boss/devtunnel-host.log",
 });
+// The devices signed in to the web UI (#2622), the most recently seen first, as
+// src/ui/sessions.rs lists them: this tab's, a phone signed in with GitHub at a tunnel's host,
+// and a laptop with the link.
+const DEVICES = [
+  { id: "aaaa000000000001", name: "Edge on Windows", first_seen_ms: Date.UTC(2026, 11, 1, 9), last_seen_ms: Date.UTC(2026, 11, 18, 9),
+    signed_in: { with: "link" }, this_device: true },
+  { id: "bbbb000000000002", name: "Safari on iPhone", first_seen_ms: Date.UTC(2026, 11, 17, 20), last_seen_ms: Date.UTC(2026, 11, 18, 7),
+    signed_in: { with: "github", login: "ada", host: "tunnel.example" }, this_device: false },
+  { id: "cccc000000000003", name: "Firefox on Linux", first_seen_ms: Date.UTC(2026, 10, 30, 8), last_seen_ms: Date.UTC(2026, 11, 12, 17),
+    signed_in: { with: "link" }, this_device: false },
+];
+answer("GET /api/devices", { devices: DEVICES });
 answer("POST /api/connect", { on: true, worker: false, token: "t0k", mcp: "http://127.0.0.1:7420/mcp", card: "http://127.0.0.1:7420/a2a", port: 7420, fixed_port: true });
 // This agent's limits: the owner's, a boss's change within the owner's range in effect.
 const GIB = 2 ** 30;
@@ -418,7 +453,8 @@ run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge"
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
-for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "inbox.js", "settings.js"]) run(read(file), file);
+for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "devices.js", "inbox.js", "settings-history.js", "settings.js"]) run(read(file), file);
+sandbox.initSettingsHistory();
 const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadLessonsPulls, loadDepsPulls, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
 
 // ---------- helpers ----------
@@ -524,7 +560,7 @@ async function sectionsCases() {
     "github-events": "1 of 2 repositories listening",
     "fix-main-first": "On",
     workiq: "Signed in · notices off", "inbox-actions": "1 handler: review", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
-    "github-signin": "Set", tunnel: "Not set up", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",
+    "github-signin": "Set", tunnel: "Not set up", devices: "3 devices signed in: this one and 2 others", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",
     "chat-context": "32,000 tokens (the default)",
   };
   for (const [id, value] of Object.entries(expected)) assert.equal(nowValue(id), value, id);
@@ -2725,6 +2761,191 @@ async function dialogsCases() {
   assert.ok(!standin.open && !confirm.open);
 }
 
+// ---------- devices (#2622) ----------
+async function devicesCases() {
+  const card = $('[data-setting="devices"]');
+  const box = $("#devices");
+  const error = $("#devices-error");
+  const rows = () => box.querySelectorAll("li[data-device]");
+  const named = (b) => words(b);
+  const revokeOf = (id) => box.querySelector(`button[data-device-revoke="${id}"]`);
+  const others = () => $("#devices-revoke-others");
+  const deviceRequests = () => requests.splice(0).filter((r) => r.path.startsWith("/api/devices"))
+    .map((r) => `${r.method} ${r.path}`);
+  // Holds back the agent's answer to `key` until `release()`, so a case sees the card meanwhile.
+  function held(key) {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const real = sandbox.api;
+    sandbox.api = async (p, options = {}) => {
+      if (`${options.method ?? "GET"} ${p}` === key) await gate;
+      return real(p, options);
+    };
+    return () => {
+      release();
+      sandbox.api = real;
+    };
+  }
+
+  // The card, in Remote access, named by its heading, with a place for refusals read out.
+  assert.ok($("#settings-access").contains(card));
+  assert.equal(card.getAttribute("aria-labelledby"), "setting-devices-h");
+  assert.equal(words($("#setting-devices-h")), "Signed-in devices");
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.match(error.className, /\bform-error\b/);
+
+  // Read as Settings opens, not before: each device the agent lists, in its order.
+  S.initSettings(win);
+  requests.length = 0;
+  assert.equal(words(box), "Loading…");
+  go("#settings/access");
+  await tick();
+  await tick();
+  assert.deepEqual(deviceRequests(), ["GET /api/devices"]);
+  S.settingsRefresh();
+  assert.equal(nowValue("devices"), "3 devices signed in: this one and 2 others");
+  assert.deepEqual(rows().map((li) => li.getAttribute("data-device")), DEVICES.map((d) => d.id));
+  assert.equal(box.querySelector("ul").getAttribute("aria-label"), "Signed-in devices");
+  // Each with its name, how it signed in, and when it was first and last seen.
+  const [mine, phone, laptop] = rows();
+  assert.equal(words(phone), "Safari on iPhone Signed in with GitHub as ada at tunnel.example · first seen 2026-12-17T20:00:00.000Z · last seen 2026-12-18T07:00:00.000Z Revoke Safari on iPhone");
+  assert.match(words(laptop), /^Firefox on Linux Signed in with the agent's link · first seen 2026-11-30T08:00:00\.000Z · last seen 2026-12-12T17:00:00\.000Z/);
+
+  // "This device" marks the one asking, and only it; it has no Revoke: Revoke all others is
+  // what keeps it.
+  assert.deepEqual(box.querySelectorAll(".badge").map(words), ["This device"]);
+  assert.ok(mine.querySelector(".badge"));
+  assert.equal(mine.getAttribute("data-this-device"), "");
+  assert.equal(mine.querySelector("button"), null);
+  assert.match(words(mine), /^Edge on Windows This device Signed in with the agent's link/);
+  // The other rows' Revoke is named for its device, and described by its facts.
+  const revoke = revokeOf(phone.getAttribute("data-device"));
+  assert.equal(named(revoke), "Revoke Safari on iPhone");
+  assert.equal(revoke.querySelector(".visually-hidden").textContent, " Safari on iPhone");
+  assert.match(revoke.className, /\bdanger\b/);
+  assert.equal(revoke.getAttribute("aria-describedby"), `device-${DEVICES[1].id}-facts`);
+  assert.ok(document.getElementById(`device-${DEVICES[1].id}-facts`));
+  assert.equal(named(others()), "Revoke all others");
+
+  // Revoke asks first, naming the device and what happens to it, on Cancel as it can't be
+  // undone; Cancel sends nothing and keeps the row.
+  revoke.focus();
+  let clicked = fire(revoke, "click");
+  await tick();
+  assert.equal(words($("#confirm-h")), "Revoke Safari on iPhone?");
+  assert.match(words($("#confirm-body")), /^Safari on iPhone \(signed in with GitHub as ada at tunnel\.example, last seen 2026-12-18T07:00:00\.000Z\) is signed out at once: its next request is refused/);
+  assert.match(words($("#confirm-body")), /This device and the others stay signed in\.$/);
+  assert.equal(words($("#confirm-ok")), "Revoke Safari on iPhone");
+  assert.match($("#confirm-ok").className, /\bdanger-fill\b/);
+  assert.equal(document.activeElement, $("#confirm-cancel"), "it starts on Cancel");
+  confirmWith(false);
+  await clicked;
+  assert.deepEqual(deviceRequests(), []);
+  assert.equal(rows().length, 3);
+  assert.equal(document.activeElement, revoke);
+
+  // Confirmed: busy while it sends, the card's other buttons held, then the list is the agent's,
+  // read again: the phone is gone, and the laptop, signed out meanwhile elsewhere, too.
+  answer(`DELETE /api/devices/${DEVICES[1].id}`, { revoked: 1 });
+  answer("GET /api/devices", { devices: [DEVICES[0], { ...DEVICES[2], last_seen_ms: Date.UTC(2026, 11, 18, 8) }] });
+  let release = held(`DELETE /api/devices/${DEVICES[1].id}`);
+  clicked = fire(revoke, "click");
+  await tick();
+  confirmWith(true);
+  await tick();
+  assert.equal(words(revoke), "Revoking…");
+  assert.ok(busy(revoke));
+  assert.equal(document.activeElement, revoke, "it keeps its focus");
+  assert.equal(revokeOf(DEVICES[2].id).getAttribute("aria-disabled"), "true", "the other rows' Revoke is held");
+  assert.equal(others().getAttribute("aria-disabled"), "true");
+  release();
+  await clicked;
+  assert.deepEqual(deviceRequests(), [`DELETE /api/devices/${DEVICES[1].id}`, "GET /api/devices"]);
+  assert.deepEqual(rows().map((li) => li.getAttribute("data-device")), [DEVICES[0].id, DEVICES[2].id]);
+  assert.match(words(rows()[1]), /last seen 2026-12-18T08:00:00\.000Z/, "the row is as the agent says now");
+  assert.equal(toasts.at(-1).text, "Safari on iPhone is signed out");
+  assert.equal(error.textContent, "");
+  assert.equal(document.activeElement, revokeOf(DEVICES[2].id), "the focus stays in the card");
+  assert.equal(others().getAttribute("aria-disabled"), null, "nothing is held once it is done");
+  S.settingsRefresh();
+  assert.equal(nowValue("devices"), "2 devices signed in: this one and 1 other");
+
+  // A refusal shows under the list in the agent's words, and the list is the agent's again:
+  // the laptop, already signed out elsewhere, is gone.
+  answer(`DELETE /api/devices/${DEVICES[2].id}`, () => {
+    throw Object.assign(new Error("This device isn't signed in any more."), { status: 404 });
+  });
+  answer("GET /api/devices", { devices: [DEVICES[0], { ...DEVICES[2], id: "dddd000000000004", name: "Chrome on Android" }] });
+  clicked = fire(revokeOf(DEVICES[2].id), "click");
+  await tick();
+  confirmWith(true);
+  await clicked;
+  assert.deepEqual(deviceRequests(), [`DELETE /api/devices/${DEVICES[2].id}`, "GET /api/devices"]);
+  assert.equal(error.textContent, "This device isn't signed in any more.");
+  assert.deepEqual(rows().map((li) => li.getAttribute("data-device")), [DEVICES[0].id, "dddd000000000004"]);
+  assert.equal(document.activeElement, revokeOf("dddd000000000004"));
+
+  // Revoke all others asks first, naming how many, on Cancel; Cancel sends nothing.
+  answer("GET /api/devices", { devices: [DEVICES[0], DEVICES[1], { ...DEVICES[2], id: "dddd000000000004", name: "Chrome on Android" }] });
+  await sandbox.loadDevices();
+  requests.length = 0;
+  others().focus();
+  clicked = fire(others(), "click");
+  await tick();
+  assert.equal(words($("#confirm-h")), "Revoke 2 other devices?");
+  assert.match(words($("#confirm-body")), /^Every device but this one is signed out at once/);
+  assert.match(words($("#confirm-body")), /This device stays signed in\.$/);
+  assert.equal(words($("#confirm-ok")), "Revoke 2 other devices");
+  assert.equal(document.activeElement, $("#confirm-cancel"));
+  confirmWith(false);
+  await clicked;
+  assert.deepEqual(deviceRequests(), []);
+  // Confirmed, the agent ends every other session, and the list shows this device alone, with
+  // nothing more to revoke; the refusal before is gone.
+  answer("POST /api/devices/revoke-others", { revoked: 2 });
+  answer("GET /api/devices", { devices: [DEVICES[0]] });
+  release = held("POST /api/devices/revoke-others");
+  const button = others();
+  clicked = fire(button, "click");
+  await tick();
+  confirmWith(true);
+  await tick();
+  assert.equal(words(button), "Revoking…");
+  assert.ok(busy(button));
+  assert.equal(error.textContent, "", "a new try clears the last refusal");
+  release();
+  await clicked;
+  assert.deepEqual(deviceRequests(), ["POST /api/devices/revoke-others", "GET /api/devices"]);
+  assert.deepEqual(rows().map((li) => li.getAttribute("data-device")), [DEVICES[0].id]);
+  assert.equal(toasts.at(-1).text, "2 other devices are signed out");
+  assert.equal(others(), null);
+  assert.match(words(card), /No other device is signed in\./);
+  assert.equal(document.activeElement, $("#settings-access-h"), "the focus stays in the section");
+  S.settingsRefresh();
+  assert.equal(nowValue("devices"), "1 device signed in: this one");
+
+  // A tab that signed in with the agent's link is none of the devices: it says it stays signed in.
+  answer("GET /api/devices", { devices: [{ ...DEVICES[1] }] });
+  await sandbox.loadDevices();
+  assert.match(words(card), /This tab signed in with the agent's link, so it isn't one of these devices/);
+  assert.equal(box.querySelectorAll(".badge").length, 0);
+  S.settingsRefresh();
+  assert.equal(nowValue("devices"), "1 device signed in");
+
+  // A list that can't be read says so in the card, with no toast.
+  answer("GET /api/devices", () => {
+    throw new Error("the agent is busy");
+  });
+  await sandbox.loadDevices();
+  assert.match(words(box), /Could not read the list again: the agent is busy\. It shows what the agent said before\./);
+  assert.equal(rows().length, 1);
+  answer("GET /api/devices", { devices: DEVICES });
+  assert.deepEqual(toasts.filter((t) => t.kind === "error"), []);
+
+  // No markup from strings, and no style attributes (the page's CSP blocks them).
+  assert.doesNotMatch(read("devices.js"), /innerHTML|outerHTML|insertAdjacentHTML|document\.write|window\.confirm|style:/);
+}
+
 // ---------- busy buttons (#2670) ----------
 /// Holds back the agent's answers from now on: each request is listed in `asked` as it is sent,
 /// and answered as `answer` says only once `release()` is called.
@@ -2802,6 +3023,235 @@ async function busyCases() {
   await choosing;
   assert.deepEqual([$("#plan-checks").textContent, $("#plan-checks").hasAttribute("aria-disabled")], ["CI's checks: left to CI", false]);
   assert.equal(document.activeElement, $("#plan-checks"));
+}
+
+// ---------- where a setting's value comes from (#2622) ----------
+/// An origin as the agent serves it (src/overrides.rs).
+function origin(value, fallback, { set = null, from = null } = {}) {
+  const source = set ? "set" : from ? "inherited" : "default";
+  const shown = set ? `Set for this ${set}` : from ? `Inherited from ${from}` : `Default: ${fallback}`;
+  return { value, source, ...(set ? { level: set } : {}), ...(from ? { from } : {}), fallback, modified: Boolean(set) && JSON.stringify(value) !== JSON.stringify(fallback), shown };
+}
+
+async function originsCases() {
+  // Where CI's checks run is left to CI over its default; app runs them on the worker over that,
+  // and site inherits it.
+  const CHECKS = "Where CI's checks run";
+  const checks = { mode: "ci", origin: origin("ci", "local", { set: "agent" }), folders: [] };
+  const folders = { app: "local", site: null };
+  const checksNow = () => {
+    checks.origin = checks.mode === "local" ? origin("local", "local") : origin(checks.mode, "local", { set: "agent" });
+    checks.folders = Object.entries(folders).map(([folder, own]) => ({
+      folder, mode: own ?? checks.mode, origin: own ? origin(own, checks.mode, { set: "folder", from: CHECKS }) : origin(checks.mode, checks.mode, { from: CHECKS }),
+    }));
+    return checks;
+  };
+  answer("GET /api/plans/checks", checksNow);
+  answer("PUT /api/plans/checks", (body) => {
+    if (body.folder) folders[body.folder] = body.mode;
+    else checks.mode = body.mode;
+    return checksNow();
+  });
+  answer("POST /api/plans/checks/reset", (body) => {
+    if (body.folder) folders[body.folder] = null;
+    else checks.mode = "local";
+    return checksNow();
+  });
+  // alice, another person's peer, may run 10 tasks an hour in data and app, over the 5 and data
+  // its kind gets; the rest is its default.
+  const grants = { tasks_per_hour: 10, access: "workspace-write", shares: ["data", "app"], can_upgrade: false, can_control: false };
+  const defaults = { tasks_per_hour: 5, access: "workspace-write", shares: ["data"], can_upgrade: false, can_control: false };
+  const trustOrigins = () => Object.fromEntries(Object.keys(grants).map((key) => [key,
+    JSON.stringify(grants[key]) === JSON.stringify(defaults[key]) ? origin(grants[key], defaults[key]) : origin(grants[key], defaults[key], { set: "peer" })]));
+  sandbox.state.trusted = [{ name: "alice", id: "a1", can_delegate: true, other_person: true, ...grants, origins: trustOrigins() }];
+  answer("POST /api/trust/a1/reset", (body) => {
+    grants[body.setting] = defaults[body.setting];
+    return { name: "alice", origins: trustOrigins() };
+  });
+  // The review handler practises reviews, its default, but asks in ada/app; it approves
+  // automatically, over its default ask, but only practises in octo/app.
+  const OTHERS = "the policy for other repositories";
+  const policies = { review: { policy: "practice", repos: { "github.com/ada/app": "ask" } }, approve: { policy: "auto", repos: { "github.com/octo/app": "practice" } } };
+  const policyDefaults = { review: "practice", approve: "ask" };
+  const handlers = () => ({
+    handlers: [{
+      kind: "review", about: "Someone asks you to review a pull request", on: true, auto: "away",
+      actions: plain(policies), about_shown: "Someone asks you to review a pull request",
+      budget: { model_calls_per_day: 50, workiq_calls_per_day: 50, looks_per_day: 300 },
+      policy_origins: Object.entries(policies).map(([action, p]) => ({
+        action,
+        policy: p.policy === policyDefaults[action] ? origin(p.policy, p.policy) : origin(p.policy, policyDefaults[action], { set: "handler" }),
+        repos: Object.entries(p.repos).map(([repo, own]) => ({ repo, origin: origin(own, p.policy, { set: "repository", from: OTHERS }) })),
+      })),
+    }],
+    actions: [
+      { action: "review", about: "comment on or review a pull request, in its threads", policy: "practice" },
+      { action: "approve", about: "approve a pull request", policy: "ask" },
+    ],
+    policies: ["off", "practice", "ask", "auto"], builtins: [], auto_approvals_forbidden_by: null,
+  });
+  answer("GET /api/inbox/actions", handlers);
+  answer("POST /api/inbox/actions/review/reset", (body) => {
+    if (body.repo) delete policies[body.action].repos[body.repo];
+    else policies[body.action].policy = policyDefaults[body.action];
+    return { handler: handlers().handlers[0], notice: "", handlers: handlers() };
+  });
+  S.initSettings(win);
+  await loadAll();
+  // The allowlist as its section draws it: with its peers' Pause, waiting for none.
+  run(statement("const peerPausePending"), "app.js");
+  const text = (n) => clean(n.textContent);
+  const reset = (n) => n.querySelector("[data-reset]");
+
+  // Each says in words where its value comes from: set for its level, then what Reset gives it,
+  // marked Modified; inherited, from the setting named; or its default.
+  go("#settings/folders");
+  assert.equal(text($("#plan-checks-origin")), "ModifiedSet for this agent · default: on the workerReset");
+  assert.equal($("#plan-checks-origin .badge").textContent, "Modified");
+  const folderRows = () => $("#plan-checks-folder-list").querySelectorAll("li");
+  assert.deepEqual(folderRows().map((li) => li.getAttribute("data-folder")), ["app", "site"]);
+  assert.ok(shown($("#plan-checks-folder-list")));
+  let [app, site] = folderRows();
+  assert.equal(text(app.querySelector(".setting-origin")), `ModifiedSet for this folder · inherits from ${CHECKS}: left to CIReset`);
+  assert.equal(text(site.querySelector(".setting-origin")), `Inherited from ${CHECKS}`);
+  assert.equal(reset(site), null, "an inherited value has nothing to reset");
+  assert.equal(reset(app).getAttribute("aria-label"), `Reset ${CHECKS} for app`);
+  assert.equal(nowValue("ci-checks"), "Left to the pull request's CI · app: on the worker");
+
+  // A folder's menu sets that folder's own; its Reset makes it inherit again, at once (where
+  // checks run gives no one more power), with focus on its menu.
+  site.querySelector("button").focus();
+  let sent = await writes(() => fire($("#plan-checks-folder-site-menu").querySelectorAll("button").find((b) => words(b).startsWith("On the worker")), "click"));
+  assert.deepEqual(plain(sent), [{ method: "PUT", path: "/api/plans/checks", body: { mode: "local", folder: "site" } }]);
+  [app, site] = folderRows();
+  assert.equal(text(site.querySelector(".setting-origin")), `ModifiedSet for this folder · inherits from ${CHECKS}: left to CIReset`);
+  assert.equal(document.activeElement, $("#plan-checks-folder-site"));
+  reset(app).focus();
+  sent = await writes(() => fire(reset(app), "click"));
+  assert.deepEqual(plain(sent), [{ method: "POST", path: "/api/plans/checks/reset", body: { folder: "app" } }]);
+  assert.ok(!$("#confirm-dialog").open, "nothing asks first");
+  [app] = folderRows();
+  assert.equal(text(app.querySelector(".setting-origin")), `Inherited from ${CHECKS}`);
+  assert.equal(document.activeElement, $("#plan-checks-folder-app"), "focus goes to the folder's menu");
+  // Where CI's checks run's own Reset gives it its default.
+  sent = await writes(() => fire(reset($("#plan-checks-origin")), "click"));
+  assert.deepEqual(plain(sent), [{ method: "POST", path: "/api/plans/checks/reset", body: {} }]);
+  assert.equal(text($("#plan-checks-origin")), "Default: on the worker");
+  assert.equal($("#plan-checks").textContent, "CI's checks: on the worker");
+  assert.equal(document.activeElement, $("#plan-checks"));
+
+  // The allowlist: each of a peer's grants, its default for its kind of peer or set for it.
+  go("#settings/peers");
+  sandbox.drawTrustList();
+  const grantRows = () => $("#trust-list").querySelectorAll("li[data-grant]");
+  const grantOf = (key) => grantRows().find((li) => li.getAttribute("data-grant") === key);
+  assert.deepEqual(grantRows().map((li) => text(li)), [
+    "Tasks an hour: 10ModifiedSet for this peer · default: 5Reset",
+    "Access: Edit filesDefault: Edit files",
+    "Folders: data, appModifiedSet for this peer · default: dataReset",
+    "May upgrade this agent: noDefault: no",
+    "May control this agent: noDefault: no",
+  ]);
+  assert.equal(reset(grantOf("tasks_per_hour")).getAttribute("aria-label"), "Reset tasks an hour for alice");
+  // Reset lowers what it may do: applied at once, the grant's line keeps the focus.
+  reset(grantOf("shares")).focus();
+  sent = await writes(() => fire(reset(grantOf("shares")), "click"));
+  assert.ok(!$("#confirm-dialog").open, "lowering asks nothing");
+  assert.deepEqual(plain(sent), [{ method: "POST", path: "/api/trust/a1/reset", body: { setting: "shares" } }]);
+  assert.equal(text(grantOf("shares")), "Folders: dataDefault: data");
+  assert.equal(document.activeElement, grantOf("shares"));
+  assert.deepEqual(plain(sandbox.state.trusted[0].shares), ["data"]);
+  // One that gives more than you set asks first, naming the effect; Cancel sends nothing.
+  grants.tasks_per_hour = 2;
+  sandbox.state.trusted[0].origins = trustOrigins();
+  sandbox.drawTrustList();
+  sent = writes(() => fire(reset(grantOf("tasks_per_hour")), "click"));
+  await tick();
+  assert.ok(words($("#confirm-dialog")).includes("Reset tasks an hour for alice?"));
+  assert.ok(words($("#confirm-dialog")).includes("tasks an hour 5, more than the 2 you set"));
+  confirmWith(false);
+  assert.deepEqual(plain(await sent), []);
+  sent = writes(() => fire(reset(grantOf("tasks_per_hour")), "click"));
+  await tick();
+  confirmWith(true);
+  assert.deepEqual(plain(await sent), [{ method: "POST", path: "/api/trust/a1/reset", body: { setting: "tasks_per_hour" } }]);
+  assert.equal(text(grantOf("tasks_per_hour")), "Tasks an hour: 5Default: 5");
+
+  // An Inbox handler's policies: for other repositories, its default or set for the handler;
+  // each repository's own, set for it over that policy.
+  go("#settings/inbox");
+  const policyRows = () => $("#inbox-handlers").querySelectorAll("li[data-origin-key]");
+  const policyOf = (key) => policyRows().find((li) => li.getAttribute("data-origin-key") === key);
+  assert.deepEqual(policyRows().map((li) => text(li)), [
+    "Review: practiceDefault: practice",
+    `Review in github.com/ada/app: askModifiedSet for this repository · inherits from ${OTHERS}: practiceReset`,
+    "Approve: autoModifiedSet for this handler · default: askReset",
+    `Approve in github.com/octo/app: practiceModifiedSet for this repository · inherits from ${OTHERS}: autoReset`,
+  ]);
+  assert.equal(reset(policyOf("approve")).getAttribute("aria-label"), "Reset Approve's policy for review");
+  // Lowering approve to its default ask applies at once.
+  reset(policyOf("approve")).focus();
+  sent = await writes(() => fire(reset(policyOf("approve")), "click"));
+  assert.ok(!$("#confirm-dialog").open);
+  assert.deepEqual(plain(sent), [{ method: "POST", path: "/api/inbox/actions/review/reset", body: { action: "approve" } }]);
+  assert.equal(text(policyOf("approve")), "Approve: askDefault: ask");
+  assert.equal(document.activeElement, policyOf("approve"));
+  // octo/app's practice would take ask: raising it asks first; then the repository's line goes,
+  // and focus goes to its action's.
+  sent = writes(() => fire(reset(policyOf("approve github.com/octo/app")), "click"));
+  await tick();
+  assert.ok(words($("#confirm-dialog")).includes("Reset Approve in github.com/octo/app to ask?"));
+  confirmWith(true);
+  assert.deepEqual(plain(await sent), [{ method: "POST", path: "/api/inbox/actions/review/reset", body: { action: "approve", repo: "github.com/octo/app" } }]);
+  assert.equal(policyOf("approve github.com/octo/app"), undefined);
+  assert.equal(document.activeElement, policyOf("approve"));
+
+  // Modified only shows the settings with a modified value, and says how many.
+  grants.tasks_per_hour = 8;
+  sandbox.state.trusted[0].origins = trustOrigins();
+  sandbox.drawTrustList();
+  folders.site = "ci";
+  await S.loadChecksSetting();
+  const modified = $("#settings-modified");
+  const status = $("#settings-search-status");
+  assert.equal(modified.getAttribute("aria-describedby"), "settings-modified-hint");
+  modified.checked = true;
+  await fire(modified, "change");
+  const visible = () => S.SETTINGS.map((s) => s.id).filter((id) => {
+    const box = $(`[data-setting="${id}"]`);
+    return box && shown(box);
+  });
+  assert.deepEqual(plain(visible()), ["allowlist", "ci-checks", "inbox-actions"]);
+  assert.equal(status.textContent, "3 modified settings");
+  // With a search, only the modified ones it finds.
+  const search = $("#settings-search");
+  search.value = "CI's checks";
+  await fire(search, "input");
+  assert.equal(status.textContent, "1 modified setting matches “CI's checks”");
+  search.value = "budget";
+  await fire(search, "input");
+  assert.equal(status.textContent, "No modified setting matches “budget”. Try another word, or clear the search.");
+  search.value = "";
+  await fire(search, "input");
+  // A Reset keeps its card shown, with the focus, until the filter applies again.
+  await fire(reset(policyOf("review github.com/ada/app")), "click");
+  await fire(reset($("#plan-checks-folder-list")), "click");
+  reset(grantOf("tasks_per_hour")).focus();
+  await fire(reset(grantOf("tasks_per_hour")), "click");
+  assert.ok(!$("#confirm-dialog").open, "8 tasks an hour back to 5 asks nothing");
+  assert.deepEqual(plain(visible()), ["allowlist", "ci-checks", "inbox-actions"]);
+  assert.equal(document.activeElement, grantOf("tasks_per_hour"));
+  modified.checked = false;
+  await fire(modified, "change");
+  modified.checked = true;
+  await fire(modified, "change");
+  assert.equal(status.textContent, "No setting is modified: each takes its default or what it inherits.");
+  for (const section of S.SETTINGS_SECTIONS) assert.ok($(`#settings-${section.id}`).hidden, section.id);
+  // A section's link clears it, as it clears a search.
+  go("#settings/agent");
+  assert.ok(!modified.checked);
+  assert.equal(status.textContent, "");
+  assert.ok(!$("#settings-agent").hidden);
 }
 
 // ---------- GitHub events ----------
@@ -2885,11 +3335,209 @@ async function eventsCases() {
   assert.deepEqual(toasts.filter((t) => t.kind === "error"), [], "no toast: the card says it");
 }
 
+// ---------- settings history (#2622) ----------
+async function historyCases() {
+  // Times as stamp() says them: today's, yesterday's at 09:00, and one of ten days ago.
+  const today = Date.now();
+  const day = new Date(today - 86_400_000);
+  const yesterday = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 9).getTime();
+  const older = today - 10 * 86_400_000;
+  const stamps = { [today]: "10:30", [yesterday]: "Yesterday, 09:00", [older]: "Nov 18, 09:00" };
+  sandbox.stamp = (ms) => stamps[ms] ?? new Date(ms).toISOString();
+  const change = (id, at_ms, by_shown, via_shown, before, after, more = {}) => ({
+    id, at_ms, by_shown, via_shown, before, after, restores: null, restorable: false, why_not: null, ...more,
+  });
+  const policies = (policy) => ({ actions: { review: { policy } }, auto: "away" });
+  const later = "it was changed again since, by you (web UI): restore that change first";
+  const handler = {
+    setting: "handler.review.policies", label: "Inbox handler review: policies", changes: [
+      change(7, yesterday, "you", "web UI", policies("ask"), policies("practice"), { restorable: true }),
+      change(3, older, "you", "CLI", null, policies("ask"), { why_not: later }),
+    ],
+  };
+  const standin = [
+    { setting: "standin.away_message", label: "Stand-in: away message", changes: [
+      change(5, today, "you", "CLI", "Out today.", "Back on Monday.", { restorable: true })] },
+    { setting: "standin.label", label: "Stand-in: label", changes: [
+      change(2, older, "Proofkin", "automatic", null, "Ada's stand-in", { restorable: true })] },
+  ];
+  const peer = {
+    setting: "peer.a1", label: "Allowlist: alice", changes: [
+      change(6, older, "laptop", "peer", { name: "alice", access: "read-only", tasks_per_hour: 20 },
+        { name: "alice", access: "workspace-write", tasks_per_hour: 20 }, { restorable: true })],
+  };
+  let history = { keep: 20, settings: [handler, ...standin, peer] };
+  answer("GET /api/settings/history", () => history);
+  const reads = () => requests.filter((r) => r.method === "GET" && r.path === "/api/settings/history").length;
+
+  // Read as the page opens: each card's last change, in words, with History… named for it.
+  S.initSettings(win);
+  await loadAll();
+  assert.equal(reads(), 0, "read only once Settings opens");
+  go("#settings/inbox");
+  await tick();
+  await tick();
+  assert.equal(reads(), 1);
+  const card = () => $('#inbox-handlers [data-handler="review"]');
+  const line = card().querySelector(".settings-history-line");
+  assert.ok(shown(line));
+  assert.equal(words(line.querySelector(".settings-history-when")), "Changed by you yesterday, 09:00 · web UI");
+  const opener = line.querySelector("[data-history-open]");
+  assert.equal(opener.textContent, "History…");
+  assert.equal(opener.getAttribute("aria-label"), "History… of the handler review's policies", "its name holds its words");
+  // The stand-in's line is its settings' newest change, named.
+  assert.ok(!$("#standin-history").hidden);
+  assert.equal(words($("#standin-history .settings-history-when")), "Away message changed by you at 10:30 · CLI");
+  // A peer's row, drawn again, keeps its line.
+  run(statement("const peerPausePending ="), "app.js");
+  sandbox.drawTrustList();
+  assert.equal(words($("#trust-list .settings-history-line .settings-history-when")), "Changed by laptop on Nov 18, 09:00 · peer");
+  assert.equal($("#trust-list [data-history-open]").getAttribute("aria-label"), "History… of alice's allowlist entry");
+
+  // A card that draws the same reads nothing; one that draws a change reads the history again
+  // on the page's next tick.
+  await S.loadInboxHandlers();
+  sandbox.settingsTick();
+  await tick();
+  assert.equal(reads(), 1, "nothing changed");
+  const handlers = answers.get("GET /api/inbox/actions");
+  const changed = { ...handlers, handlers: [{ ...handlers.handlers[0], actions: { review: { policy: "ask" } } }] };
+  answer("GET /api/inbox/actions", changed);
+  await S.loadInboxHandlers();
+  sandbox.settingsTick();
+  await tick();
+  assert.equal(reads(), 2, "read again once a card drew a change");
+  sandbox.settingsTick();
+  await tick();
+  assert.equal(reads(), 2, "only once");
+
+  // History… lists the setting's changes newest first, with what each changed: Restore previous
+  // value only on the one that still holds; the other says why not.
+  const dialog = $("#settings-history-dialog");
+  await fire(card().querySelector("[data-history-open]"), "click");
+  await tick();
+  assert.ok(dialog.open);
+  assert.equal(words($("#settings-history-h")), "History of the handler review's policies");
+  assert.equal(document.activeElement, $("#settings-history-h"));
+  assert.match(words($("#settings-history-desc")), /^Its last 20 changes, newest first\./);
+  let items = $("#settings-history-list").children;
+  assert.deepEqual(items.map((li) => words(li.querySelector(".settings-history-who"))),
+    ["Changed by you yesterday, 09:00 · web UI", "Changed by you on Nov 18, 09:00 · CLI"]);
+  assert.deepEqual(items[0].querySelectorAll(".settings-history-value").map(words),
+    ['Actions: from {"review":{"policy":"ask"}} to {"review":{"policy":"practice"}}']);
+  assert.deepEqual(items[1].querySelectorAll(".settings-history-value").map(words),
+    ["Before: Not set", 'After: {"actions":{"review":{"policy":"ask"}},"auto":"away"}']);
+  const restore = items[0].querySelector("[data-history-restore]");
+  assert.equal(restore.textContent, "Restore previous value");
+  assert.equal(restore.getAttribute("aria-describedby"), items[0].querySelector(".settings-history-who").id);
+  assert.equal(items[1].querySelector("button"), null, "not offered where it no longer holds");
+  assert.equal(words(items[1].querySelector(".settings-history-why")), `Can't be restored: ${later}.`);
+
+  // Restore: busy while it runs, keeping its focus, then the list and the card show it.
+  const restored = {
+    ...handler, changes: [
+      change(8, today, "you", "web UI", policies("practice"), policies("ask"), { restores: 7, restorable: true }),
+      { ...handler.changes[0], restorable: false, why_not: later },
+      handler.changes[1],
+    ],
+  };
+  answer("POST /api/settings/history/restore", () => {
+    history = { keep: 20, settings: [restored, ...standin, peer] };
+    return { keep: 20, settings: [restored] };
+  });
+  restore.focus();
+  const hold = holdAnswers();
+  const restoring = fire(restore, "click");
+  await tick();
+  assert.deepEqual([restore.textContent, restore.getAttribute("aria-disabled"), restore.disabled], ["Restoring…", "true", false]);
+  assert.equal(document.activeElement, restore);
+  await fire(restore, "click");
+  assert.deepEqual(hold.asked, ["POST /api/settings/history/restore"], "a second click sends nothing");
+  const sent = await writes(async () => {
+    hold.release();
+    await restoring;
+  });
+  assert.deepEqual(sent, [{ method: "POST", path: "/api/settings/history/restore", body: { setting: "handler.review.policies", change: 7, confirm: false } }]);
+  await tick();
+  items = $("#settings-history-list").children;
+  assert.equal(words(items[0].querySelector(".settings-history-who")), "Restored by you at 10:30 · web UI");
+  assert.equal(items[1].querySelector("button"), null, "the restored change no longer holds");
+  assert.equal(toasts.at(-1).text, "Restored the previous value of Inbox handler review: policies");
+  assert.equal(document.activeElement, $("#settings-history-h"));
+  assert.equal(requests.at(-1).path, "/api/inbox/actions", "the handlers are read again");
+  assert.equal(words(card().querySelector(".settings-history-when")), "Restored by you at 10:30 · web UI");
+
+  // Close closes it, the focus back on History…, its card drawn again meanwhile.
+  await fire($("#settings-history-close"), "click");
+  assert.ok(!dialog.open);
+  assert.equal(document.activeElement, card().querySelector("[data-history-open]"));
+
+  // The stand-in's History… lists each of its settings' changes, newest first, by name.
+  const standinOpener = $("#standin-history [data-history-open]");
+  await fire(standinOpener, "click");
+  await tick();
+  assert.equal(words($("#settings-history-h")), "History of the stand-in's settings");
+  assert.match(words($("#settings-history-desc")), /^Its last 20 changes of each setting, newest first\./);
+  items = $("#settings-history-list").children;
+  assert.deepEqual(items.map((li) => words(li.querySelector(".settings-history-who"))),
+    ["Away message changed by you at 10:30 · CLI", "Label changed by Proofkin on Nov 18, 09:00 · automatic"]);
+  assert.deepEqual(items[0].querySelectorAll(".settings-history-value").map(words), ["Before: Out today.", "After: Back on Monday."]);
+  // A refusal shows in the dialog in the agent's words, and the list, read again, says why.
+  const since = "the setting holds another value than this change set: it was changed since";
+  answer("POST /api/settings/history/restore", () => {
+    history = { keep: 20, settings: [restored, { ...standin[0], changes: [{ ...standin[0].changes[0], restorable: false, why_not: since }] }, standin[1], peer] };
+    throw Object.assign(new Error(since), { status: 409, body: { error: since } });
+  });
+  const before = toasts.length;
+  const refused = items[0].querySelector("[data-history-restore]");
+  refused.focus();
+  await fire(refused, "click");
+  await tick();
+  assert.equal(words($("#settings-history-error")), since);
+  items = $("#settings-history-list").children;
+  assert.equal(items[0].querySelector("button"), null);
+  assert.equal(words(items[0].querySelector(".settings-history-why")), `Can't be restored: ${since}.`);
+  assert.equal(document.activeElement, $("#settings-history-h"), "its button gone, the focus goes to the heading");
+  assert.equal(toasts.length, before, "no toast: the dialog says it");
+  // Escape closes it.
+  await fire(dialog, "keydown", { key: "Escape" });
+  assert.ok(!dialog.open);
+  assert.equal(document.activeElement, standinOpener);
+
+  // A peer's restore that lets another person's peer act as you asks first, then sends it
+  // confirmed; the error of a try before is gone.
+  sandbox.drawTrustList();
+  await fire($("#trust-list [data-history-open]"), "click");
+  await tick();
+  assert.equal(words($("#settings-history-error")), "");
+  items = $("#settings-history-list").children;
+  assert.deepEqual(items[0].querySelectorAll(".settings-history-value").map(words), ["Access: from read-only to workspace-write"]);
+  const bodies = [];
+  answer("POST /api/settings/history/restore", (body) => {
+    bodies.push(body);
+    if (!body.confirm) {
+      throw Object.assign(new Error("confirm"), { status: 409, body: { error: "confirm", confirm: ["alice gets your Work IQ"] } });
+    }
+    return { keep: 20, settings: [{ ...peer, changes: [change(9, today, "you", "web UI", peer.changes[0].after, peer.changes[0].before, { restores: 6, restorable: true }), peer.changes[0]] }] };
+  });
+  const asking = fire(items[0].querySelector("[data-history-restore]"), "click");
+  await tick();
+  await tick();
+  assert.match(words($("#confirm-dialog")), /alice gets your Work IQ/);
+  confirmWith(true);
+  await asking;
+  assert.deepEqual(plain(bodies), [{ setting: "peer.a1", change: 6, confirm: false }, { setting: "peer.a1", change: 6, confirm: true }]);
+  assert.equal(words($("#settings-history-list").children[0].querySelector(".settings-history-who")), "Restored by you at 10:30 · web UI");
+  await fire($("#settings-history-close"), "click");
+}
+
 const cases = {
   sections: sectionsCases, routes: routesCases, main: mainCases, limits: limitsCases, reviews: reviewsCases,
   proposals: proposalsCases, approve: approveCases, "approve-policy": approvePolicyCases, merging: mergingCases,
   held: heldCases, rules: rulesCases, knowledge: knowledgeCases, name: nameCases, "fix-main": fixMainCases, "cancel-plan": cancelPlanCases,
-  lessons: lessonsCases, "lessons-repair": lessonsRepairCases, deps: depsCases, dialogs: dialogsCases, busy: busyCases, workers: workersCases, events: eventsCases,
+  lessons: lessonsCases, "lessons-repair": lessonsRepairCases, deps: depsCases, dialogs: dialogsCases, devices: devicesCases, busy: busyCases, workers: workersCases, events: eventsCases,
+  origins: originsCases,
+  history: historyCases,
 };
 cases[part]().then(
   () => console.log(`ok: the Settings page's ${part} cases pass`),

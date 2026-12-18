@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "SETTINGS-HISTORY-RECORDED",
+      "area": "settings",
+      "claim": "Each change to an Inbox handler's policies, a stand-in setting or instructions (including a place's brief) and an allowlisted peer's settings is kept in the profile's settings-history.json with who made it (you, a named peer or Proofkin), when, from where (web UI, CLI, peer or automatic), and the value before and after. A save that changes no recorded value, such as a background write or a hold placed on a peer until it proves its account again, adds nothing, and a change of nothing writes no file. The API lists each setting's changes newest first with who and where in words.",
+      "tests": [
+        "lib::settings_history::a_change_is_recorded_with_who_when_where_and_both_values",
+        "lib::settings_history::the_history_lists_changes_newest_first",
+        "lib::standin::history::a_stand_in_change_is_recorded_from_where_it_was_made",
+        "lib::trust::a_peers_settings_change_is_kept_and_its_earlier_settings_set_back",
+        "lib::inbox::actions::a_handlers_policies_change_is_kept_and_restored_unless_changed_since"
+      ]
+    },
+    {
+      "id": "SETTINGS-HISTORY-LIMIT",
+      "area": "settings",
+      "claim": "The settings history keeps the last 20 changes of each setting, with no time limit: the 21st change of a setting drops its oldest one, a change however old is kept and its last one can still be restored, and other settings keep theirs.",
+      "tests": [
+        "lib::settings_history::the_21st_change_drops_the_oldest"
+      ]
+    },
+    {
+      "id": "SETTINGS-HISTORY-RESTORE",
+      "area": "settings",
+      "claim": "Restore previous value sets back the value a setting had before a change only while the setting still holds the value that change set, which is checked again under the setting's lock; it is then kept as a change of its own that names the change it restores. A restore of a change made before a later one is refused, naming who changed it since and from where, and changes nothing; so is a restore of a change the history no longer has (404 in the API, 409 for one changed since), of the change that added an Inbox handler (remove it instead) and of a place's brief once the stand-in no longer listens there. A peer's earlier settings are set back while it is held, and it gets them once released. GET /api/settings/history and POST /api/settings/history/restore answer only the owner's web UI session.",
+      "tests": [
+        "lib::settings_history::a_change_is_restorable_only_while_its_value_holds",
+        "lib::standin::history::a_stand_in_setting_is_restored_unless_changed_since",
+        "lib::standin::history::a_places_brief_is_recorded_and_not_restored_once_the_place_is_gone",
+        "lib::inbox::actions::a_handlers_policies_change_is_kept_and_restored_unless_changed_since",
+        "lib::trust::a_peers_settings_change_is_kept_and_its_earlier_settings_set_back",
+        "inbox::the_settings_history_lists_a_handlers_changes_and_restores_only_the_last"
+      ]
+    },
+    {
+      "id": "SETTINGS-HISTORY-PAGE",
+      "area": "settings",
+      "claim": "In Settings, each Inbox handler's card, the stand-in's card and each allowlisted peer say who last changed them, when and from where, such as \"Changed by you yesterday, 09:00 · web UI\". History… lists the setting's kept changes newest first with the values before and after. Restore previous value is offered only while a change still holds; otherwise the dialog says why it can't be restored. A restore confirms as you when asked, asks first before giving another person's peer a shell, shows a refusal inline in the server's words and reloads the list, and on success updates the card's line.",
+      "tests": [
+        "ui::settings_show_each_settings_last_change_and_restore_its_previous_value"
+      ]
+    }
+  ]
+}

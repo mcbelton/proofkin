@@ -753,6 +753,11 @@ function drawTrustList() {
   const trust = $("#trust-list");
   if (deferWhileHidden(trust, drawTrustList)) return;
   trust.replaceChildren();
+  // An entry changed since it was drawn: its history is read again (#2622).
+  if (typeof settingsHistoryWatch === "function") {
+    settingsHistoryWatch("peer.", state.trusted.map((t) => [t.id, t.name, t.can_delegate, t.access, t.tasks_per_hour, t.shares,
+      t.m365, t.paused, t.own, t.other_person, t.machine_readings, t.github]));
+  }
   if (!state.trusted.length) {
     trust.append(el("li", { class: "empty", text: "Only allowlisted peers can connect to this agent." }));
   }
@@ -824,6 +829,9 @@ function drawTrustList() {
           : null,
         trustAbsences(t),
         trustUsage(t),
+        trustOrigins(t),
+        // Its entry's last change, with History… (#2622).
+        typeof settingsHistoryHolder === "function" ? settingsHistoryHolder(`peer.${t.id}`, `${peerShown(t.name)}'s allowlist entry`) : null,
         el("div", { class: "peer-actions" },
           el("button", {
             type: "button", class: "btn small", "aria-label": `Change what ${peerShown(t.name)} may do`,
@@ -1718,6 +1726,80 @@ function trustUsage(t) {
   el("span", { text: `Used of your accounts today: ${u.today}` }),
   el("span", { text: `This month: ${u.month}` }),
   el("span", { text: `Caps: ${u.caps_text}` }));
+}
+
+/** An allowlisted peer's grants that have a default for its kind of peer (#2622), each with its
+ * name, how its value is said and whether a value gives more than another (`more(a, b)`: a
+ * raises power over b). */
+function trustGrants() {
+  const yes = (v) => (v ? "yes" : "no");
+  const raises = (a, b) => Boolean(a) && !b;
+  return [
+    { key: "tasks_per_hour", label: "Tasks an hour", say: originValueWords, more: (a, b) => Number(a) > Number(b) },
+    {
+      key: "access", label: "Access", say: (v) => ACCESS_SHORT[v] ?? originValueWords(v),
+      more: (a, b) => trustAccessRank(a) > trustAccessRank(b),
+    },
+    { key: "shares", label: "Folders", say: originValueWords, more: (a, b) => (a ?? []).some((f) => !(b ?? []).includes(f)) },
+    { key: "can_upgrade", label: "May upgrade this agent", say: yes, more: raises },
+    { key: "can_control", label: "May control this agent", say: yes, more: raises },
+  ];
+}
+
+/** How much an access lets a task do: read only, then edit files, then full. */
+function trustAccessRank(access) {
+  return ["read-only", "workspace-write", "full"].indexOf(access);
+}
+
+/** Where each of an allowlisted peer's grants comes from (#2622): its default for this kind of
+ * peer, or set for this peer, then marked Modified with its own Reset. Nothing from an agent
+ * that serves no origins. */
+function trustOrigins(t) {
+  if (!t.origins) return null;
+  const items = trustGrants().filter((g) => t.origins[g.key]).map((g) => {
+    const origin = t.origins[g.key];
+    const name = `${g.label.toLowerCase()} for ${peerShown(t.name)}`;
+    return el("li", { id: `trust-origin-${t.id}-${g.key}`, "data-grant": g.key, tabindex: "-1" },
+      el("span", { class: "trust-origin-name", text: `${g.label}: ${g.say(origin.value)}` }),
+      originLine(origin, { name, say: g.say, reset: (button) => resetTrustGrant(t, g, button) }));
+  });
+  if (!items.length) return null;
+  return el("ul", { class: "trust-origins", "aria-label": `Where ${peerShown(t.name)}'s grants come from` }, ...items);
+}
+
+/** Reset (#2622): gives allowlisted peer `t` grant `g`'s default for its kind of peer. One that
+ * lowers what it may do applies at once; one that raises it (its default gives more than you
+ * set) asks first, naming what it may then do. Focus stays on the grant's line. */
+async function resetTrustGrant(t, g, button) {
+  const origin = t.origins?.[g.key];
+  if (!origin || buttonBusy(button)) return;
+  const who = peerShown(t.name);
+  if (g.more(origin.fallback, origin.value)) {
+    const ok = await confirmDialog({
+      title: `Reset ${g.label.toLowerCase()} for ${who}?`,
+      body: `${who} then gets its default: ${g.label.toLowerCase()} ${g.say(origin.fallback)}, more than the ${g.say(origin.value)} you set.`,
+      confirm: `Reset to ${g.say(origin.fallback)}`,
+    });
+    if (!ok) return;
+  }
+  const line = `trust-origin-${t.id}-${g.key}`;
+  try {
+    const answer = await busyButton(button, "Resetting…", () =>
+      api(`/api/trust/${encodeURIComponent(t.id)}/reset`, { method: "POST", body: JSON.stringify({ setting: g.key }) }));
+    const entry = state.trusted.find((p) => p.id === t.id);
+    if (entry && answer?.origins) {
+      entry.origins = answer.origins;
+      for (const grant of trustGrants()) {
+        if (answer.origins[grant.key]) entry[grant.key] = answer.origins[grant.key].value;
+      }
+    }
+    toast(`Reset ${g.label.toLowerCase()} for ${who} to its default: ${g.say(origin.fallback)}`);
+    drawTrustList();
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    if (focusLost()) document.getElementById(line)?.focus();
+  }
 }
 
 /** The caps dialog's fields: the cap each sets, its input and its label. */

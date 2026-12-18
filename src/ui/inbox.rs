@@ -44,6 +44,7 @@ use crate::inbox::{
 };
 use crate::profile::Profile;
 use crate::repo_account::{Cli, OsCredentialStore, RepoAccounts};
+use crate::settings_history::Origin;
 use crate::standin::practice::Grade;
 use crate::tracker::WorkRepos;
 use crate::workiq::audit::SystemClock;
@@ -1326,7 +1327,8 @@ pub(super) async fn add_handler(
     let kind = text("kind", kind)?;
     let builtins = builtin::all();
     let handler = drafted(body, &kind, &builtins)?;
-    let added = actions::handlers::add(&profile, handler, &builtins).map_err(refused_handler)?;
+    let added = actions::handlers::add_by(&profile, handler, &builtins, &Origin::web_ui())
+        .map_err(refused_handler)?;
     Ok(Json(json!({
         "handler": added.handler.to_json(&builtins),
         "notice": added.notice,
@@ -1400,8 +1402,8 @@ pub(super) async fn set_handler(
     };
     let change = handler_change(body, current)?;
     let builtins = builtin::all();
-    let set =
-        actions::handlers::set(&profile, &kind, change, &builtins).map_err(refused_handler)?;
+    let set = actions::handlers::set_by(&profile, &kind, change, &builtins, &Origin::web_ui())
+        .map_err(refused_handler)?;
     Ok(Json(json!({
         "handler": set.handler.to_json(&builtins),
         "notice": set.notice,
@@ -1425,7 +1427,8 @@ pub(super) async fn remove_handler(
         return Err(no_handler(&kind));
     }
     let at = now_ms();
-    let removed = actions::handlers::remove_at(&profile, &kind, at).map_err(refused_handler)?;
+    let removed = actions::handlers::remove_at_by(&profile, &kind, at, &Origin::web_ui())
+        .map_err(refused_handler)?;
     Ok(Json(json!({
         "removed": removed.to_json(&builtin::all()),
         "handlers": handlers_of(&profile)?,
@@ -1456,10 +1459,61 @@ pub(super) async fn restore_handler(
         ));
     }
     let builtins = builtin::all();
-    let restored =
-        actions::handlers::restore(&profile, &kind, &builtins, at).map_err(refused_handler)?;
+    let restored = actions::handlers::restore_by(&profile, &kind, &builtins, at, &Origin::web_ui())
+        .map_err(refused_handler)?;
     Ok(Json(json!({
         "handler": restored.to_json(&builtins),
+        "handlers": handlers_of(&profile)?,
+    })))
+}
+
+/// `POST /api/inbox/actions/{kind}/reset` (#2622): `{action, repo}` removes `repo`'s own policy
+/// of `action`, so that it takes the handler's policy for other repositories again; `{action}`
+/// alone gives that policy its default (see [`actions::handlers::reset_policy`]). Answers the
+/// handler, with where each policy comes from now (`policy_origins`), as [`set_handler`] does.
+pub(super) async fn reset_handler_policy(
+    State(s): State<AppState>,
+    Path(kind): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let body = object("reset", &body)?;
+    only("reset", body, &["action", "repo"])?;
+    let name = match body.get("action") {
+        Some(action) => text("action", action)?,
+        None => return Err(refused("action", "say which action's policy to reset")),
+    };
+    let Some(action) = ActionKind::named(&name) else {
+        let known = ActionKind::ALL.map(ActionKind::name).join(", ");
+        return Err(refused(
+            "action",
+            format!("{name:?} isn't an action (they are {known})"),
+        ));
+    };
+    let repo = match body.get("repo") {
+        None | Some(Value::Null) => None,
+        Some(repo) => Some(text("repo", repo)?),
+    };
+    if Handlers::load(&profile)
+        .map_err(failed)?
+        .get(&kind)
+        .is_none()
+    {
+        return Err(no_handler(&kind));
+    }
+    let builtins = builtin::all();
+    let set = actions::handlers::reset_policy_by(
+        &profile,
+        &kind,
+        action,
+        repo.as_deref(),
+        &builtins,
+        &Origin::web_ui(),
+    )
+    .map_err(refused_handler)?;
+    Ok(Json(json!({
+        "handler": set.handler.to_json(&builtins),
+        "notice": set.notice,
         "handlers": handlers_of(&profile)?,
     })))
 }

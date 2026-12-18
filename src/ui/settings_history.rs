@@ -1,0 +1,234 @@
+//! The web UI's API for the settings history (#2622, see [`crate::settings_history`]): each
+//! change to the Inbox handlers' policies, the stand-in's settings and instructions, and the
+//! allowlist, with who made it, when and from where, and Restore previous value.
+
+use axum::Json;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use iroh::EndpointId;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::peers::{ShellConsentNeeded, check_repo_grant, granted_shares, trust_edit_error};
+use super::{ApiError, AppState, ConfirmAsYou, bad_request, internal};
+use crate::inbox::actions::{builtin, handlers};
+use crate::profile::Profile;
+use crate::settings_history::{History, NotRestorable, Origin, Values};
+use crate::standin::StandIn;
+use crate::trust::{Own, PEER_SETTING, PeerSettings, needs_shell_consent};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HistoryQuery {
+    /// Only this setting's changes.
+    setting: Option<String>,
+}
+
+/// `GET /api/settings/history[?setting=KEY]`: each setting's changes, newest first, with
+/// whether each can be restored now and why not (see [`History::to_json`]).
+pub(super) async fn list(
+    State(s): State<AppState>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    listed(&profile, query.setting.as_deref()).map(Json)
+}
+
+fn listed(profile: &Profile, only: Option<&str>) -> Result<Value, ApiError> {
+    let history = History::load(&History::path(&profile.dir)).map_err(failed)?;
+    let current = current_values(profile).map_err(failed)?;
+    Ok(history.to_json(&current, only))
+}
+
+/// What each setting the history records holds now.
+fn current_values(profile: &Profile) -> anyhow::Result<Values> {
+    let standin = StandIn::load(&profile.standin_path())?;
+    let mut values = crate::standin::history::values(&standin);
+    values.extend(profile.trust()?.setting_values());
+    values.extend(handlers::Handlers::load(profile)?.values());
+    Ok(values)
+}
+
+fn failed(e: anyhow::Error) -> ApiError {
+    internal(format!("{e:#}"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RestoreBody {
+    /// The setting's key, as the history lists it.
+    setting: String,
+    /// The change to restore: its setting gets the value it had before.
+    change: u64,
+    /// For a peer: the owner confirmed what another person's peer gets as them.
+    #[serde(default)]
+    confirm: bool,
+    /// For a peer: the owner's explicit choice that another person's peer may run shell
+    /// commands here.
+    #[serde(default)]
+    allow_shell: bool,
+}
+
+/// `POST /api/settings/history/restore {setting, change}`: sets the value `setting` had before
+/// the change `change` back, as the owner's change in the web UI, which the history records as
+/// a restore of it; answers the setting's history then. Refused with 409, changing nothing,
+/// when the setting no longer holds the value that change set, and 404 when the history no
+/// longer has that change. A peer's grants are checked as the allowlist's Change… checks
+/// them.
+pub(super) async fn restore(
+    State(s): State<AppState>,
+    Json(body): Json<RestoreBody>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let setting = body.setting.trim().to_owned();
+    if setting.starts_with("standin.") {
+        crate::standin::history::restore(&profile, &setting, body.change, Origin::web_ui())
+            .map_err(not_restored)?;
+    } else if let Some(kind) = setting
+        .strip_prefix("handler.")
+        .and_then(|rest| rest.strip_suffix(".policies"))
+    {
+        crate::inbox::owners_only(&profile).map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": format!("{e:#}") })),
+            )
+        })?;
+        let builtins = builtin::all();
+        handlers::restore_policies(&profile, kind, body.change, &builtins, Origin::web_ui())
+            .map_err(|(_, e)| not_restored(e))?;
+    } else if let Some(id) = setting.strip_prefix(PEER_SETTING) {
+        restore_peer(&s, &profile, &setting, id, &body).await?;
+    } else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("the settings history has no setting {setting:?}") })),
+        ));
+    }
+    listed(&s.profile_now(), Some(&setting)).map(Json)
+}
+
+/// A refused restore: 404 when the history no longer has the change, 409 when the setting
+/// changed since or the store refused it, 400 when its value can't be set back as it is now
+/// (as an agent release that no longer passes its checks).
+fn not_restored(e: anyhow::Error) -> ApiError {
+    let status = match e.downcast_ref::<NotRestorable>() {
+        Some(NotRestorable::Unknown { .. }) => StatusCode::NOT_FOUND,
+        Some(_) => StatusCode::CONFLICT,
+        None => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({ "error": format!("{e:#}") })))
+}
+
+/// Restores the change `body.change` of the allowlisted peer `id`'s settings: removes the
+/// peer when that change added it, else gives it the settings it had before, saved and live.
+/// A peer that change removed isn't added back: that takes an invite or ticket.
+async fn restore_peer(
+    s: &AppState,
+    profile: &Profile,
+    setting: &str,
+    id: &str,
+    body: &RestoreBody,
+) -> Result<(), ApiError> {
+    let peer: EndpointId = id
+        .parse()
+        .map_err(|_| bad_request(format!("{id:?} isn't a peer's endpoint ID")))?;
+    let history_path = History::path(&profile.dir);
+    let history = History::load(&history_path).map_err(failed)?;
+    let current = settings_value(profile.trust().map_err(failed)?.peer_settings(&peer));
+    let change = history
+        .restorable(setting, body.change, &current)
+        .map_err(|e| not_restored(e.into()))?;
+    let target: Option<PeerSettings> = match &change.before {
+        Value::Null => None,
+        before => Some(
+            serde_json::from_value(before.clone())
+                .map_err(|e| internal(format!("the earlier settings can't be read back: {e}")))?,
+        ),
+    };
+    if let Some(target) = target.as_ref().filter(|t| t.can_delegate) {
+        granted_shares(s, true, Some(target.shares.clone()))?;
+        let (name, other, own) = (Some(target.name.as_str()), target.other_person, target.own);
+        let shares = &target.shares;
+        check_repo_grant(s, &peer, name, Some(other), Some(own), true, shares).await?;
+    }
+    let owners = Own::of(profile);
+    let origin = Origin::web_ui().restoring(body.change);
+    let edit = s.trust_edits.lock().unwrap();
+    let (raised_control, saved) = s
+        .info
+        .profile
+        .update_trust_from(&origin, |trust| {
+            // Checked again under the allowlist's lock: it may have changed meanwhile.
+            let current = settings_value(trust.peer_settings_in_update(&peer));
+            let history = History::load(&history_path)?;
+            history.restorable(setting, body.change, &current)?;
+            let Some(target) = &target else {
+                trust.remove(id);
+                return Ok(false);
+            };
+            let Some(before) = trust.get(&peer).cloned() else {
+                return Err(NotRestorable::Refused(
+                    "that peer is no longer on the allowlist: allow it again with its ticket or \
+                     an invite"
+                        .to_owned(),
+                )
+                .into());
+            };
+            let other = target.other_person;
+            if target.can_delegate && needs_shell_consent(target.access, other) && !body.allow_shell
+            {
+                return Err(ShellConsentNeeded.into());
+            }
+            let owned_before = trust.owns(&owners, &peer);
+            trust.set_peer_settings(&peer, target)?;
+            let changed = trust.get(&peer).cloned().unwrap_or_else(|| before.clone());
+            let owned = trust.owns_entry(&owners, &changed, other);
+            if let Some(sentence) = changed.m365_as_you(owned, Some((&before, owned_before)))
+                && !body.confirm
+            {
+                return Err(ConfirmAsYou(vec![sentence]).into());
+            }
+            Ok(target.can_control && !before.can_control)
+        })
+        .map_err(|e| match e.downcast_ref::<NotRestorable>() {
+            Some(_) => not_restored(e),
+            None => trust_edit_error(e),
+        })?;
+    let name = match &target {
+        None => {
+            s.agent.remove_trusted(id);
+            change
+                .after
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_owned()
+        }
+        Some(_) => s.agent.take_saved_peer(&saved, peer).map_err(failed)?,
+    };
+    drop(edit);
+    if raised_control {
+        // As the allowlist's Change… does, let controllers change an explicit Online choice.
+        s.info.profile.release_online_choice().map_err(|error| {
+            internal(format!(
+                "restored, but could not release this agent's online choice: {error:#}"
+            ))
+        })?;
+    }
+    s.system(
+        "info",
+        match target {
+            None => format!("Removed {name} from the allowlist, restoring a change"),
+            Some(_) => format!("Restored what {name} may do as it was before a change"),
+        },
+    );
+    s.broadcast_peers();
+    Ok(())
+}
+
+fn settings_value(settings: Option<PeerSettings>) -> Value {
+    settings
+        .and_then(|settings| serde_json::to_value(settings).ok())
+        .unwrap_or(Value::Null)
+}

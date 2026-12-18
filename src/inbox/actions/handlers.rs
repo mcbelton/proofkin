@@ -46,6 +46,7 @@ use crate::inbox::{Item, Source, repos};
 use crate::mcp::McpServer;
 use crate::profile::Profile;
 use crate::repo_account::RepoAccounts;
+use crate::settings_history::{self, History, NotRestorable, Origin, Values};
 use crate::shares::ShareStore;
 
 /// The handlers' file in the Inbox's folder.
@@ -759,6 +760,53 @@ impl Handler {
         builtin::named(builtins, name)
     }
 
+    /// The policy `action` has for the repositories without their own when the owner gives it
+    /// none: its built-in's, among `builtins`, for a built-in handler that takes it, else the
+    /// action's own (see [`ActionKind::default_policy`]).
+    pub fn default_policy(&self, action: ActionKind, builtins: &[Arc<dyn BuiltIn>]) -> Policy {
+        self.builtin_in(builtins)
+            .and_then(|builtin| builtin.actions().get(&action).map(|policy| policy.policy))
+            .unwrap_or_else(|| action.default_policy())
+    }
+
+    /// Where each policy of the actions it takes comes from (#2622, see
+    /// [`crate::overrides::Origin`]), in the order the Inbox lists actions: each `{action,
+    /// policy, repos}`, `policy` the origin of its policy for the repositories without their
+    /// own, against its default (see [`Self::default_policy`]), and `repos` each repository's
+    /// own, `{repo, origin}`, set for that repository over that policy.
+    pub fn policy_origins(&self, builtins: &[Arc<dyn BuiltIn>]) -> Value {
+        use crate::overrides::{Level, Origin, Parent};
+        ActionKind::ALL
+            .iter()
+            .filter_map(|action| self.actions.get(action).map(|policy| (action, policy)))
+            .map(|(action, policy)| {
+                let default = self.default_policy(*action, builtins);
+                let repos: Vec<Value> = policy
+                    .repos
+                    .iter()
+                    .map(|(repo, own)| {
+                        let origin = Origin::of(
+                            own.name(),
+                            policy.policy.name(),
+                            Some(Level::Repository),
+                            Parent::Setting(OTHER_REPOSITORIES.to_owned()),
+                        );
+                        json!({ "repo": repo, "origin": origin })
+                    })
+                    .collect();
+                json!({
+                    "action": action.name(),
+                    "policy": Origin::against_default(
+                        policy.policy.name(),
+                        default.name(),
+                        Level::Handler,
+                    ),
+                    "repos": repos,
+                })
+            })
+            .collect()
+    }
+
     /// What its kind covers, for triage: its own description, or else its built-in's.
     pub fn about_for_triage(&self, builtins: &[Arc<dyn BuiltIn>]) -> String {
         if !self.about.is_empty() {
@@ -1117,9 +1165,14 @@ impl Handler {
             .collect();
         value["shown"] = json!(self.describe(builtins));
         value["rule_of_two"] = json!(RuleOfTwo::of(self));
+        value["policy_origins"] = self.policy_origins(builtins);
         value
     }
 }
+
+/// What a repository's own policy falls back to, as the Inbox names it (see
+/// [`Handler::policy_origins`]).
+pub const OTHER_REPOSITORIES: &str = "the policy for other repositories";
 
 /// Fails unless `text`, `what`, is one line of at most `max` characters.
 fn one_line(text: &str, max: usize, what: &str) -> Result<()> {
@@ -1243,9 +1296,11 @@ impl Handlers {
     }
 
     /// Changes `profile`'s handlers with `change` under their lock, and writes them,
-    /// owner-only, when it succeeds and changed them.
+    /// owner-only, when it succeeds and changed them, recording each handler whose policies
+    /// it changed in the settings history as changed by `origin` (see [`Handlers::values`]).
     fn update<T>(
         profile: &Profile,
+        origin: &Origin,
         change: impl FnOnce(&mut Self) -> std::result::Result<T, Refused>,
     ) -> std::result::Result<T, Refused> {
         let path = Self::path(profile);
@@ -1255,8 +1310,19 @@ impl Handlers {
         let result = change(&mut handlers)?;
         if handlers != before {
             crate::inbox::write(&path, &handlers).map_err(|e| ("kind", e))?;
+            settings_history::record(&profile.dir, origin, &before.values(), &handlers.values());
         }
         Ok(result)
+    }
+
+    /// Each handler's policies as the settings history records them (#2622), under
+    /// `handler.KIND.policies`, its kind in lower case: the policy of each action it may take,
+    /// and when `auto` acts. Removed handlers have none.
+    pub fn values(&self) -> Values {
+        self.handlers
+            .iter()
+            .map(|handler| (policies_setting(&handler.kind), policies_of(handler)))
+            .collect()
     }
 
     /// The handler of the kind `kind`, in any case.
@@ -1358,13 +1424,23 @@ pub fn add(
     handler: Handler,
     builtins: &[Arc<dyn BuiltIn>],
 ) -> std::result::Result<Saved, Refused> {
+    add_by(profile, handler, builtins, &Origin::automatic())
+}
+
+/// [`add`], recording the handler's policies in the settings history as added by `origin`.
+pub fn add_by(
+    profile: &Profile,
+    handler: Handler,
+    builtins: &[Arc<dyn BuiltIn>],
+    origin: &Origin,
+) -> std::result::Result<Saved, Refused> {
     let accounts = RepoAccounts::load(&profile.dir).map_err(|e| ("actions", e))?;
     let handler = handler.tidied(&accounts)?;
     handler.check_fields(profile, builtins)?;
     handler
         .check_auto_approvals(profile, None)
         .map_err(|e| ("actions", e))?;
-    Handlers::update(profile, |handlers| {
+    Handlers::update(profile, origin, |handlers| {
         if let Some(there) = handlers.get(&handler.kind) {
             return Err((
                 "kind",
@@ -1392,32 +1468,195 @@ pub fn set(
     change: HandlerChange,
     builtins: &[Arc<dyn BuiltIn>],
 ) -> std::result::Result<Saved, Refused> {
+    set_by(profile, kind, change, builtins, &Origin::automatic())
+}
+
+/// [`set`], recording a change of the handler's policies in the settings history as made by
+/// `origin`.
+pub fn set_by(
+    profile: &Profile,
+    kind: &str,
+    change: HandlerChange,
+    builtins: &[Arc<dyn BuiltIn>],
+    origin: &Origin,
+) -> std::result::Result<Saved, Refused> {
+    set_with(profile, kind, |_| Ok(change), builtins, origin)
+}
+
+/// As [`set_by`], with the change `change` makes of the handler as it is now, under the
+/// handlers' lock.
+fn set_with(
+    profile: &Profile,
+    kind: &str,
+    change: impl FnOnce(&Handler) -> std::result::Result<HandlerChange, Refused>,
+    builtins: &[Arc<dyn BuiltIn>],
+    origin: &Origin,
+) -> std::result::Result<Saved, Refused> {
     let accounts = RepoAccounts::load(&profile.dir).map_err(|e| ("actions", e))?;
-    Handlers::update(profile, |handlers| {
-        let at = handlers
-            .handlers
-            .iter()
-            .position(|handler| handler.handles(kind))
-            .ok_or_else(|| ("kind", no_handler(kind)))?;
-        let current = &handlers.handlers[at];
-        let changed = change.applied(current.clone()).tidied(&accounts)?;
-        changed.check_fields(profile, builtins)?;
-        changed
-            .check_auto_approvals(profile, Some(current))
-            .map_err(|e| ("actions", e))?;
-        let notice = changed.auto_approve_notice(Some(current));
-        handlers.handlers[at] = changed.clone();
-        Ok(Saved {
-            handler: changed,
-            notice,
-        })
+    Handlers::update(profile, origin, |handlers| {
+        changed(profile, handlers, kind, change, builtins, &accounts)
     })
+}
+
+/// Makes `change` to the handler of the kind `kind` in `handlers`, checked as [`set`] checks
+/// it.
+fn changed(
+    profile: &Profile,
+    handlers: &mut Handlers,
+    kind: &str,
+    change: impl FnOnce(&Handler) -> std::result::Result<HandlerChange, Refused>,
+    builtins: &[Arc<dyn BuiltIn>],
+    accounts: &RepoAccounts,
+) -> std::result::Result<Saved, Refused> {
+    let at = handlers
+        .handlers
+        .iter()
+        .position(|handler| handler.handles(kind))
+        .ok_or_else(|| ("kind", no_handler(kind)))?;
+    let current = &handlers.handlers[at];
+    let change = change(current)?;
+    let changed = change.applied(current.clone()).tidied(accounts)?;
+    changed.check_fields(profile, builtins)?;
+    changed
+        .check_auto_approvals(profile, Some(current))
+        .map_err(|e| ("actions", e))?;
+    let notice = changed.auto_approve_notice(Some(current));
+    handlers.handlers[at] = changed.clone();
+    Ok(Saved {
+        handler: changed,
+        notice,
+    })
+}
+
+/// The settings history's key for the policies of the handler of the kind `kind`.
+pub fn policies_setting(kind: &str) -> String {
+    format!("handler.{}.policies", kind.trim().to_lowercase())
+}
+
+/// `handler`'s policies as the settings history records them.
+fn policies_of(handler: &Handler) -> Value {
+    json!({ "actions": handler.actions, "auto": handler.auto })
+}
+
+/// Restores the change `id` of the policies of `profile`'s handler of the kind `kind`, by
+/// `origin` (#2622): sets the policies it had before back, checked as [`set`] checks a
+/// change, and records the restore as a change of its own. Refused, changing nothing, when
+/// the handler no longer has the policies that change set (see
+/// [`History::restorable`]), or that change added the handler: remove it instead.
+pub fn restore_policies(
+    profile: &Profile,
+    kind: &str,
+    id: u64,
+    builtins: &[Arc<dyn BuiltIn>],
+    origin: Origin,
+) -> std::result::Result<Saved, Refused> {
+    let accounts = RepoAccounts::load(&profile.dir).map_err(|e| ("actions", e))?;
+    let setting = policies_setting(kind);
+    let history_path = History::path(&profile.dir);
+    Handlers::update(profile, &origin.restoring(id), |handlers| {
+        let current = handlers.get(kind).map_or(Value::Null, policies_of);
+        let history = History::load(&history_path).map_err(|e| ("change", e))?;
+        let change = history
+            .restorable(&setting, id, &current)
+            .map_err(|e| ("change", anyhow::Error::new(e)))?;
+        if change.before.is_null() {
+            let why = format!(
+                "that change added the handler {:?}: remove it instead",
+                kind.trim()
+            );
+            return Err(("change", NotRestorable::Refused(why).into()));
+        }
+        let shape = "the earlier policies can't be read back";
+        let actions = serde_json::from_value(change.before["actions"].clone())
+            .map_err(|e| ("change", anyhow!("{shape}: {e}")))?;
+        let auto = serde_json::from_value(change.before["auto"].clone())
+            .map_err(|e| ("change", anyhow!("{shape}: {e}")))?;
+        let back = HandlerChange {
+            actions: Some(actions),
+            auto: Some(auto),
+            ..HandlerChange::default()
+        };
+        changed(profile, handlers, kind, |_| Ok(back), builtins, &accounts)
+    })
+}
+
+/// Reset (#2622): with a `repo` (`host/slug`, in any case), removes that repository's own
+/// policy of `action` from `profile`'s handler of the kind `kind`, so that it takes the
+/// handler's policy for other repositories again; without, gives that policy its default (see
+/// [`Handler::default_policy`]), keeping the repositories' own. Checked and kept as [`set`]
+/// keeps a change. Refused, changing nothing, when the handler doesn't take `action` or the
+/// repository has no policy of its own for it.
+pub fn reset_policy(
+    profile: &Profile,
+    kind: &str,
+    action: ActionKind,
+    repo: Option<&str>,
+    builtins: &[Arc<dyn BuiltIn>],
+) -> std::result::Result<Saved, Refused> {
+    reset_policy_by(profile, kind, action, repo, builtins, &Origin::automatic())
+}
+
+/// [`reset_policy`], recording the change in the settings history as made by `origin`.
+pub fn reset_policy_by(
+    profile: &Profile,
+    kind: &str,
+    action: ActionKind,
+    repo: Option<&str>,
+    builtins: &[Arc<dyn BuiltIn>],
+    origin: &Origin,
+) -> std::result::Result<Saved, Refused> {
+    set_with(
+        profile,
+        kind,
+        |handler| {
+            let mut actions = handler.actions.clone();
+            let Some(policy) = actions.get_mut(&action) else {
+                return Err((
+                    "actions",
+                    anyhow!(
+                        "the handler {:?} doesn't take the action {action}",
+                        handler.kind
+                    ),
+                ));
+            };
+            match repo.map(str::trim) {
+                Some(repo) => {
+                    let before = policy.repos.len();
+                    policy
+                        .repos
+                        .retain(|name, _| !name.eq_ignore_ascii_case(repo));
+                    if policy.repos.len() == before {
+                        return Err((
+                            "repo",
+                            anyhow!("{repo} has no policy of its own for the action {action}"),
+                        ));
+                    }
+                }
+                None => policy.policy = handler.default_policy(action, builtins),
+            }
+            Ok(HandlerChange {
+                actions: Some(actions),
+                ..HandlerChange::default()
+            })
+        },
+        builtins,
+        origin,
+    )
 }
 
 /// Removes `profile`'s handler of the kind `kind`, and returns it. Its runs stay in the Inbox
 /// until their retention ends. For [`UNDO_MS`] [`restore`] can bring it back.
 pub fn remove(profile: &Profile, kind: &str) -> std::result::Result<Handler, Refused> {
     remove_at(profile, kind, now_ms())
+}
+
+/// [`remove`], recording the removal in the settings history as made by `origin`.
+pub fn remove_by(
+    profile: &Profile,
+    kind: &str,
+    origin: &Origin,
+) -> std::result::Result<Handler, Refused> {
+    remove_at_by(profile, kind, now_ms(), origin)
 }
 
 /// As [`remove`], at `now_ms` (ms since the Unix epoch): it is kept until [`UNDO_MS`] after,
@@ -1428,7 +1667,17 @@ pub fn remove_at(
     kind: &str,
     now_ms: u64,
 ) -> std::result::Result<Handler, Refused> {
-    Handlers::update(profile, |handlers| {
+    remove_at_by(profile, kind, now_ms, &Origin::automatic())
+}
+
+/// [`remove_at`], recording the removal in the settings history as made by `origin`.
+pub fn remove_at_by(
+    profile: &Profile,
+    kind: &str,
+    now_ms: u64,
+    origin: &Origin,
+) -> std::result::Result<Handler, Refused> {
+    Handlers::update(profile, origin, |handlers| {
         let at = handlers
             .handlers
             .iter()
@@ -1458,8 +1707,20 @@ pub fn restore(
     builtins: &[Arc<dyn BuiltIn>],
     now_ms: u64,
 ) -> std::result::Result<Handler, Refused> {
+    restore_by(profile, kind, builtins, now_ms, &Origin::automatic())
+}
+
+/// [`restore`], recording the handler's policies in the settings history as brought back by
+/// `origin`.
+pub fn restore_by(
+    profile: &Profile,
+    kind: &str,
+    builtins: &[Arc<dyn BuiltIn>],
+    now_ms: u64,
+    origin: &Origin,
+) -> std::result::Result<Handler, Refused> {
     let accounts = RepoAccounts::load(&profile.dir).map_err(|e| ("actions", e))?;
-    Handlers::update(profile, |handlers| {
+    Handlers::update(profile, origin, |handlers| {
         handlers.removed.retain(|r| r.restorable(now_ms));
         let Some(index) = handlers
             .removed

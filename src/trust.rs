@@ -15,7 +15,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::llm::Access;
 use crate::protocol::ControlScope;
+use crate::settings_history::{self, Origin, Values};
 use crate::workiq::content::Audience;
+
+/// The settings history's key for an allowlisted peer, before its endpoint ID (see
+/// [`PeerSettings`]).
+pub const PEER_SETTING: &str = "peer.";
+
+/// What an allowlisted peer may do, as the settings history records it (#2622, see
+/// [`crate::settings_history`]): its entry's grants, with the marks the allowlist keeps of it
+/// elsewhere. Not its addresses, nor what it tells of itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerSettings {
+    pub name: String,
+    pub can_delegate: bool,
+    pub can_upgrade: bool,
+    pub can_control: bool,
+    pub paused: bool,
+    pub tasks_per_hour: u32,
+    pub access: Access,
+    pub shares: Vec<String>,
+    pub m365: Option<M365Grant>,
+    pub own: bool,
+    pub github: Option<String>,
+    pub agents: Vec<String>,
+    /// Whether it is another person's peer.
+    pub other_person: bool,
+    /// Whether it gets this machine's readings, as another person's peer.
+    pub machine_readings: bool,
+    pub follow_ups_carry_turns: bool,
+    /// What its control grant covers.
+    pub control_scope: ControlScope,
+    /// Whether this agent may start its Microsoft Dev Box.
+    pub devbox_wake: bool,
+}
 
 pub const DEFAULT_TASKS_PER_HOUR: u32 = 20;
 
@@ -718,18 +751,123 @@ impl TrustStore {
     /// Loads, changes and saves the allowlist under its lock, so the CLI and web UI
     /// do not overwrite each other's changes. Returns the result and the saved list.
     /// While `change` runs, held peers' entries have their grants back, so it edits the
-    /// grants they get when they prove their account again.
+    /// grants they get when they prove their account again. The settings history records
+    /// what it changed as Proofkin's own change: [`TrustStore::update_from`] says who made it.
     pub fn update<T>(
         path: &Path,
         change: impl FnOnce(&mut TrustStore) -> Result<T>,
     ) -> Result<(T, TrustStore)> {
+        Self::update_from(path, &Origin::automatic(), change)
+    }
+
+    /// [`TrustStore::update`], recording each peer whose settings it changes (see
+    /// [`PeerSettings`]) in the settings history as changed by `origin`.
+    pub fn update_from<T>(
+        path: &Path,
+        origin: &Origin,
+        change: impl FnOnce(&mut TrustStore) -> Result<T>,
+    ) -> Result<(T, TrustStore)> {
         let _lock = crate::store::FileLock::acquire(path)?;
         let mut trust = Self::load(path)?;
+        let before = trust.setting_values();
         trust.open_holds();
         let out = change(&mut trust)?;
         trust.close_holds();
+        // Read with every hold open, a hold `change` placed too: a hold takes a peer's grants
+        // only until it proves its account again, so it changes none of its settings.
+        let after = trust.setting_values();
         trust.save(path)?;
+        if let Some(dir) = path.parent() {
+            settings_history::record(dir, origin, &before, &after);
+        }
         Ok((out, trust))
+    }
+
+    /// What allowlisted peer `id` may do, as the settings history records it; None when it
+    /// isn't on the allowlist. A held peer's are the grants it gets back once it proves its
+    /// account again.
+    pub fn peer_settings(&self, id: &EndpointId) -> Option<PeerSettings> {
+        let mut opened = self.clone();
+        opened.open_holds();
+        opened.settings_as_open(id)
+    }
+
+    /// Each allowlisted peer's settings as the settings history records them, under
+    /// `peer.ID` (see [`TrustStore::peer_settings`]).
+    pub fn setting_values(&self) -> Values {
+        let mut opened = self.clone();
+        opened.open_holds();
+        opened.values_as_open()
+    }
+
+    fn values_as_open(&self) -> Values {
+        self.peers
+            .iter()
+            .filter_map(|peer| {
+                let settings = self.settings_as_open(&peer.id)?;
+                let value = serde_json::to_value(settings).ok()?;
+                Some((format!("{PEER_SETTING}{}", peer.id), value))
+            })
+            .collect()
+    }
+
+    /// What allowlisted peer `id` may do, as the settings history records it, read inside
+    /// [`TrustStore::update`]'s change, while held peers' grants are back (see
+    /// [`TrustStore::peer_settings`]).
+    pub fn peer_settings_in_update(&self, id: &EndpointId) -> Option<PeerSettings> {
+        self.settings_as_open(id)
+    }
+
+    fn settings_as_open(&self, id: &EndpointId) -> Option<PeerSettings> {
+        let peer = self.peers.iter().find(|p| &p.id == id)?;
+        Some(PeerSettings {
+            name: peer.name.clone(),
+            can_delegate: peer.can_delegate,
+            can_upgrade: peer.can_upgrade,
+            can_control: peer.can_control,
+            paused: peer.paused,
+            tasks_per_hour: peer.tasks_per_hour,
+            access: peer.access,
+            shares: peer.shares.clone(),
+            m365: peer.m365.clone(),
+            own: peer.own,
+            github: peer.github.clone(),
+            agents: peer.agents.clone(),
+            other_person: self.others.contains(id),
+            machine_readings: self.machine_readings.contains(id),
+            follow_ups_carry_turns: !self.follow_ups_without_turns.contains(id),
+            control_scope: self.control_scope(id),
+            devbox_wake: self.devbox_wake.contains(id),
+        })
+    }
+
+    /// Gives allowlisted peer `id` the settings `settings` (see [`PeerSettings`]), as a
+    /// restore from the settings history sets them back. Refused when it isn't on the
+    /// allowlist.
+    pub fn set_peer_settings(&mut self, id: &EndpointId, settings: &PeerSettings) -> Result<()> {
+        let peer = self
+            .peers
+            .iter_mut()
+            .find(|p| &p.id == id)
+            .ok_or_else(|| anyhow!("not on the allowlist"))?;
+        peer.name.clone_from(&settings.name);
+        peer.can_delegate = settings.can_delegate;
+        peer.can_upgrade = settings.can_upgrade;
+        peer.can_control = settings.can_control;
+        peer.paused = settings.paused;
+        peer.tasks_per_hour = settings.tasks_per_hour;
+        peer.access = settings.access;
+        peer.shares.clone_from(&settings.shares);
+        peer.m365.clone_from(&settings.m365);
+        peer.own = settings.own;
+        peer.github.clone_from(&settings.github);
+        peer.agents.clone_from(&settings.agents);
+        self.set_other_person(*id, settings.other_person);
+        self.set_machine_readings(*id, settings.machine_readings);
+        self.set_follow_ups_carry_turns(*id, settings.follow_ups_carry_turns);
+        self.set_control_scope(id, settings.control_scope);
+        self.set_devbox_wake(*id, settings.devbox_wake);
+        Ok(())
     }
 
     fn open_holds(&mut self) {
@@ -1216,8 +1354,9 @@ impl TrustStore {
     }
 
     /// Takes peer `id`'s entry as `saved` has it, which another process saved (`proofkin peers
-    /// allow` while an agent runs, #2205): its grants and hourly limit, its hold, and whether it
-    /// is another person's and gets this machine's readings. An entry of another peer with its
+    /// allow` while an agent runs, #2205): its grants and hourly limit, its hold, whether it
+    /// is another person's and gets this machine's readings, what its control grant covers and
+    /// whether this agent may start its Dev Box. An entry of another peer with its
     /// name goes, as [`Self::allow`] replaces it. Gives its name; none when `saved` doesn't
     /// have it.
     pub fn take_saved(&mut self, saved: &TrustStore, id: &EndpointId) -> Option<String> {
@@ -1233,6 +1372,8 @@ impl TrustStore {
         self.set_other_person(*id, saved.others.contains(id));
         self.set_machine_readings(*id, saved.machine_readings.contains(id));
         self.set_follow_ups_carry_turns(*id, saved.follow_ups_carry_turns(id));
+        self.set_control_scope(id, saved.control_scope(id));
+        self.set_devbox_wake(*id, saved.devbox_wake.contains(id));
         self.peers.retain(|p| &p.id != id && p.name != name);
         self.peers.push(entry);
         self.peers.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2371,6 +2512,75 @@ mod tests {
         store.hold(&carol.id, reason, 7);
         assert!(store.remove("carol"));
         assert!(store.held.is_empty() && store.proven.is_empty());
+    }
+
+    /// #2622: each change of what an allowlisted peer may do is kept in the settings history,
+    /// with who made it and from where; a hold, which takes its grants only until it proves
+    /// its account again, isn't a change of them. Its settings before a change can be set back,
+    /// held or not, and a held peer gets them once it is released.
+    #[test]
+    fn a_peers_settings_change_is_kept_and_its_earlier_settings_set_back() {
+        use crate::settings_history::{By, History, Origin, Via};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        let carol = peer("carol");
+        let id = carol.id;
+        TrustStore::update_from(&path, &Origin::cli(), |t| {
+            t.allow(carol.clone());
+            Ok(t.prove(&id, &account("carol-gh"), 1))
+        })
+        .unwrap();
+        let delegating = TrustedPeer {
+            can_delegate: true,
+            shares: vec!["data".into()],
+            ..carol.clone()
+        };
+        TrustStore::update_from(&path, &Origin::peer("bob"), |t| {
+            t.allow(delegating.clone());
+            t.set_other_person(id, true);
+            Ok(())
+        })
+        .unwrap();
+        TrustStore::update(&path, |t| {
+            Ok(t.hold(&id, "GitHub no longer finds carol", 5))
+        })
+        .unwrap();
+        let setting = format!("{PEER_SETTING}{id}");
+        let history = History::load(&History::path(dir.path())).unwrap();
+        let changes = history.changes(&setting);
+        assert_eq!(changes.len(), 2, "the hold changes nothing it may do");
+        assert_eq!((&changes[0].by, changes[0].via), (&By::Owner, Via::Cli));
+        assert_eq!(changes[0].before, Value::Null);
+        assert_eq!(changes[0].after["name"], "carol");
+        let bob = By::Peer { name: "bob".into() };
+        assert_eq!((&changes[1].by, changes[1].via), (&bob, Via::Peer));
+        assert_eq!(
+            (
+                &changes[1].after["can_delegate"],
+                &changes[1].after["other_person"]
+            ),
+            (&json!(true), &json!(true))
+        );
+        let saved = TrustStore::load(&path).unwrap();
+        let current = serde_json::to_value(saved.peer_settings(&id).unwrap()).unwrap();
+        assert_eq!(
+            current, changes[1].after,
+            "a held peer's are those it gets back"
+        );
+
+        let before: PeerSettings = serde_json::from_value(changes[1].before.clone()).unwrap();
+        let back = Origin::web_ui().restoring(changes[1].id);
+        let (_, saved) =
+            TrustStore::update_from(&path, &back, |t| t.set_peer_settings(&id, &before)).unwrap();
+        assert!(saved.is_held(&id));
+        assert!(!saved.is_other_person(&id));
+        let history = History::load(&History::path(dir.path())).unwrap();
+        let restored = &history.changes(&setting)[2];
+        assert_eq!(restored.restores, Some(changes[1].id));
+        assert_eq!(restored.after, changes[1].before);
+        let (_, saved) = TrustStore::update(&path, |t| Ok(t.release(&id))).unwrap();
+        assert_eq!(saved.get(&id).unwrap(), &carol);
     }
 
     #[test]

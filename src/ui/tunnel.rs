@@ -898,7 +898,9 @@ async fn stream_part(s: &AppState, through: &Through) -> Part {
         host: through.host.to_ascii_lowercase(),
     };
     let auth = s.auth.clone();
-    let session = match tokio::task::spawn_blocking(move || auth.create(Some(github))).await {
+    let check = Some("Remote access check".to_owned());
+    let session = match tokio::task::spawn_blocking(move || auth.create(Some(github), check)).await
+    {
         Ok(Ok(session)) => session,
         Ok(Err(e)) => return part(3, false, format!("Could not make a session: {e:#}")),
         Err(e) => return part(3, false, format!("Could not make a session: {e}")),

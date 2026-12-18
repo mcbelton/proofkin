@@ -361,6 +361,13 @@ dialog:has(> .update-banner:not([hidden])) > :is(.editor-shell, .dialog-body) { 
 [data-setting="tunnel"] .form-actions { margin-top: 8px; }
 [data-setting="tunnel"] .form-actions .btn.danger { margin-right: auto; }
 [data-setting="tunnel"] .form-error:empty { display: none; }
+/* Signed-in devices (#2622): each device's name and facts, with Revoke on its right. */
+.devices-list li { align-items: flex-start; flex-wrap: wrap; }
+.devices-list .device-about { flex: 1 1 24ch; min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.devices-list .device-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.devices-list li > .btn { flex: none; }
+[data-setting="devices"] .form-actions { margin-top: 8px; }
+[data-setting="devices"] .form-error:empty { display: none; }
 .connect-snippet-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .connect-snippet pre {
   margin: 4px 0 0; padding: 6px 8px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -1684,6 +1691,17 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-handler-head h4 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 .inbox-handler-about { margin: 0; overflow-wrap: anywhere; }
 .inbox-handler-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+/* The settings history (#2622): a card's last change with History…, and the dialog's changes,
+   newest first, each with what it changed and Restore previous value or why not. */
+.settings-history-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+.settings-history-when { min-width: 0; overflow-wrap: anywhere; }
+.settings-history-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.settings-history-change { min-width: 0; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+.settings-history-change:last-child { padding-bottom: 0; border-bottom: 0; }
+.settings-history-change p { margin: 0 0 4px; overflow-wrap: anywhere; }
+.settings-history-who { font-weight: 600; }
+.settings-history-value { white-space: pre-wrap; }
+.settings-history-change .btn { margin-top: 4px; }
 /* What a handler follows now, under its buttons (#2189): each follow a card as under a request. */
 .inbox-handler-follows { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
 .inbox-handler-follows-h { margin: 0; font-size: 12.5px; font-weight: 600; }
@@ -2869,6 +2887,19 @@ a.btn { text-decoration: none; }
 .setting-about p, .setting > p { margin: 0; }
 .setting-now { color: var(--muted); }
 .setting-now-value { font-weight: 600; overflow-wrap: anywhere; }
+/* Where a setting's value comes from (#2622): its default, set at its own level (then
+   Modified when it differs, with its own Reset) or inherited. */
+.settings-find label.check { font-weight: 400; }
+.setting-origin { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: var(--muted); min-width: 0; }
+.setting-origin-words { overflow-wrap: anywhere; }
+#plan-checks-origin { margin: 0; }
+#plan-checks-origin:empty { display: none; }
+#plan-checks-folders h4 { margin: 0 0 4px; font-weight: 600; }
+.checks-folders, .trust-origins, .setting-origins { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.checks-folders li, .trust-origins li, .setting-origins li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.trust-origins, .setting-origins { font-size: 12px; }
+.trust-origin-name, .inbox-origin-name { overflow-wrap: anywhere; }
+.inbox-handler-origins { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 @media (max-width: 760px) {
   .settings-page { padding: 12px; }
   .settings-body { grid-template-columns: minmax(0, 1fr); }

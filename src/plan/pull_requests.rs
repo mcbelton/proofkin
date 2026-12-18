@@ -92,14 +92,18 @@ pub(super) fn same_pr_folder(left: &Step, right: &Step) -> bool {
 }
 
 /// Where a run's checks that a folder's pull request CI also runs go: as the plan's
-/// `checks:` says, else as its owner's profile does (`proofkin plan checks`), else on the
-/// worker.
-pub(super) fn plan_checks(plan: &Plan, ctx: &RunContext) -> crate::profile::PlanChecks {
+/// `checks:` says, else as its owner's profile does for `folder` (its own setting, else
+/// `proofkin plan checks`), else on the worker.
+pub(super) fn plan_checks(
+    plan: &Plan,
+    ctx: &RunContext,
+    folder: Option<&str>,
+) -> crate::profile::PlanChecks {
     plan.checks.unwrap_or_else(|| {
         ctx.owner_profile
             .as_ref()
             .and_then(|profile| profile.reload().ok())
-            .map(|profile| profile.config.plan_checks)
+            .map(|profile| profile.config.plan_checks_in(folder))
             .unwrap_or_default()
     })
 }

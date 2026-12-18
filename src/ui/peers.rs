@@ -122,7 +122,7 @@ impl ConfirmAsYou {
 
 /// Full access for another person's peer without the choice that allows shell commands.
 #[derive(Debug)]
-struct ShellConsentNeeded;
+pub(super) struct ShellConsentNeeded;
 
 impl std::fmt::Display for ShellConsentNeeded {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -293,7 +293,7 @@ pub(super) async fn ignore_peer(
 
 /// The folders a peer's grant names (default: the `data` share), each one this agent
 /// shares if the peer may delegate tasks (they only matter then).
-fn granted_shares(
+pub(super) fn granted_shares(
     s: &AppState,
     delegate: bool,
     shares: Option<Vec<String>>,
@@ -330,7 +330,7 @@ fn other_person_of_change(
 /// peer (absent: as marked now), which is checked whoever it is, and `own` whether it marks
 /// it as the owner's own (absent: as marked now), which isn't checked. Ok: notes on the
 /// folders it gets read-only; Err: why it can't have one.
-async fn check_repo_grant(
+pub(super) async fn check_repo_grant(
     s: &AppState,
     peer: &iroh::EndpointId,
     name: Option<&str>,
@@ -605,6 +605,55 @@ pub(super) async fn change_peer(
     );
     s.broadcast_peers();
     Ok(Json(json!({ "name": name })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResetGrantBody {
+    setting: crate::overrides::PeerSetting,
+}
+
+/// Reset (#2622): gives an allowlisted peer the default of one of its grants for its kind of
+/// peer, as a new entry gets (see [`crate::overrides::PeerSetting`]), and answers where each of
+/// its grants comes from now (`origins`).
+pub(super) async fn reset_peer_grant(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<ResetGrantBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(body) = body.map_err(|error| bad_request(error.body_text()))?;
+    let setting = body.setting;
+    let (peer, other) = s
+        .edit_trust(
+            |trust| {
+                let index = trust
+                    .peers
+                    .iter()
+                    .position(|peer| peer.id.to_string() == id)
+                    .ok_or(PeerNotAllowed)?;
+                let other = trust.is_other_person(&trust.peers[index].id);
+                let peer = &mut trust.peers[index];
+                setting.reset(peer, other);
+                Ok((peer.clone(), other))
+            },
+            |agent, (peer, other)| {
+                agent.allow(peer.clone());
+                agent.set_other_person(peer.id, *other);
+            },
+        )
+        .map_err(trust_edit_error)?;
+    s.system(
+        "info",
+        format!(
+            "Reset {} for {} to its default: {}",
+            setting.name(),
+            peer.name,
+            grant_words(&peer).join("; ")
+        ),
+    );
+    s.broadcast_peers();
+    let origins = crate::overrides::peer_origins(&peer, other, peer.can_upgrade, peer.can_control);
+    Ok(Json(json!({ "name": peer.name, "origins": origins })))
 }
 
 pub(super) async fn remove_peer(

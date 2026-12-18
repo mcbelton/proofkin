@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "UI-DEVICES-2622",
+      "area": "web ui",
+      "claim": "The web UI lists each signed-in device (issue #2622): GET /api/devices answers, for every live session, an id, a name in Proofkin's own words from its browser's User-Agent (such as Edge on Windows, or Unknown device; the header itself is never kept or shown), when it was first and last seen, how it signed in (with the link, or with GitHub as an account at an allowed host, until that sign-in's 12 hours are up), and which one is the device asking; the most recently seen first, and never a session token or the hash kept for it. DELETE /api/devices/{id} ends that device's session on the server at once: its next request is refused with 401 and its open live stream closes without waiting for a keepalive; a device no longer signed in answers 404. POST /api/devices/revoke-others ends every session but the asking device's, which stays signed in, and says how many it ended; the others are refused and their live streams close.",
+      "tests": [
+        "ui::the_devices_list_names_each_signed_in_device_and_marks_the_one_asking",
+        "ui::revoking_a_device_refuses_its_next_request_and_closes_its_live_stream",
+        "ui::revoking_all_others_keeps_the_asking_device_signed_in_and_refuses_the_rest",
+        "lib::ui::sessions::the_devices_list_says_which_github_account_signed_in_where_until_it_ends"
+      ]
+    },
+    {
+      "id": "UI-DEVICES-CARD-2622",
+      "area": "web ui",
+      "claim": "Settings › Remote access › Signed-in devices (issue #2622, ui/devices.js) reads GET /api/devices as Settings opens and lists each device in the agent's order: its name, how it signed in (with the agent's link, or with GitHub as an account at a host), when it was first and last seen, and This device on the one asking, which has no Revoke. Every other row has a Revoke named for its device; it asks first in the confirm dialog, naming the device, how it signed in and when it was last seen, starting on Cancel as it can't be undone, and Cancel sends nothing. Confirmed, the button says Revoking… and keeps its focus while the card's other buttons are held, DELETE /api/devices/{id} goes out, and the list is read again, so it shows what the agent says is left rather than hiding a row; a refusal shows under the list in the agent's words. Revoke all others asks first, naming how many other devices it signs out, sends POST /api/devices/revoke-others, and leaves this device alone in the list with nothing more to revoke. A tab signed in with the agent's link says it isn't one of the devices. The setting's value says how many devices are signed in.",
+      "tests": [
+        "ui::settings_list_the_signed_in_devices_and_revoke_one_or_all_others_keeping_this_one",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api"
+      ]
+    }
+  ]
+}

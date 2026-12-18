@@ -109,6 +109,7 @@ const SETTINGS = [
     what: "The peers that may connect and chat, what each may do on this agent's accounts, and invites for your machines.",
     words: "add peer trust ticket invite machine grant access",
     value: ({ trusted }) => trusted && settingsCount(trusted.length, "peer", "No peers yet"),
+    modified: ({ trusted }) => trusted && trusted.reduce((n, t) => n + originsModified(Object.values(t.origins ?? {})), 0),
   },
   {
     id: "squads", section: "peers", name: "Squads",
@@ -138,7 +139,13 @@ const SETTINGS = [
     id: "ci-checks", section: "folders", name: "Where CI's checks run",
     what: "Where steps whose work goes to a pull request run the checks the folder's pull request CI also runs: on the worker, left to that CI, or whichever finished them faster.",
     words: "ci checks pull request pr local auto faster worker plan checks 1049",
-    value: ({ checks }) => checks && (CHECKS_PLACES.find((p) => p.mode === checks)?.text ?? checks),
+    value: ({ checks, checkOrigins }) => {
+      if (!checks) return null;
+      const own = (checkOrigins?.folders ?? []).filter((f) => f.origin?.source === "set");
+      const place = CHECKS_PLACES.find((p) => p.mode === checks)?.text ?? checks;
+      return [place, ...own.map((f) => `${f.folder}: ${checksPlaceWords(f.mode)}`)].join(" · ");
+    },
+    modified: ({ checkOrigins }) => checkOrigins && originsModified([checkOrigins.origin, ...checkOrigins.folders.map((f) => f.origin)]),
   },
   {
     id: "without-ci", section: "folders", name: "Merging without CI",
@@ -248,6 +255,8 @@ const SETTINGS = [
     what: "The handlers that act on what people ask you for, each on the requests triage gives its kind: what it may do with each action, by its policy in each repository (off, practice, ask or auto), and what it follows until it is done.",
     words: "inbox handler handlers kind triage action actions policy practice ask auto away approve approval reply comment review plan file follow follows skills mcp tools 2188",
     value: ({ inboxActions }) => inboxActionsValue(inboxActions),
+    modified: ({ inboxActions }) => inboxActions?.handlers?.handlers && originsModified(inboxActions.handlers.handlers
+      .flatMap((h) => (h.policy_origins ?? []).flatMap((o) => [o.policy, ...(o.repos ?? []).map((r) => r.origin)]))),
   },
   {
     id: "standin", section: "standin", name: "Stand-in",
@@ -284,6 +293,12 @@ const SETTINGS = [
     what: "Sets up, starts, checks and replaces a private Dev Tunnel, so you open this web UI from your other devices.",
     words: "remote tunnel dev tunnel devtunnel phone laptop replace wedged live stream",
     value: ({ tunnel }) => tunnel,
+  },
+  {
+    id: "devices", section: "access", name: "Signed-in devices",
+    what: "Lists each device signed in to this web UI, and signs one out at once, or every one but this device. Signing out can't be undone: the device must sign in again.",
+    words: "remote devices sessions sign out log out revoke lost phone laptop browser tabs",
+    value: ({ devices }) => devices,
   },
   {
     id: "tools", section: "tools", name: "Plugins & tools",
@@ -421,6 +436,7 @@ function settingsSnapshot() {
     cancelCi: read(() => cancelCiEnabled),
     fixMainFirst: read(() => fixMainFirstSetting.enabled()),
     checks: read(() => checksMode),
+    checkOrigins: read(() => checksOrigins),
     github: read(() => github),
     repoSettings: read(() => repoSettings),
     tracker: read(() => tracker),
@@ -440,6 +456,7 @@ function settingsSnapshot() {
     } : null)),
     connect: read(() => connectState.info),
     tunnel: read(() => tunnelSummary()),
+    devices: read(() => devicesSummary()),
   };
 }
 
@@ -456,6 +473,21 @@ function settingsValue(id, snapshot) {
 }
 
 const settingsPage = { route: { open: false, section: null }, timer: null, win: null };
+
+/// Once a part the page reads as it opens has loaded: its value shows, and with Modified only
+/// ticked, the settings shown follow whether it is modified. The periodic refresh doesn't
+/// filter again, so a setting just reset stays where its focus is.
+function settingsLoaded() {
+  settingsRefresh();
+  if (document.getElementById("settings-modified")?.checked) settingsShow();
+}
+
+/// While the page shows, every 2 seconds: each value now, and the settings history again once a
+/// card drew a change (#2622).
+function settingsTick() {
+  settingsRefresh();
+  if (typeof settingsHistoryReload === "function") settingsHistoryReload();
+}
 
 /// Shows each setting's current value, changing only the ones that changed.
 function settingsRefresh() {
@@ -497,11 +529,26 @@ function settingsCommands() {
   }
 }
 
-/// Shows the sections (and their settings) for the page's route and search.
+/// The ids of the settings that are modified now (#2622): one of their values set at its own
+/// level differs from what it inherits, or from its default.
+function settingsModified(snapshot = settingsSnapshot()) {
+  return SETTINGS.filter((s) => {
+    try {
+      return (s.modified?.(snapshot) ?? 0) > 0;
+    } catch {
+      return false;
+    }
+  }).map((s) => s.id);
+}
+
+/// Shows the sections (and their settings) for the page's route and search, and with
+/// Modified only ticked, only the settings that are modified.
 function settingsShow() {
   const query = document.getElementById("settings-search").value.trim();
-  const found = new Set(settingsFind(query));
-  const searching = query !== "";
+  const modifiedOnly = Boolean(document.getElementById("settings-modified")?.checked);
+  const modified = new Set(modifiedOnly ? settingsModified() : []);
+  const found = new Set(settingsFind(query).filter((id) => !modifiedOnly || modified.has(id)));
+  const searching = query !== "" || modifiedOnly;
   for (const setting of SETTINGS) {
     const box = document.querySelector(`[data-setting="${setting.id}"]`);
     if (box) box.hidden = searching && !found.has(setting.id);
@@ -517,9 +564,11 @@ function settingsShow() {
   }
   const status = document.getElementById("settings-search-status");
   const n = found.size;
+  const settings = (match) => `${n} ${modifiedOnly ? "modified " : ""}${n === 1 ? `setting${match ? " matches" : ""}` : `settings${match ? " match" : ""}`}`;
   status.textContent = !searching ? ""
-    : n ? `${n} ${n === 1 ? "setting matches" : "settings match"} “${query}”`
-      : `No setting matches “${query}”. Try another word, or clear the search.`;
+    : !query ? (n ? settings(false) : "No setting is modified: each takes its default or what it inherits.")
+      : n ? `${settings(true)} “${query}”`
+        : `No ${modifiedOnly ? "modified " : ""}setting matches “${query}”. Try another word, or clear the search.`;
 }
 
 /// Opens or closes the page as the address says, and moves focus to the section shown (or
@@ -537,7 +586,7 @@ function settingsApply(hash, focus = true) {
   else opener?.removeAttribute("aria-current");
   const win = settingsPage.win;
   if (route.open && settingsPage.timer === null && win?.setInterval) {
-    settingsPage.timer = win.setInterval(settingsRefresh, 2000);
+    settingsPage.timer = win.setInterval(settingsTick, 2000);
   } else if (!route.open && settingsPage.timer !== null) {
     win?.clearInterval?.(settingsPage.timer);
     settingsPage.timer = null;
@@ -550,11 +599,18 @@ function settingsApply(hash, focus = true) {
   // Settings shows them.
   if (!before.open && typeof loadRepoAccounts === "function") loadRepoAccounts().then(settingsRefresh, () => {});
   // So are the Inbox's handlers (#2188) and the assigned-work handler's settings (#2193):
-  // another of the owner's tabs may have changed them.
-  if (!before.open && typeof loadInboxHandlers === "function") loadInboxHandlers().then(settingsRefresh, () => {});
+  // another of the owner's tabs may have changed them. With Modified only ticked, the
+  // settings shown follow what they say.
+  if (!before.open && typeof loadInboxHandlers === "function") loadInboxHandlers().then(settingsLoaded, () => {});
   if (!before.open && typeof loadInboxAssigned === "function") loadInboxAssigned().catch(() => {});
+  // So is the settings history (#2622): each card's last change.
+  if (!before.open && typeof loadSettingsHistory === "function") loadSettingsHistory();
+  // So are the signed-in devices (#2622): one may have signed in or out since.
+  if (!before.open && typeof loadDevices === "function") loadDevices().then(settingsRefresh, () => {});
   const search = document.getElementById("settings-search");
+  const modified = document.getElementById("settings-modified");
   if (before.section !== route.section && search.value) search.value = "";
+  if (before.section !== route.section && modified?.checked) modified.checked = false;
   settingsShow();
   settingsRefresh();
   if (focus) document.getElementById(`settings-${route.section}-h`)?.focus();
@@ -568,18 +624,24 @@ function initSettings(win) {
   const nav = document.getElementById("settings-nav");
   nav.replaceChildren(...SETTINGS_SECTIONS.map((s) => el("li", {},
     el("a", { href: `#settings/${s.id}`, "data-section": s.id, text: s.name }))));
-  // A section's link clears the search, even for the section already shown.
+  // A section's link clears the search and Modified only, even for the section already shown.
   nav.addEventListener("click", (e) => {
     const link = e.target.closest?.("a[data-section]");
     if (!link) return;
     const search = document.getElementById("settings-search");
-    if (!search.value || settingsPage.route.section !== link.dataset.section) return;
+    const modified = document.getElementById("settings-modified");
+    if ((!search.value && !modified?.checked) || settingsPage.route.section !== link.dataset.section) return;
     search.value = "";
+    if (modified) modified.checked = false;
     settingsShow();
     document.getElementById(`settings-${link.dataset.section}-h`)?.focus();
   });
   const search = document.getElementById("settings-search");
   search.addEventListener("input", () => {
+    settingsShow();
+    settingsRefresh();
+  });
+  document.getElementById("settings-modified")?.addEventListener("change", () => {
     settingsShow();
     settingsRefresh();
   });

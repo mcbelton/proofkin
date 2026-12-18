@@ -723,7 +723,7 @@ function init() {
     "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog",
-    "#activity-dialog"]) guardDialog($(id));
+    "#activity-dialog", "#settings-history-dialog"]) guardDialog($(id));
   initDevelop();
   initPlanEditorPage();
   initPlanDraftKeep();
