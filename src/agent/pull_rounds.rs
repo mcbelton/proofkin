@@ -846,8 +846,21 @@ fn declared_symbols(text: &str) -> HashSet<String> {
     symbols
 }
 
-/// The name a CI fix gives the run of the tests CI's log says failed.
-const FAILING_TESTS: &str = "failing tests";
+/// The name a CI fix gives the run of the tests CI's log says failed: a name
+/// [`crate::profile::validate_name`] takes, as the checks tool serves only such names (#3052).
+const FAILING_TESTS: &str = "failing-tests";
+
+/// The name a CI fix's round gives its run of the tests CI's log says failed:
+/// [`FAILING_TESTS`], or, where the folder or the round has a check of that name, the first
+/// `failing-tests-N` neither has, so that its checks tool, its checks and its results never
+/// take one for the other.
+fn failing_tests_name(share: &Share, names: &[String]) -> String {
+    let taken = |name: &str| share.checks.contains_key(name) || names.iter().any(|n| n == name);
+    std::iter::once(FAILING_TESTS.to_owned())
+        .chain((2..).map(|n| format!("{FAILING_TESTS}-{n}")))
+        .find(|name| !taken(name))
+        .expect("the folder has finitely many checks")
+}
 
 /// The tests a CI log says failed: Rust tests (from cargo's `test <name> ... FAILED` and the
 /// claims check's `TEST FAILED <id>`) and Node test files (`not ok N - <file>`, `✖ <file>`).
@@ -1140,8 +1153,9 @@ fn passed_in_ci_warning(check: &str, tests: &[String]) -> String {
 
 /// The checks of a CI fix's round that failed only in tests CI's own run passed, with those
 /// tests (issue #1301). A CI fix is judged by the tests CI's `log` names: once they pass here
-/// (its `failing tests` check passed), a check whose `cargo test` output names every failure
-/// it reports (see [`cargo_test_failures`]) doesn't stop the round when none of those tests is
+/// (its check of them, `failing` ([`failing_tests_name`]), passed), a check whose `cargo test`
+/// output names every failure it reports (see [`cargo_test_failures`]) doesn't stop the round
+/// when none of those tests is
 /// one CI's log names, the log shows CI ran all its tests (see [`ci_ran_every_test`]), and
 /// the pull request's `head`, which CI ran on, has each test's function. Empty unless every
 /// failed check is such a check: a round with any other failure stops as before.
@@ -1149,16 +1163,17 @@ async fn passed_in_ci(
     wt: &Worktree,
     head: &str,
     log: &str,
+    failing: &str,
     results: &[CheckResult],
 ) -> Vec<(String, Vec<String>)> {
-    let failing_passed = results.iter().any(|r| r.name == FAILING_TESTS && r.passed);
+    let failing_passed = results.iter().any(|r| r.name == failing && r.passed);
     if !failing_passed || !ci_ran_every_test(log) {
         return Vec::new();
     }
     let ci_failing = failing_tests(log).cargo;
     let mut waived = Vec::new();
     for result in results.iter().filter(|r| !r.passed) {
-        if result.name == FAILING_TESTS || result.stop_reason().is_some() {
+        if result.name == failing || result.stop_reason().is_some() {
             return Vec::new();
         }
         let Some(tests) = cargo_test_failures(&result.output) else {
@@ -3257,7 +3272,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             _ => None,
         };
-        let failing_name = FAILING_TESTS.to_owned();
+        let failing_name = failing_tests_name(share, &names);
         let mut checks = names
             .iter()
             .map(|name| {
@@ -3322,6 +3337,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         // Why its server failed to start, which its result says too.
         let mut failed_start = None;
+        // The round's checks its server left out, as it can't serve them, each with why (#3052).
+        let mut tool_left_out = Vec::new();
         if let Some(program) = &self.task_checks
             && checks_tool.is_none()
         {
@@ -3357,6 +3374,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 checks_tool = Some(why);
             } else {
                 ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
+                tool_left_out = crate::checks_mcp::left_out(&commands);
             }
         }
         if let Some(asks) = self.pull_asks(id, task_id) {
@@ -3559,6 +3577,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 let log = self.start_log(id, task_id, Some(round), Some(used));
                 if let Some(why) = &checks_tool {
                     log.push(EventKind::Tool, Some(false), why);
+                }
+                for note in &tool_left_out {
+                    log.push(EventKind::Tool, Some(false), note);
                 }
                 let doing = match resumed.take() {
                     Some(resumed) => format!("the model is {action}, {resumed}"),
@@ -3805,9 +3826,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 // The tests CI's log names run first: while they fail, the folder's check
                 // named like the failed CI check, which runs them too, doesn't run.
                 let failing_first = usize::from(
-                    checks
-                        .first()
-                        .is_some_and(|(name, _)| name.as_str() == FAILING_TESTS),
+                    failing_command.is_some()
+                        && checks
+                            .first()
+                            .is_some_and(|(name, _)| **name == failing_name),
                 );
                 let (first, rest) = checks.split_at(failing_first);
                 let (checked, mut notes) = self
@@ -3887,7 +3909,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 // A CI fix is judged by CI's failing tests: a check that fails here only in
                 // tests CI's own run passed is left to CI, as a warning (issue #1301).
                 let waived = match work {
-                    PullTask::Ci(_, _, head) => passed_in_ci(wt, head, &ci_logs, &results).await,
+                    PullTask::Ci(_, _, head) => {
+                        passed_in_ci(wt, head, &ci_logs, &failing_name, &results).await
+                    }
                     _ => Vec::new(),
                 };
                 let blocks = |r: &CheckResult| {
@@ -3941,6 +3965,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
                 if let Some(why) = &failed_start {
                     details += &format!(" Its model worked without the checks tool ({why}).");
+                }
+                for note in &tool_left_out {
+                    details += &format!(" The {note}.");
                 }
                 let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
                 let passed: Vec<_> = results

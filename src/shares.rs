@@ -318,6 +318,50 @@ pub fn parse_checks(defs: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(checks)
 }
 
+/// The checks of `defs` that [`parse_checks`] takes, and a note for each def it refuses,
+/// naming the check and why. `proofkin task-checks` serves those it can and says which it left
+/// out, rather than refusing to start over one (#3052); everywhere else refuses the whole list.
+pub fn servable_checks(defs: &[String]) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut checks = BTreeMap::new();
+    let mut left_out = Vec::new();
+    for def in defs {
+        match parse_checks(std::slice::from_ref(def)) {
+            Ok(parsed) => checks.extend(parsed),
+            Err(error) => {
+                let note = match def.split_once('=') {
+                    Some((name, _)) if validate_name(name.trim()).is_err() => {
+                        format!("check {:?}: {}", name.trim(), check_name_fault(name.trim()))
+                    }
+                    _ => format!("{error:#}"),
+                };
+                left_out.push(note);
+            }
+        }
+    }
+    (checks, left_out)
+}
+
+/// Why [`validate_name`] refuses `name` as a check's name: each of its rules `name` breaks.
+fn check_name_fault(name: &str) -> String {
+    let mut faults = Vec::new();
+    if name.is_empty() {
+        faults.push("a check's name isn't empty");
+    }
+    if name.chars().count() > 64 {
+        faults.push("a check's name has at most 64 characters");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        faults.push("a check's name has only letters, digits, '-', '_' and '.'");
+    }
+    if name.starts_with('.') {
+        faults.push("a check's name doesn't start with '.'");
+    }
+    faults.join("; ")
+}
+
 /// `checks` with their names and commands trimmed, if each is named as `--check` names one
 /// and has a command.
 pub fn valid_checks(checks: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
@@ -1124,6 +1168,48 @@ mod tests {
         let checks = parse_checks(&["perf".into(), "bench=cargo bench".into()]).unwrap();
         assert_eq!(checks["perf"], crate::perf::DEFAULT_COMMAND);
         assert_eq!(checks["bench"], "cargo bench");
+    }
+
+    /// Issue #3052: task-checks serves the checks it can and names each it leaves out, and why;
+    /// a folder's checks are still refused whole for such a name. A name it refuses says
+    /// which of [`validate_name`]'s rules it breaks.
+    #[test]
+    fn task_checks_leave_out_a_check_they_cant_serve_where_other_parsing_refuses_it() {
+        let long = "a".repeat(65);
+        let defs: Vec<String> = [
+            "failing tests=cargo test",
+            "test=cargo test",
+            "lint",
+            "fmt=",
+            ".lint=cargo clippy",
+            "=cargo test",
+            format!("{long}=cargo test").as_str(),
+            format!("{}=cargo test", "a".repeat(64)).as_str(),
+        ]
+        .map(str::to_owned)
+        .into();
+        let (checks, left_out) = servable_checks(&defs);
+        assert_eq!(
+            checks,
+            BTreeMap::from([
+                ("test".to_owned(), "cargo test".to_owned()),
+                ("a".repeat(64), "cargo test".to_owned()),
+            ])
+        );
+        assert_eq!(
+            left_out,
+            [
+                "check \"failing tests\": a check's name has only letters, digits, '-', '_' and '.'",
+                "check \"lint\" must look like name=command",
+                "check 'fmt' has no command",
+                "check \".lint\": a check's name doesn't start with '.'",
+                "check \"\": a check's name isn't empty",
+                format!("check {long:?}: a check's name has at most 64 characters").as_str(),
+            ]
+        );
+        assert!(parse_checks(&defs[..2]).is_err());
+        let named = BTreeMap::from([("failing tests".to_owned(), "cargo test".to_owned())]);
+        assert!(valid_checks(named).is_err());
     }
 
     #[test]

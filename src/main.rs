@@ -1111,9 +1111,15 @@ async fn main() -> Result<ExitCode> {
                 eprintln!("{refusal}");
                 return Ok(ExitCode::from(2));
             }
-            let checks = proofkin::shares::parse_checks(&checks)?;
+            // A check it can't serve is left out, and the tool says so, rather than the task's
+            // model getting no tool at all (#3052).
+            let (checks, left_out) = proofkin::shares::servable_checks(&checks);
+            for note in &left_out {
+                eprintln!("task-checks left out {note}");
+            }
             let run_timeout = run_timeout.map(std::time::Duration::from_secs);
-            proofkin::checks_mcp::serve(dir, checks, deps, offers, runs_file, run_timeout).await
+            proofkin::checks_mcp::serve(dir, checks, left_out, deps, offers, runs_file, run_timeout)
+                .await
         }
         None => return run_agent(cli.run).await,
     }?;

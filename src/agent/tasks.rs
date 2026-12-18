@@ -1650,6 +1650,7 @@ impl Inner {
             crate::checks_mcp::Offers::default()
         };
         let mut tool_guidance = None;
+        let mut tool_left_out = Vec::new();
         // Kept until the task ends, which removes it: the tool's runs count across the task's
         // model runs, so the budget it states is the task's (#1768).
         let mut task_runs = None;
@@ -1696,6 +1697,11 @@ impl Inner {
                 ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
                 // Its model's shell runs in the sandbox (full access), which blocks loopback.
                 tool_guidance = crate::checks_mcp::sandbox_guidance(&offers);
+                // The checks the server left out, as it can't serve them (#3052).
+                tool_left_out = crate::checks_mcp::left_out(&commands);
+                for note in &tool_left_out {
+                    updates.push(format!("The {note}."));
+                }
             }
         }
         if let Some(served) = self.served.lock().unwrap().running.get_mut(&(*id, task_id)) {
@@ -2014,6 +2020,9 @@ Your task:
             let log = self.start_log(id, task_id, None, Some(used));
             if let Some(why) = &checks_tool {
                 log.push(EventKind::Tool, Some(false), why);
+            }
+            for note in &tool_left_out {
+                log.push(EventKind::Tool, Some(false), note);
             }
             self.send_progress(id, task_id, progress.clone());
             let activity = (prompt.provider == Provider::Copilot && !task.question_only && !kept)
