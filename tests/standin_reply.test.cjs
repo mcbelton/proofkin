@@ -1142,3 +1142,19 @@ atEachWidth("The stand-in's open questions and your kept answers come back with 
   assert.ok(shows(part("m4m4m4m4", "questions")));
   assert.deepEqual(posts(), []);
 });
+
+atEachWidth("Clearing a kept answer opens its question again, and each answer box takes what Draft takes", async () => {
+  const kept = "Which release does Nestor mean?";
+  agentChanges("m4m4m4m4", (e) => ({ ...e, questions: [], kept_answers: [{ question: kept, answer: "The 2.0 release" }] }));
+  await refresh();
+  vm.runInContext("standinComposers.clear();", sandbox);
+  S.renderStandinQueue();
+  await open("m4m4m4m4");
+  await press("m4m4m4m4", ".standin-answer");
+  assert.equal(part("m4m4m4m4", "question-0").getAttribute("maxlength"), "1000", "the agent takes at most 1,000 characters an answer");
+  drafts("m4m4m4m4", { kind: "owner", why: "Waits for your answer", answer: "", questions: [{ question: kept, from: "the question" }], kept_answers: [], sources: [] });
+  await type(part("m4m4m4m4", "question-0"), "");
+  await fire(part("m4m4m4m4", "again"), "click");
+  assert.deepEqual(draftBodies(), [{ answers: [{ question: kept, answer: "" }] }], "the cleared answer is sent empty, so the agent drops it");
+  assert.deepEqual(questionsOf("m4m4m4m4"), [{ question: kept, answer: "", from: "From: the question" }], "the old answer doesn't come back");
+});

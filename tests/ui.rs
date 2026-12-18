@@ -31559,6 +31559,17 @@ fn the_standin_drafts_open_questions_and_kept_answers_come_back_after_a_reload()
     );
 }
 
+/// At both widths, clearing an answer the agent kept sends it empty with Draft again, so the
+/// question is open again and the old answer doesn't come back; each answer box takes at most
+/// the 1,000 characters Draft takes.
+#[test]
+fn clearing_a_kept_standin_answer_opens_its_question_again() {
+    standin_reply_case(
+        "Clearing a kept answer opens its question again, and each answer box takes what Draft \
+         takes",
+    );
+}
+
 /// Runs the case `name` of Set up answering here (tests/standin_setup.test.cjs, #1847) with
 /// `node --test`: the Stand-in dialog's Where it listens and the flow's dialog on the page's own
 /// scripts, with the agent played by a fake fetch that answers /api/standin/setup as the web API

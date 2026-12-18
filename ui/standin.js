@@ -5474,7 +5474,7 @@ function standinComposeError(state, err, fallback = "error") {
 /// Drafts Your answer of the reply `state` with the stand-in's model: a new draft (`redraft`
 /// false, as How should it change? says when it says something), or Your answer rewritten as
 /// it says. A new draft sends the owner's answers to the stand-in's questions (#3045), those
-/// answered only, unless `how.skip`; `how.kind` asks for that kind ("answer": Draft a reply
+/// answered and those whose kept answer was cleared, unless `how.skip`; `how.kind` asks for that kind ("answer": Draft a reply
 /// anyway, Skip and draft); `how.button` is the button pressed, Draft or Redraft by default.
 /// The draft replaces Your answer, which Undo brings back, with its text only for a kind that
 /// sends text, and shows the kind it suggests and its questions (#3044); a draft that fails
@@ -5602,12 +5602,13 @@ function standinComposeAnswerFields(state) {
 }
 
 /// The owner's answers to the questions the reply `state` shows, as a draft sends them
-/// (`[{question, answer}]`): only those answered, so an empty box leaves its question open.
+/// (`[{question, answer}]`): those answered, and those whose kept answer was cleared, empty, so
+/// the agent opens them again; an empty box leaves its question open.
 function standinComposeAnswers(state) {
   if (state.parts.questions.hidden) return [];
   return standinComposeAnswerFields(state)
     .map((field) => ({ question: field.getAttribute("data-question"), answer: field.value.trim() }))
-    .filter((a) => a.answer);
+    .filter((a) => a.answer || state.keptAnswers?.has(a.question));
 }
 
 /// Shows the stand-in's `questions` for the owner (`[{question, from}]`, `from` the message it
@@ -5623,11 +5624,12 @@ function standinComposeQuestionsShow(state, questions, kept) {
     if (!shown.some((q) => q.question === question)) shown.push({ question, from: "" });
   }
   state.questions = shown;
+  state.keptAnswers = kept;
   parts["questions-list"].replaceChildren(...shown.map((q, at) => {
     const id = `${prefix}-question-${at}`;
     const from = typeof q.from === "string" ? q.from.trim() : "";
     const field = el("textarea", {
-      id, rows: "2", maxlength: "4000", "data-question": q.question,
+      id, rows: "2", maxlength: "1000", "data-question": q.question,
       "aria-describedby": [from ? `${id}-from` : null, `${prefix}-questions-hint`].filter(Boolean).join(" "),
     });
     field.value = typed.get(q.question) || kept.get(q.question) || "";

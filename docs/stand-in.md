@@ -975,7 +975,8 @@ short questions for the owner, each naming the message it comes from (as the pla
   source. The answers can change the kind, for example to
   `confirm`. A draft may ask again only for what the answers left open.
 - **An empty answer leaves its question open**: the next draft is told it is unanswered and
-  never to guess it, and may ask it again.
+  never to guess it, and may ask it again. Clearing an answer kept before opens its question
+  again. Each box takes at most 1,000 characters, as Draft does.
 - **Skip and draft** drafts a written answer without the answers typed in the boxes, as
   **Draft a reply anyway** does, and asks nothing; answers already kept with the message still
   reach it.
