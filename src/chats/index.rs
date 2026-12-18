@@ -2219,6 +2219,8 @@ mod tests {
                     })
                     .collect();
                 let answer = serde_json::to_vec(&serde_json::json!({ "data": data })).unwrap();
+                // Record before answering, so every answer the client has read is in `got`.
+                kept.lock().unwrap().push(request);
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
@@ -2227,7 +2229,6 @@ mod tests {
                 )
                 .unwrap();
                 stream.write_all(&answer).unwrap();
-                kept.lock().unwrap().push(request);
             }
         });
         (url, got)
