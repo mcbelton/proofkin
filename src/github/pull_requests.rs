@@ -7,6 +7,10 @@ use super::*;
 use crate::pulls::approvals;
 use crate::pulls::merge_rules::{self, MergeRules};
 
+/// Why [`GithubCredentials::check_unattended_pull`] finds a pull request not ready when its
+/// head's rollup failed.
+pub(crate) const CHECKS_FAILED: &str = "failed GitHub checks need to be fixed";
+
 impl GithubCredentials {
     pub(crate) async fn collaborator_can_write(&self, slug: &str, login: &str) -> Result<bool> {
         Ok(self.collaborator_permission(slug, login).await?
@@ -223,7 +227,7 @@ impl GithubCredentials {
         let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
         let checks = crate::pulls::rollup_state(rollup);
         if matches!(checks.as_deref(), Some("FAILURE" | "ERROR")) {
-            bail!("failed GitHub checks need to be fixed");
+            bail!(CHECKS_FAILED);
         }
         // An open thread needs a person or worker even when branch protection blocks the PR.
         let id = self.check_plan_review_threads(slug, pr, false).await?;

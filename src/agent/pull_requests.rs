@@ -2937,7 +2937,7 @@ impl Inner {
             // It hands on its work if the step moves while it runs, and goes on with the work
             // the peer it moved from handed on for it (#1600).
             let threads_key = reviews::review_key(threads);
-            let handed = self
+            let mut handed = self
                 .carry_round(
                     id,
                     task_id,
@@ -2949,25 +2949,51 @@ impl Inner {
                     threads_key,
                 )
                 .await;
-            let result = self
-                .run_pull_task(
-                    id,
-                    task_id,
-                    access,
-                    &active,
+            // A lessons repair pushes only what its rules allow, and replies to nothing when
+            // it doesn't (#2816): its model runs again, told why, when its change breaks a
+            // lesson line rule (#3032).
+            let mut retried = 0;
+            let kept = loop {
+                let result = self
+                    .run_pull_task(
+                        id,
+                        task_id,
+                        access,
+                        &active,
+                        &wt,
+                        PullTask::Reviews(threads),
+                        round,
+                        signed,
+                        retry,
+                        pulls.maintenance_check_timeout(),
+                        handed.take(),
+                    )
+                    .await
+                    .map_err(WorkFailed::hold)?;
+                let trusted = self.trusted_review_logins(&creds.user);
+                let kept = kept_review(
                     &wt,
-                    PullTask::Reviews(threads),
-                    round,
-                    signed,
-                    retry,
-                    pulls.maintenance_check_timeout(),
-                    handed,
+                    tip,
+                    base,
+                    threads,
+                    merged.clone(),
+                    result,
+                    access,
+                    &trusted,
                 )
-                .await
-                .map_err(WorkFailed::hold)?;
-            let trusted = self.trusted_review_logins(&creds.user);
-            retry.kept =
-                Some(kept_review(&wt, tip, base, threads, merged, result, access, &trusted).await?);
+                .await?;
+                let from = merged.as_deref().unwrap_or(&tip.commit);
+                if let Some(commit) = &kept.commit
+                    && self
+                        .check_lessons_round(id, task_id, opened, &wt, from, commit, &mut retried)
+                        .await?
+                {
+                    retry.failures.clear();
+                    continue;
+                }
+                break kept;
+            };
+            retry.kept = Some(kept);
         }
         let kept = retry
             .kept
@@ -2977,11 +3003,6 @@ impl Inner {
         if let Some(commit) = kept.commit.clone()
             && !kept.pushed
         {
-            // A lessons repair pushes only what its rules allow, and replies to nothing when
-            // it doesn't (#2816).
-            let from = kept.merged.as_deref().unwrap_or(&tip.commit);
-            self.check_lessons_round(id, task_id, &wt, from, &commit)
-                .await?;
             // The base's latest commit goes in right before the push (#2804): a later try,
             // after a push that failed, merges it again if it moved on.
             let late = Box::pin(self.merge_base_before_push(

@@ -39,7 +39,7 @@ use proofkin::pulls::{
 use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
 };
-use proofkin::repo_lessons::{Cited, Kind, Lesson, Thread, line_of};
+use proofkin::repo_lessons::{Cited, Kind, Lesson, MAX_LESSON, Thread, line_of};
 use proofkin::runs::{self, RunRecord};
 use proofkin::trust::{GithubAccount, ProvenGithub};
 use proofkin::ui::{self, UiInfo};
@@ -12410,6 +12410,9 @@ fn lessons_thread(id: &str, line: u64, body: &str) -> Value {
 /// fixed, and keeps each prompt it gets.
 struct LessonsModel {
     edits: Vec<(String, String)>,
+    /// The edits of its later runs in a round, in their order, the last one again for each run
+    /// after them: `edits` for each when none.
+    later: Vec<Vec<(String, String)>>,
     others: Vec<(&'static str, &'static str)>,
     /// How it answers each review thread.
     answer: &'static str,
@@ -12422,6 +12425,24 @@ impl LessonsModel {
     fn new(edits: Vec<(String, String)>, others: Vec<(&'static str, &'static str)>) -> Arc<Self> {
         Arc::new(Self {
             edits,
+            later: Vec::new(),
+            others,
+            answer: "fixed",
+            prompts: Mutex::default(),
+            gate: None,
+        })
+    }
+
+    /// A model whose runs make `runs`' edits, the first run the first ones, each later run
+    /// the next ones or, past them, the last ones; it writes `others`' files too.
+    fn by_runs(
+        mut runs: Vec<Vec<(String, String)>>,
+        others: Vec<(&'static str, &'static str)>,
+    ) -> Arc<Self> {
+        let edits = runs.remove(0);
+        Arc::new(Self {
+            edits,
+            later: runs,
             others,
             answer: "fixed",
             prompts: Mutex::default(),
@@ -12433,6 +12454,7 @@ impl LessonsModel {
     fn gated(edits: Vec<(String, String)>, gate: Arc<Semaphore>) -> Arc<Self> {
         Arc::new(Self {
             edits,
+            later: Vec::new(),
             others: Vec::new(),
             answer: "fixed",
             prompts: Mutex::default(),
@@ -12444,6 +12466,7 @@ impl LessonsModel {
     fn declining() -> Arc<Self> {
         Arc::new(Self {
             edits: Vec::new(),
+            later: Vec::new(),
             others: Vec::new(),
             answer: "declined",
             prompts: Mutex::default(),
@@ -12463,7 +12486,15 @@ impl Executor for LessonsModel {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
-        self.prompts.lock().unwrap().push(task.prompt.clone());
+        let run = {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push(task.prompt.clone());
+            prompts.len() - 1
+        };
+        let edits = match run.checked_sub(1) {
+            Some(later) if !self.later.is_empty() => &self.later[later.min(self.later.len() - 1)],
+            _ => &self.edits,
+        };
         if let Some(gate) = &self.gate {
             gate.acquire().await?.forget();
         }
@@ -12471,7 +12502,7 @@ impl Executor for LessonsModel {
         assert_eq!(task.changes, [LESSONS_SKILL]);
         let path = ctx.workspace.join(LESSONS_SKILL);
         let mut skill = fs::read_to_string(&path)?;
-        for (from, to) in &self.edits {
+        for (from, to) in edits {
             assert!(skill.contains(from.as_str()), "{skill}");
             skill = skill.replace(from.as_str(), to);
         }
@@ -12687,6 +12718,7 @@ fn lessons_repair_task(head: &str) -> LlmTask {
             head: head.to_owned(),
             round: 1,
             lessons: proposed_lessons(),
+            last_refusal: None,
         })),
     }));
     task
@@ -13091,6 +13123,185 @@ fn a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head
             f.shutdown().await;
         },
     );
+}
+
+/// What replaces [`BROKEN_LINK`] in [`LINKED_LESSON`]'s line so that it says `chars`
+/// characters before its evidence.
+fn padded(chars: usize) -> String {
+    let kept = LINKED_LESSON.chars().count() - BROKEN_LINK.chars().count();
+    let fill: String = "and its notes "
+        .chars()
+        .cycle()
+        .take(chars - kept - 3)
+        .collect();
+    format!(", {fill}:")
+}
+
+/// The refusal of a change that makes [`LINKED_LESSON`], the pull request's first lesson, say
+/// `chars` characters.
+fn too_long(chars: usize) -> String {
+    format!("lesson 1's new line has {chars} characters; the limit is {MAX_LESSON}")
+}
+
+/// #3032: a lessons repair round whose model first rewords a lesson to 400 characters isn't
+/// pushed: its model runs again in the same round, told which lesson's line is too long and the
+/// limit, and its 250-character line is pushed once, answering and resolving the thread.
+#[test]
+fn lessons_round_retries_too_long_line_and_pushes_once() {
+    with_fake_gh(
+        "lessons_round_retries_too_long_line_and_pushes_once",
+        async |gh| {
+            let (long, short) = (padded(400), padded(250));
+            let model = LessonsModel::by_runs(
+                vec![
+                    vec![(BROKEN_LINK.to_owned(), long.clone())],
+                    vec![(long, short.clone())],
+                ],
+                Vec::new(),
+            );
+            let threads = vec![lessons_thread(
+                "link",
+                8,
+                "skills/release-gates.md doesn't exist here.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let run = f.repair_lessons(&verified);
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            let prompts = model.prompts();
+            assert_eq!(prompts.len(), 2, "its model ran again once");
+            let told = format!(
+                "An earlier change of this repair was refused and not pushed: {}.",
+                too_long(400)
+            );
+            assert!(!prompts[0].contains(&told), "{}", prompts[0]);
+            assert!(prompts[1].contains(&told), "{}", prompts[1]);
+            assert_eq!(f.lessons_head(), head);
+            assert_eq!(
+                bare_git(
+                    &f.reviewer.origin,
+                    &["rev-list", "--count", &format!("{verified}..{head}")]
+                ),
+                "1",
+                "one push of one commit"
+            );
+            let skill = f.skill_at(&head);
+            let line = proposed_line(LINKED_LESSON).replace(BROKEN_LINK, &short);
+            assert!(skill.contains(&line), "{skill}");
+            let replied: Vec<Value> = f.calls("ReplyToReviewThread");
+            assert_eq!(replied.len(), 1, "{replied:?}");
+            assert_eq!(replied[0]["id"], "link");
+            assert!(
+                replied[0]["body"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("Fixed in `{}`: ", &head[..7])),
+                "{replied:?}"
+            );
+            assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "link"})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3032: a CI fix of a lessons pull request whose model keeps writing a lesson's line over the
+/// limit runs again, told why, twice, and then stops with the last refusal: nothing is pushed.
+#[test]
+fn lessons_round_stops_after_line_refusal_tries() {
+    with_fake_gh("lessons_round_stops_after_line_refusal_tries", async |gh| {
+        let (first, second) = (padded(400), padded(410));
+        let model = LessonsModel::by_runs(
+            vec![
+                vec![(BROKEN_LINK.to_owned(), first.clone())],
+                vec![(first.clone(), second.clone())],
+                vec![(second, first)],
+            ],
+            Vec::new(),
+        );
+        let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+        let verified = f.open_lessons_pull();
+        f.fail_skill_links();
+        let (done, _) = repaired(f.repair_lessons(&verified)).await;
+        assert!(!done.ok, "{}", done.output);
+        assert!(
+            done.output.contains(&format!(
+                "{LESSONS_BLOCKED}its round's change wasn't pushed: {}",
+                too_long(400)
+            )),
+            "{}",
+            done.output
+        );
+        let prompts = model.prompts();
+        assert_eq!(prompts.len(), 3, "its model ran again twice, then stopped");
+        assert!(prompts[1].contains(&too_long(400)), "{}", prompts[1]);
+        assert!(prompts[2].contains(&too_long(410)), "{}", prompts[2]);
+        assert_eq!(f.lessons_head(), verified);
+        f.shutdown().await;
+    });
+}
+
+/// #3032: a lessons repair round that changes a code file is refused at once, though its
+/// lesson's line is too long as well: its model doesn't run again, and nothing is pushed or
+/// answered.
+#[test]
+fn lessons_round_scope_refusal_not_retried() {
+    with_fake_gh("lessons_round_scope_refusal_not_retried", async |gh| {
+        let model = LessonsModel::by_runs(
+            vec![vec![(BROKEN_LINK.to_owned(), padded(400))]],
+            vec![("src/gate.rs", "pub fn gate() {}\n")],
+        );
+        let threads = vec![lessons_thread(
+            "link",
+            8,
+            "skills/release-gates.md doesn't exist here.",
+        )];
+        let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+        let verified = f.open_lessons_pull();
+        let (done, _) = repaired(f.repair_lessons(&verified)).await;
+        assert!(!done.ok, "{}", done.output);
+        assert!(
+            done.output.contains(&format!(
+                "{LESSONS_BLOCKED}its round's change wasn't pushed: it changes files other \
+                     than the development skill ({LESSONS_SKILL}): `src/gate.rs`"
+            )),
+            "{}",
+            done.output
+        );
+        assert_eq!(model.prompts().len(), 1, "its model didn't run again");
+        assert_eq!(f.lessons_head(), verified);
+        assert!(f.calls("ReplyToReviewThread").is_empty());
+        assert!(f.calls("ResolveReviewThread").is_empty());
+        f.shutdown().await;
+    });
+}
+
+/// #3032: a lessons repair round the boss sends with the refusal of the round before it tells
+/// its model that refusal from its first run, so it doesn't make the same mistake again.
+#[test]
+fn lessons_round_model_told_last_rounds_refusal() {
+    with_fake_gh("lessons_round_model_told_last_rounds_refusal", async |gh| {
+        let model = LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+        let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+        let verified = f.open_lessons_pull();
+        f.fail_skill_links();
+        let refusal = format!("lesson 4's new line has 412 characters; the limit is {MAX_LESSON}");
+        let mut task = lessons_repair_task(&verified);
+        let ask = task.pull_request.as_mut().unwrap();
+        ask.lessons.as_mut().unwrap().last_refusal = Some(refusal.clone());
+        let run = f.send(task);
+        let head = f.pass_ci_once_pushed(&verified).await;
+        let (done, _) = repaired(run).await;
+        assert!(done.ok, "{}", done.output);
+        assert_eq!(f.lessons_head(), head);
+        let prompts = model.prompts();
+        assert_eq!(prompts.len(), 1);
+        let told =
+            format!("An earlier change of this repair was refused and not pushed: {refusal}.");
+        assert!(prompts[0].contains(&told), "{}", prompts[0]);
+        f.shutdown().await;
+    });
 }
 
 /// A release updater that finds a release newer than the worker's once `found` lets it, and

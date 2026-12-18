@@ -581,10 +581,31 @@ ones that are right, reply with reasons, and resolve only the threads they fixed
   lesson that is wrong. It adds no lesson, and no link. Each new line is a bullet of at most 300
   characters, with no hidden characters or secrets, and passes the lesson checks: it cites its
   lesson's evidence and only that, and tells a task nothing unsafe.
+- **The round's model is told the line rules.** Its guidance states them, built from the same
+  limits the check enforces, so the two can't drift (#3032): each lesson is one plain-text
+  line of at most 300 characters (`MAX_LESSON`) that starts with `- `; no links; no hidden or
+  control characters; nothing that looks like a secret.
+- **A line-rule refusal is tried again in the same round.** When the round's change is refused
+  for a line rule (a line that is too long or empty, a link, hidden or control characters, or
+  not a lesson line), the worker pushes nothing and tells the model the refusal: which lesson
+  failed, its length and the limit, for example *lesson 4's new line has 412 characters; the
+  limit is 300*. The model tries again, at most 2 more times in that round. If a line still
+  breaks a rule after that, the round ends refused with that refusal, as below. A round whose
+  second try passes pushes once and answers its threads.
+- **A scope refusal stops at once.** A change to another file, to a line outside the Lessons
+  section, an added lesson, or a secret isn't tried again.
 - **Refused, never pushed.** A round that changes code, tests, checks, CI workflows or other
-  skill text to make CI pass isn't pushed, and replies to no thread. The worker stops, and the
-  boss records why, naming the files, as the repair's blocker. It leaves the pull request to you
-  until someone pushes to it.
+  skill text to make CI pass isn't pushed, and replies to no thread. Nor is one that changes a
+  line that isn't one of the pull request's lessons, adds a lesson or a secret, or fails the
+  lesson checks. The worker stops at once, without trying again, and the boss records why,
+  naming the files or the lesson and its limit, as the repair's blocker. It leaves the pull
+  request to you until someone pushes to it. The next round, automatic or **Address now**, is
+  told the last refusal, so it doesn't repeat the mistake, and the row shows it: *lesson 4's new
+  line has 412 characters; the limit is 300*.
+- **The boss's own `proofkin` status isn't a failed check.** The worker's refusal is written as
+  the `proofkin` commit status on the head. The boss leaves that status out when it counts
+  failed GitHub checks, in the row's reason and in what a round is told to fix, so a refused
+  round whose CI all passed is repaired for its open review threads, not for "failed checks".
 - **Stale heads stop it.** If the head isn't the one the boss checked when the worker starts,
   or someone else pushes while it works, the worker stops. The boss checks the new head again.
 - **One round, then the boss decides.** Once the pull request is ready, the worker ends its
