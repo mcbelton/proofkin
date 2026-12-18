@@ -2013,11 +2013,13 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 .step-log { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 4px 10px; margin: 4px 0 0; }
 .step-log-latest { flex: 1 1 240px; min-width: 0; }
 .step-log-latest, .activity-lines { margin: 0; padding: 0; list-style: none; font-size: 12.5px; }
-.activity-line { display: flex; gap: 6px; align-items: baseline; min-width: 0; padding: 1px 0; }
+/* An event's text keeps beside its time while its longest whole word (a path) fits there, and
+   moves onto a line of its own under it where it doesn't. */
+.activity-line { display: flex; flex-wrap: wrap; gap: 0 6px; align-items: baseline; min-width: 0; padding: 1px 0; }
 .activity-when { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .activity-mark { flex: none; color: var(--success); font-weight: 700; }
 .activity-line.failed .activity-mark { color: var(--danger); }
-.activity-text { min-width: 0; overflow-wrap: anywhere; }
+.activity-text { flex: 1 1 0; min-width: min-content; overflow-wrap: anywhere; }
 .activity-view { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px 12px; }
 .activity-view:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .activity-round { border-bottom: 1px solid var(--border); padding: 6px 0; }

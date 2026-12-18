@@ -980,9 +980,9 @@ function openActivityDialog(id, opener) {
   const t = (state.tasks ?? []).find((task) => task.id === id);
   const name = activityTaskName(t ?? { id });
   const dialog = $("#activity-dialog");
-  $("#activity-h").textContent = `Activity of ${name}`;
-  $("#activity-desc").textContent = `What ${name} did, by round and attempt, the newest first. `
-    + `Each attempt shows its newest ${ACTIVITY_OPEN_LINES} events, with its earlier ones folded.`;
+  $("#activity-h").replaceChildren(...wholeWords(`Activity of ${name}`));
+  $("#activity-desc").replaceChildren(...wholeWords(`What ${name} did, by round and attempt, the newest first. `
+    + `Each attempt shows its newest ${ACTIVITY_OPEN_LINES} events, with its earlier ones folded.`));
   activityShown = { id, drawn: null, opened: new Map() };
   drawActivityDialog();
   dialog.addEventListener("close", () => {
