@@ -1118,6 +1118,13 @@ impl Inner {
         // takes the ask; and whether its card last offered that.
         let mut address_requested = false;
         let mut address_sent = false;
+        // A lessons repair the boss sends with the refusal of its last round's change (#3032)
+        // addresses its review threads again, as Address review comments does: the refused
+        // round's comment marks the threads it tried, though it answered none.
+        let mut lessons_retry = ask
+            .lessons
+            .as_ref()
+            .is_some_and(|lessons| lessons.last_refusal.is_some());
         // In a repository without CI (#1153): whether it has a CI workflow, as GitHub last
         // said for a head, and what the folder's checks found on a head merged with its base
         // (their signed record, or why they didn't pass), when its owner lets the boss merge
@@ -1555,6 +1562,9 @@ impl Inner {
                 && !ask.comments_off
                 && let Some(snapshot) = &snapshot
             {
+                if std::mem::take(&mut lessons_retry) && !snapshot.candidates.is_empty() {
+                    address_requested = true;
+                }
                 let before = review_note.clone();
                 let polled = self.poll_pull_reviews(
                     pulls,
@@ -2937,7 +2947,7 @@ impl Inner {
             // It hands on its work if the step moves while it runs, and goes on with the work
             // the peer it moved from handed on for it (#1600).
             let threads_key = reviews::review_key(threads);
-            let handed = self
+            let mut handed = self
                 .carry_round(
                     id,
                     task_id,
@@ -2949,25 +2959,58 @@ impl Inner {
                     threads_key,
                 )
                 .await;
-            let result = self
-                .run_pull_task(
-                    id,
-                    task_id,
-                    access,
-                    &active,
+            // A lessons repair pushes only what its rules allow, and replies to nothing when
+            // it doesn't (#2816): its model runs again, told why, when its change breaks a
+            // lesson line rule (#3032), as often in all of the round's tries.
+            let kept = loop {
+                let result = self
+                    .run_pull_task(
+                        id,
+                        task_id,
+                        access,
+                        &active,
+                        &wt,
+                        PullTask::Reviews(threads),
+                        round,
+                        signed,
+                        retry,
+                        pulls.maintenance_check_timeout(),
+                        handed.take(),
+                    )
+                    .await
+                    .map_err(WorkFailed::hold)?;
+                let trusted = self.trusted_review_logins(&creds.user);
+                let kept = kept_review(
                     &wt,
-                    PullTask::Reviews(threads),
-                    round,
-                    signed,
-                    retry,
-                    pulls.maintenance_check_timeout(),
-                    handed,
+                    tip,
+                    base,
+                    threads,
+                    merged.clone(),
+                    result,
+                    access,
+                    &trusted,
                 )
-                .await
-                .map_err(WorkFailed::hold)?;
-            let trusted = self.trusted_review_logins(&creds.user);
-            retry.kept =
-                Some(kept_review(&wt, tip, base, threads, merged, result, access, &trusted).await?);
+                .await?;
+                let from = merged.as_deref().unwrap_or(&tip.commit);
+                if let Some(commit) = &kept.commit
+                    && self
+                        .check_lessons_round(
+                            id,
+                            task_id,
+                            opened,
+                            &wt,
+                            from,
+                            commit,
+                            &mut retry.lessons_retried,
+                        )
+                        .await?
+                {
+                    retry.failures.clear();
+                    continue;
+                }
+                break kept;
+            };
+            retry.kept = Some(kept);
         }
         let kept = retry
             .kept
@@ -2977,11 +3020,6 @@ impl Inner {
         if let Some(commit) = kept.commit.clone()
             && !kept.pushed
         {
-            // A lessons repair pushes only what its rules allow, and replies to nothing when
-            // it doesn't (#2816).
-            let from = kept.merged.as_deref().unwrap_or(&tip.commit);
-            self.check_lessons_round(id, task_id, &wt, from, &commit)
-                .await?;
             // The base's latest commit goes in right before the push (#2804): a later try,
             // after a push that failed, merges it again if it moved on.
             let late = Box::pin(self.merge_base_before_push(

@@ -79,13 +79,17 @@ pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK, is_on,
     line_of, listing, repair_now, set_on, tend_all,
 };
+pub(crate) use repair::request as repair_request;
 pub use repair::{
     AWAY as REPAIR_AWAY, Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES,
     Repair, RepairAsk, RepairMode, RepairState, Worker, Workers, ended as repair_ended,
     progress as repair_progress, repair_candidates, repairs_of, set_repairs,
     waited as waited_repairs,
 };
-pub use scope::{lessons_branch, refusal as repair_refusal, skill_file};
+pub use scope::{
+    Refusal as RepairRefusal, RefusalKind as RepairRefusalKind, lessons_branch,
+    line_rules as repair_line_rules, refusal as repair_refusal, skill_file,
+};
 
 /// The longest error line a fact keeps, in characters: redacted first, then cut.
 pub const MAX_LINE: usize = 300;
@@ -788,15 +792,18 @@ impl Github for Account {
             .creds
             .pull_request_state(&repo.slug, pull.number)
             .await?;
-        let data = crate::pulls::reviews::confirmed(state)?;
+        let mut data = crate::pulls::reviews::confirmed(state)?;
+        // Which of its checks failed needs all of them, past GitHub's first page (#3032).
+        if let Some(pr) = data.pointer_mut("/repository/pullRequest") {
+            self.creds
+                .read_whole_rollup(&repo.slug, pull.number, pr)
+                .await?;
+        }
         let pr = &data["repository"]["pullRequest"];
         let head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
         let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
-        let failing = matches!(
-            crate::pulls::rollup_state(rollup).as_deref(),
-            Some("FAILURE" | "ERROR")
-        )
-        .then(|| failing_checks(rollup));
+        let failing = ci_failing(rollup);
+        let own_failed = own_status_wait(pr);
         match Readiness::before_reviews(pr, &repo.branch) {
             // Its owner hears of its failed CI even though the boss updates its branch first.
             Some(Readiness::Outdated(_)) => {
@@ -822,7 +829,7 @@ impl Github for Account {
             return Ok(repair("a review asks for changes"));
         }
         if failing.is_some() {
-            return Ok(repair("failed GitHub checks need to be fixed"));
+            return Ok(repair(crate::github::CHECKS_FAILED));
         }
         // Its head must hold the boss's last commit on it, as a plan's must hold the signed
         // work: one opened before the boss kept its commit holds its base.
@@ -866,6 +873,11 @@ impl Github for Account {
                         .unwrap_or(false);
                 if threads {
                     repair("an open review thread needs to be resolved")
+                } else if let Some(wait) = own_failed
+                    && format!("{error:#}") == crate::github::CHECKS_FAILED
+                {
+                    // Only the boss's own status failed (#3032): its CI passed, or hasn't yet.
+                    Readiness::Waiting(wait.into())
                 } else {
                     Readiness::Waiting(line(&format!("{error:#}")))
                 }
@@ -911,16 +923,52 @@ impl Github for Account {
     }
 }
 
+/// Why a lessons pull request whose CI passed waits, when only the boss's own `proofkin`
+/// status failed on its head, as when a repair round's change was refused (#3032).
+const OWN_STATUS_FAILED: &str = "its GitHub checks passed, but the boss's own `proofkin` status \
+     failed on its head: push a commit to it for the boss to check it again";
+
+/// When CI failed on a head, as its rollup (`statusCheckRollup`) says: the names of its
+/// failing checks (see [`failing_checks`]). The boss's own `proofkin` status, which a refused
+/// repair round sets, is none of them (#3032): alone, it isn't a failed GitHub check to fix.
+fn ci_failing(rollup: &Value) -> Option<Vec<String>> {
+    matches!(
+        crate::pulls::ci_state(rollup).as_deref(),
+        Some("FAILURE" | "ERROR")
+    )
+    .then(|| failing_checks(rollup))
+}
+
+/// Why lessons pull request `pr`, as GitHub's state of it has it, waits when only the boss's
+/// own `proofkin` status fails its head's rollup, its CI apart (#3032): that it passed CI and
+/// needs a push for the boss to check it again ([`OWN_STATUS_FAILED`]), or, while its CI hasn't
+/// started or finished, that it waits for it. None when its CI failed too, or nothing did.
+fn own_status_wait(pr: &Value) -> Option<&'static str> {
+    let rollup = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+    let failed = |state: &Option<String>| matches!(state.as_deref(), Some("FAILURE" | "ERROR"));
+    let ci = crate::pulls::ci_state(rollup);
+    if !failed(&crate::pulls::rollup_state(rollup)) || failed(&ci) {
+        return None;
+    }
+    Some(if !crate::pulls::ci_started(pr) {
+        "waiting for GitHub checks to start"
+    } else if ci.as_deref() == Some("SUCCESS") {
+        OWN_STATUS_FAILED
+    } else {
+        "waiting for GitHub checks to finish"
+    })
+}
+
 /// The names of the checks that failed in a head's rollup (`statusCheckRollup`), each on one
 /// line without hidden characters, for its owner, who sees each in a code span: a check with
-/// several runs counts by its best (see [`crate::pulls::head_checks`]). None named when the
-/// rollup doesn't list them all.
+/// several runs counts by its best (see [`crate::pulls::head_checks`]), and the boss's own
+/// `proofkin` status isn't one. None named when the rollup doesn't list them all.
 fn failing_checks(rollup: &Value) -> Vec<String> {
     use crate::pulls::merge_rules::CheckState;
     crate::pulls::head_checks(rollup)
         .unwrap_or_default()
         .into_iter()
-        .filter(|check| check.state == CheckState::Failed)
+        .filter(|check| check.state == CheckState::Failed && !crate::pulls::own_status(&check.name))
         .map(|check| {
             let name = name(&check.name);
             crate::hidden::strip(&name)
@@ -1928,6 +1976,61 @@ mod tests {
         test\tRun cargo test\t2026-12-06T22:49:12.4Z assertion `left == right` failed\n\
         test\tRun cargo test\t2026-12-06T22:49:12.5Z ##[error]Process completed with exit code \
         101.";
+
+    /// A head whose only failure is the boss's own `proofkin` status, as a refused repair round
+    /// leaves it (#3032), isn't said to have failed GitHub checks: no repair is needed for
+    /// them, and none is named to its owner or a round as failing. Its row says CI passed once
+    /// it did, and waits for CI while it hasn't started or finished. A failed run of a check
+    /// that a later run of it passed doesn't count. Failed CI checks still count, without that
+    /// status among them.
+    #[test]
+    fn lessons_row_ignores_own_proofkin_status() {
+        let rollup = |state: &str, nodes: Value| json!({"state": state, "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": nodes}});
+        let pr = |rollup: &Value| json!({"headRefOid": "h1", "commits": {"nodes": [{"commit": {"oid": "h1", "statusCheckRollup": rollup}}]}});
+        let run = |name: &str, conclusion: &str| json!({"name": name, "status": "COMPLETED", "conclusion": conclusion});
+        let own = json!({"context": "proofkin", "state": "FAILURE"});
+
+        let only_own = rollup("FAILURE", json!([run("build", "SUCCESS"), own.clone()]));
+        assert_eq!(
+            crate::pulls::rollup_state(&only_own).as_deref(),
+            Some("FAILURE")
+        );
+        assert_eq!(ci_failing(&only_own), None);
+        assert_eq!(own_status_wait(&pr(&only_own)), Some(OWN_STATUS_FAILED));
+        assert!(!OWN_STATUS_FAILED.contains(crate::github::CHECKS_FAILED));
+        let rerun = rollup(
+            "FAILURE",
+            json!([
+                run("build", "FAILURE"),
+                run("build", "SUCCESS"),
+                own.clone()
+            ]),
+        );
+        assert_eq!(ci_failing(&rerun), None);
+        assert_eq!(own_status_wait(&pr(&rerun)), Some(OWN_STATUS_FAILED));
+        let pending = json!({"name": "build", "status": "IN_PROGRESS"});
+        let running = rollup("FAILURE", json!([pending, own.clone()]));
+        assert_eq!(ci_failing(&running), None);
+        assert_eq!(
+            own_status_wait(&pr(&running)),
+            Some("waiting for GitHub checks to finish")
+        );
+        let unstarted = rollup("FAILURE", json!([own.clone()]));
+        assert_eq!(ci_failing(&unstarted), None);
+        assert_eq!(
+            own_status_wait(&pr(&unstarted)),
+            Some("waiting for GitHub checks to start")
+        );
+
+        let both = rollup("FAILURE", json!([run("build", "FAILURE"), own]));
+        assert_eq!(ci_failing(&both), Some(vec!["build".to_owned()]));
+        assert_eq!(own_status_wait(&pr(&both)), None);
+        let ci = rollup("FAILURE", json!([run("build", "FAILURE")]));
+        assert_eq!(ci_failing(&ci), Some(vec!["build".to_owned()]));
+        let passed = rollup("SUCCESS", json!([run("build", "SUCCESS")]));
+        assert_eq!(ci_failing(&passed), None);
+        assert_eq!(own_status_wait(&pr(&passed)), None);
+    }
 
     /// GitHub, as development lessons ask it: each pull request's state and the commit it
     /// merged as, the repository's branch, and the branches pushed and pull requests opened.

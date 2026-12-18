@@ -286,7 +286,17 @@ pub struct LessonsRepair {
     /// ([`crate::repo_lessons::repair_refusal`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lessons: Vec<crate::repo_lessons::Lesson>,
+    /// Why the worker refused to push its last round's change, as it said after
+    /// [`LESSONS_REFUSED`] (#3032), such as which lesson line broke which rule: the round's
+    /// model is told it, so it doesn't make the same mistake. None once a round pushed, and
+    /// from bosses before #3032.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refusal: Option<String>,
 }
+
+/// How a worker's lessons repair that refused its round's change says why, after
+/// [`LESSONS_BLOCKED`] (#3032): the boss tells the next round the rest.
+pub const LESSONS_REFUSED: &str = "its round's change wasn't pushed: ";
 
 /// How a worker's lessons repair that stopped on a rule starts its error (#2816): a round's
 /// change out of scope, a head that moved or a person's edit, or what needs a person. The boss
@@ -755,7 +765,7 @@ pub(crate) fn checks_verdict(checks: &[PullRequestCheck]) -> ChecksVerdict {
 }
 
 /// Whether a check is Proofkin's own maintenance status, which isn't CI.
-fn own_status(name: &str) -> bool {
+pub(crate) fn own_status(name: &str) -> bool {
     name.eq_ignore_ascii_case(STATUS_CONTEXT)
 }
 
@@ -1420,6 +1430,53 @@ pub(crate) fn rollup_state(rollup: &serde_json::Value) -> Option<String> {
         "SUCCESS"
     };
     Some(state.to_owned())
+}
+
+/// The state of CI's checks in a head's rollup (`statusCheckRollup`), as [`rollup_state`]
+/// works it out but without Proofkin's own `proofkin` status (#3032), when the rollup lists it
+/// with every other check: on a lessons pull request that status is the boss's own verdict on
+/// a repair round, not a check to fix. A check with several runs counts by its best, as
+/// [`head_checks`] counts it, so a failed run another of its runs passed since doesn't count;
+/// a cancelled check run counts as failed, as GitHub counts it, unless another run of its
+/// check passed or still runs. A rollup that doesn't list every check gives GitHub's state.
+pub(crate) fn ci_state(rollup: &serde_json::Value) -> Option<String> {
+    let state = rollup_state(rollup)?;
+    if rollup_checks(rollup, None).is_none_or(|checks| checks.own.is_none()) {
+        return Some(state);
+    }
+    // Each check by name, with its best run's rank: passed, then running, then failed.
+    let mut checks: Vec<(&str, u8)> = Vec::new();
+    for check in rollup["contexts"]["nodes"].as_array()? {
+        let (name, rank) = match check["context"].as_str() {
+            Some(context) if own_status(context) => continue,
+            Some(context) => (
+                context,
+                match check["state"].as_str()? {
+                    "SUCCESS" => 0,
+                    "PENDING" | "EXPECTED" => 1,
+                    _ => 2,
+                },
+            ),
+            None => (
+                check["name"].as_str()?,
+                match ci::check_run_conclusion(check).as_deref() {
+                    Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => 0,
+                    None => 1,
+                    Some(_) => 2,
+                },
+            ),
+        };
+        match checks.iter_mut().find(|(seen, _)| *seen == name) {
+            Some((_, seen)) => *seen = (*seen).min(rank),
+            None => checks.push((name, rank)),
+        }
+    }
+    let ci = match checks.iter().map(|(_, rank)| *rank).max() {
+        Some(2) => "FAILURE",
+        Some(1) => "PENDING",
+        _ => "SUCCESS",
+    };
+    Some(ci.to_owned())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4211,6 +4268,28 @@ mod tests {
         assert!(ci_started(&pr(&head, checks(status))));
         // Checks GitHub reports for another commit aren't this head's.
         assert!(!ci_started(&pr(&"b".repeat(40), checks(ci))));
+    }
+
+    /// A lessons repair a boss before #3032 sent, or saved, still reads, with no refusal; one
+    /// without a refusal is sent as before, and one with it keeps it.
+    #[test]
+    fn lessons_repair_without_last_refusal_parses() {
+        let stored = json!({
+            "pull": {"number": 7, "url": "https://github.com/o/r/pull/7"},
+            "file": ".proofkin/skills/dev.md", "head": "c0ffee", "round": 2,
+        });
+        let repair: LessonsRepair = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!((repair.round, repair.last_refusal.as_deref()), (2, None));
+        assert_eq!(serde_json::to_value(&repair).unwrap(), stored);
+        let refused = LessonsRepair {
+            last_refusal: Some("lesson 4's new line has 412 characters; the limit is 300".into()),
+            ..repair
+        };
+        let sent = serde_json::to_value(&refused).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LessonsRepair>(sent).unwrap(),
+            refused
+        );
     }
 
     #[test]

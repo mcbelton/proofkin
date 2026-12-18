@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REPAIR-LINE-RETRY-3032",
+      "area": "repo-lessons",
+      "claim": "A lessons repair round's model is told the lesson line rules, built from the limits the scope check uses, such as at most 300 characters. A round whose change breaks only a line rule (too long, empty, a link, hidden characters, not a lesson's bullet) isn't pushed: its model runs again in the same round, told the refusal, at most 2 more times, and the round pushes one passing change once, answering its threads. After the last try is refused, the round stops with that refusal, pushing nothing. A scope refusal, such as a change to another file, stops the round at once without running the model again, pushing and answering nothing.",
+      "tests": [
+        "lib::agent::lessons_repairs::lessons_guidance_states_max_lesson",
+        "pull_reviews::lessons_round_retries_too_long_line_and_pushes_once",
+        "pull_reviews::lessons_round_stops_after_line_refusal_tries",
+        "pull_reviews::lessons_round_scope_refusal_not_retried"
+      ]
+    }
+  ]
+}

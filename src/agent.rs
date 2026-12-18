@@ -1154,6 +1154,9 @@ struct PullAsks {
     lessons: Mutex<Option<crate::pulls::LessonsRepair>>,
     /// Why a round of that repair was refused before it pushed: the step stops with it.
     lessons_stopped: Mutex<Option<String>>,
+    /// Why the change its round's model made last was refused for a lesson line rule: the
+    /// round's model runs again, told it (#3032).
+    lessons_told: Mutex<Option<String>>,
 }
 
 struct TaskRun {
