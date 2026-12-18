@@ -561,6 +561,11 @@ within 30 s, refuses the handshake or serves no `run_check`, the model works wit
 Only the checks the runtime runs after the model count either way, and they run outside the
 sandbox, so the step or round still passes or fails on them.
 
+**A check the tool left out.** The tool serves only checks whose names have letters, digits,
+`-`, `_` and `.`. It leaves out any other and still serves the rest; the tool's description,
+its answer to a call naming that check, and the step's or round's activity and result say
+`checks tool left out check "…": …` (issue #3052). That check still runs after the model.
+
 **A mismatch of versions.** The checks tool runs only at the agent's own version. On
 [agents that share one install](../README.md#shared-install-upgrades), another agent of the
 install may have upgraded the binary under a running agent that hasn't restarted onto it.

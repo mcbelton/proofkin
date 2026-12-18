@@ -6377,7 +6377,8 @@ ship after ok pr @alice:shop
   (not without it) still leaves its step unverified, whatever CI says.
 - **CI fixes in such a folder** run the work's quick checks, not the ones the folder's CI
   also runs: CI runs those again on the fix. When CI's log names failing tests, the round
-  also runs just those on the worker, as a check named `failing tests`: Rust tests (cargo's
+  also runs just those on the worker, as a check named `failing-tests` (`failing-tests-2`
+  where the folder has a check of that name): Rust tests (cargo's
   `test <name> ... FAILED` and the claims gate's `TEST FAILED <id>`) through the folder's
   `cargo test` check (or plain `cargo test`), as `cargo test --locked -- <name>…`, and Node
   test files (`not ok N - <file>`, `✖ <file>`) as `node --test <file>…`. Only plain test
@@ -6388,7 +6389,7 @@ ship after ok pr @alice:shop
   like it (its recorded times in `check-slots/durations.json`; the median of its last
   finished runs), the round leaves that check to CI as above, in any folder: it runs the
   quick checks and the failing tests CI's log names, pushes, and its comment says **CI
-  verifies the fix**, with both times. In every CI fix, the `failing tests` check runs
+  verifies the fix**, with both times. In every CI fix, the `failing-tests` check runs
   first, before anything broader; while it fails, the round doesn't run the folder's check
   named like the failed one.
 - A CI fix checks whether a failing check also fails without its change only when the
@@ -6399,7 +6400,7 @@ ship after ok pr @alice:shop
   time on the worker (at least 5 minutes, at most the check timeout); a run stopped there
   counts as unknown.
 - **A CI fix is judged by CI's failing tests** (issue #1301): a test that fails only on a
-  busy worker or on one devbox doesn't stop a fix CI would pass. Once the `failing tests`
+  busy worker or on one devbox doesn't stop a fix CI would pass. Once the `failing-tests`
   check passes, a check whose `cargo test` output fails only in tests CI's own run passed
   doesn't stop the round: it pushes the fix, lets CI verify it, and its comment warns
   "Warning: `test` fails on this worker, passed in CI: `tests::x`. CI verifies the fix on
@@ -6441,7 +6442,7 @@ ship after ok pr @alice:shop
   `auto` that left none to CI, in a repository whose conventions don't say `checks: ci`), the
   prompts say none of this, and a review round runs the checks and the tests its fix touches.
 - **A CI fix where the pull request's CI runs the checks** (#2246) runs the failing tests
-  CI's log names, by name, as its `failing tests` check (above), and never the folder's whole
+  CI's log names, by name, as its `failing-tests` check (above), and never the folder's whole
   `test` check. It leaves to that CI the folder's checks that run the whole suite (`test`, the
   claims gate's `claims`, and any that runs `cargo test` or `cargo nextest run` with options
   only) and the folder's check named like a failed job whose own log names failing tests it
@@ -15944,6 +15945,14 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   only in the checks after it. A failed start's warning stays after the round or the step
   ends, read from the round's or step's result ([a step or round without the checks
   tool](docs/troubleshooting.md#a-step-or-round-without-the-checks-tool)).
+- **The checks tool serves the checks it can** (issue #3052): a check whose name it can't
+  serve (a name has only letters, digits, `-`, `_` and `.`, at most 64 characters, and
+  doesn't start with `.`) no longer stops it at start. It
+  serves the task's other checks, and its description, its answer to a call naming that
+  check, and the step's or round's activity and result say which it left out and why. A
+  CI-fix round's own check of the failing tests is now named `failing-tests` (or
+  `failing-tests-2` where the folder has a check of that name), so its model
+  runs it through the tool.
 - **Tests that clone a local repository run through the checks tool too** (Windows, issue
   #1940): a test whose setup runs `git clone` over a local path can't run in the model's
   shell. In Proofkin these are the tests in `tests/pull_reviews.rs` and

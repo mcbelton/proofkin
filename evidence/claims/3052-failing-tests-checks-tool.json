@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "FAILING-TESTS-CHECKS-TOOL-3052",
+      "area": "pull-requests",
+      "claim": "A CI-fix round's own check of the failing tests CI's log names is called failing-tests, a name the checks tool serves (issue #3052): the round starts its model's checks tool (proofkin task-checks) with that check among the round's, and its model runs failing-tests and test through it by name.",
+      "tests": [
+        "pull_reviews::a_ci_fix_s_model_runs_its_failing_tests_check_and_test_by_name_through_the_checks_tool"
+      ]
+    },
+    {
+      "id": "CHECKS-TOOL-LEAVES-OUT-3052",
+      "area": "pull-requests",
+      "claim": "The checks tool (proofkin task-checks) doesn't refuse to start over a check whose name it can't serve (issue #3052): it serves the task's other checks, and its description, its answer to a call naming the check, and the task's progress and result name each check it left out and why. Every other place that parses a folder's checks still refuses such a name.",
+      "tests": [
+        "checks_tool::a_check_whose_name_the_tool_refuses_is_left_out_and_the_others_are_served",
+        "lib::shares::task_checks_leave_out_a_check_they_cant_serve_where_other_parsing_refuses_it"
+      ]
+    }
+  ]
+}

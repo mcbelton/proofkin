@@ -1831,7 +1831,7 @@ mod tests {
     fn suite_in_round_is_not_flagged_for_failing_tests_by_name_or_without_a_ci_round() {
         let mut fixed = task("w1", 0, TaskEnd::Finished);
         let checks = [
-            ("failing tests", 3, true),
+            ("failing-tests", 3, true),
             ("fmt", 1, true),
             ("clippy", 2, true),
         ];
