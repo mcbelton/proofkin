@@ -257,6 +257,7 @@ async function restoreSettingsHistory(item, button) {
     title: `Restore the handler ${/^handler\.(.+)\.policies$/.exec(item.setting)[1]}'s earlier policies?`,
     body: `They do more than its policies now: ${raises.join("; ")}.`,
     confirm: "Restore policies",
+    irreversible: true,
   }))) return;
   const peerName = item.change.after?.name ?? "this peer";
   if (item.setting.startsWith("peer.") && item.change.before == null && !(await confirmDialog({

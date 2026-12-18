@@ -1780,6 +1780,7 @@ async function resetTrustGrant(t, g, button) {
       title: `Reset ${g.label.toLowerCase()} for ${who}?`,
       body: `${who} then gets its default: ${g.label.toLowerCase()} ${g.say(origin.fallback)}, more than the ${g.say(origin.value)} you set.`,
       confirm: `Reset to ${g.say(origin.fallback)}`,
+      irreversible: true,
     });
     if (!ok) return;
   }

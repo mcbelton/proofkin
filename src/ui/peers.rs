@@ -623,14 +623,15 @@ pub(super) async fn reset_peer_grant(
 ) -> Result<Json<Value>, ApiError> {
     let Json(body) = body.map_err(|error| bad_request(error.body_text()))?;
     let setting = body.setting;
-    // Its default folder may hold a linked repository: checked as Change… checks a grant.
+    // Its default folder may hold a linked repository: checked as Change… checks a grant. The
+    // default is given whether or not this agent shares that folder now, as a new entry gets it.
     let mut repo_notes = Vec::new();
     if setting == crate::overrides::PeerSetting::Shares
         && let Ok(peer) = id.parse::<iroh::EndpointId>()
     {
         let trust = s.profile_now().trust().map_err(internal)?;
         let delegate = trust.get(&peer).is_some_and(|p| p.can_delegate);
-        let shares = granted_shares(&s, delegate, None)?;
+        let shares = [crate::shares::DATA_SHARE.to_owned()];
         repo_notes = check_repo_grant(&s, &peer, None, None, None, delegate, &shares).await?;
     }
     let (peer, other) = s

@@ -3652,6 +3652,7 @@ async function resetInboxPolicy(h, action, repo, button) {
       title: `Reset ${name}${where} to ${origin.fallback}?`,
       body: `The handler ${h.kind} then takes ${name}${where} at ${origin.fallback}, which does more than the ${origin.value} you set.`,
       confirm: `Reset to ${origin.fallback}`,
+      irreversible: true,
     });
     if (!ok) return;
   }
