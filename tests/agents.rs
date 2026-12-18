@@ -4485,6 +4485,43 @@ async fn peer_tasks_run_in_the_shared_data_folder_by_default() {
     assert_eq!(access, "read-only");
 }
 
+/// A task that only reads (#2618) runs read-only in a folder its requester has full access
+/// to, so its model gets no shell and no writes; one asking for checks is refused.
+#[tokio::test]
+async fn a_task_that_only_reads_runs_read_only_where_its_requester_has_full_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let checks = parse_checks(&[format!("test={}", exists_check("x.txt"))]).unwrap();
+    worker
+        .shares
+        .add_with("app", dir.path(), Access::Full, checks, false)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let in_app = |read_only: bool| {
+        let mut task = LlmTask::new(Provider::Copilot, "access").in_share("app");
+        task.read_only = read_only;
+        task
+    };
+    let full = boss.delegate(worker.id(), in_app(false)).await.unwrap();
+    assert_eq!(full, "full");
+    let reads = boss.delegate(worker.id(), in_app(true)).await.unwrap();
+    assert_eq!(reads, "read-only");
+
+    let checked = in_app(true).with_checks(vec!["test".into()], None);
+    let refused = boss.delegate(worker.id(), checked).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("a task that only reads has its model read its folder"),
+        "{refused:#}"
+    );
+}
+
 #[tokio::test]
 async fn peers_reach_only_folders_shared_with_them() {
     let dir = tempfile::tempdir().unwrap();

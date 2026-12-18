@@ -479,6 +479,12 @@ pub struct Step {
     /// runs one. It doesn't change where the step runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub os: Vec<String>,
+    /// Its task only reads (`access=read`): its member runs its model read-only in the
+    /// folder, whatever access you have there, with read tools only, no shell and no writes
+    /// (see [`crate::llm::LlmTask::read_only`]). Only members from
+    /// [`crate::llm::READ_ONLY_SINCE`] run it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// A step pinned to a peer with no fallback squad of its own (#1943): while its peer is away

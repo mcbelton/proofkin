@@ -100,7 +100,7 @@ impl WebUi {
 }
 
 /// Links Alice's folders widgets and app to widgets and app, as `proofkin repo link` does.
-fn link(alice: &Alice) {
+pub(super) fn link(alice: &Alice) {
     let linked = |name: &str, host: &str, slug: &str| Repo {
         name: name.into(),
         slug: slug.into(),
@@ -123,7 +123,6 @@ fn link(alice: &Alice) {
 /// member.
 fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
     let text = web.plans()[n - 1].clone();
-    let plan = Plan::parse(&text).unwrap();
     let reviews = pr_review::task::Reviews::load(&alice.profile).unwrap();
     let review = reviews.reviews.iter().find(|r| r.plan == 6 + n as u64);
     let key = review.map(|review| review.key.clone()).unwrap_or_default();
@@ -140,6 +139,14 @@ fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
         pull: None,
         built_on: None,
     };
+    plan_ends(alice, web, n, state);
+}
+
+/// Ends the plan `n` (from 1) that `web` started, as its web UI keeps a plan run that ended,
+/// its first step in `state`.
+pub(super) fn plan_ends(alice: &Alice, web: &WebUi, n: usize, state: StepState) {
+    let text = web.plans()[n - 1].clone();
+    let plan = Plan::parse(&text).unwrap();
     let record = RunRecord {
         id: format!("run-{}", 6 + n),
         boss: "alice".into(),

@@ -1327,6 +1327,71 @@ impl Repository {
 
     /// [`Self::required_checks`] on GitHub.
     async fn github_checks(&self, number: u64, head: &str) -> Result<Checks, String> {
+        let (states, required) = self.github_states(number, head).await?;
+        let states: Vec<(String, Check)> = states
+            .into_iter()
+            .map(|(name, state, _)| (name, state))
+            .collect();
+        Ok(Checks::of(&states, Some(&required)))
+    }
+
+    /// The checks of pull request `number` that failed on its head `head` on GitHub, as
+    /// [`Self::required_checks`] counts them (those its base requires, or when it requires
+    /// none, every check reported on the head), each by its name with its GitHub Actions job's
+    /// ID when it is a job of this repository: none when none failed.
+    pub(in crate::inbox::actions) async fn failed_jobs(
+        &self,
+        number: u64,
+        head: &str,
+    ) -> Result<Vec<(String, Option<u64>)>, String> {
+        if !self.on_github() {
+            return Err("only GitHub's checks name their jobs".to_owned());
+        }
+        if !commit_ok(head) {
+            return Err(format!("{head:?} isn't a commit's ID"));
+        }
+        let (states, required) = self.github_states(number, head).await?;
+        Ok(states
+            .into_iter()
+            .filter(|(name, state, _)| {
+                *state == Check::Failed && (required.is_empty() || required.contains(name))
+            })
+            .map(|(name, _, job)| (name, job))
+            .collect())
+    }
+
+    /// The failed steps' log of GitHub Actions job `job` of this repository, read with its
+    /// account as a CI-fix round reads one ([`crate::pulls::ci::failed_job_log`]): redacted and
+    /// excerpted.
+    pub(in crate::inbox::actions) async fn failed_job_log(
+        &self,
+        job: u64,
+    ) -> anyhow::Result<String> {
+        let host = self.repo.host.as_str();
+        let target = format!("{host}/{}", self.repo.slug);
+        let args = crate::pulls::ci::failed_job_log_args(&target, job);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut cmd = self.cli.command(&args);
+        cmd.envs([
+            ("GH_TOKEN", self.token.as_str()),
+            ("GH_ENTERPRISE_TOKEN", self.token.as_str()),
+            ("GH_HOST", host),
+        ]);
+        let out = tokio::time::timeout(GH_TIMEOUT, self.cli.run(&mut cmd))
+            .await
+            .map_err(|_| anyhow::anyhow!("GitHub didn't give the job's log in a minute"))??;
+        crate::pulls::ci::failed_job_log_of(&out).map(|log| log.text)
+    }
+
+    /// How each check reported on the head `head` of pull request `number` on GitHub stands,
+    /// by its name, its latest run's, with its GitHub Actions job's ID when it is a job of
+    /// this repository; and the checks its base branch requires, by its protection and its
+    /// rulesets.
+    async fn github_states(
+        &self,
+        number: u64,
+        head: &str,
+    ) -> Result<(Vec<(String, Check, Option<u64>)>, Vec<String>), String> {
         let slug = &self.repo.slug;
         let pull = self
             .github("GET", &format!("repos/{slug}/pulls/{number}"), None)
@@ -1364,7 +1429,7 @@ impl Repository {
         let runs = self.github("GET", &endpoint, None).await?;
         let endpoint = format!("repos/{slug}/commits/{head}/status");
         let statuses = self.github("GET", &endpoint, None).await?;
-        let mut states: Vec<(String, Check, u64)> = Vec::new();
+        let mut states: Vec<(String, Check, u64, Option<u64>)> = Vec::new();
         for run in runs["check_runs"].as_array().into_iter().flatten() {
             let Some(name) = run["name"].as_str() else {
                 continue;
@@ -1379,7 +1444,11 @@ impl Repository {
             } else {
                 Check::Failed
             };
-            states.push((name.to_owned(), state, run["id"].as_u64().unwrap_or(0)));
+            let job = run["details_url"].as_str().and_then(|url| {
+                crate::pulls::ci::actions_job(&self.repo.host, slug, url).map(|(_, job)| job.get())
+            });
+            let id = run["id"].as_u64().unwrap_or(0);
+            states.push((name.to_owned(), state, id, job));
         }
         for status in statuses["statuses"].as_array().into_iter().flatten() {
             let Some(name) = status["context"].as_str() else {
@@ -1390,16 +1459,16 @@ impl Repository {
                 Some("pending") => Check::Pending,
                 _ => Check::Failed,
             };
-            states.push((name.to_owned(), state, 0));
+            states.push((name.to_owned(), state, 0, None));
         }
         // A check run again keeps its name: its latest run counts.
         states.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
         states.dedup_by(|later, kept| later.0 == kept.0);
-        let states: Vec<(String, Check)> = states
+        let states = states
             .into_iter()
-            .map(|(name, state, _)| (name, state))
+            .map(|(name, state, _, job)| (name, state, job))
             .collect();
-        Ok(Checks::of(&states, Some(&required)))
+        Ok((states, required))
     }
 
     /// Sets the account's vote on pull request `number` on Azure Repos: `approve`, or `reset`.

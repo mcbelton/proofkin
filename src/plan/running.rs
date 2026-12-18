@@ -2538,6 +2538,7 @@ pub(crate) async fn run_plan_reporting(
                     task.m365 =
                         sent_labels(ctx, plan, &states, step, &again_labels).unwrap_or_default();
                     task.mcp = step.mcp.clone();
+                    task.read_only = step.read_only;
                     task.model = step.model.clone();
                     task.effort = step.effort.clone();
                     // A fan-in whose checks fail on the joined work tries again on the plan's

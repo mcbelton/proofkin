@@ -619,6 +619,44 @@ pub fn answer(output: &str, catalogs: &Catalogs, revision: u32, now: u64, model:
     }
 }
 
+/// `triage` of a request whose items triage read are `items`, kept only as far as the rules of
+/// the built-in handler of the kind it names allow (see [`BuiltIn::check_triage`]): the
+/// built-in of the handler of that kind among `handlers` and `builtins`, checked against the
+/// repositories of `catalogs`. When they don't keep it, it names no kind, and says why in
+/// Proofkin's words after the model's; its verdict stays, so the request still waits for the
+/// owner when it needs them.
+pub fn kind_rules(
+    mut triage: Triage,
+    items: &[&Item],
+    catalogs: &Catalogs,
+    handlers: &Handlers,
+    builtins: &[Arc<dyn BuiltIn>],
+) -> Triage {
+    let Some(kind) = triage.kind.as_deref() else {
+        return triage;
+    };
+    let Some(builtin) = handlers
+        .get(kind)
+        .and_then(|handler| handler.builtin_in(builtins))
+    else {
+        return triage;
+    };
+    let repos: Vec<String> = catalogs
+        .repos
+        .iter()
+        .map(|repo| repo.name.clone())
+        .collect();
+    if let Err(why) = builtin.check_triage(&triage, items, &repos) {
+        let said = format!("Proofkin's rules for the kind {kind} leave it out: {why}");
+        triage.why = match triage.why.trim() {
+            "" => said,
+            model => format!("{model} ({said})"),
+        };
+        triage.kind = None;
+    }
+    triage
+}
+
 /// What a look of triage did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Triaged {
@@ -675,6 +713,8 @@ pub async fn by_model(
     }
     let owner = Owner::of(profile);
     let catalogs = Catalogs::load(profile)?;
+    let handlers = Handlers::load(profile)?;
+    let builtins = builtin::all();
     for request in left {
         let Ok(items) = by_rules(&request, &owner, now) else {
             continue;
@@ -691,6 +731,7 @@ pub async fn by_model(
             }
         };
         let triage = answer(&output, &catalogs, request.revision, now, asking.describe());
+        let triage = kind_rules(triage, &items, &catalogs, &handlers, &builtins);
         let waits = triage.verdict == Verdict::Act;
         let kept = Requests::update(profile, |requests| {
             let current = requests.get(&request.id);

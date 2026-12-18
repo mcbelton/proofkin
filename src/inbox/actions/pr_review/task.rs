@@ -93,18 +93,43 @@ impl Place {
     /// it (as `proofkin repo link` named it), on the squad `settings` name, else the one the
     /// repository's plan conventions name (`squad:`); or why there is none.
     pub fn of(profile: &Profile, settings: &Settings, repo: &RepoRef) -> Result<Self, String> {
+        let named = repo.to_string();
+        let no_squad = format!(
+            "no squad reviews {named}'s pull requests: name one in its plan conventions (squad:) \
+             or in the handler's settings (squad)"
+        );
+        let squad = settings.squad.clone();
+        Self::find(
+            profile,
+            squad,
+            &named,
+            "review its pull requests in",
+            &no_squad,
+        )
+    }
+
+    /// Where a task of `profile`'s on the repository `named` (`host/slug`, in any case) runs:
+    /// in the folder linked to it, on `squad`, else the squad the repository's plan conventions
+    /// name (`squad:`); or why there is none: no folder linked, so no squad has it `to` do the
+    /// task in, or no squad, `no_squad`.
+    pub fn find(
+        profile: &Profile,
+        squad: Option<String>,
+        named: &str,
+        to: &str,
+        no_squad: &str,
+    ) -> Result<Self, String> {
         let store = crate::github::RepoStore::load(&profile.repos_path())
             .map_err(|e| format!("your linked repositories can't be read: {e:#}"))?;
-        let named = repo.to_string();
         let linked = store
             .repos
             .iter()
-            .find(|linked| format!("{}/{}", linked.host, linked.slug).eq_ignore_ascii_case(&named))
+            .find(|linked| format!("{}/{}", linked.host, linked.slug).eq_ignore_ascii_case(named))
             .filter(|linked| crate::profile::name_ok(&linked.name))
             .ok_or_else(|| {
                 format!(
-                    "no folder is linked to {named}, so no squad has it to review its pull \
-                     requests in: link it (proofkin repo link)"
+                    "no folder is linked to {named}, so no squad has it to {to}: link it \
+                     (proofkin repo link)"
                 )
             })?;
         let conventions = || {
@@ -113,17 +138,10 @@ impl Place {
                 .flatten()
                 .and_then(|conventions| conventions.squad)
         };
-        let squad = settings
-            .squad
-            .clone()
+        let squad = squad
             .or_else(conventions)
             .filter(|squad| crate::profile::name_ok(squad))
-            .ok_or_else(|| {
-                format!(
-                    "no squad reviews {named}'s pull requests: name one in its plan conventions \
-                     (squad:) or in the handler's settings (squad)"
-                )
-            })?;
+            .ok_or_else(|| no_squad.to_owned())?;
         Ok(Self {
             squad,
             folder: linked.name.clone(),
@@ -542,7 +560,7 @@ fn placed(finding: &FindingJson) -> Option<Finding> {
 }
 
 /// What each fenced block of `output` holds, in order.
-fn fenced(output: &str) -> Vec<String> {
+pub(in crate::inbox::actions) fn fenced(output: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut open: Option<(usize, Vec<&str>)> = None;
     for line in output.lines() {

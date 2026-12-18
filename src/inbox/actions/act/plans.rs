@@ -29,7 +29,11 @@
 //! the plan its model proposed for it, only as data (see [`ItemText`]); a plan starts only
 //! on the members the owner allows for that repository, with a pull request step there, and
 //! replies on its issue or work item once it starts.
-
+//!
+//! The build-failure handler's plans are drafted and started by its own rules too (see
+//! [`crate::inbox::actions::build_failure`]): a plan that fixes a failed check of the owner's
+//! own pull request, from its head commit, with the failing jobs' names and the ends of their
+//! logs, enveloped, under its first step.
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +41,7 @@ use serde_json::{Value, json};
 
 use super::{Acting, Action, Change, Draft, Made, Repository, not_for, on_of};
 use crate::inbox::actions::assigned_work::planning;
+use crate::inbox::actions::build_failure;
 use crate::inbox::actions::handlers::ActionKind;
 use crate::inbox::actions::runs::{On, Proposal};
 use crate::inbox::{Ref, cut};
@@ -225,6 +230,10 @@ impl Action for Plan {
             let planner = self.planner(acting.profile)?;
             return planning::draft(acting, proposal, planner.as_ref()).await;
         }
+        if build_failure::plans_for(acting.profile, acting.run)? {
+            let planner = self.planner(acting.profile)?;
+            return build_failure::draft(acting, proposal, planner.as_ref()).await;
+        }
         let (repo, issue) = match on_of(proposal)? {
             On::Repository { repo } => (repo.as_str(), None),
             On::Named {
@@ -286,6 +295,9 @@ impl Action for Plan {
         };
         if planning::drafted(change) {
             return planning::start(acting, change, planner.as_ref(), automatic).await;
+        }
+        if build_failure::drafted(change) {
+            return build_failure::start(acting, change, planner.as_ref()).await;
         }
         let reached =
             Repository::reached(acting.profile, acting.gh, acting.az, acting.store, repo).await;

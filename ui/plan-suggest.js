@@ -71,7 +71,7 @@ const planSuggest = (() => {
   // claim=, reviewer=) aren't offered: their option is.
   const KEY_ORDER = [
     "verify", "claims", "skill", "mcp", "model", "effort", "attempts", "timeout", "issue", "apply", "base",
-    "context", "save", "agent", "workiq", "os", "levels", "changes", "delegate", "reviewers", "approvers", "labels", "update", "comments",
+    "context", "save", "agent", "workiq", "os", "access", "levels", "changes", "delegate", "reviewers", "approvers", "labels", "update", "comments",
     "ci", "draft", "merge", "move-after", "pin",
   ];
   // The header lines in the order they are offered; claim: and wait: may be given more than
@@ -333,6 +333,10 @@ const planSuggest = (() => {
   // Other ways to write an option (skills= is skill=): only the option is offered.
   const ALIASES = { skills: "skill", claim: "claims", reviewer: "reviewers" };
   const meanings = () => planText.GRAMMAR.meanings ?? { headers: {}, options: {}, kinds: {}, words: {} };
+  // A step that only reads (access=read) takes none of these, and a step with one of them
+  // doesn't take access=: the plan check refuses them together.
+  const NOT_WITH_ACCESS = ["verify", "attempts", "apply", "base", "mcp"];
+  const clashes = (k, has) => (k === "access" ? NOT_WITH_ACCESS.some((o) => has.has(o)) : NOT_WITH_ACCESS.includes(k) && has.has("access"));
 
   /// The option keys the step being typed (`typing`, typingAt's key) in plan `text` takes,
   /// as choices: `key=`, each with what it means, not those it has already. Choosing one
@@ -342,7 +346,7 @@ const planSuggest = (() => {
     const has = new Set(step.options.map((o) => o.slice(0, o.indexOf("="))).map((k) => ALIASES[k] ?? k));
     const all = planText.GRAMMAR.options;
     const keys = [...KEY_ORDER.filter((k) => all.includes(k)), ...all.filter((k) => !KEY_ORDER.includes(k) && !(k in ALIASES))];
-    return keys.filter((k) => planText.takesOption(step, k) && !has.has(k)).map((k) => ({
+    return keys.filter((k) => planText.takesOption(step, k) && !has.has(k) && !clashes(k, has)).map((k) => ({
       value: `${k}=`, keys: [`${k}=`], detail: meanings().options[k], reopen: true,
     }));
   }

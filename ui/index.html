@@ -3924,11 +3924,12 @@
         <p class="small" id="inbox-handler-approve-forbidden" hidden></p>
         <ul class="inbox-handler-actions" id="inbox-handler-actions" role="list" aria-labelledby="inbox-handler-actions-h"></ul>
         <p class="form-error field-error" id="inbox-handler-actions-error" role="alert"></p>
-        <fieldset class="field" id="inbox-handler-auto" aria-describedby="inbox-handler-auto-hint inbox-handler-auto-error">
+        <fieldset class="field" id="inbox-handler-auto" aria-describedby="inbox-handler-auto-hint inbox-handler-auto-away inbox-handler-auto-error">
           <legend>When auto acts</legend>
           <label class="check"><input type="radio" name="inbox-handler-auto" value="away" checked><span>Only while you are away</span></label>
           <label class="check"><input type="radio" name="inbox-handler-auto" value="always"><span>Always</span></label>
           <span class="muted small" id="inbox-handler-auto-hint">Away: while your Outlook automatic replies are on, as the stand-in reads them; otherwise auto asks you. Either way, approving on its own stays only in the repositories you opt in.</span>
+          <span class="muted small" id="inbox-handler-auto-away" hidden>This built-in handler acts on its own only while you are away, even at Always.</span>
           <p class="form-error field-error" id="inbox-handler-auto-error" role="alert"></p>
         </fieldset>
         <div class="field inbox-handler-rule" id="inbox-handler-legs" hidden>

@@ -60,7 +60,8 @@ use tokio::sync::Notify;
 use super::act::{self, Action};
 use super::assigned_work;
 use super::builtin::{
-    About, BuiltIn, Declined, Gathered, MAX_MATERIAL_CHARS, MAX_MATERIALS, Material, Ruled, Scope,
+    About, BuiltIn, Declined, Gathered, MAX_MATERIAL_CHARS, MAX_MATERIALS, Material, ReplyTo,
+    Ruled, Scope,
 };
 use super::follows::{self, Listener, Watched};
 use super::handlers::{ActionKind, Handler, Handlers, Policy};
@@ -575,7 +576,7 @@ impl Look<'_> {
         let own: &[ActionKind] = ruled.as_ref().map_or(&[], |ruled| &ruled.own);
         let offered = offered(&targets, own);
         let (mut proposals, mut dropped) = match &ruled {
-            Some(ruled) => rulings(ruled, &targets),
+            Some(ruled) => rulings(ruled, &items, &targets),
             None => (Vec::new(), Vec::new()),
         };
         let mut instructions = builtin.map(|builtin| builtin.instructions().trim().to_owned());
@@ -1056,41 +1057,56 @@ fn used_around(
 fn declined_run(mut run: Run, declined: &Declined, items: &[&Item], targets: &[Target]) -> Run {
     run.outcome = Outcome::Refused;
     run.why = declined.why.clone();
-    let Some(reply) = &declined.reply else {
-        return run;
-    };
-    let Some(item) = items.get(reply.to) else {
-        return run;
-    };
+    if let Some(reply) = &declined.reply
+        && let Some(proposal) = reply_proposal(reply, items, targets, Value::Null)
+    {
+        run.proposals.push(proposal);
+    }
+    run
+}
+
+/// The proposal of a built-in's own reply `reply` (see [`ReplyTo`]), in the Teams thread or
+/// the mail of the item of `items` it answers, by the policy of replying there in `targets`,
+/// where its own rules said it acts, `at` (see [`Proposal::at`]); none where replying there is
+/// off, for an item asked elsewhere, or for a reply that says nothing.
+fn reply_proposal(
+    reply: &ReplyTo,
+    items: &[&Item],
+    targets: &[Target],
+    at: Value,
+) -> Option<Proposal> {
+    let item = items.get(reply.to)?;
     let on = On::Item {
         source: item.source,
         id: item.id.clone(),
     };
-    let replying =
-        |action: &ActionKind| matches!(action, ActionKind::Reply | ActionKind::ReplyMail);
-    let found = targets
-        .iter()
-        .find(|target| target.on == on)
-        .and_then(|target| {
-            let (action, policy) = target.actions.iter().find(|(action, _)| replying(action))?;
-            Some((target, *action, *policy))
-        });
+    let (target, action, policy) =
+        targets
+            .iter()
+            .find(|target| target.on == on)
+            .and_then(|target| {
+                let (action, policy) = target
+                    .actions
+                    .iter()
+                    .find(|(action, _)| replying(*action))?;
+                Some((target, *action, *policy))
+            })?;
     let text = reply.text.trim();
-    if let Some((target, action, policy)) = found.filter(|_| !text.is_empty()) {
-        run.proposals.push(Proposal {
-            action,
-            target: target.what.clone(),
-            on: Some(on),
-            repo: target.repo.clone(),
-            policy,
-            title: None,
-            text: text.to_owned(),
-            at: Value::Null,
-            acted: None,
-            context: None,
-        });
+    if text.is_empty() {
+        return None;
     }
-    run
+    Some(Proposal {
+        action,
+        target: target.what.clone(),
+        on: Some(on),
+        repo: target.repo.clone(),
+        policy,
+        title: None,
+        text: text.to_owned(),
+        at,
+        acted: None,
+        context: None,
+    })
 }
 
 /// `targets` as the model is offered them, without the actions only a built-in's own rules
@@ -1117,10 +1133,13 @@ fn offered(targets: &[Target], own: &[ActionKind]) -> Vec<Target> {
 }
 
 /// The proposals a built-in's own rules made (see [`Ruled`]), each on the thing of `targets`
-/// it names, with the policy of its action there, at most [`MAX_PROPOSALS`]; those whose
-/// action is off there are dropped, saying why, after what its own rules left undone.
-fn rulings(ruled: &Ruled, targets: &[Target]) -> (Vec<Proposal>, Vec<String>) {
+/// it names, with the policy of its action there, then its own replies, each on the item of
+/// `items` it answers (see [`reply_proposal`]), at most [`MAX_PROPOSALS`]; those whose action
+/// is off there are dropped, saying why, after what its own rules left undone. Each says why
+/// it waits for the owner's sign-off when its own rules say one must (see [`Ruled::asks`]).
+fn rulings(ruled: &Ruled, items: &[&Item], targets: &[Target]) -> (Vec<Proposal>, Vec<String>) {
     let (mut proposals, mut dropped) = (Vec::new(), ruled.dropped.clone());
+    let asks = ruled.asks.as_deref();
     for ruling in &ruled.proposals {
         let on = On::Named {
             named: ruling.on.clone(),
@@ -1154,12 +1173,47 @@ fn rulings(ruled: &Ruled, targets: &[Target]) -> (Vec<Proposal>, Vec<String>) {
             policy,
             title: None,
             text: ruling.text.trim().to_owned(),
-            at: ruling.at.clone(),
+            at: asking(ruling.at.clone(), asks),
             acted: None,
             context: None,
         });
     }
+    for reply in &ruled.replies {
+        let what = items.get(reply.to).map_or_else(
+            || "a reply".to_owned(),
+            |_| format!("the reply to item {}", reply.to + 1),
+        );
+        let Some(proposal) = reply_proposal(reply, items, targets, asking(Value::Null, asks))
+        else {
+            dropped.push(format!(
+                "{what}: replying is off where it was asked, so nothing of it was drafted"
+            ));
+            continue;
+        };
+        if proposals.len() >= MAX_PROPOSALS {
+            dropped.push(format!(
+                "{what}: a run keeps at most {MAX_PROPOSALS} proposals"
+            ));
+            continue;
+        }
+        proposals.push(proposal);
+    }
     (proposals, dropped)
+}
+
+/// Where a built-in's own rules said a proposal acts, `at`, with why it waits for the owner's
+/// sign-off, `asks`, when it must (see [`policies::ASKS`]).
+fn asking(at: Value, asks: Option<&str>) -> Value {
+    let Some(why) = asks else {
+        return at;
+    };
+    let mut at = match at {
+        Value::Object(at) => at,
+        Value::Null => serde_json::Map::new(),
+        other => serde_json::Map::from_iter([("at".to_owned(), other)]),
+    };
+    at.insert(policies::ASKS.to_owned(), Value::String(why.to_owned()));
+    Value::Object(at)
 }
 
 /// What a handler's model is asked with.

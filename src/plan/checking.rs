@@ -429,6 +429,16 @@ pub(super) fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
     if !peer.capabilities.contains(&step.provider) {
         return Some(format!("{} doesn't serve {}", peer.name, step.provider));
     }
+    // A worker from before it would run a task that only reads with all the access it has.
+    if step.read_only && peer.older_than(crate::llm::READ_ONLY_SINCE) {
+        return Some(format!(
+            "{} runs v{}: it would run its task with all its access in the folder (v{} runs a \
+             task that only reads read-only)",
+            peer.name,
+            peer.version.as_deref().unwrap_or_default(),
+            crate::llm::READ_ONLY_SINCE
+        ));
+    }
     let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
     let Some(share) = peer.shares.iter().find(|s| s.name == folder) else {
         let shared: Vec<&str> = peer.shares.iter().map(|s| s.name.as_str()).collect();
@@ -2565,6 +2575,37 @@ ship after build pr #any:app",
                  needs full access"
             )
         );
+    }
+
+    /// Issue #2618: a step that only reads (`access=read`) goes only to a member whose release
+    /// runs its task read-only (v0.56.26 or later); an older one would run it with all the
+    /// access it has in the folder.
+    #[test]
+    fn a_step_that_only_reads_goes_only_to_a_member_that_runs_it_read_only() {
+        let mut worker = any_peer("worker", vec![Provider::Copilot], &["app"]);
+        worker.shares[0].access = Access::Full;
+        let step = Plan::parse("ask @worker:app access=read What does it do?")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert!(step.read_only);
+        for version in [None, Some("0.56.26"), Some("0.100.0")] {
+            worker.version = version.map(str::to_owned);
+            assert_eq!(unable(&step, &worker), None, "{version:?}");
+        }
+        worker.version = Some("0.56.25".into());
+        assert_eq!(
+            unable(&step, &worker).as_deref(),
+            Some(
+                "worker runs v0.56.25: it would run its task with all its access in the folder \
+                 (v0.56.26 runs a task that only reads read-only)"
+            )
+        );
+        let full = Plan::parse("ask @worker:app What does it do?")
+            .unwrap()
+            .steps
+            .remove(0);
+        assert_eq!(unable(&full, &worker), None);
     }
 
     #[test]
