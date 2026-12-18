@@ -6364,7 +6364,8 @@ ship after ok pr @alice:shop
   (not without it) still leaves its step unverified, whatever CI says.
 - **CI fixes in such a folder** run the work's quick checks, not the ones the folder's CI
   also runs: CI runs those again on the fix. When CI's log names failing tests, the round
-  also runs just those on the worker, as a check named `failing-tests`: Rust tests (cargo's
+  also runs just those on the worker, as a check named `failing-tests` (`failing-tests-2`
+  where the folder has a check of that name): Rust tests (cargo's
   `test <name> ... FAILED` and the claims gate's `TEST FAILED <id>`) through the folder's
   `cargo test` check (or plain `cargo test`), as `cargo test --locked -- <name>…`, and Node
   test files (`not ok N - <file>`, `✖ <file>`) as `node --test <file>…`. Only plain test
@@ -15921,10 +15922,12 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   ends, read from the round's or step's result ([a step or round without the checks
   tool](docs/troubleshooting.md#a-step-or-round-without-the-checks-tool)).
 - **The checks tool serves the checks it can** (issue #3052): a check whose name it can't
-  serve (a name has only letters, digits, `-`, `_` and `.`) no longer stops it at start. It
+  serve (a name has only letters, digits, `-`, `_` and `.`, at most 64 characters, and
+  doesn't start with `.`) no longer stops it at start. It
   serves the task's other checks, and its description, its answer to a call naming that
   check, and the step's or round's activity and result say which it left out and why. A
-  CI-fix round's own check of the failing tests is now named `failing-tests`, so its model
+  CI-fix round's own check of the failing tests is now named `failing-tests` (or
+  `failing-tests-2` where the folder has a check of that name), so its model
   runs it through the tool.
 - **Tests that clone a local repository run through the checks tool too** (Windows, issue
   #1940): a test whose setup runs `git clone` over a local path can't run in the model's

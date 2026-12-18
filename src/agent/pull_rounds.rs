@@ -850,6 +850,18 @@ fn declared_symbols(text: &str) -> HashSet<String> {
 /// [`crate::profile::validate_name`] takes, as the checks tool serves only such names (#3052).
 const FAILING_TESTS: &str = "failing-tests";
 
+/// The name a CI fix's round gives its run of the tests CI's log says failed:
+/// [`FAILING_TESTS`], or, where the folder or the round has a check of that name, the first
+/// `failing-tests-N` neither has, so that its checks tool, its checks and its results never
+/// take one for the other.
+fn failing_tests_name(share: &Share, names: &[String]) -> String {
+    let taken = |name: &str| share.checks.contains_key(name) || names.iter().any(|n| n == name);
+    std::iter::once(FAILING_TESTS.to_owned())
+        .chain((2..).map(|n| format!("{FAILING_TESTS}-{n}")))
+        .find(|name| !taken(name))
+        .expect("the folder has finitely many checks")
+}
+
 /// The tests a CI log says failed: Rust tests (from cargo's `test <name> ... FAILED` and the
 /// claims check's `TEST FAILED <id>`) and Node test files (`not ok N - <file>`, `✖ <file>`).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1141,8 +1153,9 @@ fn passed_in_ci_warning(check: &str, tests: &[String]) -> String {
 
 /// The checks of a CI fix's round that failed only in tests CI's own run passed, with those
 /// tests (issue #1301). A CI fix is judged by the tests CI's `log` names: once they pass here
-/// (its `failing-tests` check passed), a check whose `cargo test` output names every failure
-/// it reports (see [`cargo_test_failures`]) doesn't stop the round when none of those tests is
+/// (its check of them, `failing` ([`failing_tests_name`]), passed), a check whose `cargo test`
+/// output names every failure it reports (see [`cargo_test_failures`]) doesn't stop the round
+/// when none of those tests is
 /// one CI's log names, the log shows CI ran all its tests (see [`ci_ran_every_test`]), and
 /// the pull request's `head`, which CI ran on, has each test's function. Empty unless every
 /// failed check is such a check: a round with any other failure stops as before.
@@ -1150,16 +1163,17 @@ async fn passed_in_ci(
     wt: &Worktree,
     head: &str,
     log: &str,
+    failing: &str,
     results: &[CheckResult],
 ) -> Vec<(String, Vec<String>)> {
-    let failing_passed = results.iter().any(|r| r.name == FAILING_TESTS && r.passed);
+    let failing_passed = results.iter().any(|r| r.name == failing && r.passed);
     if !failing_passed || !ci_ran_every_test(log) {
         return Vec::new();
     }
     let ci_failing = failing_tests(log).cargo;
     let mut waived = Vec::new();
     for result in results.iter().filter(|r| !r.passed) {
-        if result.name == FAILING_TESTS || result.stop_reason().is_some() {
+        if result.name == failing || result.stop_reason().is_some() {
             return Vec::new();
         }
         let Some(tests) = cargo_test_failures(&result.output) else {
@@ -3258,7 +3272,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             _ => None,
         };
-        let failing_name = FAILING_TESTS.to_owned();
+        let failing_name = failing_tests_name(share, &names);
         let mut checks = names
             .iter()
             .map(|name| {
@@ -3812,9 +3826,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 // The tests CI's log names run first: while they fail, the folder's check
                 // named like the failed CI check, which runs them too, doesn't run.
                 let failing_first = usize::from(
-                    checks
-                        .first()
-                        .is_some_and(|(name, _)| name.as_str() == FAILING_TESTS),
+                    failing_command.is_some()
+                        && checks
+                            .first()
+                            .is_some_and(|(name, _)| **name == failing_name),
                 );
                 let (first, rest) = checks.split_at(failing_first);
                 let (checked, mut notes) = self
@@ -3894,7 +3909,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 // A CI fix is judged by CI's failing tests: a check that fails here only in
                 // tests CI's own run passed is left to CI, as a warning (issue #1301).
                 let waived = match work {
-                    PullTask::Ci(_, _, head) => passed_in_ci(wt, head, &ci_logs, &results).await,
+                    PullTask::Ci(_, _, head) => {
+                        passed_in_ci(wt, head, &ci_logs, &failing_name, &results).await
+                    }
                     _ => Vec::new(),
                 };
                 let blocks = |r: &CheckResult| {

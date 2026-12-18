@@ -8387,6 +8387,90 @@ fn a_ci_fix_s_model_runs_its_failing_tests_check_and_test_by_name_through_the_ch
     );
 }
 
+/// Review of #3052: where the folder has a check named `failing-tests` that the round runs too,
+/// the round's own check of the tests CI's log names is `failing-tests-2`. The checks tool
+/// runs each by its name, and the round runs and reports both.
+#[test]
+fn a_ci_fix_names_its_failing_tests_check_apart_from_a_folder_check_of_that_name() {
+    with_fake_gh(
+        "a_ci_fix_names_its_failing_tests_check_apart_from_a_folder_check_of_that_name",
+        async |gh| {
+            // Its checks wait for this home's check slots, not the machine's.
+            let home = tempfile::tempdir().unwrap();
+            // SAFETY: this test runs alone in its own process, before its agents start.
+            unsafe { std::env::set_var("PROOFKIN_HOME", home.path()) };
+            let mut f = Fixture::build(
+                gh,
+                Mode::RoundChecks,
+                Vec::new(),
+                None,
+                None,
+                None,
+                |worker, _| {
+                    worker.task_checks = Some(env!("CARGO_BIN_EXE_proofkin").into());
+                    let root = worker.worktrees_dir.parent().unwrap().to_owned();
+                    let mut checks = worker.shares.get("app").unwrap().checks.clone();
+                    checks.insert(
+                        "failing-tests".into(),
+                        round_check(&root, "folder-failing-tests"),
+                    );
+                    worker.shares.set_checks("app", checks).unwrap();
+                    worker
+                        .shares
+                        .set_pull_request_checks("app", &["failing-tests".into(), "test".into()])
+                        .unwrap();
+                },
+            )
+            .await;
+            f.fail_ci_in_a_node_test();
+            *f.reviewer.checks.lock().unwrap() = vec![
+                "failing-tests-2".into(),
+                "fmt".into(),
+                "failing-tests".into(),
+                "test".into(),
+            ];
+            *f.reviewer.tool_checks.lock().unwrap() =
+                vec!["failing-tests-2".into(), "failing-tests".into()];
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let said = f.reviewer.tool_said.lock().unwrap().clone();
+            let [listed, synthetic, folder] = said.as_slice() else {
+                panic!("the tool listed its checks and ran two: {said:?}");
+            };
+            let listed: Vec<String> = serde_json::from_str(listed).unwrap();
+            assert!(
+                ["failing-tests-2", "failing-tests", "fmt", "test"]
+                    .iter()
+                    .all(|name| listed.iter().any(|l| l == name)),
+                "{listed:?}"
+            );
+            assert!(
+                synthetic.starts_with("check failing-tests-2 passed"),
+                "{synthetic}"
+            );
+            assert!(folder.starts_with("check failing-tests passed"), "{folder}");
+            // The tool and the round each ran the Node test file CI's log names (which logs
+            // itself as `failing-tests`) and the folder's own check once.
+            let ran = f.round_checks_on("valid CI fix 1");
+            for name in ["failing-tests", "folder-failing-tests"] {
+                assert_eq!(
+                    ran.iter().filter(|(n, _)| n == name).count(),
+                    2,
+                    "{name}: {ran:?}"
+                );
+            }
+            let comments = f.ci_comments();
+            assert!(
+                comments[0]
+                    .contains("Checks passed: `failing-tests-2`, `fmt`, `failing-tests`, `test`."),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
 /// What `cargo test` ends with when `test` failed in its target, as a check keeps it.
 fn cargo_test_failed(test: &str) -> String {
     format!(

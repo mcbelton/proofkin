@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "FAILING-TESTS-NAME-APART-3052",
+      "area": "pull-requests",
+      "claim": "A CI-fix round's own check of the failing tests CI's log names never shares its name with a folder check (issue #3052): where the folder has a check named failing-tests, the round's is failing-tests-2 (or the first failing-tests-N the folder doesn't have), and the checks tool, the round's checks, its results and its comment run and report each by its own name.",
+      "tests": [
+        "pull_reviews::a_ci_fix_names_its_failing_tests_check_apart_from_a_folder_check_of_that_name"
+      ]
+    }
+  ]
+}
