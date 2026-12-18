@@ -54,9 +54,11 @@
   <script src="/factory-share.js?v={{version}}" defer></script>
   <script src="/connect.js?v={{version}}" defer></script>
   <script src="/tunnel.js?v={{version}}" defer></script>
+  <script src="/devices.js?v={{version}}" defer></script>
   <script src="/standin.js?v={{version}}" defer></script>
   <script src="/standin-setup.js?v={{version}}" defer></script>
   <script src="/inbox.js?v={{version}}" defer></script>
+  <script src="/settings-history.js?v={{version}}" defer></script>
   <script src="/settings.js?v={{version}}" defer></script>
   <script src="/start.js?v={{version}}" defer></script>
 </head>
@@ -876,6 +878,11 @@
       <label for="settings-search">Find a setting</label>
       <input type="search" id="settings-search" autocomplete="off" spellcheck="false" aria-describedby="settings-search-hint">
       <p class="muted small" id="settings-search-hint">Type part of a setting's name or of what it does, such as GitHub or budget. Escape clears it.</p>
+      <label class="check">
+        <input type="checkbox" id="settings-modified" aria-describedby="settings-modified-hint">
+        <span>Modified only</span>
+      </label>
+      <p class="muted small" id="settings-modified-hint">Shows only the settings with a value of their own that differs from what they inherit or their default; each such value has its own Reset.</p>
       <p class="small" id="settings-search-status" role="status"></p>
     </div>
     <div class="settings-body">
@@ -1195,7 +1202,13 @@
             <div class="card-head"><h3 id="setting-ci-checks-h">Where CI's checks run</h3></div>
             <div class="setting-about"></div>
             <span id="plan-checks-control"></span>
+            <p id="plan-checks-origin"></p>
             <p class="muted small setting-what" id="plan-checks-hint">Where steps whose work goes to a pull request run the checks the folder's pull request CI also runs: on the worker, left to that CI, or whichever finished them faster. A plan's <code>checks:</code> line overrides it.</p>
+            <div id="plan-checks-folders" hidden>
+              <h4 class="small" id="plan-checks-folders-h">Each folder</h4>
+              <ul class="checks-folders" id="plan-checks-folder-list" aria-labelledby="plan-checks-folders-h"></ul>
+              <p class="muted small">A folder inherits the place above unless you set its own here; its Reset makes it inherit again.</p>
+            </div>
             <p class="form-error" id="plan-checks-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-without-ci-h" data-setting="without-ci">
@@ -1377,6 +1390,7 @@
             </div>
             <div class="setting-about"></div>
             <div id="standin"><p class="muted small">Loading…</p></div>
+            <div class="settings-history-line" id="standin-history" data-history="standin." data-history-name="the stand-in's settings" hidden></div>
             <p class="form-error field-error" id="standin-card-error" role="alert"></p>
             <button type="button" class="btn small" id="standin-try-open" data-icon="chat">Try a question…</button>
             <div class="standin-part standin-messages">
@@ -1493,6 +1507,12 @@
                         <div id="tunnel"></div>
                         <p class="form-error" id="tunnel-error" role="alert"></p>
                       </section>
+          <section class="card setting" aria-labelledby="setting-devices-h" data-setting="devices">
+            <div class="card-head"><h3 id="setting-devices-h">Signed-in devices</h3></div>
+            <div class="setting-about"></div>
+            <div id="devices"><p class="muted small">Loading…</p></div>
+            <p class="form-error" id="devices-error" role="alert"></p>
+          </section>
         </section>
         <section class="settings-section" id="settings-tools" aria-labelledby="settings-tools-h">
           <h2 id="settings-tools-h" tabindex="-1">Tools and MCP servers</h2>
@@ -4302,6 +4322,20 @@
       </div>
       <p class="muted small" id="activity-desc"></p>
       <div class="activity-view" id="activity-body" tabindex="-1"></div>
+    </div>
+  </dialog>
+
+  <dialog id="settings-history-dialog" class="wide" aria-labelledby="settings-history-h" aria-describedby="settings-history-desc">
+    <div class="dialog-body">
+      <div class="card-head">
+        <h2 id="settings-history-h" tabindex="-1">History</h2>
+        <span class="head-actions">
+          <button type="button" class="btn small" id="settings-history-close" data-icon="close">Close</button>
+        </span>
+      </div>
+      <p class="muted small" id="settings-history-desc"></p>
+      <p class="form-error" id="settings-history-error" role="alert"></p>
+      <ol class="settings-history-list" id="settings-history-list" aria-labelledby="settings-history-h"></ol>
     </div>
   </dialog>
 

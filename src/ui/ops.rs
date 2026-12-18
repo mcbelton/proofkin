@@ -326,7 +326,7 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
         &peers,
         &squads,
         &skills,
-        profile.config.plan_checks,
+        &|folder| profile.config.plan_checks_in(folder),
         tracker_repo.as_deref(),
     ));
     // Its steps that change a shared doc their repository's branch doesn't have (#2487).

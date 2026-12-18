@@ -1442,13 +1442,13 @@ impl Linked {
         peers: &[PeerInfo],
         squads: &SquadStore,
         skills: &Skills,
-        default_checks: PlanChecks,
+        checks_in: &dyn Fn(Option<&str>) -> PlanChecks,
         tracker: Option<&str>,
     ) -> Vec<Problem> {
         let Ok(plan) = Plan::parse(text) else {
             return Vec::new();
         };
-        let mut found = self.departures_marked(&plan, peers, squads, skills, default_checks);
+        let mut found = self.departures_marked(&plan, peers, squads, skills, checks_in);
         found.extend(
             self.missing_pull_problems(&plan, text, peers, squads)
                 .into_iter()
@@ -1729,8 +1729,8 @@ impl Linked {
     /// (`model=`, `effort=`), its plan's (`model:`, `effort:`) or the model its agent sets
     /// (`agent=`, one of the agents of `skills`, see [`names_model`]), where they give kinds of
     /// work their own (`models:`), with a fix for each kind; the plan's checks running
-    /// elsewhere than their `checks:` says (with no `checks:` line, where the profile's
-    /// `default_checks` runs them); and a change (see [`changes`]) of more or fewer steps than
+    /// elsewhere than their `checks:` says (with no `checks:` line, where `checks_in` says the
+    /// profile runs them for each step's folder); and a change (see [`changes`]) of more or fewer steps than
     /// their `steps:`. Their `wait:` is in [`Self::overlap_problems`]. A step off their squad
     /// is offered **Run on #squad:folder**, which moves each such step of the folder there
     /// (one that falls back to another squad stays: it has no such fix), where the plan still
@@ -1741,9 +1741,9 @@ impl Linked {
         peers: &[PeerInfo],
         squads: &SquadStore,
         skills: &Skills,
-        default_checks: PlanChecks,
+        checks_in: &dyn Fn(Option<&str>) -> PlanChecks,
     ) -> Vec<Problem> {
-        self.departures_marked(plan, peers, squads, skills, default_checks)
+        self.departures_marked(plan, peers, squads, skills, checks_in)
             .into_iter()
             .map(|(problem, _)| problem)
             .collect()
@@ -1756,7 +1756,7 @@ impl Linked {
         peers: &[PeerInfo],
         squads: &SquadStore,
         skills: &Skills,
-        default_checks: PlanChecks,
+        checks_in: &dyn Fn(Option<&str>) -> PlanChecks,
     ) -> Vec<(Problem, bool)> {
         let warn = |step: Option<&str>, message: String, fixes: Vec<Fix>| Problem {
             step: step.map(str::to_owned),
@@ -1918,7 +1918,20 @@ impl Linked {
             && let Some(mode) = modes.first().copied()
             && let Some(wanted) = PlanChecks::parse(mode)
         {
-            let runs = plan.checks.unwrap_or(default_checks);
+            let runs = match plan.checks {
+                Some(runs) => runs,
+                // Each step runs them as the profile says for its folder.
+                None => plan
+                    .steps
+                    .iter()
+                    .filter(|step| {
+                        self.of_step(step, peers, squads)
+                            .is_some_and(|r| r.conventions.checks.is_some())
+                    })
+                    .map(|step| checks_in(step.share.as_deref()))
+                    .find(|&runs| runs != wanted)
+                    .unwrap_or(wanted),
+            };
             if runs != wanted {
                 let now = match plan.checks {
                     Some(_) => format!(
@@ -2617,7 +2630,7 @@ mod tests {
             .unwrap();
         let departures = |text: &str| {
             let plan = Plan::parse(text).unwrap();
-            linked.departures(&plan, &[], &squads, &skills, PlanChecks::Local)
+            linked.departures(&plan, &[], &squads, &skills, &|_| PlanChecks::Local)
         };
         let own = "a @w1:app model=gpt-5.5 Write the docs\n\
                    b @w1:app effort=low Fix the parser\n\
@@ -2923,7 +2936,7 @@ mod tests {
         let skills = Skills::new(dir.path().join("skills"));
         let departures = |text: &str| {
             let plan = Plan::parse(text).unwrap();
-            linked.departures(&plan, &[], &squads, &skills, PlanChecks::Local)
+            linked.departures(&plan, &[], &squads, &skills, &|_| PlanChecks::Local)
         };
 
         let followed = "checks: ci\n\
@@ -2992,6 +3005,22 @@ mod tests {
             "its change has 2 steps (fix, ship), but the plan conventions of app (acme/app) give \
              a change 3 to 4 steps (steps: 3-4)"
         );
+        // Where the profile runs the checks of folder app in CI, as the conventions say, though
+        // its other folders' on the worker, a plan without a checks: line follows them.
+        let plan =
+            Plan::parse("fix @w1:app verify=test Change src/parser.rs\nship after fix pr @w1:app")
+                .unwrap();
+        let in_folder = |folder: Option<&str>| match folder {
+            Some("app") => PlanChecks::Ci,
+            _ => PlanChecks::Local,
+        };
+        let departed = linked.departures(&plan, &[], &squads, &skills, &in_folder);
+        assert!(
+            departed
+                .iter()
+                .all(|p| !p.message.ends_with("(checks: ci)")),
+            "{departed:#?}"
+        );
 
         let overlap = Overlap {
             files: vec!["src/parser.rs".into()],
@@ -3058,7 +3087,8 @@ mod tests {
         let (linked, squads) = proofkin_conventions();
         let dir = tempfile::tempdir().unwrap();
         let skills = Skills::new(dir.path().join("skills"));
-        let check = |text: &str| linked.check(text, &[], &squads, &skills, PlanChecks::Local, None);
+        let check =
+            |text: &str| linked.check(text, &[], &squads, &skills, &|_| PlanChecks::Local, None);
         let text = "// 1 wave: #2805\nkind: bug\n\
                     do #any:proofkin issue=#2805 Boss calls update-branch on a pull request the \
                     owner already merged. It should stop.";
@@ -3179,7 +3209,8 @@ mod tests {
         let (linked, squads) = proofkin_conventions();
         let dir = tempfile::tempdir().unwrap();
         let skills = Skills::new(dir.path().join("skills"));
-        let check = |text: &str| linked.check(text, &[], &squads, &skills, PlanChecks::Ci, None);
+        let check =
+            |text: &str| linked.check(text, &[], &squads, &skills, &|_| PlanChecks::Ci, None);
         let apart = "checks: ci\n\
                      a #devboxes:proofkin verify=fmt,clippy Change src/a.rs\n\
                      b #devboxes:proofkin verify=fmt,clippy Change src/b.rs\n\
@@ -3243,7 +3274,7 @@ mod tests {
         let squad_fixes = |text: &str| {
             let plan = Plan::parse(text).unwrap();
             linked
-                .departures(&plan, &[], &squads, &skills, PlanChecks::Local)
+                .departures(&plan, &[], &squads, &skills, &|_| PlanChecks::Local)
                 .into_iter()
                 .filter(|p| p.message.ends_with("(squad: devs)"))
                 .map(|p| p.fixes.len())
@@ -3293,10 +3324,10 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let skills = Skills::new(dir.path().join("skills"));
-        let departures = linked.departures(&plan, &[], &squads, &skills, PlanChecks::Local);
+        let departures = linked.departures(&plan, &[], &squads, &skills, &|_| PlanChecks::Local);
         assert_eq!(departures, Vec::new());
         let unapplied = Plan::parse(text).unwrap();
-        let departed = linked.departures(&unapplied, &[], &squads, &skills, PlanChecks::Local);
+        let departed = linked.departures(&unapplied, &[], &squads, &skills, &|_| PlanChecks::Local);
         assert_eq!(
             departed[0].fixes,
             [Fix {
@@ -3337,7 +3368,7 @@ mod tests {
         assert_eq!(plan.steps[1].target, Target::Squad("devs".into()));
         let dir = tempfile::tempdir().unwrap();
         let skills = Skills::new(dir.path().join("skills"));
-        let departures = linked.departures(&plan, &[], &squads, &skills, PlanChecks::Local);
+        let departures = linked.departures(&plan, &[], &squads, &skills, &|_| PlanChecks::Local);
         assert!(
             departures
                 .iter()

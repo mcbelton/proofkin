@@ -5039,7 +5039,208 @@ async fn the_twenty_first_ui_session_evicts_the_least_recently_used_not_the_olde
     agent.shutdown().await;
 }
 
-/// Waits until the profile's `tasks.json` keeps `want` (each task's "id:status").
+const EDGE_ON_WINDOWS: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+     (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+const SAFARI_ON_IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) \
+     AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+
+/// A tab's session made with the link by a browser that says it is `user_agent`.
+async fn device_session(port: u16, link: &str, user_agent: &str) -> String {
+    let host = format!("127.0.0.1:{port}");
+    let headers = [("User-Agent", user_agent)];
+    let res = request_with(
+        port,
+        "POST",
+        "/api/session",
+        &host,
+        Some(link),
+        None,
+        &headers,
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    res.json()["session"].as_str().unwrap().to_owned()
+}
+
+/// `GET /api/devices` as `token`: the devices signed in.
+async fn signed_in_devices(port: u16, token: &str) -> Vec<Value> {
+    let host = format!("127.0.0.1:{port}");
+    let res = request(port, "GET", "/api/devices", &host, Some(token), None).await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert!(res.headers.contains("cache-control: no-store"));
+    res.json()["devices"].as_array().unwrap().clone()
+}
+
+/// Waits a few seconds, well under the 15 s keepalive, for a live stream to close.
+async fn closes_at_once(mut events: Lines<BufReader<TcpStream>>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.next_line().await.unwrap_or(None).is_some() {}
+    })
+    .await
+    .expect("the revoked device's live stream closes at once, not at its next keepalive");
+}
+
+/// Settings › Remote access lists each signed-in device (#2622): its name in our words from
+/// its browser, first and last seen, how it signed in, and which one asks; never a token or
+/// the hash kept for it.
+#[tokio::test]
+async fn the_devices_list_names_each_signed_in_device_and_marks_the_one_asking() {
+    use sha2::{Digest, Sha256};
+
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let laptop = device_session(port, &link, EDGE_ON_WINDOWS).await;
+    let phone = device_session(port, &link, SAFARI_ON_IPHONE).await;
+    let unnamed = new_ui_session(port, &link).await;
+
+    let devices = signed_in_devices(port, &phone).await;
+    assert_eq!(devices.len(), 3, "{devices:?}");
+    let named = |name: &str| {
+        devices
+            .iter()
+            .find(|device| device["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in {devices:?}"))
+            .clone()
+    };
+    let iphone = named("Safari on iPhone");
+    assert_eq!(iphone["this_device"], true);
+    assert_eq!(iphone["signed_in"], json!({ "with": "link" }));
+    let first = iphone["first_seen_ms"].as_u64().unwrap();
+    assert!(first > 0 && iphone["last_seen_ms"].as_u64().unwrap() >= first);
+    assert_eq!(named("Edge on Windows")["this_device"], false);
+    assert_eq!(named("Unknown device")["this_device"], false);
+    let ids: std::collections::HashSet<_> = devices.iter().map(|d| d["id"].clone()).collect();
+    assert_eq!(ids.len(), 3, "each device has its own id");
+    let text = Value::Array(devices.clone()).to_string();
+    for token in [&laptop, &phone, &unnamed, &link] {
+        let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(token.as_bytes()));
+        assert!(!text.contains(token.as_str()) && !text.contains(&hash));
+    }
+    assert!(
+        !text.contains("Mozilla"),
+        "the User-Agent itself is never shown"
+    );
+
+    // The most recently seen first; the link itself is no device.
+    assert_eq!(
+        signed_in_devices(port, &laptop).await[0]["name"],
+        "Edge on Windows"
+    );
+    let by_link = signed_in_devices(port, &link).await;
+    assert_eq!(by_link.len(), 3);
+    assert!(by_link.iter().all(|device| device["this_device"] == false));
+    agent.shutdown().await;
+}
+
+/// Revoke ends a device's session on the server at once (#2622): its next request is
+/// refused, its open live stream closes without waiting for a keepalive, and the device that
+/// asked stays signed in.
+#[tokio::test]
+async fn revoking_a_device_refuses_its_next_request_and_closes_its_live_stream() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let laptop = device_session(port, &link, EDGE_ON_WINDOWS).await;
+    let phone = device_session(port, &link, SAFARI_ON_IPHONE).await;
+    let state =
+        async |token: &str| request(port, "GET", "/api/state", &host, Some(token), None).await;
+    assert_eq!(state(&phone).await.status, 200);
+    let stream = ui_events(port, "/api/events", &phone).await;
+    let devices = signed_in_devices(port, &laptop).await;
+    let id = devices
+        .iter()
+        .find(|device| device["name"] == "Safari on iPhone")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let path = format!("/api/devices/{id}");
+    let revoked = request(port, "DELETE", &path, &host, Some(&laptop), None).await;
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    assert_eq!(revoked.json()["revoked"], 1);
+    closes_at_once(stream).await;
+    assert_eq!(
+        state(&phone).await.status,
+        401,
+        "the revoked device is refused"
+    );
+    let again = ui_events_refused(port, &phone).await;
+    assert_eq!(again, 401, "and can't open a new live stream");
+
+    assert_eq!(
+        state(&laptop).await.status,
+        200,
+        "the device asking stays in"
+    );
+    let left = signed_in_devices(port, &laptop).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["name"], "Edge on Windows");
+    let gone = request(port, "DELETE", &path, &host, Some(&laptop), None).await;
+    assert_eq!(gone.status, 404);
+    assert!(gone.json()["error"].is_string());
+    agent.shutdown().await;
+}
+
+/// The status of a live stream `/api/events` opened with `token`.
+async fn ui_events_refused(port: u16, token: &str) -> u16 {
+    let host = format!("127.0.0.1:{port}");
+    let path = format!("/api/events?token={token}");
+    request(port, "GET", &path, &host, None, None).await.status
+}
+
+/// Revoke all others ends every session but the asking device's (#2622): the others' next
+/// requests are refused and their live streams close, and the asking device stays signed in.
+#[tokio::test]
+async fn revoking_all_others_keeps_the_asking_device_signed_in_and_refuses_the_rest() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, link) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let laptop = device_session(port, &link, EDGE_ON_WINDOWS).await;
+    let phone = device_session(port, &link, SAFARI_ON_IPHONE).await;
+    let tablet = new_ui_session(port, &link).await;
+    let state =
+        async |token: &str| request(port, "GET", "/api/state", &host, Some(token), None).await;
+    let stream = ui_events(port, "/api/events", &tablet).await;
+
+    let revoked = request(
+        port,
+        "POST",
+        "/api/devices/revoke-others",
+        &host,
+        Some(&laptop),
+        None,
+    )
+    .await;
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    assert_eq!(revoked.json()["revoked"], 2);
+    closes_at_once(stream).await;
+    assert_eq!(state(&phone).await.status, 401);
+    assert_eq!(state(&tablet).await.status, 401);
+    assert_eq!(
+        state(&laptop).await.status,
+        200,
+        "the asking device stays in"
+    );
+    let left = signed_in_devices(port, &laptop).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["this_device"], true);
+
+    // With none left to sign out, nothing changes.
+    let none = request(
+        port,
+        "POST",
+        "/api/devices/revoke-others",
+        &host,
+        Some(&laptop),
+        None,
+    )
+    .await;
+    assert_eq!(none.json()["revoked"], 0);
+    assert_eq!(state(&laptop).await.status, 200);
+    agent.shutdown().await;
+}
+
 async fn wait_kept(path: &std::path::Path, want: &str) {
     let kept = || {
         std::fs::read(path)
@@ -8832,6 +9033,80 @@ async fn the_tasks_checks_setting_defaults_to_local_and_persists_each_mode() {
         .await;
     assert_eq!(invalid.status, 400, "{}", invalid.body);
     assert!(invalid.json()["error"].is_string());
+    assert_eq!(
+        profile.reload().unwrap().config.plan_checks,
+        PlanChecks::Local
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// #2622: a folder can have its own Where CI's checks run (`PUT /api/plans/checks` with a
+/// `folder`), which its steps take over the profile's; each folder says whether it is set for
+/// it or inherited, and Reset (`POST /api/plans/checks/reset`) removes a folder's own, or gives
+/// the profile's its default.
+#[tokio::test]
+async fn a_folder_can_have_its_own_checks_setting_and_reset_makes_it_inherit_again() {
+    use proofkin::profile::PlanChecks;
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let (path, reset) = ("/api/plans/checks", "/api/plans/checks/reset");
+    let folder = |shown: &Value, name: &str| -> Value {
+        let folders = shown["folders"].as_array().unwrap();
+        let found = folders.iter().find(|f| f["folder"] == name);
+        found.cloned().unwrap_or(Value::Null)
+    };
+    let fresh = page.call("GET", path, None).await.json();
+    assert_eq!(fresh["origin"]["shown"], "Default: local", "{fresh}");
+
+    let ci = page.call("PUT", path, Some(json!({ "mode": "ci" }))).await;
+    assert_eq!(ci.status, 200, "{}", ci.body);
+    let own = json!({ "mode": "local", "folder": "app" });
+    let set = page.call("PUT", path, Some(own)).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let shown = set.json();
+    assert_eq!(shown["mode"], "ci", "the profile's stays");
+    let app = folder(&shown, "app");
+    assert_eq!(app["mode"], "local", "{shown}");
+    assert_eq!(
+        (&app["origin"]["source"], &app["origin"]["shown"]),
+        (&json!("set"), &json!("Set for this folder"))
+    );
+    assert_eq!(
+        (&app["origin"]["fallback"], &app["origin"]["modified"]),
+        (&json!("ci"), &json!(true))
+    );
+    let config = profile.reload().unwrap().config;
+    assert_eq!(config.plan_checks_in(Some("app")), PlanChecks::Local);
+    assert_eq!(config.plan_checks_in(Some("other")), PlanChecks::Ci);
+    let bad = json!({ "mode": "ci", "folder": "../x" });
+    let refused = page.call("PUT", path, Some(bad)).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(refused.json()["error"].is_string());
+
+    let back = page
+        .call("POST", reset, Some(json!({ "folder": "app" })))
+        .await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(
+        folder(&back.json(), "app"),
+        Value::Null,
+        "no longer its own"
+    );
+    assert!(
+        profile
+            .reload()
+            .unwrap()
+            .config
+            .plan_checks_folders
+            .is_empty()
+    );
+    let back = page.call("POST", reset, Some(json!({}))).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(back.json()["mode"], "local");
+    assert_eq!(back.json()["origin"]["source"], "default");
     assert_eq!(
         profile.reload().unwrap().config.plan_checks,
         PlanChecks::Local
@@ -17592,9 +17867,11 @@ async fn the_page_follows_the_ux_guidelines() {
         "/factory-share.js",
         "/connect.js",
         "/tunnel.js",
+        "/devices.js",
         "/standin.js",
         "/standin-setup.js",
         "/inbox.js",
+        "/settings-history.js",
         "/settings.js",
         "/develop.js",
         "/docs.js",
@@ -22185,6 +22462,17 @@ fn the_layout_controls_are_buttons_that_change_show_and_save_the_layout() {
     layout_cases("page");
 }
 
+/// Settings says where each overridable value comes from (#2622): Where CI's checks run and each
+/// folder's, each allowlist grant and each Inbox handler's policy in each repository show their
+/// default, "Set for this …" with what Reset gives them and a Modified badge, or "Inherited from
+/// …"; each set one has its own Reset, applied at once when it lowers what is allowed and asked
+/// first, naming the effect, when it raises it, with focus kept on its line; Modified only shows
+/// just the modified settings, with a search too, and says how many or that none is.
+#[test]
+fn settings_say_where_each_value_comes_from_reset_each_one_and_filter_the_modified() {
+    settings_cases("origins");
+}
+
 /// Runs one part of the Settings page's cases (tests/settings.test.cjs) in node, on
 /// ui/index.html, ui/settings.js and the parts of ui/app.js and the other scripts it shows.
 fn settings_cases(part: &str) {
@@ -22328,6 +22616,17 @@ fn settings_show_each_repositorys_github_event_subscription_or_why_it_looks() {
     settings_cases("events");
 }
 
+/// Issue #2622: Settings › Remote access › Signed-in devices, read as Settings opens, lists each
+/// device the agent gives with its name, how it signed in and when it was first and last seen,
+/// "This device" marked and without a Revoke. Revoke on another and Revoke all others each ask
+/// first (on Cancel, naming the device or how many), are busy while they send, and then the list
+/// shows what the agent says is left, not only a hidden row; a refusal shows under it in the
+/// agent's words, and Revoke all others leaves this device (tests/settings.test.cjs devices).
+#[test]
+fn settings_list_the_signed_in_devices_and_revoke_one_or_all_others_keeping_this_one() {
+    settings_cases("devices");
+}
+
 /// Issue #2670: a setting's button while it saves (automatic resumes, Pause, the CI's checks
 /// menu) is aria-disabled, not disabled, keeps its focus, even in the button drawn again, says
 /// "Saving…" (the menu named so too), sends nothing on a second click, and is as it was once
@@ -22442,6 +22741,19 @@ fn the_merging_card_lists_the_steps_waiting_for_the_base_branchs_rules_and_the_m
 #[test]
 fn confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_before_discarding() {
     settings_cases("dialogs");
+}
+
+/// Issue #2622: an Inbox handler's card, the stand-in's card and each allowlisted peer say who
+/// last changed them, when and from where ("Changed by you yesterday, 09:00 · web UI"), read
+/// when Settings opens and again only after the setting changes. History… lists the kept
+/// changes newest first with their values before and after; Restore previous value is offered
+/// only while a change still holds, otherwise the dialog says why. A restore is busy while it
+/// runs, confirms as you when the agent asks, asks first before giving another person's peer
+/// a shell, shows a refusal inline in the server's words and reloads the list, and on success
+/// updates the card's line.
+#[test]
+fn settings_show_each_settings_last_change_and_restore_its_previous_value() {
+    settings_cases("history");
 }
 
 /// Runs one part of the peer approval cases (tests/peer-approvals.test.cjs) in node, on
@@ -28457,6 +28769,102 @@ async fn the_allowlist_shows_a_peers_usage_and_sets_its_caps() {
     agent.shutdown().await;
 }
 
+/// #2622: each allowlist entry says where each of its grants comes from: the default for its
+/// kind of peer until Change… sets it otherwise, then set for that peer and modified, with
+/// the default its Reset gives it. Reset (`POST /api/trust/{id}/reset`) gives one grant its
+/// default and leaves the others; the activity says so, and an unknown peer or setting is
+/// refused.
+#[tokio::test]
+async fn an_allowlist_entry_says_where_its_grants_come_from_and_reset_gives_one_its_default() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "boss").await;
+    let call = |method: &'static str, path: &str, body: Value| {
+        let (token, path) = (token.clone(), path.to_owned());
+        async move { call_ui(port, Some(&token), method, &path, body).await }
+    };
+    let bob = SecretKey::generate().public();
+    let allow = json!({ "ticket": bob.to_string(), "name": "bob" });
+    let added = call("POST", "/api/trust", allow).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let entry = || async {
+        let state = call("GET", "/api/state", Value::Null).await.json();
+        state["trusted"][0].clone()
+    };
+    let fresh = entry().await;
+    let origins = &fresh["origins"];
+    for setting in [
+        "tasks_per_hour",
+        "access",
+        "shares",
+        "can_upgrade",
+        "can_control",
+    ] {
+        let origin = &origins[setting];
+        assert_eq!(origin["source"], "default", "{setting}: {origins}");
+        assert_eq!(origin["modified"], false, "{setting}");
+        assert_eq!(origin["value"], origin["fallback"], "{setting}");
+    }
+    let default_tasks = origins["tasks_per_hour"]["fallback"].clone();
+
+    // Change… sets its tasks an hour and folders: those are set for bob, the rest aren't.
+    let change = json!({ "delegate": true, "shares": [], "access": "read-only",
+                         "tasks_per_hour": 1 });
+    let changed = call("PUT", &format!("/api/trust/{bob}"), change).await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let origins = entry().await["origins"].clone();
+    for setting in ["tasks_per_hour", "shares"] {
+        let origin = &origins[setting];
+        assert_eq!(
+            (&origin["source"], &origin["level"], &origin["modified"]),
+            (&json!("set"), &json!("peer"), &json!(true)),
+            "{setting}: {origins}"
+        );
+        assert_eq!(origin["shown"], "Set for this peer");
+    }
+    assert_eq!(origins["shares"]["fallback"], json!(["data"]));
+    assert_eq!(origins["access"]["source"], "default");
+
+    // Reset gives the tasks an hour its default, and leaves the folders.
+    let reset = format!("/api/trust/{bob}/reset");
+    let back = call("POST", &reset, json!({ "setting": "tasks_per_hour" })).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    let answer = back.json();
+    assert_eq!(answer["name"], "bob");
+    assert_eq!(answer["origins"]["tasks_per_hour"]["source"], "default");
+    let now = entry().await;
+    assert_eq!(now["tasks_per_hour"], default_tasks);
+    assert_eq!(now["origins"]["shares"]["source"], "set");
+    assert_eq!(now["shares"], json!([]));
+    let state = call("GET", "/api/state", Value::Null).await.json();
+    let said = state["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|i| i["kind"] == "system")
+        .and_then(|i| i["text"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        said.starts_with("Reset tasks_per_hour for bob to its default"),
+        "{said}"
+    );
+    let back = call("POST", &reset, json!({ "setting": "shares" })).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(entry().await["shares"], json!(["data"]));
+
+    // An unknown setting or peer is refused, and changes nothing.
+    let wrong = call("POST", &reset, json!({ "setting": "name" })).await;
+    assert_eq!(wrong.status, 400, "{}", wrong.body);
+    assert!(wrong.json()["error"].is_string());
+    let stranger = SecretKey::generate().public();
+    let unknown = format!("/api/trust/{stranger}/reset");
+    let refused = call("POST", &unknown, json!({ "setting": "access" })).await;
+    assert_eq!(refused.status, 404, "{}", refused.body);
+    assert_eq!(refused.json()["error"], "not on the allowlist");
+    agent.shutdown().await;
+}
+
 /// The allowlist holds a Microsoft 365 grant to the CLI's rules but says what is wrong in the
 /// dialog's words, without the CLI's flags: it takes label names only, so `unknown` (content
 /// with no label information), `off` (which isn't read as `--m365 off`, alone or among other
@@ -28547,12 +28955,14 @@ impl Permissions for FixedGithub {
 /// changing a peer's folders to include one, needs the GitHub account the peer proved to
 /// read the repository, as a fake GitHub says: otherwise it is refused with why and the
 /// allowlist stays as it was. The owner's own peers aren't checked, and a peer whose
-/// account can only read gets the folder read-only, as the activity says.
+/// account can only read gets the folder read-only, as the activity says. Reset of a peer's
+/// folders (#2622) is checked the same way.
 #[tokio::test]
 async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account_can_read_it() {
     let home = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(home.path(), "alice").unwrap();
     let mut shares = ShareStore::with_data(home.path().join("data"));
+    let data = shares.get("data").unwrap().path.clone();
     std::fs::create_dir(home.path().join("app")).unwrap();
     let path = shares
         .add("app", &home.path().join("app"), Access::Full)
@@ -28687,6 +29097,30 @@ async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account
         ),
         "{said}"
     );
+
+    // Reset of a peer's folders gives it the data folder, checked the same way once that
+    // folder holds a linked repository, and a refusal keeps the folders it had.
+    let none = call("PUT", format!("/api/trust/{carol}"), grant(&[])).await;
+    assert_eq!(none.status, 200, "{}", none.body);
+    let mut repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    repos.repos.push(proofkin::github::Repo {
+        name: "notes".into(),
+        slug: "acme/notes".into(),
+        host: "github.com".into(),
+        path: data.join("notes"),
+        branch: "main".into(),
+    });
+    repos.save(&profile.repos_path()).unwrap();
+    let reset = json!({ "setting": "shares" });
+    let refused = call("POST", format!("/api/trust/{carol}/reset"), reset).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "carol has proven no GitHub account to read acme/notes with, so it can't have folder \
+         data"
+    );
+    let trust = profile.trust().unwrap();
+    assert!(trust.get_by_name("carol").unwrap().shares.is_empty());
     agent.shutdown().await;
 }
 
@@ -34957,8 +35391,10 @@ async fn the_standin_try_it_box_asks_in_a_listed_place_and_shows_its_topic_or_it
     });
     standin_call(port, &token, "PUT", "/api/standin/listening", places, 200).await;
     let config = profile.standin_path();
+    let history = proofkin::settings_history::History::path(&profile.dir);
     let others = |mut files: std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>| {
         files.remove(&config);
+        files.remove(&history);
         files
     };
     let before = others(profile_files(&profile.dir));

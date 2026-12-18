@@ -1,4 +1,5 @@
 use super::*;
+use proofkin::settings_history::Origin;
 
 #[derive(Subcommand)]
 pub(super) enum PeersCommand {
@@ -408,7 +409,7 @@ pub(super) struct PeerStateArgs {
 async fn change_peer_state(args: PeerStateArgs, state: ControlState) -> Result<()> {
     let profile = Profile::open(&args.profile.name)?;
     if state == ControlState::Paused && !profile.is_running() {
-        let name = profile.set_peer_paused(&args.peer, true)?;
+        let name = profile.set_peer_paused_from(&args.peer, true, &Origin::cli())?;
         println!("{}", proofkin::agent::PauseSource::You.notice(&name, true));
         return Ok(());
     }
@@ -553,7 +554,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                 Vec::new()
             };
             let ((m365_note, github_note, agents_note, chosen), _) =
-                profile.update_trust(|trust| {
+                profile.update_trust_from(&Origin::cli(), |trust| {
                     let other = if other_person || no_other_person {
                         other_person
                     } else {
@@ -689,7 +690,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                 .parse::<iroh::EndpointId>()
                 .map_err(|_| anyhow::anyhow!("not a full endpoint id: {id}"))?;
             let profile = Profile::open(&profile.name)?;
-            profile.update_trust(|trust| {
+            profile.update_trust_from(&Origin::cli(), |trust| {
                 trust.ignore(id);
                 Ok(())
             })?;
@@ -805,7 +806,8 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         PeersCommand::Online(args) => change_peer_state(args, ControlState::Online).await?,
         PeersCommand::Offline(args) => change_peer_state(args, ControlState::Offline).await?,
         PeersCommand::Resume { peer, profile } => {
-            let name = Profile::open(&profile.name)?.set_peer_paused(&peer, false)?;
+            let name =
+                Profile::open(&profile.name)?.set_peer_paused_from(&peer, false, &Origin::cli())?;
             println!("{}", proofkin::agent::PauseSource::You.notice(&name, false));
         }
         PeersCommand::Control {
@@ -825,7 +827,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
             } else {
                 proofkin::protocol::ControlScope::default()
             };
-            let (name, _) = profile.update_trust(|trust| {
+            let (name, _) = profile.update_trust_from(&Origin::cli(), |trust| {
                 let entry = trust
                     .peers
                     .iter_mut()
@@ -857,7 +859,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         } => {
             let profile = Profile::open(&profile.name)?;
             let enabled = setting == Switch::On;
-            let (name, _) = profile.update_trust(|trust| {
+            let (name, _) = profile.update_trust_from(&Origin::cli(), |trust| {
                 let entry = trust
                     .peers
                     .iter_mut()
@@ -881,7 +883,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         } => {
             let profile = Profile::open(&profile.name)?;
             let own = setting == Switch::On;
-            let (name, _) = profile.update_trust(|trust| {
+            let (name, _) = profile.update_trust_from(&Origin::cli(), |trust| {
                 let id = trust
                     .peers
                     .iter()
@@ -918,7 +920,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         } => {
             let profile = Profile::open(&profile.name)?;
             let share = setting == Switch::On;
-            let (name, _) = profile.update_trust(|trust| {
+            let (name, _) = profile.update_trust_from(&Origin::cli(), |trust| {
                 let Some(entry) = trust
                     .peers
                     .iter()
@@ -955,7 +957,8 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
-            let said = proofkin::devbox_wake::set_waking(&profile, &peer, setting == Switch::On)?;
+            let on = setting == Switch::On;
+            let said = proofkin::devbox_wake::set_waking_from(&profile, &peer, on, &Origin::cli())?;
             println!("profile '{}': {said}", profile.name);
         }
         PeersCommand::Upgrade { peer, profile } => {
@@ -993,7 +996,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                     }
                 })
                 .transpose()?;
-            let (name, _) = profile.update_trust(|trust| {
+            let (name, _) = profile.update_trust_from(&Origin::cli(), |trust| {
                 let missing =
                     || format!("no allowlisted peer {peer} in profile '{}'", profile.name);
                 let id = trust
@@ -1132,7 +1135,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         }
         PeersCommand::Remove { peer, profile } => {
             let profile = Profile::open(&profile.name)?;
-            profile.update_trust(|trust| {
+            profile.update_trust_from(&Origin::cli(), |trust| {
                 if !trust.remove(&peer) {
                     bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
                 }
@@ -1167,7 +1170,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
             let trust = if add.is_empty() && remove.is_empty() {
                 profile.trust()?
             } else {
-                let (_, trust) = profile.update_trust(|trust| {
+                let (_, trust) = profile.update_trust_from(&Origin::cli(), |trust| {
                     for account in &remove {
                         let before = trust.own_accounts.len();
                         trust
@@ -1227,7 +1230,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         }
         PeersCommand::Revoke { peer, profile } => {
             let profile = Profile::open(&profile.name)?;
-            let (entry, _) = profile.update_trust(|trust| {
+            let (entry, _) = profile.update_trust_from(&Origin::cli(), |trust| {
                 let Some(entry) = trust
                     .peers
                     .iter()

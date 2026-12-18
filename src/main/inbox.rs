@@ -9,6 +9,7 @@ use proofkin::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State, WorkItems, digest, repos, view,
 };
 use proofkin::repo_account::RepoAccounts;
+use proofkin::settings_history::Origin;
 
 #[derive(Subcommand)]
 pub(super) enum InboxCommand {
@@ -1469,7 +1470,8 @@ fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
                 ..handler_change(settings, Cleared::default(), &made, &accounts)?
             };
             let handler = change.applied(made);
-            let added = actions::handlers::add(&profile, handler, &builtins).map_err(refused)?;
+            let added = actions::handlers::add_by(&profile, handler, &builtins, &Origin::cli())
+                .map_err(refused)?;
             print_saved(&profile, "added", &added);
         }
         InboxActionCommand::Set {
@@ -1502,8 +1504,8 @@ fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
             if change == HandlerChange::default() {
                 bail!("give a setting to change (proofkin inbox action set --help lists them)");
             }
-            let set =
-                actions::handlers::set(&profile, &kind, change, &builtins).map_err(refused)?;
+            let set = actions::handlers::set_by(&profile, &kind, change, &builtins, &Origin::cli())
+                .map_err(refused)?;
             print_saved(&profile, "changed", &set);
         }
         InboxActionCommand::Remove { kind, profile } => {
@@ -1511,7 +1513,9 @@ fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
             if Handlers::load(&profile)?.get(&kind).is_none() {
                 return Err(no_handler(&profile, &kind));
             }
-            let removed = actions::handlers::remove(&profile, &kind).map_err(refused)?;
+            let origin = Origin::cli();
+            let removed =
+                actions::handlers::remove_by(&profile, &kind, &origin).map_err(refused)?;
             println!(
                 "profile '{}': removed the handler '{}': its follows stop, and its runs stay in the Inbox until they expire",
                 profile.name, removed.kind

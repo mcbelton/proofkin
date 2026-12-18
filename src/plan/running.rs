@@ -1221,7 +1221,7 @@ pub(crate) async fn run_plan_reporting(
     // and on the workers: read once here, and again when a step ends. A step's progress line
     // says how long its check usually takes its member, for any step with checks (#1109). A
     // pull request step's CI checks take their limits from it (#1623).
-    let checks_mode = || plan_checks(plan, ctx);
+    let checks_mode = |folder: Option<&str>| plan_checks(plan, ctx, folder);
     let learns = plan.steps.iter().any(|s| !s.checks.is_empty() || s.pr);
     let history_dir = ctx.recipients.runs_dir.as_deref().filter(|_| learns);
     let mut history = Box::new(
@@ -2521,11 +2521,12 @@ pub(crate) async fn run_plan_reporting(
                         });
                     }
                     // The checks the folder's pull request CI also runs: left to that CI, or
-                    // run on the worker, as the plan or the profile says.
+                    // run on the worker, as the plan or the profile says for its folder.
                     if task.for_pull_request {
                         // A check changed that times out may be left to that CI too (#2790).
                         task.timeouts_to_ci = true;
-                        let left = left_to_ci(checks_mode(), &peer, step, &history);
+                        let mode = checks_mode(step.share.as_deref());
+                        let left = left_to_ci(mode, &peer, step, &history);
                         if !left.is_empty() {
                             task.checks.retain(|name| !left.contains(name));
                             let said =

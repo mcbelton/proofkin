@@ -1,4 +1,5 @@
 use super::*;
+use proofkin::settings_history::Origin;
 
 #[derive(Subcommand)]
 pub(super) enum StandinCommand {
@@ -1097,7 +1098,8 @@ fn change_standin(
     change: impl FnOnce(&mut proofkin::standin::StandIn) -> Result<()>,
 ) -> Result<(Profile, proofkin::standin::StandIn)> {
     let profile = Profile::open(&profile.name)?;
-    let standin = proofkin::standin::StandIn::update(&profile.standin_path(), change)?;
+    let standin =
+        proofkin::standin::StandIn::update_from(&profile.standin_path(), &Origin::cli(), change)?;
     Ok((profile, standin))
 }
 
@@ -1292,10 +1294,14 @@ pub(super) async fn run_standin(command: StandinCommand) -> Result<()> {
         StandinCommand::Agent { name, profile } => {
             let profile = Profile::open(&profile.name)?;
             let mut release = None;
-            let standin = proofkin::standin::StandIn::update(&profile.standin_path(), |standin| {
-                release = standin.set_agent(&profile, &name)?;
-                Ok(())
-            })?;
+            let standin = proofkin::standin::StandIn::update_from(
+                &profile.standin_path(),
+                &Origin::cli(),
+                |standin| {
+                    release = standin.set_agent(&profile, &name)?;
+                    Ok(())
+                },
+            )?;
             match release {
                 Some(release) => println!(
                     "profile '{}': the stand-in answers by {}, the active release of the \
@@ -1600,9 +1606,11 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
-            let removed = StandIn::update_channels(&profile.standin_path(), |standin| {
-                standin.remove_channel(&team, &channel)
-            })?;
+            let removed = StandIn::update_channels_from(
+                &profile.standin_path(),
+                &Origin::cli(),
+                |standin| standin.remove_channel(&team, &channel),
+            )?;
             println!(
                 "profile '{}': the stand-in no longer watches {}",
                 profile.name,
@@ -1676,7 +1684,7 @@ fn run_standin_teams(command: StandinTeamsCommand) -> Result<()> {
             &mut std::io::stdout(),
         )?;
     }
-    let standin = proofkin::standin::StandIn::update(&path, |standin| {
+    let standin = proofkin::standin::StandIn::update_from(&path, &Origin::cli(), |standin| {
         standin.set_teams_replies(&profile, on)
     })?;
     println!(
@@ -1998,10 +2006,11 @@ fn run_standin_topic(command: StandinTopicCommand) -> Result<()> {
             let shown = topic.describe();
             let profile = Profile::open(&profile.name)?;
             let mut replaced = false;
-            let standin = StandIn::update(&profile.standin_path(), |standin| {
-                replaced = standin.add_topic(&profile, topic)?;
-                Ok(())
-            })?;
+            let standin =
+                StandIn::update_from(&profile.standin_path(), &Origin::cli(), |standin| {
+                    replaced = standin.add_topic(&profile, topic)?;
+                    Ok(())
+                })?;
             let done = if replaced { "replaced" } else { "added" };
             println!(
                 "profile '{}': {done} the stand-in topic '{name}'",

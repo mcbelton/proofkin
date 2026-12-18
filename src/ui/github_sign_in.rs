@@ -234,6 +234,7 @@ pub(super) async fn start(
         }
     };
     s.github_sign_ins.may_start()?;
+    let device = super::sessions::device_name(&headers);
     let endpoints = Endpoints::configured().map_err(internal)?;
     let http = crate::workiq::client::http_client(REQUEST_TIMEOUT).map_err(internal)?;
     let code = request_code(&http, &endpoints, &client_id)
@@ -259,7 +260,7 @@ pub(super) async fn start(
     tokio::spawn(async move {
         let state = match wait_for_token(&s, &key, &http, &endpoints, &client_id, &code).await {
             Ok(Some(token)) => match who(&http, &endpoints, token).await {
-                Ok(login) => admit(&s, &host, login).await,
+                Ok(login) => admit(&s, &host, login, device).await,
                 Err(error) => failed(error),
             },
             Ok(None) => return,
@@ -454,9 +455,9 @@ async fn who(
         .ok_or_else(|| "GitHub's answer doesn't name the account that signed in.".to_owned())
 }
 
-/// A session for `login` at `host` if the profile allows the account; otherwise the refusal,
-/// named in the feed, and new sign-ins wait longer.
-async fn admit(s: &AppState, host: &str, login: String) -> FlowState {
+/// A session for `login` at `host` on `device` if the profile allows the account; otherwise
+/// the refusal, named in the feed, and new sign-ins wait longer.
+async fn admit(s: &AppState, host: &str, login: String, device: Option<String>) -> FlowState {
     // As the profile says now: an account the owner just allowed or removed counts.
     s.refresh_ui_hosts();
     let accounts = match s.access(host) {
@@ -496,7 +497,7 @@ async fn admit(s: &AppState, host: &str, login: String) -> FlowState {
         login: login.clone(),
         host: host.to_owned(),
     };
-    match tokio::task::spawn_blocking(move || auth.create(Some(session))).await {
+    match tokio::task::spawn_blocking(move || auth.create(Some(session), device)).await {
         Ok(Ok(session)) => {
             *s.github_sign_ins.refusals.lock().unwrap() = Refusals::default();
             s.system(

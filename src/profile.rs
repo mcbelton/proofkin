@@ -698,6 +698,10 @@ pub struct ProfileConfig {
     /// runs (`proofkin plan checks`); a plan's `checks:` header overrides it.
     #[serde(default, skip_serializing_if = "PlanChecks::is_local")]
     pub plan_checks: PlanChecks,
+    /// Where the steps of each folder named, by its name, run those checks, over
+    /// [`Self::plan_checks`] (#2622); a plan's `checks:` header overrides it too.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plan_checks_folders: std::collections::BTreeMap<String, PlanChecks>,
     /// How many minutes a plan step waits for room before it moves up one priority (#1839):
     /// none is two hours ([`crate::plan::priority::DEFAULT_RAISE_AFTER`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -907,7 +911,37 @@ impl ProfileConfig {
             None => self.limits,
         }
     }
+
+    /// Where the steps in `folder` run the checks its pull request CI also runs, unless their
+    /// plan's `checks:` says: the folder's own setting, else [`Self::plan_checks`].
+    pub fn plan_checks_in(&self, folder: Option<&str>) -> PlanChecks {
+        folder
+            .and_then(|folder| self.plan_checks_folders.get(folder))
+            .copied()
+            .unwrap_or(self.plan_checks)
+    }
+
+    /// Where [`Self::plan_checks_in`] comes from (#2622): with a `folder`, its own setting,
+    /// else inherited from Where CI's checks run; without, Where CI's checks run's own, against
+    /// its default (on the worker).
+    pub fn plan_checks_origin(&self, folder: Option<&str>) -> crate::overrides::Origin {
+        use crate::overrides::{Level, Origin, Parent};
+        match folder {
+            Some(folder) => Origin::of(
+                self.plan_checks_in(Some(folder)),
+                self.plan_checks,
+                self.plan_checks_folders
+                    .contains_key(folder)
+                    .then_some(Level::Folder),
+                Parent::Setting(PLAN_CHECKS_SETTING.to_owned()),
+            ),
+            None => Origin::against_default(self.plan_checks, PlanChecks::default(), Level::Agent),
+        }
+    }
 }
+
+/// The setting [`ProfileConfig::plan_checks`] is, as Settings names it.
+pub const PLAN_CHECKS_SETTING: &str = "Where CI's checks run";
 
 /// The limits a controlling boss set, within the owner's ranges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1638,7 +1672,18 @@ impl Profile {
     }
 
     pub fn set_peer_paused(&self, peer: &str, paused: bool) -> Result<String> {
-        let (name, _) = self.update_trust(|trust| {
+        self.set_peer_paused_from(peer, paused, &crate::settings_history::Origin::automatic())
+    }
+
+    /// [`Profile::set_peer_paused`], recording the change in the settings history as made by
+    /// `origin`.
+    pub fn set_peer_paused_from(
+        &self,
+        peer: &str,
+        paused: bool,
+        origin: &crate::settings_history::Origin,
+    ) -> Result<String> {
+        let (name, _) = self.update_trust_from(origin, |trust| {
             let entry = trust
                 .peers
                 .iter_mut()
@@ -1756,6 +1801,27 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.plan_checks = mode;
+        profile.write_config()
+    }
+
+    /// Where the steps in `folder` run the checks its pull request CI also runs (see
+    /// [`ProfileConfig::plan_checks_folders`]): `None` removes the folder's own setting, so
+    /// that it takes Where CI's checks run's again.
+    pub fn set_folder_plan_checks(&self, folder: &str, mode: Option<PlanChecks>) -> Result<()> {
+        validate_name(folder).context("invalid folder name")?;
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        match mode {
+            Some(mode) => {
+                profile
+                    .config
+                    .plan_checks_folders
+                    .insert(folder.to_owned(), mode);
+            }
+            None => {
+                profile.config.plan_checks_folders.remove(folder);
+            }
+        }
         profile.write_config()
     }
 
@@ -2968,6 +3034,16 @@ impl Profile {
         crate::trust::TrustStore::update(&self.trust_path(), change)
     }
 
+    /// [`Self::update_trust`], recording what it changes in the settings history as changed
+    /// by `origin` (see [`crate::trust::TrustStore::update_from`]).
+    pub fn update_trust_from<T>(
+        &self,
+        origin: &crate::settings_history::Origin,
+        change: impl FnOnce(&mut crate::trust::TrustStore) -> Result<T>,
+    ) -> Result<(T, crate::trust::TrustStore)> {
+        crate::trust::TrustStore::update_from(&self.trust_path(), origin, change)
+    }
+
     fn instance_lock_path(&self) -> PathBuf {
         self.dir.join("agent.lock")
     }
@@ -3228,6 +3304,66 @@ pub fn gh_token(user: &str, host: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// #2622: a folder's Where CI's checks run is inherited from the profile's until the owner
+    /// sets one for it, which is kept and used for that folder only; Reset (`None`) removes it,
+    /// so the folder takes the profile's again, and the profile's own says whether it is its
+    /// default.
+    #[test]
+    fn a_folders_checks_setting_is_inherited_until_set_for_it_and_reset_removes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let p = Profile::open_in(root.path(), "w").unwrap();
+        let origin = |p: &Profile, folder: Option<&str>| {
+            json!(p.reload().unwrap().config.plan_checks_origin(folder))
+        };
+        assert_eq!(origin(&p, None)["shown"], "Default: local");
+        let inherited = origin(&p, Some("app"));
+        assert_eq!(inherited["source"], "inherited", "{inherited}");
+        assert_eq!(inherited["shown"], "Inherited from Where CI's checks run");
+
+        p.set_plan_checks(PlanChecks::Ci).unwrap();
+        let agent = origin(&p, None);
+        assert_eq!(
+            (&agent["source"], &agent["level"]),
+            (&json!("set"), &json!("agent"))
+        );
+        let inherited = origin(&p, Some("app"));
+        assert_eq!(
+            (&inherited["value"], &inherited["modified"]),
+            (&json!("ci"), &json!(false))
+        );
+
+        p.set_folder_plan_checks("app", Some(PlanChecks::Local))
+            .unwrap();
+        let config = p.reload().unwrap().config;
+        assert_eq!(config.plan_checks_in(Some("app")), PlanChecks::Local);
+        assert_eq!(config.plan_checks_in(Some("docs")), PlanChecks::Ci);
+        assert_eq!(config.plan_checks_in(None), PlanChecks::Ci);
+        let set = origin(&p, Some("app"));
+        assert_eq!(
+            (&set["source"], &set["level"], &set["shown"]),
+            (
+                &json!("set"),
+                &json!("folder"),
+                &json!("Set for this folder")
+            ),
+        );
+        assert_eq!(
+            (&set["fallback"], &set["modified"]),
+            (&json!("ci"), &json!(true))
+        );
+        assert!(
+            p.set_folder_plan_checks("../x", Some(PlanChecks::Ci))
+                .is_err()
+        );
+
+        p.set_folder_plan_checks("app", None).unwrap();
+        let config = p.reload().unwrap().config;
+        assert!(config.plan_checks_folders.is_empty());
+        assert_eq!(config.plan_checks_in(Some("app")), PlanChecks::Ci);
+        assert_eq!(origin(&p, Some("app"))["source"], "inherited");
+    }
 
     #[cfg(unix)]
     #[test]

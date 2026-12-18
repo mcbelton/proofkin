@@ -301,6 +301,12 @@ function standinPollNotes(polls) {
 function renderStandin() {
   const info = standinState.info;
   if (!info) return;
+  // Its settings changed since they were drawn: their history is read again (#2622). What it
+  // read and polled last isn't a setting.
+  if (typeof settingsHistoryWatch === "function") {
+    const { polls: _polls, away: { read: _read, ...away } = {}, ...settings } = info;
+    settingsHistoryWatch("standin.", { ...settings, away });
+  }
   standinShowName(info.name);
   const toggle = $("#standin-toggle");
   toggle.hidden = false;
