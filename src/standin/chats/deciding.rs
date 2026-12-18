@@ -747,7 +747,7 @@ mod tests {
         guest["user"]["tenantId"] = json!("f00d0000-0000-4000-8000-00000000f00d");
         let text = format!("<p>{QUESTION} Can you send me the contract?</p>");
         let asked = message(id, guest, at, &text, &[]);
-        alice.serve(&messages(guest_chat), list(vec![asked], None));
+        alice.serve(&newest_sent(guest_chat), list(vec![asked], None));
     }
 
     #[tokio::test]
@@ -899,7 +899,7 @@ mod tests {
         alice.serve(CHATS, list(chats, None));
         let text = format!("<p>{QUESTION} And the release after that?</p>");
         let asked = message(id, adele(), at, &text, &[]);
-        alice.serve(&messages(ONE), list(vec![asked], None));
+        alice.serve(&newest_sent(ONE), list(vec![asked], None));
     }
 
     /// The Work IQ tools called so far, in the order of the audit file.
@@ -1007,7 +1007,7 @@ mod tests {
         alice.serve(CHATS, list(group, None));
         let text = format!("<p><at id=\"0\">Alice</at> {QUESTION} and the build?</p>");
         let again = message("group-4", megan(), "2026-12-15 09:30", &text, &[OWNER]);
-        alice.serve(&messages(GROUP), list(vec![again], None));
+        alice.serve(&newest_sent(GROUP), list(vec![again], None));
         alice.restart();
         alice.at("2026-12-15 09:32").await;
         let entries = alice.entries();
@@ -1886,7 +1886,7 @@ mod tests {
             "Free for lunch?",
             &[],
         );
-        alice.serve(&messages(ONE), list(vec![first], None));
+        alice.serve(&newest_sent(ONE), list(vec![first], None));
         alice.at("2026-12-15 09:02").await;
 
         alice.restart();
@@ -1901,7 +1901,7 @@ mod tests {
             "And lunch then?",
             &[],
         );
-        alice.serve(&messages(ONE), list(vec![again], None));
+        alice.serve(&newest_sent(ONE), list(vec![again], None));
         alice.at("2026-12-15 09:16").await;
 
         let chats = vec![
@@ -1911,10 +1911,10 @@ mod tests {
         alice.serve(CHATS, list(chats, None));
         let release = "When does the payments release ship?";
         let release = asks("release-1", adele(), "2026-12-15 09:30", release, &[]);
-        alice.serve(&messages(ONE), list(vec![release], None));
+        alice.serve(&newest_sent(ONE), list(vec![release], None));
         let text = "<at id=\"0\">Alice Smith</at> lunch on Friday?";
         let group = asks("group-1", megan(), "2026-12-15 09:31", text, &[OWNER]);
-        alice.serve(&messages(GROUP), list(vec![group], None));
+        alice.serve(&newest_sent(GROUP), list(vec![group], None));
         alice.at("2026-12-15 09:32").await;
 
         // Back, then away again: a new absence.
@@ -1935,7 +1935,7 @@ mod tests {
             "lunch next week?",
             &[],
         );
-        alice.serve(&messages(ONE), list(vec![next], None));
+        alice.serve(&newest_sent(ONE), list(vec![next], None));
         alice.at("2026-12-15 11:06").await;
 
         let entries = alice.entries();
@@ -2038,7 +2038,7 @@ mod tests {
                 &[],
             ),
         ];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         let first = "<p>THREAD-ROOT Rollout plan</p>";
         let changed = "2026-12-15 09:01:40";
         let roots = vec![root(
@@ -2140,7 +2140,7 @@ mod tests {
         alice.serve(CHATS, chats("2026-12-15 09:01"));
         let fixed = "<p><at id=\"0\">Alice</at> is it fixed?</p>";
         let asked = message("group-1", adele(), "2026-12-15 09:01", fixed, &[OWNER]);
-        alice.serve(&messages(GROUP), list(vec![asked.clone()], None));
+        alice.serve(&newest_sent(GROUP), list(vec![asked.clone()], None));
         alice.prompts();
         alice.at("2026-12-15 09:02").await;
 
@@ -2176,7 +2176,7 @@ mod tests {
         let answer = message("group-2", adele(), "2026-12-15 09:03", answer, &[]);
         alice.serve(CHATS, chats("2026-12-15 09:03"));
         let group = vec![answer.clone(), posted.clone(), asked.clone()];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         alice.at("2026-12-15 09:04").await;
 
         let found = alice.found().concat();
@@ -2226,7 +2226,7 @@ mod tests {
         );
         alice.serve(CHATS, chats("2026-12-15 09:05"));
         let group = vec![thanks, answer, posted, asked];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         alice.at("2026-12-15 09:06").await;
         assert!(alice.found().is_empty());
         assert_eq!(alice.entries().len(), 2);
@@ -2241,7 +2241,7 @@ mod tests {
             "<p><at id=\"0\">Alice</at> {QUESTION} When does the payments release ship?</p>"
         );
         let asked = message(id, megan(), at, &text, &[OWNER]);
-        alice.serve(&messages(GROUP), list(vec![asked], None));
+        alice.serve(&newest_sent(GROUP), list(vec![asked], None));
     }
 
     /// Where Alice's model writes the replies, each is posted as the Teams HTML it wrote, the
@@ -2498,7 +2498,8 @@ mod tests {
         busy(&alice);
         alice.at("2026-12-15 09:02").await;
 
-        let read = |alice: &Alice<FixedOffset>| alice.batches().concat().contains(&messages(GROUP));
+        let read =
+            |alice: &Alice<FixedOffset>| alice.batches().concat().contains(&newest_sent(GROUP));
         assert!(!read(&alice), "{:?}", alice.batches());
         let entries = alice.entries();
         assert!(

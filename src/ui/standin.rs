@@ -1342,10 +1342,12 @@ pub(super) async fn queue_answer(
 /// What a draft of the owner's answer to the question `id` waiting in the queue would read,
 /// for the answer dialog's reading pane (see [`drafting::context`]): each source (`key`,
 /// `kind`, `label` with its count, `on`, `default_on` and `why` it goes without), the
-/// thread's messages it gets (`thread`, each with `id`, `at`, `by`, `text` and `when`), what it
-/// goes without (`without`), how many came `since` the question, and the line of what it uses
-/// (`used`). It reads the thread through Work IQ once and asks no model. Refuses what can't be
-/// drafted as Draft does, naming the field.
+/// thread's messages it gets (`thread`, each with `id`, `at`, `by`, `text` and `when`), how
+/// the thread's read went (`reading`: how many it keeps `before` and `after` the question, and
+/// where it `stopped` early and `why`, if it did), what it goes without (`without`), how many
+/// came `since` the question, and the line of what it uses (`used`). It reads the thread
+/// through Work IQ once, a chat's earlier pages one more read each, and asks no model. Refuses
+/// what can't be drafted as Draft does, naming the field.
 pub(super) async fn queue_context(
     State(s): State<AppState>,
     Path(id): Path<String>,

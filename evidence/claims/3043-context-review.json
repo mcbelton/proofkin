@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "STAND-THREAD-READ-BACK-FAILS",
+      "area": "stand-in",
+      "claim": "Triage and topic routing context (#3043): when Work IQ throttles, fails or refuses a page the watcher reads only for the messages before a question, the poll reads no more such pages, hands on the questions it found with the messages it read, keeps the checkpoints, and backs off as after a skipped poll.",
+      "tests": [
+        "lib::standin::chats::watcher::a_page_read_only_for_context_that_work_iq_throttles_keeps_the_question_and_backs_off"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-CHAT-CAP-PAGES-BACK",
+      "area": "stand-in",
+      "claim": "Draft context, a chat read around its question (#3043): when long messages after the question fill the 8,000 characters while every message before it is kept, the gatherer still reads the earlier pages, so the messages before the question take their turn in the characters; and the queue context's reading counts the messages before and after the question the draft keeps, after the owner's choice and the limits.",
+      "tests": [
+        "lib::draft_context::long_messages_after_the_question_leave_room_for_those_before_it_on_earlier_pages",
+        "lib::draft_context::a_channel_thread_keeps_the_newest_twenty_messages_within_eight_thousand_characters"
+      ]
+    }
+  ]
+}

@@ -142,9 +142,9 @@ pub struct Drafted {
     /// What it was drafted without, and why, like the thread when Work IQ couldn't read it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
-    /// What it used, in words (see [`Context::used`]), like `Used: This thread: 3 messages
-    /// (1 after the question); Topic payments-release: 1 source. 1 new message since the
-    /// question.`
+    /// What it used, in words (see [`Context::used`]), like `Used: This thread: 2 messages
+    /// before the question, 1 after it; Topic payments-release: 1 source. 1 new message since
+    /// the question.`
     pub used: String,
     /// The Microsoft 365 searches it ran through Work IQ, in words, like `the topic
     /// payments-release's search "payments release" in email`; none when it searched nothing.
@@ -1154,6 +1154,7 @@ mod tests {
                 Some(why) => Err(why.clone()),
                 None => Ok(ThreadRead {
                     messages: self.thread.clone(),
+                    ..ThreadRead::default()
                 }),
             }
         }
@@ -1277,9 +1278,9 @@ mod tests {
             "- the Microsoft 365 search \"payments release\" (email)",
             "Searched Microsoft 365: the topic payments-release's search \"payments release\" \
              in email",
-            "Used: This thread: 1 message (none after the question); Topic payments-release: 1 \
-             source; Microsoft 365 search \"payments release\" in email. No new messages since \
-             the question.",
+            "Used: This thread: 1 message before the question, none after it; Topic \
+             payments-release: 1 source; Microsoft 365 search \"payments release\" in email. No \
+             new messages since the question.",
         ] {
             assert!(shown.contains(part), "{part:?} isn't in {shown}");
         }
@@ -1331,7 +1332,9 @@ mod tests {
         assert!(drafted.redraft);
         assert!(drafted.sources.is_empty());
         assert!(
-            drafted.used.starts_with("Used: This thread: 1 message"),
+            drafted
+                .used
+                .starts_with("Used: This thread: no messages before the question, 1 after it"),
             "{}",
             drafted.used
         );
@@ -1832,7 +1835,7 @@ mod tests {
             [
                 (
                     draft_context::THREAD,
-                    "This thread: 2 messages (1 after the question)",
+                    "This thread: 1 message before the question, 1 after it",
                     true,
                 ),
                 (
@@ -1892,7 +1895,7 @@ mod tests {
             "the thread follows the question: {prompt}"
         );
         for part in [
-            "Used: This thread: 2 messages (1 after the question)",
+            "Used: This thread: 1 message before the question, 1 after it",
             "1 new message since the question.",
         ] {
             assert!(

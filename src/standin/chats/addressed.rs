@@ -162,7 +162,7 @@ mod tests {
 
     /// Whether the fake Work IQ was ever asked for the messages of the chat `chat`.
     fn read(alice: &Alice<FixedOffset>, chat: &str) -> bool {
-        alice.batches().concat().contains(&messages(chat))
+        alice.batches().concat().contains(&newest_sent(chat))
     }
 
     /// Each question in the stand-in's log: its ID, the decision and the reply.
@@ -205,7 +205,7 @@ mod tests {
             message("group-2", megan(), "2026-12-15 09:01:30", &how, &[]),
             message("group-1", megan(), "2026-12-15 09:01", &ask, &[]),
         ];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         alice.at("2026-12-15 09:02").await;
 
         assert_eq!(found(&alice), ["group-1", "group-2"]);
@@ -242,9 +242,9 @@ mod tests {
             &ask,
             &[OWNER],
         )];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         let one = vec![message("one-1", adele(), "2026-12-15 09:01:40", &ask, &[])];
-        alice.serve(&messages(ONE), list(one, None));
+        alice.serve(&newest_sent(ONE), list(one, None));
         alice.at("2026-12-15 09:02").await;
 
         assert!(!read(&alice, GROUP), "{:?}", alice.batches());
@@ -287,7 +287,7 @@ mod tests {
             message("group-2", megan(), "2026-12-15 09:01:10", &added, &[]),
             message("group-1", megan(), "2026-12-15 09:01", &anyone, &[]),
         ];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         alice.at("2026-12-15 09:02").await;
 
         assert_eq!(found(&alice), ["group-2", "group-3"]);
@@ -321,7 +321,7 @@ mod tests {
             &plain,
             &[],
         )];
-        alice.serve(&messages(ONE), list(one, None));
+        alice.serve(&newest_sent(ONE), list(one, None));
         let mention = format!("<p><at id=\"0\">Alice</at> {QUESTION} Is it green?</p>");
         let named = format!("<p>Alice Smith, {QUESTION} is the build green?</p>");
         let asked = format!("<p>{QUESTION} When does it ship?</p>");
@@ -336,7 +336,7 @@ mod tests {
             ),
             message("group-1", megan(), "2026-12-15 09:01:10", &asked, &[]),
         ];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         let meeting = vec![message(
             "meeting-1",
             megan(),
@@ -344,7 +344,7 @@ mod tests {
             &asked,
             &[],
         )];
-        alice.serve(&messages(MEETING), list(meeting, None));
+        alice.serve(&newest_sent(MEETING), list(meeting, None));
         alice.at("2026-12-15 09:02").await;
         assert_eq!(found(&alice), ["group-2", "one-1"]);
 
@@ -358,12 +358,18 @@ mod tests {
         ];
         alice.serve(CHATS, list(chats, None));
         let one = vec![message("one-2", adele(), "2026-12-15 09:03", &plain, &[])];
-        alice.serve(&messages(ONE), list(one, None));
+        alice.serve(&newest_sent(ONE), list(one, None));
         let reads = alice.batches().concat();
-        let group_reads = reads.iter().filter(|url| **url == messages(GROUP)).count();
+        let group_reads = reads
+            .iter()
+            .filter(|url| **url == newest_sent(GROUP))
+            .count();
         alice.at("2026-12-15 09:04").await;
         let reads = alice.batches().concat();
-        let now = reads.iter().filter(|url| **url == messages(GROUP)).count();
+        let now = reads
+            .iter()
+            .filter(|url| **url == newest_sent(GROUP))
+            .count();
         assert_eq!(now, group_reads);
         assert_eq!(found(&alice), ["one-2"]);
     }
@@ -400,9 +406,9 @@ mod tests {
             message("group-2", megan(), "2026-12-15 09:01:30", &again, &[]),
             message("group-1", megan(), "2026-12-15 09:01", &ask, &[]),
         ];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         let one = vec![message("one-1", adele(), "2026-12-15 09:01:40", &ask, &[])];
-        alice.serve(&messages(ONE), list(one, None));
+        alice.serve(&newest_sent(ONE), list(one, None));
         alice.at("2026-12-15 09:02").await;
 
         assert!(read(&alice, GROUP));
@@ -469,7 +475,7 @@ mod tests {
             message("one-2", adele(), "2026-12-15 09:05", &again, &[]),
             message("one-1", adele(), "2026-12-15 09:01:40", &ask, &[]),
         ];
-        alice.serve(&messages(ONE), list(one, None));
+        alice.serve(&newest_sent(ONE), list(one, None));
         alice.at("2026-12-15 09:06").await;
         assert_eq!(found(&alice), ["one-2"]);
     }
@@ -510,7 +516,7 @@ mod tests {
             ),
             message("group-1", megan(), "2026-12-15 09:01", &lunch, &[]),
         ];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         let meeting = vec![message(
             "meeting-1",
             adele(),
@@ -518,7 +524,7 @@ mod tests {
             &to_alice,
             &[OWNER],
         )];
-        alice.serve(&messages(MEETING), list(meeting, None));
+        alice.serve(&newest_sent(MEETING), list(meeting, None));
         alice.at("2026-12-15 09:02").await;
 
         assert_eq!(found(&alice), ["group-1", "group-2", "meeting-1"]);
