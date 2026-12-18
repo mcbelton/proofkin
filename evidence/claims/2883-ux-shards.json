@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UX-CHECK-SHARDS-2883",
+      "area": "evidence",
+      "claim": "ux.yml runs the UX check's tests in shards at once (ux-shard), each on a runner of its own with fail-fast off, as many as its matrix's one shard list, numbered from 1: Playwright's --shard reads the count from that list (strategy.job-total) and no other line names it. Each shard writes and uploads a blob report by its number, and the first alone repeats Board items after its share. One job named ux, not a matrix, needs the shards and runs with if: always(), so on every event the workflow runs on (pushes to main and proofkin/queue/**, UI pull requests, nightly and by hand); it builds nothing, merges the shards' blob reports with the Playwright config into the ux-report and ux-summary artifacts, and fails unless the shards' result is success, so a failed, cancelled or skipped shard fails it; report-failure and close-failure-issue follow it. On a pull request and a push to a batch branch, wait-for-ux keeps a check of the run in progress until GitHub lists ux on it, needing nothing, needed by nothing, only listing the run's jobs and never failing (issue #2883).",
+      "tests": [
+        "build_profiles::the_ux_check_runs_in_shards_whose_count_is_the_matrixs_one_shard_list",
+        "build_profiles::the_ux_check_needs_every_shard_and_fails_on_any_result_but_success",
+        "build_profiles::the_ux_check_runs_on_pushes_to_main_pull_requests_and_batch_branches_held_by_wait_for_ux"
+      ]
+    }
+  ]
+}

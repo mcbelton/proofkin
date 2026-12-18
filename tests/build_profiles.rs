@@ -151,7 +151,7 @@ fn job_block<'a>(job: &'a str, key: &str) -> Vec<&'a str> {
 
 #[test]
 fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest() {
-    for (file, name) in [("ci.yml", "test"), ("windows.yml", "test-windows-half")] {
+    for (file, name) in [("ci.yml", "test"), ("windows.yml", "test-windows-part")] {
         let text = workflow(file);
         // Every job that installs Rust caches what it compiles.
         assert_eq!(
@@ -231,13 +231,15 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     // The caller grants every permission the called jobs ask for.
     let windows_jobs = [
         "fmt-clippy",
-        "test-windows-half",
+        "test-windows-times",
+        "test-windows-part",
         "wait-for-test-windows",
         "test-windows",
     ];
-    for name in windows_jobs
-        .into_iter()
-        .chain(["report-failure", "close-failure-issue"])
+    for name in
+        windows_jobs
+            .into_iter()
+            .chain(["save-test-times", "report-failure", "close-failure-issue"])
     {
         let Some((_, permissions)) = job(&windows, name).split_once("    permissions:\n") else {
             continue;
@@ -274,9 +276,9 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     // A workflow-wide group would let a run for another label cancel the tests in progress.
     assert!(!header.contains("\nconcurrency:"), "{header}");
 
-    // The jobs that start a run, fmt and clippy and the halves of the tests, run for the
-    // `windows` label only; test-windows runs after them.
-    for name in ["fmt-clippy", "test-windows-half"] {
+    // The jobs that start a run, fmt and clippy, the test times and the parts of the tests, run
+    // for the `windows` label only; test-windows runs after them.
+    for name in ["fmt-clippy", "test-windows-times", "test-windows-part"] {
         let starts = job(&windows, name);
         for condition in [
             "github.event_name != 'pull_request'",
@@ -511,50 +513,100 @@ fn concurrency_group(job: &str) -> String {
     lines.join(" ")
 }
 
-/// Issue #2059: the Windows tests run in two halves at once, each a job of its own on Windows,
-/// wherever the one test job ran them (the test above checks the events): nextest's
-/// `--partition count:1/2` and `count:2/2`, through the claims gate as before, with its nextest
-/// profile and as many tests at once (nextest's default). Both halves run to the end though
-/// one fails, and each uploads its nextest JUnit file. fmt and clippy run once, in a job of
-/// their own, with the gate's commands. Each job asks only to read the repository, and has a
+/// Issues #2059 and #2883: the Windows tests run in three parts at once, each a job of its own
+/// on Windows, wherever the one test job ran them (the test above checks the events): split by
+/// the latest times main recorded (`--partition time:K/3 --times`), which test-windows-times
+/// hands every part as one artifact, through the claims gate as before, with its nextest
+/// profile and as many tests at once (nextest's default). Every part runs to the end though one
+/// fails, and each uploads its nextest JUnit file. fmt and clippy run once, in a job of their
+/// own, with the gate's commands. Each job asks only to read the repository, and has a
 /// concurrency group of its own, so the jobs of one run never cancel each other.
 #[test]
-fn the_windows_tests_run_in_two_halves_each_uploading_its_junit_and_fmt_and_clippy_run_once() {
+fn the_windows_tests_run_in_three_parts_split_by_mains_latest_times_and_fmt_and_clippy_once() {
     let windows = workflow("windows.yml");
     let lint = job(&windows, "fmt-clippy");
-    let halves = job(&windows, "test-windows-half");
+    let parts = job(&windows, "test-windows-part");
     let claims = job(&windows, "test-windows");
+    let times = job(&windows, "test-windows-times");
 
-    // Two halves at once, by nextest's partitions, through the gate without its gates.
-    let strategy = job_block(halves, "strategy");
-    for line in ["fail-fast: false", "half: [1, 2]"] {
-        assert!(strategy.contains(&line), "{line:?} in {halves}");
+    // Three parts at once, split by time, through the gate without its gates.
+    let strategy = job_block(parts, "strategy");
+    for line in ["fail-fast: false", "part: [1, 2, 3]"] {
+        assert!(strategy.contains(&line), "{line:?} in {parts}");
     }
     assert!(
-        halves.contains(
+        parts.contains(
             "\n        run: python scripts/evidence.py --no-gates --partition \
-             count:${{ matrix.half }}/2\n"
+             time:${{ matrix.part }}/3 --times test-times/windows.json\n"
         ),
-        "{halves}"
+        "{parts}"
     );
     let nextest = repo_file(".config/nextest.toml");
     for threads in ["test-threads", "TEST_THREADS"] {
-        assert!(!halves.contains(threads), "{halves}");
+        assert!(!parts.contains(threads), "{parts}");
         assert!(!nextest.contains(threads), "{nextest}");
     }
-    // Its JUnit file, where nextest writes it under CARGO_TARGET_DIR, by the half's name, though
+
+    // Every part splits by the same file: main's latest times, restored once from the Actions
+    // cache by test-windows-times, which never fails the run, and handed on as one artifact.
+    assert!(
+        parts.contains("\n    needs: test-windows-times\n"),
+        "{parts}"
+    );
+    let restore = &times[times
+        .find("uses: actions/cache/restore@v5\n")
+        .expect("a restore of main's times")..];
+    assert!(
+        restore.contains(
+            "          path: test-times\n          \
+             key: windows-test-times-${{ github.run_id }}-${{ github.run_attempt }}\n          \
+             restore-keys: windows-test-times-\n"
+        ),
+        "{restore}"
+    );
+    assert_eq!(
+        times.matches("continue-on-error: true").count(),
+        2,
+        "{times}"
+    );
+    assert!(
+        times.contains("\n      found: ${{ steps.hand.outcome == 'success' }}\n"),
+        "{times}"
+    );
+    assert!(
+        times.contains(
+            "        if: steps.restore.outputs.cache-matched-key != ''\n        \
+             continue-on-error: true\n        uses: actions/upload-artifact@v7\n        with:\n          \
+             name: windows-test-times-from-main\n          path: test-times/windows.json\n"
+        ),
+        "{times}"
+    );
+    assert!(
+        parts.contains(
+            "        if: needs.test-windows-times.outputs.found == 'true'\n        \
+             uses: actions/download-artifact@v8\n        with:\n          \
+             name: windows-test-times-from-main\n          path: test-times\n"
+        ),
+        "{parts}"
+    );
+    assert!(
+        parts.find("name: windows-test-times-from-main") < parts.find("scripts/evidence.py"),
+        "{parts}"
+    );
+
+    // Its JUnit file, where nextest writes it under CARGO_TARGET_DIR, by the part's name, though
     // its tests failed.
     assert!(
-        halves.contains("\n      CARGO_TARGET_DIR: target\n"),
-        "{halves}"
+        parts.contains("\n      CARGO_TARGET_DIR: target\n"),
+        "{parts}"
     );
-    let upload = &halves[halves
-        .find("- name: Upload the half's results\n")
-        .expect("an upload of the half's results")..];
+    let upload = &parts[parts
+        .find("- name: Upload the part's results\n")
+        .expect("an upload of the part's results")..];
     assert!(
         upload.contains(
             "        if: always()\n        uses: actions/upload-artifact@v7\n        with:\n          \
-             name: windows-tests-${{ matrix.half }}\n          path: |\n            \
+             name: windows-tests-${{ matrix.part }}\n          path: |\n            \
              target/nextest/evidence/junit.xml\n"
         ),
         "{upload}"
@@ -598,34 +650,39 @@ fn the_windows_tests_run_in_two_halves_each_uploading_its_junit_and_fmt_and_clip
                github.sha }}";
     for (job, end) in [
         (lint, "-fmt-clippy"),
-        (halves, "-half-${{ matrix.half }}"),
+        (times, "-times"),
+        (parts, "-part-${{ matrix.part }}"),
         (claims, "-claims"),
     ] {
         assert_eq!(job_block(job, "permissions"), ["contents: read"], "{job}");
         assert_eq!(concurrency_group(job), format!("{run}{end}"), "{job}");
     }
+    let save = job(&windows, "save-test-times");
+    assert_eq!(job_block(save, "permissions"), ["contents: read"], "{save}");
 }
 
-/// Issue #2059: test-windows, named as the one job that ran all the Windows tests, checks the
-/// claims on both halves' JUnit files once they ran, passed or failed: not when one was
-/// cancelled, as a later run for the pull request cancels them, nor when they didn't run. It
-/// runs on Windows, where the claims' Windows evidence counts, and builds nothing. fmt and
-/// clippy's results are its gates, a job it needs that failed fails it, and it keeps the one
+/// Issues #2059 and #2883: test-windows, named as the one job that ran all the Windows tests,
+/// checks the claims on every part's JUnit file whatever the parts ended with, on every event
+/// they run for. It runs on Windows, where the claims' Windows evidence counts, and builds
+/// nothing. fmt and clippy's results are its gates, a job it needs that didn't pass (failed,
+/// cancelled or skipped) fails it, also in a cancelled run, and it keeps the one
 /// job's report, step summary and evidence-report-windows artifact, which report-failure reads;
-/// report-failure and close-failure-issue follow it.
+/// report-failure and close-failure-issue follow it. It saves every test's time from the parts'
+/// JUnit files and uploads them, and on main save-test-times keeps them in the Actions cache.
 #[test]
-fn test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran() {
+fn test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_times() {
     let windows = workflow("windows.yml");
     let claims = job(&windows, "test-windows");
     assert!(
-        claims.contains("\n    needs: [fmt-clippy, test-windows-half]\n"),
+        claims.contains("\n    needs: [fmt-clippy, test-windows-part]\n"),
         "{claims}"
     );
     assert_eq!(
         job_block(claims, "if").join(" "),
-        "!cancelled() && (needs.fmt-clippy.result == 'success' \
-         || needs.fmt-clippy.result == 'failure') && (needs.test-windows-half.result == 'success' \
-         || needs.test-windows-half.result == 'failure')"
+        "always() && (github.event_name != 'pull_request' \
+         || (github.event.action == 'labeled' && github.event.label.name == 'windows') \
+         || (github.event.action != 'labeled' \
+         && contains(github.event.pull_request.labels.*.name, 'windows')))"
     );
     assert!(
         claims.contains("\n    runs-on: windows-latest\n"),
@@ -635,7 +692,7 @@ fn test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran() {
         assert!(!claims.contains(builds), "{builds} in {claims}");
     }
 
-    // Both halves' JUnit files, by the names the halves upload them with.
+    // Every part's JUnit file, by the names the parts upload them with.
     assert!(
         claims
             .contains("          pattern: windows-tests-*\n          path: target/windows-tests\n"),
@@ -647,12 +704,51 @@ fn test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran() {
         ),
         "{claims}"
     );
-    for half in [1, 2] {
+    for part in [1, 2, 3] {
         let junit = format!(
-            "--test-output target/windows-tests/windows-tests-{half}/nextest/evidence/junit.xml"
+            "--test-output target/windows-tests/windows-tests-{part}/nextest/evidence/junit.xml"
         );
         assert!(claims.contains(&junit), "{junit} in {claims}");
     }
+    assert!(
+        !claims.contains("windows-tests-4"),
+        "as many parts as the matrix has: {claims}"
+    );
+
+    // Every test's time, uploaded though tests failed, and kept from main only.
+    assert!(
+        claims.contains(" \\\n            --save-times target/test-times/windows.json\n"),
+        "{claims}"
+    );
+    assert!(
+        claims.contains("\n      times: ${{ steps.times.outcome }}\n"),
+        "{claims}"
+    );
+    assert!(
+        claims.contains(
+            "        id: times\n        \
+             if: ${{ !cancelled() && hashFiles('target/test-times/windows.json') != '' }}\n        \
+             uses: actions/upload-artifact@v7\n        with:\n          \
+             name: windows-test-times\n          path: target/test-times/windows.json\n"
+        ),
+        "{claims}"
+    );
+    let save = job(&windows, "save-test-times");
+    assert!(save.contains("\n    needs: test-windows\n"), "{save}");
+    assert!(
+        save.contains(
+            "          name: windows-test-times\n          path: test-times\n      \
+             - name: Save them for the next runs\n        uses: actions/cache/save@v5\n        \
+             with:\n          path: test-times\n          \
+             key: windows-test-times-${{ github.run_id }}-${{ github.run_attempt }}\n"
+        ),
+        "{save}"
+    );
+    assert!(save.contains("\n    runs-on: ubuntu-latest\n"), "{save}");
+    assert!(
+        job(&windows, "test-windows-times").contains("\n    runs-on: ubuntu-latest\n"),
+        "saved and restored on one OS"
+    );
     // fmt and clippy's results, as their job's outputs.
     for line in [
         "FMT: ${{ needs.fmt-clippy.outputs.fmt }}",
@@ -667,14 +763,15 @@ fn test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran() {
             "clippy: ${{ steps.clippy.outcome }}"
         ]
     );
-    // A job it needs that failed fails it, though the results it read passed.
+    // A job it needs that didn't pass fails it, though the results it read passed.
     let needs = &claims[claims
         .find("- name: The jobs it needs\n")
         .expect("a step that checks the jobs it needs")..];
     for line in [
-        "if: ${{ !cancelled() }}",
+        "if: always()",
         "FMT_CLIPPY: ${{ needs.fmt-clippy.result }}",
-        "HALVES: ${{ needs.test-windows-half.result }}",
+        "PARTS: ${{ needs.test-windows-part.result }}",
+        "if [ \"$PARTS\" != success ]; then",
         "exit \"$failed\"",
     ] {
         assert!(needs.contains(line), "{line:?} in {needs}");
@@ -684,7 +781,7 @@ fn test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran() {
     assert!(
         claims.contains(
             "          name: evidence-report-windows\n          \
-             # The report and logs, not the halves' results.\n          path: |\n            \
+             # The report and logs, not the parts' results.\n          path: |\n            \
              target/evidence/report.*\n            target/evidence/logs/\n"
         ),
         "{claims}"
@@ -709,8 +806,462 @@ fn test_windows_checks_the_claims_on_both_halves_results_whenever_they_ran() {
     }
 }
 
+/// A value of a GitHub Actions expression.
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    Null,
+    Bool(bool),
+    Text(String),
+    List(Vec<Value>),
+}
+
+impl Value {
+    fn truthy(&self) -> bool {
+        match self {
+            Value::Null => false,
+            Value::Bool(value) => *value,
+            Value::Text(text) => !text.is_empty(),
+            Value::List(_) => true,
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Value::Null => String::new(),
+            Value::Bool(value) => value.to_string(),
+            Value::Text(text) => text.clone(),
+            Value::List(_) => "Array".to_string(),
+        }
+    }
+
+    /// GitHub's ==, for the values the workflows compare: text without regard to case, and
+    /// null as ''.
+    fn equals(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::List(_), _) | (_, Value::List(_)) => false,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Bool(_), _) | (_, Value::Bool(_)) => false,
+            _ => self.text().eq_ignore_ascii_case(&other.text()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Token {
+    Op(&'static str),
+    Text(String),
+    Name(String),
+}
+
+fn expression_tokens(expression: &str) -> Vec<Token> {
+    let chars: Vec<char> = expression.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let op = match (c, chars.get(i + 1)) {
+            ('&', Some('&')) => Some("&&"),
+            ('|', Some('|')) => Some("||"),
+            ('=', Some('=')) => Some("=="),
+            ('!', Some('=')) => Some("!="),
+            ('!', _) => Some("!"),
+            ('(', _) => Some("("),
+            (')', _) => Some(")"),
+            (',', _) => Some(","),
+            _ => None,
+        };
+        if let Some(op) = op {
+            tokens.push(Token::Op(op));
+            i += op.len();
+        } else if c == '\'' {
+            let mut text = String::new();
+            i += 1;
+            loop {
+                match (chars.get(i), chars.get(i + 1)) {
+                    (Some('\''), Some('\'')) => {
+                        text.push('\'');
+                        i += 2;
+                    }
+                    (Some('\''), _) => {
+                        i += 1;
+                        break;
+                    }
+                    (Some(other), _) => {
+                        text.push(*other);
+                        i += 1;
+                    }
+                    (None, _) => panic!("an unclosed string in {expression}"),
+                }
+            }
+            tokens.push(Token::Text(text));
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            let start = i;
+            while chars
+                .get(i)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "_-.*".contains(*c))
+            {
+                i += 1;
+            }
+            tokens.push(Token::Name(chars[start..i].iter().collect()));
+        } else {
+            panic!("{c:?} in {expression}");
+        }
+    }
+    tokens
+}
+
+/// Evaluates the GitHub Actions expressions the Windows workflow's job conditions use: !, ==,
+/// !=, &&, ||, parentheses, '' strings, context names, always(), cancelled(), startsWith and
+/// contains.
+struct Expression<'a> {
+    tokens: Vec<Token>,
+    at: usize,
+    context: &'a HashMap<&'a str, Value>,
+    cancelled: bool,
+}
+
+impl Expression<'_> {
+    fn eat(&mut self, op: &str) -> bool {
+        let found = matches!(self.tokens.get(self.at), Some(Token::Op(o)) if *o == op);
+        if found {
+            self.at += 1;
+        }
+        found
+    }
+
+    fn or(&mut self) -> Value {
+        let mut left = self.and();
+        while self.eat("||") {
+            let right = self.and();
+            if !left.truthy() {
+                left = right;
+            }
+        }
+        left
+    }
+
+    fn and(&mut self) -> Value {
+        let mut left = self.compare();
+        while self.eat("&&") {
+            let right = self.compare();
+            if left.truthy() {
+                left = right;
+            }
+        }
+        left
+    }
+
+    fn compare(&mut self) -> Value {
+        let mut left = self.unary();
+        loop {
+            let equal = if self.eat("==") {
+                true
+            } else if self.eat("!=") {
+                false
+            } else {
+                return left;
+            };
+            let right = self.unary();
+            left = Value::Bool(left.equals(&right) == equal);
+        }
+    }
+
+    fn unary(&mut self) -> Value {
+        if self.eat("!") {
+            return Value::Bool(!self.unary().truthy());
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Value {
+        let token = self.tokens.get(self.at).cloned().expect("a value");
+        self.at += 1;
+        match token {
+            Token::Op("(") => {
+                let value = self.or();
+                assert!(self.eat(")"), "a ) at {}", self.at);
+                value
+            }
+            Token::Text(text) => Value::Text(text),
+            Token::Name(name) if self.eat("(") => {
+                let mut args = Vec::new();
+                while !self.eat(")") {
+                    args.push(self.or());
+                    self.eat(",");
+                }
+                self.call(&name, &args)
+            }
+            Token::Name(name) => match name.as_str() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                "null" => Value::Null,
+                _ => self
+                    .context
+                    .get(name.as_str())
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            },
+            Token::Op(op) => panic!("{op} where a value goes"),
+        }
+    }
+
+    fn call(&self, name: &str, args: &[Value]) -> Value {
+        let lower = |value: &Value| value.text().to_lowercase();
+        match (name, args) {
+            ("always", []) => Value::Bool(true),
+            ("cancelled", []) => Value::Bool(self.cancelled),
+            ("startsWith", [text, start]) => Value::Bool(lower(text).starts_with(&lower(start))),
+            ("contains", [Value::List(items), item]) => {
+                Value::Bool(items.iter().any(|each| each.equals(item)))
+            }
+            ("contains", [text, part]) => Value::Bool(lower(text).contains(&lower(part))),
+            _ => panic!("{name}({args:?})"),
+        }
+    }
+}
+
+/// Whether the expression `expression` (in `${{ }}` or not) is true in `context`, with
+/// cancelled() `cancelled`.
+fn holds(expression: &str, context: &HashMap<&str, Value>, cancelled: bool) -> bool {
+    let expression = expression.trim();
+    let expression = expression
+        .strip_prefix("${{")
+        .and_then(|inner| inner.strip_suffix("}}"))
+        .unwrap_or(expression);
+    let mut parsed = Expression {
+        tokens: expression_tokens(expression),
+        at: 0,
+        context,
+        cancelled,
+    };
+    let value = parsed.or();
+    assert_eq!(parsed.at, parsed.tokens.len(), "all of {expression}");
+    value.truthy()
+}
+
+/// An event a windows.yml run can have, and which of its jobs that start a run should run.
+struct WindowsEvent {
+    what: &'static str,
+    name: &'static str,
+    git_ref: &'static str,
+    action: Option<&'static str>,
+    label: Option<&'static str>,
+    labels: &'static [&'static str],
+    runs: bool,
+    waits: bool,
+}
+
+/// Issue #2883: with the tests in three parts split by main's times, the Windows jobs still run
+/// for the events they ran for: test-windows-times, the parts and fmt-clippy run alike on pushes
+/// to main and batch branches, nightly, by hand, and on pull requests labeled `windows` (as the
+/// label is added or from ci's call), and not for another label or without it. A part runs
+/// though test-windows-times failed (then it splits by name), and not once the run is
+/// cancelled, nor once a newer run cancelled test-windows-times. test-windows, the one
+/// aggregate, runs on the same events whatever fmt-clippy and
+/// the parts ended with, also once the run is cancelled, so a failed, cancelled or skipped part
+/// fails it rather than skip it, and every job needs exactly the jobs it reads. Its last step
+/// fails it unless both passed. save-test-times keeps the times
+/// only on main, only once test-windows uploaded them, and not when the run was cancelled.
+#[test]
+fn the_windows_jobs_run_for_the_same_events_and_times_are_kept_only_from_main() {
+    let windows = workflow("windows.yml");
+    let condition = |name: &str| job_block(job(&windows, name), "if").join(" ");
+    let text = |value: &str| Value::Text(value.to_string());
+    // A pull request's jobs that start a run run, and wait-for-test-windows waits, alike.
+    let pull_request = |what: &'static str,
+                        action: &'static str,
+                        label: Option<&'static str>,
+                        labels: &'static [&'static str],
+                        runs: bool| WindowsEvent {
+        what,
+        name: "pull_request",
+        git_ref: "refs/pull/5/merge",
+        action: Some(action),
+        label,
+        labels,
+        runs,
+        waits: runs,
+    };
+    let push =
+        |what: &'static str, name: &'static str, git_ref: &'static str, waits: bool| WindowsEvent {
+            what,
+            name,
+            git_ref,
+            action: None,
+            label: None,
+            labels: &[],
+            runs: true,
+            waits,
+        };
+    let events = [
+        push("a push to main", "push", "refs/heads/main", false),
+        push(
+            "a push to a batch branch",
+            "push",
+            "refs/heads/proofkin/queue/7",
+            true,
+        ),
+        push("the nightly run", "schedule", "refs/heads/main", false),
+        push(
+            "a run by hand",
+            "workflow_dispatch",
+            "refs/heads/topic",
+            false,
+        ),
+        pull_request(
+            "a push to a pull request labeled windows (ci's call)",
+            "synchronize",
+            None,
+            &["windows"],
+            true,
+        ),
+        pull_request(
+            "the windows label added",
+            "labeled",
+            Some("windows"),
+            &["windows"],
+            true,
+        ),
+        pull_request(
+            "another label added",
+            "labeled",
+            Some("docs"),
+            &["windows", "docs"],
+            false,
+        ),
+        pull_request(
+            "a push to a pull request without the label",
+            "synchronize",
+            None,
+            &["docs"],
+            false,
+        ),
+    ];
+    let results = ["success", "failure", "cancelled", "skipped"];
+    for event in &events {
+        let what = event.what;
+        let mut context: HashMap<&str, Value> = HashMap::from([
+            ("github.event_name", text(event.name)),
+            ("github.ref", text(event.git_ref)),
+            (
+                "github.event.action",
+                event.action.map_or(Value::Null, text),
+            ),
+            (
+                "github.event.label.name",
+                event.label.map_or(Value::Null, text),
+            ),
+        ]);
+        if event.name == "pull_request" {
+            context.insert(
+                "github.event.pull_request.labels.*.name",
+                Value::List(event.labels.iter().map(|label| text(label)).collect()),
+            );
+        }
+        for name in ["fmt-clippy", "test-windows-times", "test-windows-part"] {
+            assert_eq!(
+                holds(&condition(name), &context, false),
+                event.runs,
+                "{name} on {what}"
+            );
+        }
+        assert!(
+            !holds(&condition("test-windows-part"), &context, true),
+            "no part once {what}'s run is cancelled"
+        );
+        // A part splits by name though test-windows-times failed, and doesn't start once a
+        // newer run cancelled that job: it would cancel the newer run's parts.
+        for times in ["success", "failure", "cancelled"] {
+            context.insert("needs.test-windows-times.result", text(times));
+            assert_eq!(
+                holds(&condition("test-windows-part"), &context, false),
+                event.runs && times != "cancelled",
+                "the parts on {what} after test-windows-times {times}"
+            );
+        }
+        assert_eq!(
+            holds(&condition("wait-for-test-windows"), &context, false),
+            event.waits,
+            "wait-for-test-windows on {what}"
+        );
+
+        for fmt in results {
+            for parts in results {
+                context.insert("needs.fmt-clippy.result", text(fmt));
+                context.insert("needs.test-windows-part.result", text(parts));
+                for cancelled in [false, true] {
+                    assert_eq!(
+                        holds(&condition("test-windows"), &context, cancelled),
+                        event.runs,
+                        "test-windows on {what} after fmt-clippy {fmt} and the parts {parts}, \
+                         cancelled {cancelled}"
+                    );
+                }
+            }
+        }
+        for times in ["success", "failure", "skipped", ""] {
+            context.insert("needs.test-windows.outputs.times", text(times));
+            for cancelled in [false, true] {
+                assert_eq!(
+                    holds(&condition("save-test-times"), &context, cancelled),
+                    event.git_ref == "refs/heads/main" && times == "success" && !cancelled,
+                    "save-test-times on {what} with the times' upload {times:?}, \
+                     cancelled {cancelled}"
+                );
+            }
+        }
+    }
+    // A part waits on test-windows-times only for its cancellation: !cancelled() makes GitHub
+    // run it though that job failed.
+    let part = condition("test-windows-part");
+    assert!(
+        part.starts_with("!cancelled() && needs.test-windows-times.result != 'cancelled' && ("),
+        "{part}"
+    );
+
+    // Each job needs every job whose results or outputs it reads.
+    let jobs = &windows[workflow_header(&windows).len()..];
+    let names: Vec<&str> = jobs
+        .lines()
+        .filter_map(|line| line.strip_prefix("  ")?.strip_suffix(':'))
+        .filter(|name| !name.starts_with([' ', '#']))
+        .collect();
+    assert!(names.contains(&"save-test-times"), "{names:?}");
+    for name in &names {
+        let each = job(&windows, name);
+        let needs = each
+            .lines()
+            .find_map(|line| line.strip_prefix("    needs: "))
+            .unwrap_or_default();
+        let needs: Vec<&str> = needs
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(str::trim)
+            .filter(|need| !need.is_empty())
+            .collect();
+        for need in &needs {
+            assert!(
+                names.contains(need),
+                "{name} needs {need}, a job of the workflow"
+            );
+        }
+        for (at, _) in each.match_indices("needs.") {
+            let read = &each[at + "needs.".len()..];
+            let read = &read[..read.find('.').unwrap_or(read.len())];
+            assert!(
+                needs.contains(&read),
+                "{name} reads needs.{read} without needing it"
+            );
+        }
+    }
+}
+
 /// Issue #2059: GitHub adds the check run of a job that needs others only once they finished,
-/// as test-windows needs both halves, so between the halves' end and test-windows's start every
+/// as test-windows needs every part, so between the parts' end and test-windows's start every
 /// check on a pull request's head would have finished. On a pull request labeled `windows`, and
 /// on a push to a merge-queue batch branch (#2780), wait-for-test-windows keeps a check of the run in progress from the run's start until GitHub
 /// lists test-windows on it, by the name its check run has (test-windows, or `<calling job> /
@@ -923,6 +1474,230 @@ fn a_ux_failure_on_main_opens_the_failure_issue_and_a_pass_on_main_closes_it() {
         "ux-failure-issue",
         "UX check is failing on main",
     );
+}
+
+/// The UX check's shard list, `[1, 2, 3]`: the one place its shard count is set.
+fn ux_shards(shard: &str) -> Vec<u32> {
+    let lines = job_block(shard, "strategy");
+    let lists: Vec<&str> = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("shard: "))
+        .collect();
+    let [list] = lists[..] else {
+        panic!("one shard list in {shard}");
+    };
+    list.strip_prefix('[')
+        .and_then(|list| list.strip_suffix(']'))
+        .unwrap_or_else(|| panic!("a list: {list}"))
+        .split(',')
+        .map(|n| {
+            n.trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("{n:?} in {list}"))
+        })
+        .collect()
+}
+
+/// Issue #2883: the UX check's tests run in shards at once, each a job of its own on a runner
+/// of its own, all to the end though one fails. Their count is the matrix's one shard list,
+/// numbered from 1: Playwright's --shard reads it from the list's length, and no other line of
+/// the workflow names it. Each shard writes a blob report and uploads it by its number, and the
+/// first one alone repeats Board items, after its share.
+#[test]
+fn the_ux_check_runs_in_shards_whose_count_is_the_matrixs_one_shard_list() {
+    let ux = workflow("ux.yml");
+    let shard = job(&ux, "ux-shard");
+
+    let shards = ux_shards(shard);
+    assert!(shards.len() >= 2, "{shards:?}");
+    assert_eq!(shards, (1..=shards.len() as u32).collect::<Vec<_>>());
+    assert!(
+        job_block(shard, "strategy").contains(&"fail-fast: false"),
+        "{shard}"
+    );
+    assert!(shard.contains("\n    runs-on: ubuntu-latest\n"), "{shard}");
+    // Every event the workflow runs on: no condition, and nothing to wait for.
+    for key in ["if", "needs"] {
+        assert!(
+            !shard.contains(&format!("\n    {key}:")),
+            "{key} in {shard}"
+        );
+    }
+
+    // The count from the list alone: --shard once, by the matrix's total, in its blob report.
+    let run = "        run: npx playwright test --shard=${{ matrix.shard }}/${{ strategy.job-total }} \
+               --reporter=list,blob\n";
+    assert!(shard.contains(run), "{shard}");
+    let code = |needle: &str| {
+        ux.lines()
+            .filter(|line| !line.trim_start().starts_with('#') && line.contains(needle))
+            .count()
+    };
+    assert_eq!(code("--shard"), 1, "{ux}");
+    assert_eq!(code("shard: ["), 1, "{ux}");
+    let upload = &shard[shard
+        .find("- name: Upload the shard's blob report\n")
+        .expect("an upload of the shard's blob report")..];
+    assert!(
+        upload.starts_with(
+            "- name: Upload the shard's blob report\n        if: always()\n        \
+             uses: actions/upload-artifact@v7\n        with:\n          \
+             name: ux-blob-${{ matrix.shard }}\n          path: e2e/blob-report/\n"
+        ),
+        "{upload}"
+    );
+
+    // Board items' repeats on the first shard alone, after its share passed.
+    let repeat = &shard[shard
+        .find("- name: Repeat Board items at 390 px light and 1024 px dark\n")
+        .expect("Board items' repeats")..];
+    assert!(
+        repeat.contains(
+            "Board items at 390 px light and 1024 px dark\n        if: matrix.shard == 1\n"
+        ),
+        "{repeat}"
+    );
+    assert!(
+        shard.find(run) < shard.find("- name: Repeat Board items"),
+        "{shard}"
+    );
+}
+
+/// Issue #2883: the check that branch protection, the merge queue and a release wait for is
+/// still named ux: one job, not a matrix, that needs the shards and runs whatever they ended
+/// with. It merges their blob reports into the config's reports, uploads them as ux-report and
+/// ux-summary, and fails unless every shard's result is success: a failed, cancelled or skipped
+/// shard fails it. The failure issue's jobs follow it.
+#[test]
+fn the_ux_check_needs_every_shard_and_fails_on_any_result_but_success() {
+    let ux = workflow("ux.yml");
+    let check = job(&ux, "ux");
+
+    assert!(check.contains("\n    needs: ux-shard\n"), "{check}");
+    assert!(check.contains("\n    if: always()\n"), "{check}");
+    for key in ["name", "strategy"] {
+        assert!(
+            !check.contains(&format!("\n    {key}:")),
+            "{key} in {check}"
+        );
+    }
+    // Merges the reports without building or testing anything.
+    for builds in [
+        "rust-toolchain",
+        "rust-cache",
+        "cargo ",
+        "playwright install",
+        "playwright test",
+    ] {
+        assert!(!check.contains(builds), "{builds} in {check}");
+    }
+
+    // Every shard's blob report, by the name each uploads it with, merged by the config.
+    assert!(
+        check.contains(
+            "          pattern: ux-blob-*\n          merge-multiple: true\n          \
+             path: e2e/blob-report\n"
+        ),
+        "{check}"
+    );
+    assert!(
+        check.contains(
+            "        run: npx playwright merge-reports --config playwright.config.mjs blob-report\n"
+        ),
+        "{check}"
+    );
+    for artifact in ["ux-summary", "ux-report"] {
+        let upload = format!(
+            "        if: always()\n        uses: actions/upload-artifact@v7\n        with:\n          \
+             name: {artifact}\n"
+        );
+        assert!(check.contains(&upload), "{upload:?} in {check}");
+    }
+
+    // Its last step: whatever came before, it fails unless the shards' result is success.
+    let (_, last) = check.rsplit_once("\n      - name: ").expect("a step");
+    let lines: Vec<&str> = last
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "The shards",
+            "if: always()",
+            "env:",
+            "SHARDS: ${{ needs.ux-shard.result }}",
+            "run: |",
+            "if [ \"$SHARDS\" != success ]; then",
+            "echo \"::error::a shard of the UX check (ux-shard) ended: $SHARDS\"",
+            "exit 1",
+            "fi",
+        ],
+        "{check}"
+    );
+
+    for name in ["report-failure", "close-failure-issue"] {
+        assert!(job(&ux, name).contains("\n    needs: ux\n"), "{name}");
+    }
+}
+
+/// Issue #2883: ux runs on every event the one job did: pushes to main and to batch branches
+/// (proofkin/queue/**), UI pull requests, nightly and by hand, as its condition is always()
+/// alone. GitHub adds its check run only once the shards finished, so on a pull request and a
+/// batch branch wait-for-ux keeps a check of the run in progress until ux is on it, as
+/// wait-for-test-windows does for test-windows. It needs nothing, nothing needs it, it only
+/// lists the run's jobs, and it never fails.
+#[test]
+fn the_ux_check_runs_on_pushes_to_main_pull_requests_and_batch_branches_held_by_wait_for_ux() {
+    let ux = workflow("ux.yml");
+    let header = workflow_header(&ux);
+    assert!(
+        header.contains("\n  push:\n    branches: [main, 'proofkin/queue/**']\n"),
+        "{header}"
+    );
+    assert!(
+        header.contains("\n  pull_request:\n    paths:\n"),
+        "{header}"
+    );
+    assert!(job(&ux, "ux").contains("\n    if: always()\n"));
+
+    let wait = job(&ux, "wait-for-ux");
+    assert_eq!(
+        job_block(wait, "if").join(" "),
+        "github.event_name == 'pull_request' || (github.event_name == 'push' \
+         && startsWith(github.ref, 'refs/heads/proofkin/queue/'))"
+    );
+    assert!(!wait.contains("\n    needs:"), "{wait}");
+    assert!(
+        ux.lines()
+            .filter(|line| line.trim_start().starts_with("needs:"))
+            .all(|line| !line.contains("wait-for-ux")),
+        "{ux}"
+    );
+    assert_eq!(job_block(wait, "permissions"), ["actions: read"], "{wait}");
+    assert!(!wait.contains("actions/checkout"), "{wait}");
+    for line in [
+        "status='.jobs[] | select(.name == \"ux\") | .status'",
+        "if found=$(timeout 60 gh api \"$jobs\" --jq \"$status\"); then",
+        "*queued* | *in_progress* | *completed*)",
+    ] {
+        assert!(wait.contains(line), "{line:?} in {wait}");
+    }
+    let script = &wait[wait.find("        run: |\n").expect("a script")..];
+    let exits: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("exit"))
+        .collect();
+    assert_eq!(exits, ["exit 0", "exit 0"], "{script}");
+    assert!(
+        script.contains("deadline=$((SECONDS + 80 * 60))"),
+        "{script}"
+    );
+    assert!(wait.contains("\n    timeout-minutes: 90\n"), "{wait}");
+    let last = script.trim_end().lines().last().unwrap_or_default().trim();
+    assert!(last.starts_with("echo \"::warning::"), "{script}");
 }
 
 /// What a report-failure job runs right before it opens its issue (#1877): the `P0` label,

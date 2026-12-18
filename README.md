@@ -461,7 +461,8 @@ release; saved as knowledge, it feeds the built-in `release` playbook, where a p
 the notes and the version, you sign off on them, and the version bump (`Cargo.toml` and
 `Cargo.lock`'s lines for Proofkin) merges once its CI passes. Then `proofkin release
 publish` tags the bump's merge commit, but only once CI, the Windows tests and the
-[UX check](#the-ux-check) passed on that commit: a failed or unfinished ux run holds the
+[UX check](#the-ux-check) passed on that commit (its `ux` aggregate, which passes only when
+every shard did): a failed or unfinished ux run holds the
 release as a failed CI check does, and when it finds no ux run on that commit it says so
 ("ux has no run on commit …") and tags nothing, so nothing is published. The tag starts
 GitHub Actions
@@ -510,17 +511,26 @@ them as it opens, so the two runs don't cancel each other and leave a cancelled 
 [.github/workflows/windows.yml](.github/workflows/windows.yml) runs them on its own on pushes
 to `main`, nightly at 03:00 UTC, on manual dispatch, and when the `windows` label is added to
 a pull request (runs named **Windows tests: …**). Wherever the Windows tests run, `ci`'s call
-too, they run in two halves at once (#2059): `test-windows (half 1)` and
-`test-windows (half 2)` each run half of every test binary's tests (nextest's
-`--partition count:1/2` and `count:2/2`), and fmt and clippy run once, in `fmt-clippy`. Then
-the `test-windows` job checks the claims on both halves' JUnit results, with the same report,
+too, they run in three parts at once (#2059, #2883): `test-windows (part 1)` to
+`test-windows (part 3)` each run a third of the tests, split by the time each test took in
+`main`'s latest Windows run, so the parts take about as long as each other (`--partition
+time:K/3`; a test without a recorded time counts the median), and fmt and clippy run once, in
+`fmt-clippy`. `test-windows-times` hands every part the same recorded times, which
+`test-windows` saves from every part's JUnit results and `save-test-times` keeps in the
+Actions cache from `main` only; until a run on `main` has recorded them, the parts split the
+tests by name (nextest's `--partition count:K/3`). On a pull request or batch branch, a newer
+run cancels an older run's `test-windows-times`, and the older run's parts then don't start,
+so they can't cancel the newer run's. Then
+the `test-windows` job checks the claims on every part's JUnit results, with the same report,
 step summary and `evidence-report-windows` artifact as the one job that ran them all before,
-so a check named `test-windows` still stands for all of them. GitHub adds its check run only
-once both halves finished, so on a pull request and on a merge-queue batch branch
+so a check named `test-windows` still stands for all of them. It runs whatever the parts
+ended with and fails unless every part and `fmt-clippy` passed: a failed, cancelled or
+skipped part fails it. GitHub adds its check run only
+once every part finished, so on a pull request and on a merge-queue batch branch
 `wait-for-test-windows` keeps a check of the
 run in progress until `test-windows` is on it: a boss on an earlier release, or a merge that
-reads only the head's checks, never finds them all passed in between. The boss waits for both
-halves and then for `test-windows` before it merges a pull request its step labeled `windows`
+reads only the head's checks, never finds them all passed in between. The boss waits for every
+part and then for `test-windows` before it merges a pull request its step labeled `windows`
 ([the checks a label starts](#labeled-checks)). windows.yml's `report-failure` and
 `close-failure-issue` jobs follow `test-windows`: a failure on `main` or in the nightly run
 opens or updates the issue **Windows CI is failing on main**, and the next pass on `main`
@@ -4122,7 +4132,10 @@ requests that pass at the same time can conflict or break main.
   ```
 
   If CI still doesn't start on a batch branch within 10 minutes, the queue goes back
-  to one at a time and says so. On Azure Repos, the boss itself queues the pipeline of each
+  to one at a time and says so. Proofkin's own workflows run on batch branches as on `main`:
+  `ci`, the Windows tests' `test-windows` and the UX check's `ux` (each one aggregate over its
+  parts or shards, [the UX check](#the-ux-check)) run on every push to `proofkin/queue/**` and
+  cancel the run of the push before, so a batch is checked once, on its head. On Azure Repos, the boss itself queues the pipeline of each
   required build validation of main on the batch branch, so batches need one there
   ([Merge-queue batches](docs/azure-devops.md#merge-queue-batches)).
 - A pull request that takes its turn alone (no other is ready, CI doesn't run on batch
@@ -5772,12 +5785,12 @@ ship after ok pr @alice:shop
     until one does, it holds the merge, and the step re-runs its job once
     ([cancelled checks](docs/cancelled-checks.md)).
   - **Until its run finishes** (#2059). GitHub adds the check run of a job that needs others
-    only once they finished, as windows.yml's `test-windows` needs `fmt-clippy` and the two
-    halves of the Windows tests, `test-windows (half 1)` and `test-windows (half 2)`. So
+    only once they finished, as windows.yml's `test-windows` needs `fmt-clippy` and the three
+    parts of the Windows tests, `test-windows (part 1)` to `test-windows (part 3)`. So
     while a run of such a workflow, or of the workflow that calls it, hasn't finished, the
     boss waits for another check run to appear, for up to 5 minutes after its last one
-    finished, and then for it to finish, as for any other: for `windows`, it waits for both
-    halves and then for `test-windows` before it merges. windows.yml also keeps a check
+    finished, and then for it to finish, as for any other: for `windows`, it waits for every
+    part and then for `test-windows` before it merges. windows.yml also keeps a check
     running until `test-windows` starts (`wait-for-test-windows`), so a boss on an earlier
     release waits for it too.
   - A pull request the boss merges in a merge-queue batch, or without its peer, isn't held
@@ -12363,12 +12376,21 @@ screen (or a failing self-test). It also runs on every push to `main`, whatever 
 and on manual dispatch. Failures on `main` or in the nightly run open or update the issue
 **UX check is failing on main**, labeled `P0`, and the next pass on `main`'s current head closes
 it with a comment linking that run and its commit (a pass on an older commit only comments). It
+runs the tests in shards at once (#2883), `ux-shard (1)`, `ux-shard (2)` and so on, each on a
+runner of its own, as many as the one shard list in the workflow's matrix (Playwright's
+`--shard`), all to the end though one fails. Then the `ux` job, named as the one job that ran
+them all before, so branch protection, the merge queue and a release still wait for a check
+named `ux`, merges the shards' reports and fails unless every shard passed: a failed, cancelled
+or skipped shard fails it. GitHub adds its check run only once the shards finished, so on a
+pull request and on a merge-queue batch branch `wait-for-ux` keeps a check of the run in
+progress until `ux` is on it, as `wait-for-test-windows` does for `test-windows`. `ux`
 lists every failure in the job's summary, and
 uploads the screenshots and the report as the `ux-report` artifact whether it passes or
 fails, and its failures alone (`summary.md` and `failures.json`) as the small `ux-summary`
-artifact. The node tests and the evidence job don't run it. After the full run, it runs Board
-items again five times each at 390 px light and 1024 px dark, where its fake GitHub's state
-lock once stayed (#2698).
+artifact. The node tests and the evidence job don't run it. After its share of the tests, the
+first shard runs Board items again five times each at 390 px light and 1024 px dark, where its
+fake GitHub's state lock once stayed (#2698); their screenshots and traces are in `ux-report`
+under `board-items/`.
 
 To run it locally (Node 20 or later):
 
@@ -16163,7 +16185,12 @@ failed in any part failed, and a file it can't read (missing, or a JUnit file cu
 the tests with a `NO TEST RESULTS` line naming it (`unread_test_outputs` in `report.json`).
 `--partition count:1/2` runs only that part of the tests, with nextest's `--partition`, and
 matches no claims, as no part's results prove them all; `--gate NAME=RESULT` reports a gate
-that ran elsewhere, which passed only if `RESULT` is `success` (#2059). Where
+that ran elsewhere, which passed only if `RESULT` is `success` (#2059). `--partition time:1/3
+--times FILE` splits the tests by the times in `FILE` instead, the longest first, each to the
+part with the least time so far, a test without a time counting the median, and runs only
+the first part's (#2883); without `FILE`, or without a time for any test, it splits them by
+name, as `count:1/3`. `--save-times FILE`, with `--test-output`, writes each test's time from
+nextest's JUnit files to `FILE` for `--times`, and nothing when one of them can't be read. Where
 [cargo-nextest](https://nexte.st/) is installed, as in CI, the harness runs the tests with it
 (each test in a process of its own, the test files in parallel; a test still running after 5
 minutes is ended and fails) and reads its results under
@@ -16175,7 +16202,7 @@ the first 30 lines of its output (if the tests didn't build, the last 40 lines o
 log), and `report.json` (`failed_tests`) and `report.md` list them too. CI keeps the whole
 report as an artifact and puts `summary.md` on the run's summary page: ci.yml's `test` job as
 `evidence-report`, and windows.yml's `test-windows` job as `evidence-report-windows`, made
-from both halves of the Windows tests' JUnit files (`--test-output` once for each) with
+from every part of the Windows tests' JUnit files (`--test-output` once for each) with
 `fmt-clippy`'s results as its fmt and clippy gates (`--gate`). The summary has the gates, the
 claims counted by status with only the unproven ones in full, the failed and 10 slowest tests
 and how many tests prove no claim. The whole report no longer fits GitHub's 1024 KB limit for
