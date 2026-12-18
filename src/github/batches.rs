@@ -891,7 +891,7 @@ mod tests {
                 "github.event.pull_request.number",
                 pull.map_or(Value::Null, text),
             ),
-            ("matrix.half", text("1")),
+            ("matrix.part", text("1")),
         ] {
             values.insert(key.to_owned(), value);
         }
@@ -909,7 +909,7 @@ mod tests {
         let main = "refs/heads/main";
         let windows_jobs = [
             "fmt-clippy",
-            "test-windows-half",
+            "test-windows-part",
             "wait-for-test-windows",
             "test-windows",
         ];

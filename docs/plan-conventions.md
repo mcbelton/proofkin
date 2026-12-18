@@ -455,7 +455,7 @@ appeared on `abc1234` in 5 minutes: the boss merges without it*, and the boss me
 the other checks passed. While a run of such a workflow hasn't finished, the boss waits for
 another check run of it to appear, for up to 5 minutes after its last one finished, as GitHub
 adds the check run of a job that needs others only once they finished: for `windows`, it
-waits for both halves of the Windows tests and then for `test-windows`, which checks the
+waits for every part of the Windows tests and then for `test-windows`, which checks the
 claims on their results (#2059). A check run from them that failed gets a CI-fix round with
 its job's log, like any failed check ([Labels](../README.md#pull-request-labels) and
 [the checks a label starts](../README.md#labeled-checks)).

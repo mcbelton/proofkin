@@ -813,9 +813,10 @@ step of the pull request's `ci` run for Linux. For a Windows CI comparison, add 
 label to the pull request (ci then runs the Windows tests on each push, see
 [How long CI takes](#how-long-ci-takes)) or run the
 [`windows` workflow](../.github/workflows/windows.yml) manually from Actions. It also runs on
-pushes to `main` and nightly at 03:00 UTC. It runs the tests in two halves at once, each on a
-runner of its own: each half's `Tests (half 1 of 2)` or `Tests (half 2 of 2)` step builds all
-the tests and runs half of them, and fmt and clippy run in the `fmt-clippy` job. Its
+pushes to `main` and nightly at 03:00 UTC. It runs the tests in three parts at once, each on a
+runner of its own: each part's `Tests (part 1 of 3)` to `Tests (part 3 of 3)` step builds all
+the tests and runs a third of them, split by `main`'s latest recorded test times, and fmt and
+clippy run in the `fmt-clippy` job. Its
 `report-failure` job, which follows `test-windows`, opens or updates the
 **Windows CI is failing on main** issue for failed runs on `main` or on the schedule, and
 lists their failing tests when `test-windows` left its evidence report
@@ -887,23 +888,50 @@ each job does to stay short (issue #1120):
   none in progress (GitHub still lists a run for it, named **Windows tests: …**, with its jobs
   skipped). A push cancels the Windows tests of the commit before it. The `windows` workflow
   also runs on `main`, nightly at 03:00 UTC and by hand.
-- **The Windows tests in two halves** (#2059). Wherever `windows.yml` runs them, on its own
-  or in `ci`'s call, it runs them as two jobs at once, `test-windows (half 1)` and
-  `test-windows (half 2)`, each with half of every test binary's tests
-  (`scripts/evidence.py --partition count:1/2` and `count:2/2`, nextest's partitions), and
-  fmt and clippy once, in `fmt-clippy`. Then its `test-windows` job checks the claims on both
-  halves' JUnit files (`--test-output` once for each), with fmt and clippy's results as its
-  gates (`--gate`), and keeps the report, summary and `evidence-report-windows` artifact the
-  one job had. It fails naming any test that failed in either half, and when a half left no
-  results or a job it needs failed. `report-failure` and `close-failure-issue` follow it, and
-  the boss waits for both halves and then for `test-windows` before it merges a pull request
+- **The Windows tests in three parts, split by time** (#2059, #2883). Wherever `windows.yml`
+  runs them, on its own or in `ci`'s call, it runs them as three jobs at once,
+  `test-windows (part 1)` to `test-windows (part 3)`, and fmt and clippy once, in
+  `fmt-clippy`. The parts split the tests by the time each took in `main`'s latest run
+  (`scripts/evidence.py --partition time:K/3 --times`): the longest first, each to the part
+  with the least time so far, and a new test, without a recorded time, counts the median. So
+  the parts end within a couple of minutes of each other, where splitting by name (nextest's
+  `count:1/2`) left halves of 27.9 and 20.8 minutes. Three, not two: even balanced, two
+  halves would take about 24 minutes each. Each part lists the tests (`cargo nextest list`)
+  and runs its own through a copy of `.config/nextest.toml` whose `default-filter` names
+  them. `test-windows` saves every test's time from the parts' JUnit files (`--save-times`)
+  and uploads them as `windows-test-times`; on `main`, `save-test-times` keeps them in the
+  Actions cache, and `test-windows-times` restores the latest of them at the next run's start
+  and hands the same file to every part. Pull requests and batch branches read `main`'s
+  times but never save their own. Until a run on `main` has saved them, or when the cache
+  can't be read, the parts split the tests by name (`count:K/3`). Then its `test-windows`
+  job checks the claims on every part's JUnit files (`--test-output` once for each), with
+  fmt and clippy's results as its gates (`--gate`), and keeps the report, summary and
+  `evidence-report-windows` artifact the one job had. It is the one required check: it runs
+  whatever the parts and `fmt-clippy` ended with, and passes only when every part and fmt
+  and clippy passed. It fails naming any test that failed in any part, and when a part left
+  no results or a job it needs failed, was cancelled or was skipped, so it is never skipped
+  for a part that didn't finish. It runs on pushes to
+  `main`, on the merge queue's `proofkin/queue/**` batch branches, nightly, by hand, and on
+  pull requests labeled `windows`. `report-failure` and `close-failure-issue` follow it, and
+  the boss waits for every part and then for `test-windows` before it merges a pull request
   its step labeled `windows` ([the checks a label starts](../README.md#labeled-checks)). On a
-  pull request and on a merge-queue batch branch, `wait-for-test-windows` keeps a check of the run in progress until
-  `test-windows` starts, as GitHub adds that check run only once both halves finished: a boss
+  pull request and on a merge-queue batch branch, `wait-for-test-windows` keeps a check of the
+  run in progress until `test-windows` starts, as GitHub adds that check run only once every
+  part finished: a boss
   on an earlier release, or a merge that reads only the head's checks, never finds them all
   passed in between. In a trial (run 48718290308), each half's tests took 345 to 395 s
   against 894 s for all of them in one job, and each half's evidence step ended 10 to 12
   minutes sooner. More tests at once on one runner gained about 10%, for slower tests.
+- **The UX check in shards** (#2883). `ux.yml` runs its tests in shards at once, `ux-shard (1)`,
+  `ux-shard (2)` and so on, each on a runner of its own, as many as the one shard list in its
+  matrix (Playwright's `--shard`): change that list to change the count. Each shard uploads a
+  blob report, and the `ux` job, named as the one job that ran them all before, merges them
+  into the `ux-report` and `ux-summary` artifacts and the job's summary, and fails unless every
+  shard passed. It runs on every event the workflow runs on (pushes to `main` and to
+  merge-queue batch branches, UI pull requests, nightly and by hand), so branch protection, the
+  merge queue and a release still wait for `ux`. On a pull request and on a batch branch,
+  `wait-for-ux` keeps a check of the run in progress until `ux` is on it, as
+  `wait-for-test-windows` does. The one job took 35 to 43 minutes (12-16).
 
 Before, measured on CI run 47608108023 for #1108 (2026-12-05), with no cache:
 

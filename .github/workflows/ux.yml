@@ -9,6 +9,13 @@ name: ux
 # batch branches (proofkin/queue/**, no paths either), nightly, by hand, and for pull requests
 # that change the UI or the check. A failure on main opens or updates the issue "UX check is
 # failing on main", labeled P0; the next pass on main closes it, as windows.yml does.
+#
+# The tests run in shards at once (ux-shard, as many as its matrix's shard list), each on a
+# runner of its own; then the ux job merges their reports and fails unless every shard passed
+# (#2883). It has the name of the one job that ran them all before, so branch protection, the
+# merge queue and a release still wait for a check named ux. On a pull request and a batch
+# branch, wait-for-ux keeps a check running until ux starts, so the head's checks never all
+# look finished before it.
 on:
   push:
     branches: [main, 'proofkin/queue/**']
@@ -36,7 +43,16 @@ concurrency:
     || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
 
 jobs:
-  ux:
+  # The check's tests in shards at once, each on a runner of its own (#2883): Playwright's
+  # --shard, each writing a blob report that the ux job below merges. All run to the end though
+  # one fails.
+  ux-shard:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The shard count: one entry per shard, numbered from 1. --shard reads the count from
+        # the list's length (strategy.job-total), so this list is the only place to change it.
+        shard: [1, 2, 3]
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -100,9 +116,127 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npx playwright install --with-deps chromium
-      - name: Run the UX check
+      # This shard's share of the tests, as a blob report (blob-report/) with their screenshots
+      # and traces: the ux job merges the shards' into the config's reports.
+      - name: Run the UX check (shard ${{ matrix.shard }})
         working-directory: e2e
-        run: npx playwright test
+        run: npx playwright test --shard=${{ matrix.shard }}/${{ strategy.job-total }} --reporter=list,blob
+      - name: Upload the shard's blob report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ux-blob-${{ matrix.shard }}
+          path: e2e/blob-report/
+          retention-days: 1
+          if-no-files-found: warn
+      # Board items again at the two window sizes and themes where its fake GitHub's state lock
+      # stayed (#2698): 390 px light and 1024 px dark, each five times on fresh test agents, so
+      # a lock a gh call leaves behind fails here, not now and then. A renamed test fails with
+      # no tests found. Once, on the first shard after its share; the ux job puts their
+      # screenshots and failing traces in ux-report/board-items/.
+      - name: Repeat Board items at 390 px light and 1024 px dark
+        if: matrix.shard == 1
+        working-directory: e2e
+        run: |
+          npx playwright test --project light --grep "Board items 390 px has no UX failures" \
+            --repeat-each 5 --reporter list --output ux-report/board-items/light
+          npx playwright test --project dark --grep "Board items 1024 px has no UX failures" \
+            --repeat-each 5 --reporter list --output ux-report/board-items/dark
+      - name: Upload the Board items repeats
+        if: always() && matrix.shard == 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: ux-board-items
+          path: e2e/ux-report/board-items/
+          retention-days: 1
+          if-no-files-found: ignore
+
+  # GitHub adds the ux job's check run only once every shard finished, so between the shards'
+  # end and its start every check on a pull request's or a batch branch's head would look
+  # finished: a merge that reads only the head's checks (a merge-queue batch) could merge then,
+  # without ux. As windows.yml's wait-for-test-windows, this keeps a check of the run in
+  # progress from the run's start until GitHub lists ux on it (queued, running, finished or
+  # skipped). It never fails: after 80 minutes, or when GitHub doesn't list the run's jobs
+  # within 60 s 10 times in a row, it ends with a warning.
+  wait-for-ux:
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/'))
+    # Only to list the run's jobs.
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Until ux is on the run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
+          status='.jobs[] | select(.name == "ux") | .status'
+          unread=0
+          deadline=$((SECONDS + 80 * 60))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if found=$(timeout 60 gh api "$jobs" --jq "$status"); then
+              unread=0
+              case "$found" in
+                *queued* | *in_progress* | *completed*)
+                  echo "ux is on the run: $found"
+                  exit 0
+                  ;;
+              esac
+            else
+              unread=$((unread + 1))
+              if [ "$unread" -ge 10 ]; then
+                echo "::warning::GitHub didn't list the run's jobs 10 times in a row: no longer waiting for ux"
+                exit 0
+              fi
+            fi
+            sleep 30
+          done
+          echo "::warning::ux wasn't on the run after 80 minutes: no longer waiting for it"
+
+  # The check that branch protection, the merge queue and a release wait for: named ux, as the
+  # one job that ran every test before the shards (#2883), on every event this workflow runs
+  # on. It runs whatever the shards' results, merges their blob reports into the config's
+  # reports (the ux-report and ux-summary artifacts and the job's summary), and fails unless
+  # every shard passed: a failed, cancelled or skipped shard fails it.
+  ux:
+    needs: ux-shard
+    if: always()
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # Playwright alone, to merge the reports: no browser and no test agent.
+      - name: Install Playwright
+        working-directory: e2e
+        run: npm install --no-audit --no-fund
+      - name: Download the shards' blob reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ux-blob-*
+          merge-multiple: true
+          path: e2e/blob-report
+      # The config's reporters on every shard's tests: summary.md and failures.json (every
+      # failure, by screen), report.json, the HTML report with each test's screenshots and a
+      # failing one's trace, and the job's summary.
+      - name: Merge the shards' reports
+        working-directory: e2e
+        run: npx playwright merge-reports --config playwright.config.mjs blob-report
+      - name: Download the Board items repeats
+        if: always()
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ux-board-items
+          merge-multiple: true
+          path: e2e/ux-report/board-items
       # The failures alone, small, apart from the screenshots and traces: the boss reads them
       # for the plan that fixes a break of main (src/fix_main/evidence.rs), as ux-report can
       # run to hundreds of MiB.
@@ -116,27 +250,24 @@ jobs:
             e2e/ux-report/failures.json
           retention-days: 14
           if-no-files-found: warn
-      # Board items again at the two window sizes and themes where its fake GitHub's state lock
-      # stayed (#2698): 390 px light and 1024 px dark, each five times on fresh test agents, so
-      # a lock a gh call leaves behind fails here, not now and then. A renamed test fails with
-      # no tests found. Their screenshots and failing traces go in ux-report/ with the check's.
-      - name: Repeat Board items at 390 px light and 1024 px dark
-        working-directory: e2e
-        run: |
-          npx playwright test --project light --grep "Board items 390 px has no UX failures" \
-            --repeat-each 5 --reporter list --output ux-report/board-items-light
-          npx playwright test --project dark --grep "Board items 1024 px has no UX failures" \
-            --repeat-each 5 --reporter list --output ux-report/board-items-dark
       - name: Upload the screenshots and the report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: ux-report
-          # summary.md and failures.json (every failure, by screen), report.json, and the HTML
-          # report with each test's screenshots and a failing one's trace.
           path: e2e/ux-report/
           retention-days: 14
           if-no-files-found: warn
+      # Passes only when every shard passed, whatever the merged report says.
+      - name: The shards
+        if: always()
+        env:
+          SHARDS: ${{ needs.ux-shard.result }}
+        run: |
+          if [ "$SHARDS" != success ]; then
+            echo "::error::a shard of the UX check (ux-shard) ended: $SHARDS"
+            exit 1
+          fi
 
   # A failure on main (a push, the nightly run or a run by hand on main), never on a pull
   # request (refs/pull/<n>/merge): opens the issue, or comments on it if it is open.
