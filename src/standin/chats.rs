@@ -97,8 +97,8 @@ use crate::workiq::document::number;
 use crate::workiq::notice::check_chat_id;
 
 pub(super) use addressed::{Listener, is_question};
-pub(super) use deciding::post_owner_answer;
 pub use deciding::{Decide, Decider, NotPosted, Poster, post_reply};
+pub(super) use deciding::{post_owner_answer, post_owner_reaction};
 pub use watcher::Watcher;
 
 /// The file in the profile's folder that keeps the start of the away period, a checkpoint per

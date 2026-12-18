@@ -31495,6 +31495,70 @@ fn a_standin_replys_topics_follow_the_topics_as_they_change() {
     standin_reply_case("A reply's topics follow the topics added and removed while it is written");
 }
 
+/// At both widths, a draft shows the kind of response it suggests and why above Your answer,
+/// with that kind's action (Send for a confirmation) and Draft a reply anyway, which asks for
+/// kind "answer"; Undo brings back the suggestion, and Send posts Your answer to the asker.
+#[test]
+fn a_standin_draft_shows_its_suggested_kind_and_why_with_that_kinds_action() {
+    standin_reply_case(
+        "A draft says which kind of response it suggests and why, above Your answer, with that \
+         kind's action",
+    );
+}
+
+/// At both widths, an FYI draft leaves Your answer empty even when the model wrote advice in
+/// its answer, focus on Mark done, which marks the message done and shows the next one.
+#[test]
+fn a_standin_fyi_draft_leaves_the_answer_empty_and_mark_done_marks_it_done() {
+    standin_reply_case(
+        "An FYI leaves Your answer empty, whatever advice the model wrote, and Mark done marks the \
+         message done",
+    );
+}
+
+/// At both widths, a react draft offers React with its emoji: one the agent couldn't add stays
+/// a suggestion, saying why; a refused request shows the server's words; one added marks the
+/// message done, and the reply goes with it as the next message shows.
+#[test]
+fn a_standin_react_draft_reacts_or_says_why_the_reaction_stays_a_suggestion() {
+    standin_reply_case(
+        "A reaction is added with React, or stays a suggestion where reactions are refused, \
+         saying why",
+    );
+}
+
+/// At both widths, a held draft whose kind sends no text shows the suggestion and why, never
+/// the model's advice as an answer, has no Send, and Answer… on it starts with Your answer
+/// empty.
+#[test]
+fn a_standin_held_draft_that_sends_no_text_shows_its_suggestion_without_send() {
+    standin_reply_case(
+        "A held draft that sends no text shows its suggestion, not the model's advice, and offers \
+         no Send",
+    );
+}
+
+/// At both widths, the stand-in's questions show above Your answer, each with where it comes
+/// from and a box, focus on the first; Draft again sends only the answers given, trimmed, an
+/// answered question stays with its answer, and Skip and draft sends kind "answer" without them.
+#[test]
+fn the_standin_drafts_questions_take_answers_that_draft_again_sends() {
+    standin_reply_case(
+        "The stand-in's questions show with where each comes from; Draft again sends the answers \
+         given, Skip and draft none",
+    );
+}
+
+/// At both widths, after a reload a reply shows the message's open questions and the answers
+/// the agent kept for it, filled in. Nothing is sent.
+#[test]
+fn the_standin_drafts_open_questions_and_kept_answers_come_back_after_a_reload() {
+    standin_reply_case(
+        "The stand-in's open questions and your kept answers come back with the message after a \
+         reload",
+    );
+}
+
 /// Runs the case `name` of Set up answering here (tests/standin_setup.test.cjs, #1847) with
 /// `node --test`: the Stand-in dialog's Where it listens and the flow's dialog on the page's own
 /// scripts, with the agent played by a fake fetch that answers /api/standin/setup as the web API
@@ -32830,6 +32894,7 @@ fn standin_logged(profile: &Profile) -> u64 {
         lacking: None,
         held_by: None,
         question_html: None,
+        asked_owner: Vec::new(),
     };
     let entries = [
         Entry {
@@ -32966,6 +33031,7 @@ fn standin_suggested(profile: &Profile) {
         lacking: None,
         held_by: None,
         question_html: None,
+        asked_owner: Vec::new(),
     };
     let answered = Entry {
         id: "a7a7a7a7".into(),
@@ -33662,6 +33728,177 @@ async fn the_standin_api_answers_a_knowledge_gaps_questions_with_one_faq_entry()
         "## FAQ: Who owns the billing service?\n\n{answer}"
     )));
     assert_eq!(standin_actions(cli_state.path()), Vec::<Value>::new());
+    agent.shutdown().await;
+}
+
+/// The web UI reacts to a queued question instead of replying, for the owner's page only (401
+/// without the access token). Where Work IQ refused reactions before, it sends nothing: the
+/// reaction stays a suggestion saying why, and the question still waits. Otherwise it adds the
+/// chosen emoji to the question's Teams message with setReaction, through Work IQ (here the
+/// fake Work IQ CLI), logs it on the entry and marks the question done. Refused, naming the
+/// field and changing nothing: an emoji outside the stand-in's set, no emoji where none was
+/// suggested, a peer's question, an answered one, and an unknown field.
+#[tokio::test]
+async fn the_standin_api_reacts_to_a_queued_question_or_keeps_the_suggestion_where_refused() {
+    use proofkin::standin::StandIn;
+
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) =
+        standin_ui(home.path(), Arc::new(StandinModel::default())).await;
+    let (_bin, cli_state) = standin_workiq_actions(&profile);
+    standin_logged(&profile);
+    let actions = || standin_actions(cli_state.path());
+    let thumbs = json!({ "emoji": "👍", "why": "Megan is thanking you." });
+    let path = "/api/standin/queue/b2b2b2b2/react";
+    let unauthorized = call_ui(port, None, "POST", path, thumbs.clone()).await;
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+
+    let log_before = std::fs::read(profile.standin_log_path()).unwrap();
+    for (id, body, field, why) in [
+        (
+            "b2b2b2b2",
+            json!({ "emoji": "🦄" }),
+            "emoji",
+            "one of the stand-in's reactions",
+        ),
+        ("b2b2b2b2", json!({}), "emoji", "suggested no reaction"),
+        (
+            "c3c3c3c3",
+            thumbs.clone(),
+            "react",
+            "wasn't asked in a Teams chat",
+        ),
+        (
+            "a1a1a1a1",
+            thumbs.clone(),
+            "id",
+            "the stand-in decided answer",
+        ),
+        (
+            "b2b2b2b2",
+            json!({ "emoji": "👍", "to": "x" }),
+            "react.to",
+            "no field 'to'",
+        ),
+    ] {
+        let path = format!("/api/standin/queue/{id}/react");
+        let refused = standin_call(port, &token, "POST", &path, body, 400).await;
+        assert_eq!(refused["field"], field, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(why), "{why:?} isn't in {error:?}");
+    }
+    assert_eq!(
+        std::fs::read(profile.standin_log_path()).unwrap(),
+        log_before,
+        "a refused reaction changed the log"
+    );
+
+    StandIn::update(&profile.standin_path(), |standin| {
+        standin.reactions_refused = Some(1_700_000_000);
+        Ok(())
+    })
+    .unwrap();
+    let kept = standin_call(port, &token, "POST", path, thumbs.clone(), 200).await;
+    assert_eq!(kept["reacted"], false, "{kept}");
+    let why = kept["why"].as_str().unwrap();
+    assert!(why.starts_with("Work IQ refused a reaction "), "{why}");
+    assert_eq!(kept["entry"]["waits"], true, "{kept}");
+    assert_eq!(kept["entry"]["reaction"]["emoji_shown"], "👍", "{kept}");
+    assert_eq!(kept["entry"]["reaction"]["waits"], true, "{kept}");
+    assert_eq!(actions(), Vec::<Value>::new(), "nothing was sent");
+
+    StandIn::update(&profile.standin_path(), |standin| {
+        standin.reactions_refused = None;
+        Ok(())
+    })
+    .unwrap();
+    let reacted = standin_call(port, &token, "POST", path, thumbs, 200).await;
+    assert_eq!(
+        actions(),
+        [json!({
+            "actionUrl": "/chats/19:design@thread.v2/messages/1700000000002/setReaction",
+            "jsonBody": { "reactionType": "👍" },
+        })],
+        "reacted to Megan's message in her chat"
+    );
+    assert_eq!(reacted["reacted"], true, "{reacted}");
+    assert_eq!(reacted.get("why"), None, "{reacted}");
+    let entry = &reacted["entry"];
+    assert_eq!(entry["id"], "b2b2b2b2");
+    assert_eq!(entry["waits"], false, "{entry}");
+    assert_eq!(entry["reaction"]["emoji_shown"], "👍", "{entry}");
+    assert_eq!(entry["reaction"]["waits"], false, "{entry}");
+    assert_eq!(entry_ids(&reacted["queue"]), ["c3c3c3c3"]);
+    agent.shutdown().await;
+}
+
+/// The web UI's draft of the owner's answer to a queued question takes the owner's answers to
+/// the questions drafts asked them (#3045), for the owner's page only (401 without the access
+/// token). They reach the model as the owner's own facts, and come back with the draft and in
+/// the queue listing: answered ones as `kept_answers`, the one left empty among the open
+/// `questions`, still there after a draft that gives none. Answers that aren't a list of
+/// `{"question", "answer"}`, or name no question, are refused naming the field `answers`,
+/// without asking the model and changing nothing.
+#[tokio::test]
+async fn the_standin_api_drafts_with_the_owners_answers_and_lists_them_with_the_question() {
+    let home = tempfile::tempdir().unwrap();
+    let model = Arc::new(StandinModel::default());
+    let (profile, agent, port, token) = standin_ui(home.path(), model.clone()).await;
+    let (_bin, _cli_state) = standin_workiq_actions(&profile);
+    standin_logged(&profile);
+    let path = "/api/standin/queue/b2b2b2b2/draft";
+    let moved = "Did you move the review to Thursday?";
+    let answers = json!({ "answers": [
+        { "question": moved, "answer": "yes, for the account plan" },
+        { "question": "Which day suits Megan?", "answer": "" },
+    ] });
+    let unauthorized = call_ui(port, None, "POST", path, answers.clone()).await;
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+
+    let log_before = std::fs::read(profile.standin_log_path()).unwrap();
+    let asked_before = model.prompts.lock().unwrap().len();
+    for body in [
+        json!({ "answers": "yes" }),
+        json!({ "answers": [{ "question": moved, "answer": "yes", "why": "x" }] }),
+        json!({ "answers": [{ "question": " ", "answer": "yes" }] }),
+    ] {
+        let refused = standin_call(port, &token, "POST", path, body, 400).await;
+        assert_eq!(refused["field"], "answers", "{refused}");
+    }
+    assert_eq!(
+        std::fs::read(profile.standin_log_path()).unwrap(),
+        log_before,
+        "a refused draft changed the log"
+    );
+    assert_eq!(model.prompts.lock().unwrap().len(), asked_before);
+
+    let kept = json!([{ "question": moved, "from": "", "answer": "yes, for the account plan" }]);
+    let open = json!([{ "question": "Which day suits Megan?", "from": "" }]);
+    let drafted = standin_call(port, &token, "POST", path, answers, 200).await;
+    assert_eq!(
+        drafted["text"], "Yes, I'll review it by Friday.",
+        "{drafted}"
+    );
+    assert_eq!(drafted["kept_answers"], kept, "{drafted}");
+    assert_eq!(drafted["questions"], open, "{drafted}");
+    let prompt = model.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        prompt.contains("## What Alice Smith told you")
+            && prompt.contains("Alice Smith's answer: yes, for the account plan"),
+        "{prompt}"
+    );
+
+    let again = standin_call(port, &token, "POST", path, json!({}), 200).await;
+    assert_eq!(again["kept_answers"], kept, "{again}");
+    let queue = standin_call(port, &token, "GET", "/api/standin/queue", Value::Null, 200).await;
+    let listed = queue["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "b2b2b2b2")
+        .unwrap();
+    assert_eq!(listed["kept_answers"], kept, "{listed}");
+    assert_eq!(listed["questions"], open, "{listed}");
     agent.shutdown().await;
 }
 

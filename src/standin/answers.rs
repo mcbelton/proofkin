@@ -28,6 +28,7 @@ use super::away::Failure;
 use super::channels::{self, Thread};
 use super::chats::{self, NotPosted};
 use super::log::{self, Entry, OwnerAnswer, Posting, Saved};
+use super::reactions::{self, Emoji, Reacted, Reaction};
 use super::{StandIn, cut, one_line, owner_name};
 use crate::profile::Profile;
 use crate::workiq::audit::Audit;
@@ -217,6 +218,156 @@ pub async fn answer(
 
 /// The most questions of a knowledge gap one answer may take (see [`answer_gap`]).
 pub const MAX_GAP_QUESTIONS: usize = 200;
+
+/// What became of the owner's choice to react to a question in the queue (see [`react`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reacting {
+    /// The question's entry as changed.
+    pub entry: Entry,
+    /// Whether the reaction was added to the message.
+    pub reacted: bool,
+    /// Why it wasn't, when it wasn't: the reaction then stays a suggestion on the entry.
+    pub why: Option<String>,
+}
+
+/// Why a reaction is the owner's choice, when they don't say.
+const REACTED_INSTEAD: &str = "you chose to react instead of replying";
+
+/// Reacts to the question `id` waiting in `profile`'s queue at `now` with `emoji`, as the
+/// owner chose instead of a reply (the draft's suggestion, see
+/// [`super::drafting::Kind::React`]), because `why`; without an emoji, with the one the
+/// stand-in suggested for it. It adds the reaction to the question's Teams message through
+/// the stand-in's reaction code (see [`chats::post_owner_reaction`]), connecting to Work IQ
+/// with `connect`, once, as the owner's command, logs it on the entry (see
+/// [`log::record_reaction`]), where the digest counts it, and marks the question done. Where
+/// Work IQ refuses reactions (HTTP 403, now or before, see [`StandIn::reactions_refused`]),
+/// nothing is sent or nothing more tried: the reaction stays a suggestion on the entry, saying
+/// why, and the question still waits. Fails with a [`Refused`] for a question that doesn't
+/// wait (`id`), no reaction to add (`emoji`), and a question it can't react to (`react`),
+/// changing nothing; a reaction that fails otherwise is logged as a suggestion, and refused
+/// with `sent` (502 from the web UI's API).
+pub async fn react(
+    profile: &Profile,
+    id: &str,
+    emoji: Option<Emoji>,
+    why: Option<&str>,
+    connect: impl FnOnce() -> Result<Client>,
+    now: u64,
+) -> Result<Reacting> {
+    let entry =
+        log::waiting(profile, id, now).map_err(|e| Refused::error("id", format!("{e:#}")))?;
+    let suggested = entry.reaction.as_ref();
+    let Some(emoji) = emoji.or(suggested.map(|reaction| reaction.emoji)) else {
+        let set: Vec<&str> = Emoji::ALL.iter().map(|emoji| emoji.character()).collect();
+        return Err(Refused::error(
+            "emoji",
+            format!(
+                "the stand-in suggested no reaction for the question {}: say which to add, one \
+                 of {}",
+                entry.id,
+                set.join(" ")
+            ),
+        ));
+    };
+    let why = match why.map(|why| cut(&one_line(why), super::drafting::MAX_WHY)) {
+        Some(why) if !why.is_empty() => why,
+        _ => suggested
+            .filter(|reaction| reaction.emoji == emoji)
+            .map_or_else(
+                || REACTED_INSTEAD.to_owned(),
+                |reaction| reaction.why.clone(),
+            ),
+    };
+    let to = send_to(&entry)
+        .map_err(|why| Refused::error("react", format!("no reaction can be added: {why}")))?;
+    let thread = match &to {
+        SendTo::Chat { .. } => None,
+        SendTo::Thread { thread, .. } => Some(thread),
+    };
+    let message = entry
+        .question_id
+        .as_deref()
+        .filter(|message| !message.trim().is_empty());
+    let Some(message) = message
+        .filter(|message| reactions::set_reaction(&entry.chat, thread, message, emoji).is_some())
+    else {
+        return Err(Refused::error(
+            "react",
+            "the log doesn't keep the question's Teams message as Teams gives it, so no \
+             reaction can be added: react in Teams yourself, then mark it done",
+        ));
+    };
+    let standin = StandIn::load(&profile.standin_path())?;
+    let suggestion = |not_added: String| Reaction {
+        emoji,
+        why: why.clone(),
+        reacted: Reacted::NotAdded { why: not_added },
+        dismissed: None,
+    };
+    if let Some(refused) = standin.reactions_refused {
+        let not_added = format!(
+            "Work IQ refused a reaction {}, so the stand-in only suggests them: react in Teams \
+             yourself, then mark it done",
+            log::time(u64::try_from(refused).unwrap_or_default())
+        );
+        let entry = log::record_reaction(profile, &entry.id, suggestion(not_added.clone()))?;
+        return Ok(Reacting {
+            entry,
+            reacted: false,
+            why: Some(not_added),
+        });
+    }
+    let client = connect();
+    let posted =
+        chats::post_owner_reaction(client.as_ref().ok(), &entry.chat, thread, message, emoji);
+    match posted.await {
+        Ok(()) => {
+            let added = Reaction {
+                emoji,
+                why,
+                reacted: Reacted::Added { at: now },
+                dismissed: None,
+            };
+            log::record_reaction(profile, &entry.id, added)?;
+            let entry = log::mark_done(profile, &entry.id, now)?;
+            Ok(Reacting {
+                entry,
+                reacted: true,
+                why: None,
+            })
+        }
+        Err(not_posted) if not_posted.refused() => {
+            let at = i64::try_from(now).unwrap_or(i64::MAX);
+            StandIn::update(&profile.standin_path(), |standin| {
+                standin.reactions_refused = Some(at);
+                Ok(())
+            })?;
+            let not_added = format!(
+                "Work IQ refused it ({}), so the stand-in only suggests reactions: react in \
+                 Teams yourself, then mark it done",
+                not_posted.failure.describe()
+            );
+            let entry = log::record_reaction(profile, &entry.id, suggestion(not_added.clone()))?;
+            Ok(Reacting {
+                entry,
+                reacted: false,
+                why: Some(not_added),
+            })
+        }
+        Err(not_posted) => {
+            let error = not_posted.failure.describe();
+            log::record_reaction(profile, &entry.id, suggestion(error.clone()))?;
+            Err(anyhow::Error::new(Refused {
+                field: "react",
+                reason: format!(
+                    "the reaction wasn't added: {error}. It isn't retried, and the question \
+                     still waits for you"
+                ),
+                sent: true,
+            }))
+        }
+    }
+}
 
 /// Answers the questions `ids` of a knowledge gap of the digest (see
 /// [`super::digest::KnowledgeGap`]), each waiting in `profile`'s queue at `now`, with one
@@ -708,6 +859,104 @@ pub(super) mod tests {
     /// A connection that must not be made: nothing is sent.
     pub(in crate::standin) fn no_connection() -> Result<Client> {
         panic!("nothing is sent to Work IQ")
+    }
+
+    /// React adds the owner's chosen reaction to the question's Teams message with Graph's
+    /// setReaction, logs it on the entry, where the digest counts it, and marks the question
+    /// done. Where Work IQ refuses it (403), the reaction stays a suggestion saying why, the
+    /// question still waits, and later reactions don't connect at all. A question without a
+    /// suggested reaction needs the emoji named.
+    #[tokio::test]
+    async fn react_posts_the_reaction_or_keeps_the_suggestion_where_refused_and_logs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = alice(&dir);
+        let thanked = taken(&profile, CHAT, MESSAGE);
+        let work_iq = FakeWorkIq::posting();
+
+        let reacting = react(
+            &profile,
+            &thanked.id,
+            Some(Emoji::ThumbsUp),
+            Some("They are thanking you."),
+            work_iq.connect(),
+            NOW,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            work_iq.posts(),
+            [json!({
+                "actionUrl": format!("/chats/{CHAT}/messages/{MESSAGE}/setReaction"),
+                "jsonBody": { "reactionType": "👍" },
+            })]
+        );
+        assert!(reacting.reacted);
+        assert_eq!(reacting.why, None);
+        assert_eq!(reacting.entry.done, Some(NOW));
+        let added = Reaction {
+            emoji: Emoji::ThumbsUp,
+            why: "They are thanking you.".to_owned(),
+            reacted: Reacted::Added { at: NOW },
+            dismissed: None,
+        };
+        assert_eq!(reacting.entry.reaction, Some(added));
+        assert!(
+            log::waiting(&profile, &thanked.id, NOW).is_err(),
+            "it is done"
+        );
+
+        let refused_at = taken(&profile, CHAT, "1700000000003");
+        let error = react(&profile, &refused_at.id, None, None, no_connection, NOW)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(&error).0, "emoji", "no reaction was suggested");
+        let forbidden = json!({ "results": [{ "statusCode": 403 }] });
+        let work_iq = FakeWorkIq::answering(forbidden);
+
+        let reacting = react(
+            &profile,
+            &refused_at.id,
+            Some(Emoji::Eyes),
+            None,
+            work_iq.connect(),
+            NOW,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(work_iq.posts().len(), 1, "sent once");
+        assert!(!reacting.reacted);
+        let why = reacting.why.unwrap();
+        assert!(why.starts_with("Work IQ refused it ("), "{why}");
+        let reaction = reacting.entry.reaction.clone().unwrap();
+        assert_eq!(reaction.emoji, Emoji::Eyes);
+        assert_eq!(reaction.why, REACTED_INSTEAD);
+        assert_eq!(reaction.reacted, Reacted::NotAdded { why });
+        assert!(reaction.waits(), "it stays a suggestion");
+        assert_eq!(reacting.entry.done, None);
+        log::waiting(&profile, &refused_at.id, NOW).expect("the question still waits");
+        let standin = StandIn::load(&profile.standin_path()).unwrap();
+        assert_eq!(standin.reactions_refused, Some(i64::try_from(NOW).unwrap()));
+
+        let later = taken(&profile, CHAT, "1700000000004");
+        let reacting = react(
+            &profile,
+            &later.id,
+            Some(Emoji::CheckMark),
+            None,
+            no_connection,
+            NOW + 60,
+        )
+        .await
+        .unwrap();
+        assert!(!reacting.reacted);
+        let why = reacting.why.unwrap();
+        assert!(why.starts_with("Work IQ refused a reaction "), "{why}");
+        assert_eq!(
+            reacting.entry.reaction.unwrap().reacted,
+            Reacted::NotAdded { why }
+        );
     }
 
     /// What the knowledge base topic payments-release of `profile` says.

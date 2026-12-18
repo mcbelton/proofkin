@@ -4126,6 +4126,15 @@ details.form-section { display: block; }
 .standin-compose-row .btn { flex: none; }
 .standin-compose-sources { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 .standin-compose-sources p, .standin-compose-sources ul { margin: 0; }
+/* The kind of response a draft suggests (#3044), above Your answer: what it is and why, then its
+   action beside Draft a reply anyway; and the stand-in's questions for you (#3045), each with a
+   short box for its answer. */
+.standin-compose-kind, .standin-compose-kind-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.standin-compose-kind {
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow-wrap: anywhere;
+}
+.standin-compose-kind-status:empty, .standin-compose-kind-body p:empty { display: none; }
+.standin-compose-questions textarea { min-height: 3em; }
 /* What a draft reads (#2826), under Context…: how much changed since the question, the sources
    with their boxes, then the messages of the thread (or mails of the conversation). */
 .standin-compose-context, .standin-compose-context-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }

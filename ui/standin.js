@@ -4465,9 +4465,48 @@ function standinHeldWhy(draft) {
     el("p", { class: "muted" }, ...wholeWords(`Its topic ${held.topic} reads systems live through ${tools}, and it would have posted to someone else's question in a live place: so it waits for you to send, and the asker got the take-a-message reply.`)));
 }
 
+// The kinds of response a draft may suggest (#3044), by the name the API gives: in words, and
+// whether the kind comes with answer text to send.
+const STANDIN_KINDS = {
+  answer: { shown: "Answer in writing", text: true },
+  confirm: { shown: "Confirm in writing", text: true },
+  ack: { shown: "Acknowledge briefly", text: true },
+  react: { shown: "React with an emoji instead of replying", text: false },
+  fyi: { shown: "Nothing needed: it's for your information", text: false },
+  owner: { shown: "Only you can decide", text: false },
+};
+
+/// The kind of response `drafted` (a draft, held or asked for) suggests: `{kind, why, emoji}`,
+/// the emoji only for a reaction. Null for a draft that names no kind, or one this page doesn't
+/// know.
+function standinKindOf(drafted) {
+  const kind = drafted?.kind;
+  if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(STANDIN_KINDS, kind)) return null;
+  return { kind, why: drafted.why ?? "", emoji: kind === "react" ? drafted.emoji ?? null : null };
+}
+
+/// The text `drafted` gives to send (`answer`, or `text` as older drafts give it): none for a
+/// kind that sends no text, whatever the model put there, so advice about replying never
+/// reaches Your answer (#3044).
+function standinDraftedText(drafted) {
+  const kind = standinKindOf(drafted);
+  if (kind && !STANDIN_KINDS[kind.kind].text) return "";
+  const text = typeof drafted?.answer === "string" ? drafted.answer : drafted?.text;
+  return typeof text === "string" ? text : "";
+}
+
+/// The suggestion `kind` in words: "Suggested: …", with a reaction's emoji and what it means.
+function standinKindWords(kind) {
+  const emoji = kind.emoji ? standinEmoji(kind.emoji) : null;
+  const means = emoji && emoji.means !== emoji.emoji ? ` (${emoji.means})` : "";
+  return `Suggested: ${STANDIN_KINDS[kind.kind].shown}${emoji ? `: ${emoji.emoji}${means}` : ""}.`;
+}
+
 /// The stand-in's draft answer to `entry`, as the stand-in wrote it or the owner edited it,
 /// with its formatting where the draft keeps it as Teams HTML (`html`, #2825), drawn inert as a
-/// question is; with its topic and sources, and whether it was edited, sent or discarded.
+/// question is; with its topic and sources, and whether it was edited, sent or discarded. A
+/// draft that suggests a kind of response (#3044) says so first, with why, and shows text only
+/// for a kind that sends it.
 function standinDraft(entry) {
   const draft = entry.draft;
   if (!draft) return null;
@@ -4477,12 +4516,17 @@ function standinDraft(entry) {
   if (draft.sent?.result === "failed") notes.push(`Not sent ${stamp(draft.sent.at * 1000)}: ${draft.sent.error}`);
   if (draft.discarded) notes.push(`Discarded by you ${stamp(draft.discarded * 1000)}: the message stays taken`);
   const sources = draft.sources ?? [];
+  const kind = standinKindOf(draft);
+  const text = !kind || STANDIN_KINDS[kind.kind].text;
   return el("div", { class: "standin-draft small" },
     standinHeldWhy(draft),
-    el("p", { class: "muted", text: `The stand-in's draft answer, from the topic ${draft.topic}:` }),
-    draft.html
+    kind ? el("p", { class: "standin-draft-kind" },
+      el("strong", { text: standinKindWords(kind) }),
+      kind.why ? el("span", { class: "muted", text: ` ${standinSentence(kind.why)}` }) : null) : null,
+    text ? el("p", { class: "muted", text: `The stand-in's draft answer, from the topic ${draft.topic}:` }) : null,
+    !text ? null : draft.html
       ? standinFormatted("div", { class: "standin-reply standin-written" }, draft.html)
-      : el("p", { class: "standin-reply", text: draft.answer }),
+      : el("p", { class: "standin-reply", text: standinDraftedText(draft) }),
     sources.length ? el("ul", { class: "plain-list" }, ...sources.map(standinSource)) : null,
     notes.length ? el("p", { class: "muted", text: `${notes.join(". ")}.` }) : null);
 }
@@ -4494,9 +4538,12 @@ function standinDraftSendTo(entry) {
 }
 
 /// A held draft's Send (disabled where it can't be sent, and while a reply to it is being
-/// written, even hidden, which sends with its own button), Edit… and Discard.
+/// written, even hidden, which sends with its own button), Edit…, Answer… and Discard. A draft
+/// whose suggested kind sends no text (#3044) has no Send: Answer… offers that kind's action,
+/// and Draft a reply anyway.
 function standinDraftActions(entry, who, asked) {
   const about = `the stand-in's answer to ${who}'s question, asked ${asked}`;
+  const sends = Boolean(standinDraftedText(entry.draft));
   const send = el("button", {
     type: "button", class: "btn small standin-draft-send", "data-icon": "send",
     "aria-label": `Send ${about}`, disabled: !standinSendable(entry) || standinComposers.has(entry.id), text: "Send",
@@ -4520,7 +4567,7 @@ function standinDraftActions(entry, who, asked) {
     "aria-label": `Discard ${about}`, text: "Discard",
   });
   discard.addEventListener("click", () => standinDraftDiscard(entry, discard));
-  return [send, edit, answer, discard];
+  return [sends ? send : null, edit, answer, discard].filter(Boolean);
 }
 
 /// What the digest covers, in words.
@@ -4884,8 +4931,10 @@ const STANDIN_COMPOSE_PREVIEW = 120;
 // #2826); what Undo brings back (`before`); the
 // draft the model is working on (`busy`: its button, the button's label and what it holds);
 // whether the message no longer takes it (`gone`); where it went when the reply started
-// (`shownTo`); and what the form held then (`initial`). In memory only: nothing of a reply is
-// saved or sent until the owner sends or saves it, and reloading the page drops it.
+// (`shownTo`); what the form held then (`initial`); the kind of response the last draft
+// suggested (`kind`, #3044); and the stand-in's questions for the owner on show (`questions`,
+// #3045), whose answers the agent keeps once a draft sends them. In memory only: nothing of a
+// reply is saved or sent until the owner sends or saves it, and reloading the page drops it.
 const standinComposers = new Map();
 
 /// The values of the reply `state`'s fields, to tell whether it changed since it started.
@@ -4897,6 +4946,7 @@ function standinComposeValues(state) {
     send: parts.send?.checked ?? false,
     save: parts.save?.checked ?? false,
     topic: parts.save?.checked ? parts.topic.value : "",
+    answers: parts["questions-list"] ? standinComposeAnswerFields(state).map((f) => f.value).join("\n") : "",
   };
 }
 
@@ -4943,12 +4993,16 @@ function standinComposeNew(entry, mode) {
   const state = {
     id: entry.id, entry, mode, who, prefix: p, parts, form: null, hidden: false, gone: false, busy: null,
     drafted: false, sources: [], leftOut: [], searched: null, used: null, before: null,
+    kind: null, questions: [],
     context: { read: null, loading: false, pick: draftContextPick(null) },
     shownTo: standinSendable(entry) ? entry.send_to.shown : null, initial: null,
   };
   const held = edit ? null : entry.held_draft ?? null;
   const text = part("text", "textarea", { rows: edit ? "6" : "8", maxlength: "4000", "aria-describedby": ids("text-hint", "text-error") });
-  text.value = edit ? entry.draft.answer : held?.text ?? "";
+  // A held draft whose kind sends no text leaves Your answer empty (#3044).
+  state.kind = held ? standinKindOf(entry.draft) : null;
+  text.value = edit ? standinDraftedText(entry.draft)
+    : held && (!state.kind || STANDIN_KINDS[state.kind.kind].text) ? held.text ?? "" : "";
   const fields = [];
   if (edit) {
     fields.push(el("div", { class: "field" },
@@ -4960,8 +5014,8 @@ function standinComposeNew(entry, mode) {
       }),
       error("text")));
   } else {
-    state.drafted = Boolean(held);
-    state.sources = held?.sources ?? [];
+    state.drafted = Boolean(held) && Boolean(text.value);
+    state.sources = state.drafted ? held.sources ?? [] : [];
     const never = entry.no_draft ?? null;
     const note = part("note", "input", { type: "text", maxlength: "500", "aria-describedby": ids("note-hint", "note-error") });
     const sendable = standinSendable(entry);
@@ -4977,6 +5031,20 @@ function standinComposeNew(entry, mode) {
     const first = topics.includes(own) ? own : topics[0];
     if (first) topic.value = first;
     fields.push(
+      part("kind", "div", { class: "standin-compose-kind", hidden: true },
+        part("kind-body", "div", { class: "standin-compose-kind-body" }),
+        part("kind-status", "p", { class: "muted small standin-compose-kind-status", role: "status" }),
+        error("kind")),
+      part("questions", "fieldset", { class: "field draft-questions standin-compose-questions", hidden: true },
+        el("legend", { text: "The stand-in's questions for you" }),
+        part("questions-list", "div", { class: "draft-questions-list" }),
+        part("questions-hint", "span", {
+          class: "muted small",
+          text: "Only you can say these. Answer what you can and press Draft again: the draft takes your answers as your own facts, and they stay with this message until it is answered or done. A question you leave empty stays open. Skip and draft drafts a reply without them.",
+        }),
+        el("div", { class: "standin-compose-row" },
+          part("again", "button", { type: "button", class: "btn", "data-icon": "refresh", text: "Draft again" }),
+          part("skip", "button", { type: "button", class: "btn", text: "Skip and draft" }))),
       el("div", { class: "field" },
         el("label", { for: text.id, text: "Your answer" }),
         text,
@@ -5068,6 +5136,8 @@ function standinComposeNew(entry, mode) {
     parts.draft.addEventListener("click", () => standinComposeDraft(state, false));
     parts.redraft.addEventListener("click", () => standinComposeDraft(state, true));
     parts.undo.addEventListener("click", () => standinComposeUndo(state));
+    parts.again.addEventListener("click", () => standinComposeDraft(state, false, { button: parts.again }));
+    parts.skip.addEventListener("click", () => standinComposeDraft(state, false, { button: parts.skip, kind: "answer", skip: true }));
     parts["context-toggle"].addEventListener("click", () => standinComposeContextToggle(state));
     // Your answer emptied is no longer the model's draft: what is typed next is the owner's own.
     text.addEventListener("input", () => {
@@ -5086,6 +5156,10 @@ function standinComposeNew(entry, mode) {
       standinComposeDraft(state, true);
     });
     standinComposeDrafted(state);
+    if (!entry.no_draft) {
+      standinComposeKindShow(state);
+      standinComposeQuestionsShow(state, entry.questions ?? [], standinKeptAnswers(entry.kept_answers));
+    }
   }
   state.initial = standinComposeValues(state);
   standinComposeShow(state);
@@ -5178,7 +5252,9 @@ function standinComposeSync(state, entry) {
     }
     if (!topics.length) parts.save.checked = false;
     parts.save.disabled = state.gone || !topics.length;
-    for (const name of ["draft", "redraft", "undo"]) able(parts[name], state.gone);
+    for (const name of ["draft", "redraft", "undo", ...STANDIN_KIND_BUTTONS]) {
+      if (parts[name]) able(parts[name], state.gone || (name === "kind-send" && !now));
+    }
     standinComposeDrafted(state);
   }
   standinComposeShow(state);
@@ -5397,22 +5473,30 @@ function standinComposeError(state, err, fallback = "error") {
 
 /// Drafts Your answer of the reply `state` with the stand-in's model: a new draft (`redraft`
 /// false, as How should it change? says when it says something), or Your answer rewritten as
-/// it says. The draft replaces Your answer, which Undo brings back; a draft that fails keeps
-/// what was typed and says why, by the field the server names. The owner may read other
+/// it says. A new draft sends the owner's answers to the stand-in's questions (#3045), those
+/// answered only, unless `how.skip`; `how.kind` asks for that kind ("answer": Draft a reply
+/// anyway, Skip and draft); `how.button` is the button pressed, Draft or Redraft by default.
+/// The draft replaces Your answer, which Undo brings back, with its text only for a kind that
+/// sends text, and shows the kind it suggests and its questions (#3044); a draft that fails
+/// keeps what was typed and says why, by the field the server names. The owner may read other
 /// messages, or hide the reply, meanwhile: the draft lands in this reply all the same, unless
 /// it was discarded.
-async function standinComposeDraft(state, redraft) {
+async function standinComposeDraft(state, redraft, how = {}) {
   const { parts } = state;
   if (state.busy || state.gone || buttonBusy(parts.submit)) return;
   const entry = state.entry;
   standinClearErrors(state.form);
   parts.error.textContent = "";
+  parts["kind-status"].textContent = "";
   const note = parts.note.value.trim();
   const body = redraft ? { note, text: parts.text.value } : note ? { note } : {};
+  if (how.kind) body.kind = how.kind;
+  const answers = redraft || how.skip ? [] : standinComposeAnswers(state);
+  if (answers.length) body.answers = answers;
   const choice = draftContextChoice(state.context.pick);
   if (choice) body.context = choice;
-  const button = redraft ? parts.redraft : parts.draft;
-  const others = [parts.draft, parts.redraft, parts.undo, parts.submit].filter((b) => b !== button && !b.disabled);
+  const button = how.button ?? (redraft ? parts.redraft : parts.draft);
+  const others = [...standinComposeDraftButtons(state), parts.submit].filter((b) => b !== button && !b.disabled);
   // Busy as busyButton makes a button (#2670), with the others held, but given back at once
   // when the reply is discarded mid-draft.
   const busy = { button, label: [...button.childNodes], release: standinHoldButtons([button, ...others]) };
@@ -5434,6 +5518,8 @@ async function standinComposeDraft(state, redraft) {
     if (failed.body?.field === "never") {
       state.entry.no_draft = failed.message;
       parts.drafting.hidden = true;
+      parts.kind.hidden = true;
+      parts.questions.hidden = true;
       parts.never.hidden = false;
       parts.never.textContent = `No draft: ${standinSentence(failed.message)}`;
       if (standinComposeShown(state)) parts.text.focus();
@@ -5448,10 +5534,11 @@ async function standinComposeDraft(state, redraft) {
     if (state.hidden) renderStandinReader();
     return;
   }
-  const { drafted: was, sources, leftOut, searched, used } = state;
-  state.before = { text: parts.text.value, drafted: was, sources, leftOut, searched, used };
-  parts.text.value = drafted.text;
-  state.drafted = true;
+  const { drafted: was, sources, leftOut, searched, used, kind: suggested } = state;
+  state.before = { text: parts.text.value, drafted: was, sources, leftOut, searched, used, kind: suggested };
+  const said = standinDraftedText(drafted);
+  parts.text.value = said;
+  state.drafted = Boolean(said);
   // A redraft names no sources of its own: the text it rewrote keeps its draft's.
   if (!drafted.redraft || !was) {
     state.sources = drafted.sources ?? [];
@@ -5459,11 +5546,20 @@ async function standinComposeDraft(state, redraft) {
     state.searched = drafted.searched ?? null;
   }
   state.used = drafted.used || state.used;
+  state.kind = standinKindOf(drafted);
   standinComposeDrafted(state);
-  if (standinComposeShown(state)) parts.text.focus();
+  standinComposeKindShow(state);
+  const asked = drafted.questions ?? [];
+  if ("questions" in drafted || "kept_answers" in drafted) {
+    standinComposeQuestionsShow(state, asked, standinKeptAnswers(drafted.kept_answers));
+  }
+  if (standinComposeShown(state)) standinComposeDraftFocus(state).focus();
   // Hidden, its start shows the draft.
   else if (state.hidden) renderStandinReader();
-  toast(drafted.redraft ? "Redrafted your answer: read it before you send it" : "Drafted your answer: read it before you send it");
+  const kind = state.kind && !STANDIN_KINDS[state.kind.kind].text ? state.kind : null;
+  toast(asked.length && !said ? "The stand-in asks you first: answer its questions, then Draft again"
+    : kind ? `The stand-in suggests: ${STANDIN_KINDS[kind.kind].shown}`
+      : drafted.redraft ? "Redrafted your answer: read it before you send it" : "Drafted your answer: read it before you send it");
 }
 
 /// Gives back what a draft the model is working on held: Your answer to edit, its button's
@@ -5478,6 +5574,192 @@ function standinComposeIdle(state) {
   busy.button.replaceChildren(...busy.label);
 }
 
+// ---------- a draft's suggested kind of response (#3044) and its questions for you (#3045) ----------
+
+// The buttons of a reply's suggestion and questions, by their parts' names: each there only
+// while what offers it shows.
+const STANDIN_KIND_BUTTONS = ["again", "skip", "anyway", "react", "kind-send", "kind-done"];
+
+/// The buttons of the reply `state` that draft or act on a draft, as they show now: what a
+/// request beside them holds.
+function standinComposeDraftButtons(state) {
+  const { parts } = state;
+  return ["draft", "redraft", "undo", ...STANDIN_KIND_BUTTONS].map((name) => parts[name]).filter(Boolean);
+}
+
+/// The owner's answers the agent keeps for a message (`[{question, answer}]`), by question.
+function standinKeptAnswers(kept) {
+  const answers = new Map();
+  for (const a of Array.isArray(kept) ? kept : []) {
+    if (typeof a?.question === "string" && typeof a.answer === "string") answers.set(a.question, a.answer);
+  }
+  return answers;
+}
+
+/// The boxes of the stand-in's questions the reply `state` shows, one per question.
+function standinComposeAnswerFields(state) {
+  return [...state.parts["questions-list"].querySelectorAll("textarea")];
+}
+
+/// The owner's answers to the questions the reply `state` shows, as a draft sends them
+/// (`[{question, answer}]`): only those answered, so an empty box leaves its question open.
+function standinComposeAnswers(state) {
+  if (state.parts.questions.hidden) return [];
+  return standinComposeAnswerFields(state)
+    .map((field) => ({ question: field.getAttribute("data-question"), answer: field.value.trim() }))
+    .filter((a) => a.answer);
+}
+
+/// Shows the stand-in's `questions` for the owner (`[{question, from}]`, `from` the message it
+/// comes from) in the reply `state`, as the plan drafter shows its own: each with a box for its
+/// answer, filled with what was typed in it or else the answer `kept` (by question), then each
+/// question answered before that the draft no longer asks, with its answer, so the owner can
+/// change it. None hides them.
+function standinComposeQuestionsShow(state, questions, kept) {
+  const { parts, prefix } = state;
+  const typed = new Map(standinComposeAnswerFields(state).map((f) => [f.getAttribute("data-question"), f.value]));
+  const shown = questions.filter((q) => typeof q?.question === "string" && q.question.trim());
+  for (const question of kept.keys()) {
+    if (!shown.some((q) => q.question === question)) shown.push({ question, from: "" });
+  }
+  state.questions = shown;
+  parts["questions-list"].replaceChildren(...shown.map((q, at) => {
+    const id = `${prefix}-question-${at}`;
+    const from = typeof q.from === "string" ? q.from.trim() : "";
+    const field = el("textarea", {
+      id, rows: "2", maxlength: "4000", "data-question": q.question,
+      "aria-describedby": [from ? `${id}-from` : null, `${prefix}-questions-hint`].filter(Boolean).join(" "),
+    });
+    field.value = typed.get(q.question) || kept.get(q.question) || "";
+    return el("div", { class: "field" },
+      el("label", { for: id }, ...wholeWords(q.question)),
+      field,
+      from ? el("span", { class: "muted small", id: `${id}-from` }, ...wholeWords(`From: ${from}`)) : null);
+  }));
+  parts.questions.hidden = !shown.length;
+}
+
+/// Shows the kind of response the reply `state`'s draft suggests (#3044) above Your answer:
+/// what it is and why, with its action (React with the emoji, Send for a reply in writing, Mark
+/// done for an FYI), and Draft a reply anyway, which drafts an answer. None hides it.
+function standinComposeKindShow(state) {
+  const { parts, prefix, kind } = state;
+  for (const name of ["anyway", "react", "kind-send", "kind-done"]) delete parts[name];
+  parts.kind.hidden = !kind;
+  if (!kind) {
+    parts["kind-body"].replaceChildren();
+    return;
+  }
+  const make = (name, text, icon, off, act) => {
+    const button = el("button", {
+      type: "button", class: "btn", id: `${prefix}-${name}`, "aria-describedby": `${prefix}-kind-why`,
+      ...(icon ? { "data-icon": icon } : {}), disabled: state.gone || off, text,
+    });
+    button.addEventListener("click", () => act(button));
+    parts[name] = button;
+    return button;
+  };
+  const emoji = kind.emoji ? standinEmoji(kind.emoji).emoji : "";
+  const action = kind.kind === "react" ? make("react", `React ${emoji}`.trim(), null, !kind.emoji, (b) => standinComposeReact(state, b))
+    : kind.kind === "fyi" ? make("kind-done", "Mark done", null, false, (b) => standinComposeMarkDone(state, b))
+      : STANDIN_KINDS[kind.kind].text ? make("kind-send", "Send", "send", !standinComposeGoes(state), () => standinComposeKindSend(state))
+        : null;
+  const anyway = make("anyway", "Draft a reply anyway", "sparkle", false,
+    (b) => standinComposeDraft(state, false, { button: b, kind: "answer" }));
+  parts["kind-body"].replaceChildren(
+    el("p", { class: "standin-compose-kind-line" }, el("strong", { text: standinKindWords(kind) })),
+    el("p", { class: "muted small", id: `${prefix}-kind-why` }, ...wholeWords(kind.why ? `Why: ${standinSentence(kind.why)}` : "")),
+    el("div", { class: "standin-compose-row" }, action, anyway));
+}
+
+/// Where focus goes once a draft lands in the reply `state`: the first question left open when
+/// the draft asks before it answers, the suggested kind's action when it sends no text, else
+/// Your answer.
+function standinComposeDraftFocus(state) {
+  const { parts } = state;
+  const open = standinComposeAnswerFields(state).find((field) => !field.value.trim());
+  if (open && !parts.text.value) return open;
+  if (state.kind && !STANDIN_KINDS[state.kind.kind].text) return parts.react ?? parts["kind-done"] ?? parts.anyway;
+  return parts.text;
+}
+
+/// Send, for a kind that replies in writing: sends Your answer to the asker, as Send to asker
+/// does (and saves it too while Save to topic is ticked).
+function standinComposeKindSend(state) {
+  const { parts } = state;
+  if (parts.send.disabled) return null;
+  parts.send.checked = true;
+  standinComposeShow(state);
+  return standinComposeAnswer(state);
+}
+
+/// React, for a reaction instead of a reply: adds the suggested emoji to the message through
+/// the stand-in's reactions and Work IQ, which marks the message done: the reply goes with it,
+/// and the next message that waits shows, as after Mark done. Where reactions are refused
+/// there, the reaction stays a suggestion, the message still waits, and the reply says why; a
+/// refusal of the request shows in the server's words.
+async function standinComposeReact(state, button) {
+  const { parts, kind } = state;
+  if (state.busy || state.gone || !kind?.emoji || buttonBusy(parts.submit)) return;
+  parts["kind-error"].textContent = "";
+  parts["kind-status"].textContent = "";
+  const { emoji } = standinEmoji(kind.emoji);
+  const before = standinListedIds();
+  const release = standinHoldButtons([...standinComposeDraftButtons(state), parts.submit, parts.hide, parts.cancel]
+    .filter((b) => b !== button && !b.disabled));
+  let answer;
+  try {
+    answer = await standinBusy(button, "Reacting…", () =>
+      api(`/api/standin/queue/${encodeURIComponent(state.id)}/react`, { method: "POST", body: JSON.stringify({ emoji: kind.emoji }) }));
+  } catch (err) {
+    if (standinComposers.get(state.id) === state) parts["kind-error"].textContent = err.message;
+    return;
+  } finally {
+    release();
+  }
+  if (!answer?.reacted) {
+    if (standinComposers.get(state.id) !== state) return;
+    const why = standinSentence(answer?.why ?? "");
+    parts["kind-status"].textContent = `Not added: the reaction ${emoji} stays a suggestion.${why ? ` ${why}` : ""}`;
+    return;
+  }
+  const shown = standinState.selected === state.id;
+  if (standinComposers.get(state.id) === state) standinComposers.delete(state.id);
+  standinState.queue = answer.queue;
+  standinLogReplace(answer.entry);
+  renderStandinQueue();
+  if (shown) standinQueueNext(before, state.id, ".standin-done").focus();
+  toast(`Reacted with ${emoji} to ${state.who}'s message, and marked it done`);
+}
+
+/// Mark done, for an FYI: marks the message done, as Done does, and the reply goes with it. The
+/// next message that waits shows, as after Done; a refusal shows in the server's words.
+async function standinComposeMarkDone(state, button) {
+  const { parts } = state;
+  if (state.busy || state.gone || buttonBusy(parts.submit)) return;
+  parts["kind-error"].textContent = "";
+  const before = standinListedIds();
+  const release = standinHoldButtons([...standinComposeDraftButtons(state), parts.submit, parts.hide, parts.cancel]
+    .filter((b) => b !== button && !b.disabled));
+  let answer;
+  try {
+    answer = await standinBusy(button, "Marking done…", () =>
+      api(`/api/standin/queue/${encodeURIComponent(state.id)}/done`, { method: "POST" }));
+  } catch (err) {
+    if (standinComposers.get(state.id) === state) parts["kind-error"].textContent = err.message;
+    return;
+  } finally {
+    release();
+  }
+  const shown = standinState.selected === state.id;
+  if (standinComposers.get(state.id) === state) standinComposers.delete(state.id);
+  standinState.queue = answer.queue;
+  standinLogReplace(answer.done);
+  renderStandinQueue();
+  if (shown) standinQueueNext(before, state.id, ".standin-done").focus();
+  toast(`Marked done: ${state.who}'s question`);
+}
+
 /// Brings back Your answer as it was before the last draft, and whether it was drafted.
 function standinComposeUndo(state) {
   const before = state.before;
@@ -5488,8 +5770,10 @@ function standinComposeUndo(state) {
   state.leftOut = before.leftOut;
   state.searched = before.searched;
   state.used = before.used;
+  state.kind = before.kind;
   state.before = null;
   standinComposeDrafted(state);
+  standinComposeKindShow(state);
   state.parts.text.focus();
 }
 
@@ -5520,7 +5804,7 @@ async function standinComposeAnswer(state) {
   const save = parts.save.checked;
   if (send && standinComposeMoved(state) && !(await standinComposeConfirmMove(state))) return;
   const body = { text: parts.text.value, send, topic: save ? parts.topic.value : null, drafted: state.drafted };
-  const release = standinHoldButtons([parts.draft, parts.redraft, parts.undo, parts.hide, parts.cancel].filter((b) => !b.disabled));
+  const release = standinHoldButtons([...standinComposeDraftButtons(state), parts.hide, parts.cancel].filter((b) => !b.disabled));
   let answer;
   try {
     answer = await standinBusy(parts.submit, send ? "Sending…" : "Saving…", (key) =>
