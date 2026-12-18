@@ -126,8 +126,8 @@ impl TeamsMessage {
         })
     }
 
-    /// What the first `fetch` reads: the newest page of [`PAGE`] messages of the chat, or the
-    /// thread's replies and its first message.
+    /// What the first `fetch` reads: the newest page of [`PAGE`] messages of the chat, newest
+    /// sent first (see [`chats::newest_sent`]), or the thread's replies and its first message.
     fn urls(&self) -> Vec<String> {
         match &self.thread {
             Some(thread) => vec![
@@ -137,7 +137,7 @@ impl TeamsMessage {
                     thread.team, self.chat, thread.root
                 ),
             ],
-            None => vec![format!("{}?$top={PAGE}", chats::messages(&self.chat))],
+            None => vec![format!("{}&$top={PAGE}", chats::newest_sent(&self.chat))],
         }
     }
 
@@ -488,9 +488,9 @@ pub struct ConversationRead {
 /// `call`; or why they couldn't be read. A channel thread is one `fetch` of its replies and
 /// its first message. A chat is read around the question: its newest page of [`PAGE`]
 /// messages, then the pages before it, one `fetch` each, following `@odata.nextLink` for at
-/// most [`MAX_PAGES`] pages, until it has [`MAX_BEFORE`] messages before the question or those
-/// it keeps fill [`MAX_CHARS`] characters (see [`around_question`]). Only the first page must
-/// be read: when it can't read further back, it keeps what it has and says why.
+/// most [`MAX_PAGES`] pages, until it has [`MAX_BEFORE`] messages before the question or
+/// [`MAX_CHARS`] characters leave out some of those before it (see [`enough`]). Only the first
+/// page must be read: when it can't read further back, it keeps what it has and says why.
 pub async fn read_thread(
     work: &dyn WorkContext,
     call: &CallContext,
@@ -520,8 +520,7 @@ pub async fn read_thread(
             Err(_) => break Some(Stopped::Unreadable(unreadable("the messages"))),
         };
         collect(asked, items.iter(), &mut seen, &mut found);
-        let before = found.iter().filter(|m| m.when == When::Before).count();
-        if before >= MAX_BEFORE || (before > 0 && around_question(found.clone()).1) {
+        if enough(&found) {
             break None;
         }
         match chats::next_link(&page, &url) {
@@ -588,6 +587,19 @@ fn collect<'a>(
             },
         });
     }
+}
+
+/// Whether earlier pages can't change what a chat question's draft gets of `found` (see
+/// [`around_question`]): it has [`MAX_BEFORE`] messages before the question, or the
+/// characters left out some of those before it, which an earlier message would come after in
+/// turn. While each one before it is kept, an earlier one would take the room of one after it.
+fn enough(found: &[Message]) -> bool {
+    let before = found.iter().filter(|m| m.when == When::Before).count();
+    if before >= MAX_BEFORE {
+        return true;
+    }
+    let (kept, capped) = around_question(found.to_vec());
+    capped && kept.iter().filter(|m| m.when == When::Before).count() < before
 }
 
 /// The messages of `found` a chat question's draft gets, oldest first: up to [`MAX_BEFORE`]
@@ -1194,12 +1206,16 @@ impl Context {
             Some(Ok(read)) => {
                 let label = read.label();
                 self.since = Some(Since::Messages(read.after()));
-                self.reading = Some(read.reading());
+                let mut reading = read.reading();
                 let (chosen, out) = chosen(read.messages, choice, |m| m.id.as_deref());
                 self.chosen_out += out;
                 let count = chosen.len();
                 self.thread = newest(chosen, MAX_MESSAGES, MAX_CHARS);
                 self.over_limits += count - self.thread.len();
+                // What the draft keeps, once the owner and the limits left messages out.
+                let kept = |when| self.thread.iter().filter(|m| m.when == when).count();
+                (reading.before, reading.after) = (kept(When::Before), kept(When::After));
+                self.reading = Some(reading);
                 (label, true, None)
             }
         };
@@ -1556,12 +1572,12 @@ mod tests {
 
     /// The first page of [`CHAT`]'s messages, as a draft reads it.
     fn first_page() -> String {
-        format!("/chats/{CHAT}/messages?$top={PAGE}")
+        format!("/chats/{CHAT}/messages?$orderby=createdDateTime%20desc&$top={PAGE}")
     }
 
     /// The page `n` of [`CHAT`]'s messages, as its `@odata.nextLink` names it.
     fn page_path(n: usize) -> String {
-        format!("/chats/{CHAT}/messages?$top={PAGE}&$skiptoken={n}")
+        format!("{}&$skiptoken={n}", first_page())
     }
 
     /// Work IQ's answer with a page of `messages`, newest first, linking to the page `next`.
@@ -1815,6 +1831,12 @@ mod tests {
         assert_eq!(context.thread[0].text, "message 10");
         assert_eq!(context.thread[19].text, "message 29");
         assert_eq!(context.over_limits, 10);
+        let reading = context.reading.clone().unwrap();
+        assert_eq!(
+            (reading.before, reading.after),
+            (5, 15),
+            "what the draft keeps"
+        );
         assert!(
             context.used().contains("Left out the 10 older messages"),
             "{}",
@@ -1933,6 +1955,53 @@ mod tests {
             "This thread: 1 message before the question, 1 after it (stopped at the \
              8000-character cap)"
         );
+        assert_eq!(
+            context.reading.and_then(|reading| reading.stopped),
+            Some(Stopped::Chars)
+        );
+    }
+
+    #[tokio::test]
+    async fn long_messages_after_the_question_leave_room_for_those_before_it_on_earlier_pages() {
+        // The newest page ends a message past the question; long ones after it fill the cap.
+        let long = "x".repeat(2_000);
+        let mut first: Vec<Value> = (1..=5)
+            .rev()
+            .map(|n| teams(&format!("a{n}"), "Megan", n, &long))
+            .collect();
+        first.push(teams(
+            "q1",
+            "Megan",
+            0,
+            "Who approves the payments release?",
+        ));
+        first.push(teams("b1", "Megan", -1, "before -1"));
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(first, Some(2))),
+                (page_path(2), page(minutes("before", -2, 4), None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(work.calls(), [vec![first_page()], vec![page_path(2)]]);
+        let before: Vec<&str> = context
+            .thread
+            .iter()
+            .filter(|m| m.when == When::Before)
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(before, ["before -4", "before -3", "before -2", "before -1"]);
+        let after: Vec<&Message> = context
+            .thread
+            .iter()
+            .filter(|m| m.when == When::After)
+            .collect();
+        assert_eq!(after.len(), 4);
+        assert!(after[3].text.ends_with('…'));
         assert_eq!(
             context.reading.and_then(|reading| reading.stopped),
             Some(Stopped::Chars)

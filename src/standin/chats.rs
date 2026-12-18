@@ -140,10 +140,17 @@ pub fn path(profile: &Profile) -> PathBuf {
     profile.dir.join(FILE)
 }
 
-/// The messages of the chat `chat`, as the watcher fetches them: without `$select`, so their
-/// mentions come back, and without `$top` or a date filter.
+/// The messages of the chat `chat`: without `$select`, so their mentions come back, and
+/// without `$top` or a date filter.
 pub fn messages(chat: &str) -> String {
     format!("/chats/{chat}/messages")
+}
+
+/// [`messages`], newest sent first, as the watcher fetches them: Microsoft Graph lists them by
+/// when they last changed unless asked, which puts an old message edited lately before newer
+/// ones.
+pub fn newest_sent(chat: &str) -> String {
+    format!("{}?$orderby=createdDateTime%20desc", messages(chat))
 }
 
 /// Deletes the checkpoints at `path`, if there are any.
@@ -1467,7 +1474,7 @@ pub(crate) mod tests {
             message("one-0", adele(), "2026-12-15 08:59", &private, &[]),
         ];
         // It reached the checkpoint, and the chat starts there: no page before it.
-        alice.serve(&messages(ONE), list(one, None));
+        alice.serve(&newest_sent(ONE), list(one, None));
         let owner = OWNER.to_uppercase();
         let build =
             format!("<p>Hi <at id=\"0\">Alice Smith</at>, {QUESTION} is the build green?</p>");
@@ -1483,7 +1490,7 @@ pub(crate) mod tests {
             ),
             message("group-0", megan(), "2026-12-15 08:50", &private, &[OWNER]),
         ];
-        alice.serve(&messages(GROUP), list(group, None));
+        alice.serve(&newest_sent(GROUP), list(group, None));
         let mut deck = message("meeting-2", megan(), "2026-12-15 09:01:55", "", &[OWNER]);
         deck["body"] = json!({
             "contentType": "text",
@@ -1493,7 +1500,7 @@ pub(crate) mod tests {
             deck,
             message("meeting-1", adele(), "2026-12-15 09:01:15", &private, &[]),
         ];
-        alice.serve(&messages(MEETING), list(meeting, None));
+        alice.serve(&newest_sent(MEETING), list(meeting, None));
     }
 
     /// Work IQ refusing the call by policy, quoting `text`.
