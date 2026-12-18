@@ -104,7 +104,8 @@ pub fn skill_file(file: &str) -> bool {
 /// Why a repair round of a lessons pull request whose lessons are `lessons` and whose
 /// development skill is `file` may not push its commit, which changes the files `changed`
 /// and makes `file` say `after` where it said `before`; None when it may. A line rule's
-/// refusal names the lesson whose line breaks it.
+/// refusal names the lesson whose line breaks it, and comes only when no line the round adds
+/// breaks a rule of what a repair may change ([`RefusalKind::Scope`]).
 pub fn refusal(
     file: &str,
     changed: &[String],
@@ -157,16 +158,42 @@ pub fn refusal(
         Some(lesson) => format!("lesson {}'s new line", lesson + 1),
         None => "a new line of the Lessons section".to_owned(),
     };
+    let reworded: BTreeSet<usize> = was
+        .iter()
+        .enumerate()
+        .filter_map(|(lesson, on)| on.map(|_| lesson))
+        .collect();
+    let mut lines: Vec<(usize, usize)> = now
+        .iter()
+        .enumerate()
+        .filter_map(|(lesson, on)| on.map(|on| (on, lesson)))
+        .collect();
+    // What a repair may never do comes first, on every line it adds (#3032): its model doesn't
+    // run again for a line rule that line also breaks. A lesson's line it rewords into more
+    // than one line, or without its bullet, adds no lesson: that is a line rule's refusal.
+    if added.iter().any(|line| crate::redact::redact(line).1 > 0) {
+        return Some(Refusal::scope(
+            "it adds a lesson line that holds what looks like a secret",
+        ));
+    }
+    let bulleted = added.iter().filter(|line| bullet(line)).count();
+    if bulleted > reworded.len() || lines.iter().any(|(_, lesson)| !reworded.contains(lesson)) {
+        return Some(Refusal::scope(ADDS_LESSON));
+    }
+    lines.sort_unstable();
+    if let Some(refused) = lines.iter().find_map(|&(on, lesson)| {
+        fails(added[on], &lessons[lesson])
+            .map(|why| Refusal::scope(format!("a lesson's new line fails: {why}")))
+    }) {
+        return Some(refused);
+    }
     if let Some(on) = added.iter().position(|line| links(line)) {
         return Some(Refusal::line(format!(
             "it adds a link to the Lessons section: {} has one outside code spans",
             whose(on)
         )));
     }
-    if let Some(on) = added
-        .iter()
-        .position(|line| !BULLETS.iter().any(|bullet| line.starts_with(bullet)))
-    {
+    if let Some(on) = added.iter().position(|line| !bullet(line)) {
         return Some(Refusal::line(format!(
             "it adds lines to the Lessons section that aren't lessons: {} doesn't start with \
              `{}`",
@@ -181,27 +208,17 @@ pub fn refusal(
     {
         return Some(refused);
     }
-    let reworded: BTreeSet<usize> = was
-        .iter()
-        .enumerate()
-        .filter_map(|(lesson, on)| on.map(|_| lesson))
-        .collect();
-    let mut lines: Vec<(usize, usize)> = now
-        .iter()
-        .enumerate()
-        .filter_map(|(lesson, on)| on.map(|on| (on, lesson)))
-        .collect();
-    if lines.len() < added.len() || lines.iter().any(|(_, lesson)| !reworded.contains(lesson)) {
-        return Some(Refusal::scope(
-            "it adds a lesson to the Lessons section: a repair only rewords or drops this pull \
-             request's lessons",
-        ));
-    }
-    lines.sort_unstable();
-    lines.into_iter().find_map(|(on, lesson)| {
-        fails(added[on], &lessons[lesson])
-            .map(|why| Refusal::scope(format!("a lesson's new line fails: {why}")))
-    })
+    // A lesson's line it no longer names as that lesson's adds one.
+    (lines.len() < added.len()).then(|| Refusal::scope(ADDS_LESSON))
+}
+
+/// Why a repair round that adds a lesson is refused.
+const ADDS_LESSON: &str = "it adds a lesson to the Lessons section: a repair only rewords or \
+                           drops this pull request's lessons";
+
+/// Whether `line` starts as a lesson's line does, with one of [`BULLETS`].
+fn bullet(line: &str) -> bool {
+    BULLETS.iter().any(|bullet| line.starts_with(bullet))
 }
 
 /// The lines of `lines` that `other` hasn't, each as many times as `lines` has it more.
@@ -223,9 +240,8 @@ fn minus<'a>(lines: &[&'a str], other: &[&str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// Why lesson line `line`, which `whose` names, fails the line validation: what it says is
-/// empty, longer than [`MAX_LESSON`] characters, or holds hidden or control characters (each
-/// a line rule), or a secret (not one: the round stops).
+/// Why lesson line `line`, which `whose` names, breaks a line rule: what it says is empty,
+/// longer than [`MAX_LESSON`] characters, or holds hidden or control characters.
 fn invalid(line: &str, whose: impl Fn() -> String) -> Option<Refusal> {
     let said = lesson_said(line);
     if said.is_empty() {
@@ -249,11 +265,6 @@ fn invalid(line: &str, whose: impl Fn() -> String) -> Option<Refusal> {
             "{} has hidden or control characters",
             whose()
         )));
-    }
-    if crate::redact::redact(line).1 > 0 {
-        return Some(Refusal::scope(
-            "it adds a lesson line that holds what looks like a secret",
-        ));
     }
     None
 }
@@ -428,6 +439,62 @@ mod tests {
         let refused = check(hidden).unwrap();
         assert_eq!(refused.kind, RefusalKind::Line);
         assert!(refused.why.contains("hidden"), "{refused:?}");
+    }
+
+    /// #3032: what a repair may never do is refused first, though a line it adds breaks a line
+    /// rule too: its model doesn't run again for it. A lesson's line reworded empty, without its
+    /// bullet or over two lines is a line rule's refusal, which its model can fix.
+    #[test]
+    fn a_scope_refusal_comes_before_a_line_rules_and_malformed_rewords_stay_line_refusals() {
+        let all = lessons();
+        let check = |after: String| refusal(FILE, &only_file(), &before(), &after, &all).unwrap();
+        // A new lesson with a link adds a lesson.
+        let linked = before().replace(
+            "\n\n## After",
+            "\n- Read https://x.test before pushing. (evidence: #21 ci-1)\n\n## After",
+        );
+        let refused = check(linked);
+        assert_eq!(refused.kind, RefusalKind::Scope);
+        assert!(refused.why.contains("adds a lesson"), "{refused:?}");
+        // A reworded line too long and holding a secret holds a secret.
+        let token = format!("ghp_{}", "Zx9".repeat(12));
+        let secret = line_of(&all[0]).replace(
+            "Rust changes.",
+            &format!("Rust changes with {token} {}.", "really ".repeat(50)),
+        );
+        let refused = check(skill(&[secret, line_of(&all[1])]));
+        assert_eq!(refused.kind, RefusalKind::Scope);
+        assert!(refused.why.contains("secret"), "{refused:?}");
+        // A reworded line too long and dropping its evidence fails the lesson checks.
+        let uncited = format!(
+            "- Run cargo fmt before committing Rust changes {}.",
+            "really ".repeat(50)
+        );
+        let refused = check(skill(&[uncited, line_of(&all[1])]));
+        assert_eq!(refused.kind, RefusalKind::Scope);
+        assert!(refused.why.contains("doesn't cite"), "{refused:?}");
+
+        let empty = line_of(&all[0]).replace(&all[0].text, "");
+        let refused = check(skill(&[empty, line_of(&all[1])]));
+        assert_eq!(refused.kind, RefusalKind::Line);
+        assert!(
+            refused.why.contains("lesson 1's new line says nothing"),
+            "{refused:?}"
+        );
+        let unbulleted = line_of(&all[0]).trim_start_matches("- ").to_owned();
+        let refused = check(skill(&[unbulleted, line_of(&all[1])]));
+        assert_eq!(refused.kind, RefusalKind::Line);
+        assert!(
+            refused.why.contains("doesn't start with `- `"),
+            "{refused:?}"
+        );
+        let wrapped = line_of(&all[0]).replace(" committing", "\ncommitting");
+        let refused = check(skill(&[wrapped, line_of(&all[1])]));
+        assert_eq!(refused.kind, RefusalKind::Line);
+        assert!(
+            refused.why.contains("doesn't start with `- `"),
+            "{refused:?}"
+        );
     }
 
     /// Issue #2810: a repair may reword a lesson whose line quotes link syntax in code spans,

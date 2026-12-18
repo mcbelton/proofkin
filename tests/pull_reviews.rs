@@ -13304,6 +13304,78 @@ fn lessons_round_model_told_last_rounds_refusal() {
     });
 }
 
+/// #3032: a lessons repair's review round whose change is refused comments with its threads
+/// marked as tried, though it answered none; the round the boss sends next with that refusal
+/// addresses them again, told why, rather than skip them, and pushes and answers its thread.
+#[test]
+fn lessons_round_after_refused_review_round_addresses_its_threads() {
+    with_fake_gh(
+        "lessons_round_after_refused_review_round_addresses_its_threads",
+        async |gh| {
+            let outside = "Run the tests before you finish.";
+            let short = padded(250);
+            let model = LessonsModel::by_runs(
+                vec![
+                    vec![(outside.to_owned(), "Run the tests.".to_owned())],
+                    vec![(BROKEN_LINK.to_owned(), short.clone())],
+                ],
+                Vec::new(),
+            );
+            let threads = vec![lessons_thread(
+                "link",
+                8,
+                "skills/release-gates.md doesn't exist here.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let (refused, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(!refused.ok, "{}", refused.output);
+            let refusal = "it changes the development skill outside its Lessons section";
+            assert!(
+                refused.output.contains(&format!(
+                    "{LESSONS_BLOCKED}its round's change wasn't pushed: {refusal}"
+                )),
+                "{}",
+                refused.output
+            );
+            assert_eq!(
+                f.summaries().len(),
+                1,
+                "its comment marks the threads as tried"
+            );
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+
+            let mut task = lessons_repair_task(&verified);
+            let lessons = task
+                .pull_request
+                .as_mut()
+                .unwrap()
+                .lessons
+                .as_mut()
+                .unwrap();
+            lessons.round = 2;
+            lessons.last_refusal = Some(refusal.to_owned());
+            let run = f.send(task);
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            let prompts = model.prompts();
+            assert_eq!(prompts.len(), 2, "the second round's model ran");
+            let told =
+                format!("An earlier change of this repair was refused and not pushed: {refusal}.");
+            assert!(prompts[1].contains(&told), "{}", prompts[1]);
+            assert_eq!(f.lessons_head(), head);
+            let skill = f.skill_at(&head);
+            let line = proposed_line(LINKED_LESSON).replace(BROKEN_LINK, &short);
+            assert!(skill.contains(&line), "{skill}");
+            let replied: Vec<Value> = f.calls("ReplyToReviewThread");
+            assert_eq!(replied.len(), 1, "{replied:?}");
+            assert_eq!(replied[0]["id"], "link");
+            f.shutdown().await;
+        },
+    );
+}
+
 /// A release updater that finds a release newer than the worker's once `found` lets it, and
 /// installs it without touching any binary, counting its installs.
 #[derive(Default)]

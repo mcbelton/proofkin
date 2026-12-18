@@ -138,6 +138,83 @@ impl GithubCredentials {
             .await
     }
 
+    /// Lists every check of `pr`, pull request `number`'s state as [`Self::pull_request_state`]
+    /// read it, in its head's rollup (#3032): when GitHub said more than its first page of
+    /// checks exist, reads them all again, page by page, in their place. Fails when the head
+    /// moved meanwhile.
+    pub(crate) async fn read_whole_rollup(
+        &self,
+        slug: &str,
+        number: u64,
+        pr: &mut serde_json::Value,
+    ) -> Result<()> {
+        const CONTEXTS: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts";
+        let more = |contexts: &serde_json::Value| contexts["pageInfo"]["hasNextPage"].as_bool();
+        if pr.pointer(CONTEXTS).and_then(more) != Some(true) {
+            return Ok(());
+        }
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        let head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
+        let mut nodes = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let data = reviews::confirmed(
+                GhApi::new(self.clone())
+                    .graphql(
+                        "query PullRequestRollupPage($owner: String!, $name: String!, $number: Int!, $after: String) {
+                            repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                                headRefOid
+                                commits(last: 1) { nodes { commit { oid statusCheckRollup {
+                                    contexts(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes {
+                                        ... on CheckRun {
+                                            name status conclusion completedAt detailsUrl
+                                            checkSuite { status app { slug } }
+                                        }
+                                        ... on StatusContext { context state }
+                                    } }
+                                } } } }
+                            } }
+                        }",
+                        serde_json::json!({
+                            "owner": owner, "name": name, "number": number, "after": after
+                        }),
+                    )
+                    .await?,
+            )?;
+            let page = &data["repository"]["pullRequest"];
+            if page["headRefOid"].as_str() != Some(head.as_str())
+                || page["commits"]["nodes"][0]["commit"]["oid"].as_str() != Some(head.as_str())
+            {
+                bail!("the pull request's head changed while its checks were read");
+            }
+            let contexts = page
+                .pointer(CONTEXTS)
+                .context("GitHub didn't list the head's checks")?;
+            nodes.extend(
+                contexts["nodes"]
+                    .as_array()
+                    .context("GitHub didn't list the head's checks")?
+                    .iter()
+                    .cloned(),
+            );
+            if more(contexts) != Some(true) {
+                break;
+            }
+            let cursor = contexts["pageInfo"]["endCursor"]
+                .as_str()
+                .filter(|cursor| after.as_deref() != Some(*cursor))
+                .context("GitHub didn't say where the head's next checks start")?;
+            after = Some(cursor.to_owned());
+        }
+        let contexts = pr
+            .pointer_mut(CONTEXTS)
+            .context("the pull request's checks aren't listed")?;
+        *contexts = serde_json::json!({ "pageInfo": { "hasNextPage": false }, "nodes": nodes });
+        Ok(())
+    }
+
     pub(crate) async fn comment_on_pull_request(&self, id: &str, body: &str) -> Result<()> {
         let reply = GhApi::new(self.clone())
             .graphql(

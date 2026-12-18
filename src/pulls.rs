@@ -1435,19 +1435,46 @@ pub(crate) fn rollup_state(rollup: &serde_json::Value) -> Option<String> {
 /// The state of CI's checks in a head's rollup (`statusCheckRollup`), as [`rollup_state`]
 /// works it out but without Proofkin's own `proofkin` status (#3032), when the rollup lists it
 /// with every other check: on a lessons pull request that status is the boss's own verdict on
-/// a repair round, not a check to fix. A cancelled check run counts as failed, as GitHub
-/// counts it.
+/// a repair round, not a check to fix. A check with several runs counts by its best, as
+/// [`head_checks`] counts it, so a failed run another of its runs passed since doesn't count;
+/// a cancelled check run counts as failed, as GitHub counts it, unless another run of its
+/// check passed or still runs. A rollup that doesn't list every check gives GitHub's state.
 pub(crate) fn ci_state(rollup: &serde_json::Value) -> Option<String> {
     let state = rollup_state(rollup)?;
-    let Some(checks) = rollup_checks(rollup, None).filter(|checks| checks.own.is_some()) else {
+    if rollup_checks(rollup, None).is_none_or(|checks| checks.own.is_none()) {
         return Some(state);
-    };
-    let ci = if checks.failed || checks.cancelled.is_some() {
-        "FAILURE"
-    } else if checks.pending {
-        "PENDING"
-    } else {
-        "SUCCESS"
+    }
+    // Each check by name, with its best run's rank: passed, then running, then failed.
+    let mut checks: Vec<(&str, u8)> = Vec::new();
+    for check in rollup["contexts"]["nodes"].as_array()? {
+        let (name, rank) = match check["context"].as_str() {
+            Some(context) if own_status(context) => continue,
+            Some(context) => (
+                context,
+                match check["state"].as_str()? {
+                    "SUCCESS" => 0,
+                    "PENDING" | "EXPECTED" => 1,
+                    _ => 2,
+                },
+            ),
+            None => (
+                check["name"].as_str()?,
+                match ci::check_run_conclusion(check).as_deref() {
+                    Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => 0,
+                    None => 1,
+                    Some(_) => 2,
+                },
+            ),
+        };
+        match checks.iter_mut().find(|(seen, _)| *seen == name) {
+            Some((_, seen)) => *seen = (*seen).min(rank),
+            None => checks.push((name, rank)),
+        }
+    }
+    let ci = match checks.iter().map(|(_, rank)| *rank).max() {
+        Some(2) => "FAILURE",
+        Some(1) => "PENDING",
+        _ => "SUCCESS",
     };
     Some(ci.to_owned())
 }

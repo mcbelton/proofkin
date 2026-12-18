@@ -195,7 +195,8 @@ impl Inner {
     /// made in `wt` from `from`: when the step is a lessons repair, refuses a change its rules
     /// don't allow (see the module's docs). Whether the round's model runs again, told why: for
     /// a lesson line rule's refusal while `retried`, the times it has run again in this round,
-    /// is under [`LINE_TRIES`]. Otherwise the step stops.
+    /// in all of its tries ([`crate::pulls::maintenance::RetryRound::lessons_retried`]), is
+    /// under [`LINE_TRIES`]. Otherwise the step stops.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn check_lessons_round(
         &self,

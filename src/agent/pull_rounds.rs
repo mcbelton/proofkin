@@ -1768,8 +1768,8 @@ impl Inner {
                     )
                     .await;
                 // A lessons repair pushes only what its rules allow (#2816): its model runs
-                // again, told why, when its change breaks a lesson line rule (#3032).
-                let mut retried = 0;
+                // again, told why, when its change breaks a lesson line rule (#3032), as often
+                // in all of the round's tries.
                 let (fixed, commit) = loop {
                     let fixed = self
                         .run_pull_task(
@@ -1792,7 +1792,15 @@ impl Inner {
                     let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
                     let from = merged.as_deref().unwrap_or(&tip.commit);
                     if self
-                        .check_lessons_round(id, task_id, opened, &wt, from, &commit, &mut retried)
+                        .check_lessons_round(
+                            id,
+                            task_id,
+                            opened,
+                            &wt,
+                            from,
+                            &commit,
+                            &mut retry.lessons_retried,
+                        )
                         .await?
                     {
                         retry.failures.clear();
