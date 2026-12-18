@@ -192,7 +192,7 @@ impl Change {
     }
 
     /// The text at `key` of where it acts.
-    fn at_str(&self, key: &str) -> Option<&str> {
+    pub(super) fn at_str(&self, key: &str) -> Option<&str> {
         self.at.get(key).and_then(Value::as_str)
     }
 

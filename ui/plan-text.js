@@ -28,18 +28,20 @@ const planText = (() => {
   const LISTS = new Map([["verify", "verify"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
     ["context", "context"], ["claims", "claims"], ["claim", "claims"], ["workiq", "workiq"],
     ["reviewers", "reviewers"], ["reviewer", "reviewers"], ["labels", "labels"], ["os", "os"]]);
-  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after", "pin"]);
+  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after", "pin", "access"]);
   const OPTION_KEYS = new Set([...LISTS.keys(), ...SINGLE]);
-  // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort, system or search.
-  const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base", "os"]);
+  // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort, system, search or access.
+  const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base", "os", "access"]);
   // A team step is done and proven by the lead's team plan.
-  const NOT_IN_TEAM = new Set(["verify", "attempts", "apply", "mcp", "agent", "model", "effort", "base", "os"]);
+  const NOT_IN_TEAM = new Set(["verify", "attempts", "apply", "mcp", "agent", "model", "effort", "base", "os", "access"]);
+  // A step that only reads (access=read) has its model read its folder: nothing it applies, runs or reaches.
+  const NOT_WITH_ACCESS = ["verify", "attempts", "apply", "base", "mcp"];
   const IN_PR = new Set(["timeout", "issue", "reviewers", "approvers", "labels", "update", "comments", "ci", "draft", "merge", "delegate"]);
   // A @workiq step asks Microsoft 365 for an answer: context, never proof. Its agent= is a Work IQ
   // agent id; it has no skills, MCP servers, checks, claims, folder, model or search of its own.
   // With apply=STEP it makes the Microsoft 365 changes STEP proposed, once you signed them off.
   const WORKIQ = "@workiq";
-  const NOT_IN_WORKIQ = new Set(["verify", "attempts", "mcp", "skill", "claims", "levels", "context", "workiq", "model", "effort", "base", "os"]);
+  const NOT_IN_WORKIQ = new Set(["verify", "attempts", "mcp", "skill", "claims", "levels", "context", "workiq", "model", "effort", "base", "os", "access"]);
   /// Whether `target` is Microsoft 365 Copilot (@workiq; with a folder, which it can't have).
   const isWorkiq = (target) => target === WORKIQ || Boolean(target?.startsWith(`${WORKIQ}:`));
   // The options only a pull request step takes.
@@ -100,6 +102,7 @@ const planText = (() => {
       "move-after": "minutes a pinned step waits on its peer before it moves to its squad (or #squad)",
       pin: "pin=strict keeps a pinned step on its peer: it never moves to a squad",
       os: "systems its runs need (linux, windows, macos): the plan check warns if no member runs one",
+      access: "access=read: its member runs its model read-only, with no shell and no writes",
     },
     kinds: {
       approve: "a sign-off: a person approves the work so far before the steps after it go on",
@@ -186,6 +189,8 @@ const planText = (() => {
     moveAfterOption: "move-after= is for a model step pinned to a peer (@peer:folder move-after=N): how long it waits on its peer before it moves to its squad.",
     pinOption: "pin=strict is for a model step pinned to a peer (@peer:folder), without or #squad or move-after=.",
     pinValue: "Use pin=strict to keep the step on its peer.",
+    accessOption: "access=read is for a model step that only reads its folder: without verify=, attempts=, apply=, base= or mcp=.",
+    accessValue: "Use access=read to have the step's model only read its folder.",
     fallbackTarget: "Only a model step pinned to a peer (@peer:folder) has a fallback squad (or #squad).",
     ownStep: (id) => `Step ${id} can't wait for itself.`,
   };
@@ -399,6 +404,11 @@ const planText = (() => {
         if (!movesFromPeer(step) || step.fallback || valuesOf(step, "move-after").length) return { error: ERRORS.pinOption };
         if (valueOf(part) !== "strict") return { error: ERRORS.pinValue };
       }
+      if (optionOf(part) === "access") {
+        if (valueOf(part) !== "read") return { error: ERRORS.accessValue };
+        if (NOT_WITH_ACCESS.some((o) => valuesOf(step, o).length)) return { error: ERRORS.accessOption };
+      }
+      if (NOT_WITH_ACCESS.includes(optionOf(part)) && valuesOf(step, "access").length) return { error: ERRORS.accessOption };
       if (optionOf(part) === "delegate") {
         if (!step.approve && !step.pr) return { error: "Only a sign-off or pull request step can use delegate=off." };
         if (valueOf(part).toLowerCase() !== "off") return { error: "Use delegate=off to leave this review to a person." };
@@ -800,6 +810,9 @@ const planText = (() => {
       if (valuesOf(s, "move-after").length && (!movesFromPeer(s) || pins.length)) need("step", i, "target", ERRORS.moveAfterOption);
       if (pins.length && (!movesFromPeer(s) || s.fallback)) need("step", i, "target", ERRORS.pinOption);
       else if (pins.some((v) => v !== "strict")) need("step", i, "target", ERRORS.pinValue);
+      const access = valuesOf(s, "access");
+      if (access.some((v) => v !== "read")) need("step", i, "target", ERRORS.accessValue);
+      else if (access.length && NOT_WITH_ACCESS.some((o) => valuesOf(s, o).length)) need("step", i, "target", ERRORS.accessOption);
       if (s.fallback && (s.approve || s.team || s.pr || !/^@[^:]+/.test(s.target ?? "") || s.target.split(":")[0] === "@me"
         || isWorkiq(s.target))) need("step", i, "target", ERRORS.fallbackTarget);
       // A pull request step without a title takes that of the work it opens; one that makes the

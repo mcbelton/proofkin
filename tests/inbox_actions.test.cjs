@@ -700,6 +700,122 @@ const PR_REVIEW = {
   assert.equal(facts("pr-review").Reviews, "2 times a day at most");
   toasts.length = 0;
 
+  // ---------- the built-in question and build-failure handlers (#2618) ----------
+  // Start from offers them beside pr-review and assigned-work, each in a short line. Each
+  // starts in practice with only its own actions, each policy saying the repository it applies
+  // in: replying in Teams and to the mail for the questions, a plan for a build failure, which
+  // says Proofkin never pushes to the pull request's branch; and its auto acts only while away.
+  const asked = (name, about, actions) => ({
+    name, kind: name, about, mode: "practice", actions: Object.fromEntries(actions.map((a) => [a, { policy: "practice" }])),
+    follow: null, settings: {}, allowed_actions: actions, auto_only_when_away: true,
+  });
+  const ASSIGNED = {
+    name: "assigned-work", kind: "work-item", about: "An issue or a work item assigned to you", mode: "live",
+    actions: { comment: { policy: "practice" }, plan: { policy: "practice" } },
+    follow: { until: "pull-request-merged", every_mins: 30, for_hours: 168, max_runs: 10 }, settings: {},
+    allowed_actions: null, auto_only_when_away: false,
+  };
+  const REPO_QUESTION = asked("repo-question", "A question someone asks you in Teams or in mail about one of your repositories", ["reply", "reply-mail"]);
+  const STATUS_QUESTION = asked("status-question", "A question about where something of one of your repositories stands", ["reply", "reply-mail"]);
+  const BUILD_FAILURE = asked("build-failure", "A build or a check that failed on a pull request you opened yourself", ["plan"]);
+  const BUILTINS = [{ ...PR_REVIEW, allowed_actions: null, auto_only_when_away: false }, ASSIGNED, REPO_QUESTION, STATUS_QUESTION, BUILD_FAILURE];
+  answer = () => ({ body: handlers([live], { builtins: BUILTINS }) });
+  await S.loadInboxHandlers();
+  requests.length = 0;
+  answer = picking;
+  await fire($("#inbox-handler-add"), "click");
+  requests.length = 0;
+  const startFrom = $("#inbox-handler-builtin");
+  assert.deepEqual(startFrom.querySelectorAll("option").map((o) => [o.value, words(o)]), [
+    ["", "A kind of your own"],
+    ["pr-review", "pr-review: Reviews the pull requests you are asked to review"],
+    ["assigned-work", "assigned-work: Plans the issues and work items assigned to you"],
+    ["repo-question", "repo-question: Answers questions about one of your repositories"],
+    ["status-question", "status-question: Answers where an issue, work item, pull request, plan or release stands"],
+    ["build-failure", "build-failure: Plans a fix when a check fails on a pull request you opened"],
+  ]);
+  const shownActions = () => actionRows().map((row) => row.dataset.action);
+  const QUESTION_HINT = "It applies in the repository the question is about, unless that repository has a policy of its own below.";
+  const PUSH_NOTE = "Your pull request's branch: Proofkin never pushes to it. A plan that starts opens its own pull request with the fix. Practice drafts the plan for you to grade, Ask waits for your sign-off, and Auto starts it on its own only while you are away.";
+  for (const builtin of [REPO_QUESTION, STATUS_QUESTION, BUILD_FAILURE]) {
+    await pick(startFrom, builtin.name);
+    assert.equal($("#inbox-handler-kind").value, builtin.name);
+    assert.equal($("#inbox-handler-kind").hasAttribute("readonly"), true);
+    assert.equal($("#inbox-handler-about").value, builtin.about);
+    assert.equal($('input[name="inbox-handler-mode"][value="practice"]').checked, true, `${builtin.name} starts in practice`);
+    assert.deepEqual(shownActions(), builtin.allowed_actions, `${builtin.name} shows only its own actions`);
+    assert.deepEqual(ticked(), builtin.allowed_actions.map((action) => [action, "practice"]));
+    for (const action of builtin.allowed_actions) {
+      assert.equal($(`#inbox-handler-action-${action}-body`).hidden, false);
+      assert.equal(words($(`#inbox-handler-action-${action}-add`)), "Add a repository");
+    }
+    assert.equal($("#inbox-handler-auto-away").hidden, false);
+    assert.equal(words($("#inbox-handler-auto-away")), "This built-in handler acts on its own only while you are away, even at Always.");
+    assert.equal($("#inbox-handler-follow").checked, false);
+    assert.equal($("#inbox-handler-pr-review").hidden, true);
+  }
+  for (const action of ["reply", "reply-mail"]) {
+    await pick(startFrom, "repo-question");
+    assert.equal(words($(`#inbox-handler-action-${action}-policy-hint`)), QUESTION_HINT);
+    assert.equal($(`#inbox-handler-action-${action}-policy-note`), null);
+    await pick(startFrom, "status-question");
+    assert.equal(words($(`#inbox-handler-action-${action}-policy-hint`)), QUESTION_HINT);
+  }
+  await pick(startFrom, "build-failure");
+  const planPolicy = $("#inbox-handler-action-plan-policy");
+  assert.equal(words($("#inbox-handler-action-plan-policy-hint")),
+    "It applies in the pull request's repository, unless that repository has a policy of its own below.");
+  assert.equal(words($("#inbox-handler-action-plan-policy-note")), PUSH_NOTE);
+  assert.ok(planPolicy.getAttribute("aria-describedby").split(" ").includes("inbox-handler-action-plan-policy-note"));
+  // A repository's own policy of its plan; a kind of the owner's own then offers every action
+  // again, keeping what was ticked, and the notes go.
+  await fire($("#inbox-handler-action-plan-add"), "click");
+  const planRepo = () => $("#inbox-handler-action-plan-repos").children[0].inputs;
+  await pick(planRepo().repo, APP);
+  await pick(planRepo().policy, "ask");
+  await pick(startFrom, "");
+  assert.equal(actionRows().length, ACTIONS.length);
+  assert.deepEqual(ticked(), [["plan", "practice"]]);
+  assert.deepEqual([planRepo().repo.value, planRepo().policy.value], [APP, "ask"]);
+  assert.equal(words($("#inbox-handler-action-plan-policy-hint")), "Where no repository below has a policy of its own, and where a request names none.");
+  assert.equal($("#inbox-handler-action-plan-policy-note"), null);
+  assert.equal($("#inbox-handler-auto-away").hidden, true);
+  // Started from build-failure again, it is sent with its plan's policy in that repository.
+  await pick(startFrom, "build-failure");
+  assert.equal($("#inbox-handler-action-plan-repos").children.length, 0);
+  await fire($("#inbox-handler-action-plan-add"), "click");
+  await pick(planRepo().repo, APP);
+  await pick(planRepo().policy, "ask");
+  const fixing = {
+    kind: "build-failure", builtin: "build-failure", about: "", on: true, mode: "practice", places: null, instructions: "", skills: [], mcp: {},
+    actions: { plan: { policy: "practice", repos: { [APP]: "ask" } } }, auto: "away", follow: null,
+    budget: { model_calls_per_day: 50, workiq_calls_per_day: 50, looks_per_day: 300 },
+  };
+  const fixer = {
+    ...fixing, places: [], actions: { plan: { policy: "practice", repos: { [APP]: "ask" } } }, about_shown: BUILD_FAILURE.about,
+  };
+  answer = () => ({ body: { handler: fixer, notice: null, handlers: handlers([live, fixer], { builtins: BUILTINS }) } });
+  await fire(form, "submit");
+  assert.deepEqual(requests.splice(0), [`POST /api/inbox/actions ${JSON.stringify(fixing)}`]);
+  assert.equal(dialog.open, false);
+  assert.deepEqual(head("build-failure"), ["build-failure", "On", "Practice", "Built in: build-failure"]);
+  assert.equal(facts("build-failure").Actions, `Plan: practice (${APP}: ask)`);
+  toasts.length = 0;
+  // Change… shows its plan, its repository's own policy and the notes again.
+  answer = picking;
+  await fire(button("build-failure", "change"), "click");
+  requests.length = 0;
+  assert.deepEqual(shownActions(), ["plan"]);
+  assert.deepEqual([planRepo().repo.value, planRepo().policy.value], [APP, "ask"]);
+  assert.equal(words($("#inbox-handler-action-plan-policy-note")), PUSH_NOTE);
+  assert.equal($("#inbox-handler-auto-away").hidden, false);
+  await fire($("#inbox-handler-cancel"), "click");
+  assert.equal(dialog.open, false);
+  assert.deepEqual(requests, []);
+  answer = () => ({ body: handlers([live], { builtins: [PR_REVIEW] }) });
+  await S.loadInboxHandlers();
+  requests.length = 0;
+
   // ---------- what a handler follows now (#2189) ----------
   // Its card lists each of its follows that follows still: what it follows and until when,
   // where it stands, its runs and looks, its next look and its deadline, Extend… and Stop. Not

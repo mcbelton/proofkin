@@ -41,6 +41,10 @@
 //!   the owner. They may also decide proposals themselves, as #2189's reviews post a review's
 //!   findings as threads and approve a clean one, while the model writes the reply; and a
 //!   request waits while what they started for it runs, such as a review on the owner's squad.
+//!   #2618's built-ins answer questions about a repository (see [`repo_question`]) or about a
+//!   status (see [`status_question`]), and plan a fix for a build failure on a pull request the
+//!   owner opened by hand (see [`build_failure`]), within limits Proofkin checks itself (see
+//!   [`limits`]).
 //! - The owner undoes a change made, where its host allows (see [`undo`]): a reply or a
 //!   comment deleted, an approval withdrawn, a work item deleted, an issue closed.
 //! - A handler with a follow follows what a request it ran on named (a pull request, a work item
@@ -55,19 +59,25 @@
 //! The handlers and their runs are the owner's alone, as the Inbox is (see
 //! [`crate::inbox::owners_only`]): they stay on the owner's machine, in owner-only files, and
 //! are never sent to peers. A pull request review that #2189's handler runs on the owner's
-//! squad gets the pull request's own texts and diff, never the request's items.
+//! squad gets the pull request's own texts and diff, never the request's items. A repository
+//! question's answer that #2618's handler runs on the repository's squad gets the question and
+//! its thread, each in an envelope of its own, and changes nothing (see [`repo_question`]).
 
 pub mod act;
 pub mod assigned_work;
+pub mod build_failure;
 pub mod builtin;
 pub mod engine;
 pub mod follows;
 pub mod handlers;
+pub mod limits;
 pub mod policies;
 pub mod pr_review;
+pub mod repo_question;
 pub mod rule_of_two;
 pub mod rules;
 pub mod runs;
+pub mod status_question;
 #[cfg(test)]
 mod tests;
 pub mod undo;
@@ -89,10 +99,11 @@ use crate::profile::Profile;
 
 /// Removes from `profile`'s Inbox at `now` the handlers' runs older than the retention period
 /// of `retention_secs` (see [`runs::prune`]), the follows that ended longer ago (see
-/// [`follows::prune`]), and the pull request reviews started longer ago (see
-/// [`pr_review::prune`]).
+/// [`follows::prune`]), and the pull request reviews and the repository questions' answers
+/// started longer ago (see [`pr_review::prune`] and [`repo_question::prune`]).
 pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> anyhow::Result<usize> {
     follows::prune(profile, now, retention_secs)?;
     pr_review::prune(profile, now, retention_secs)?;
+    repo_question::prune(profile, now, retention_secs)?;
     runs::prune(profile, now, retention_secs)
 }

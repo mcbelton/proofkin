@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-BUILD-FAILURE-NO-FORK-OWNER-MERGES",
+      "area": "inbox",
+      "claim": "The build-failure handler (#2618, src/inbox/actions/build_failure.rs) refuses a pull request whose head is on a fork's branch, or one GitHub shows no head repository of, saying so, and asks no model. A plan it drafts must give every pull request step merge=owner: a draft without it fails, naming the step, and a plan edited to drop it before its sign-off doesn't start, so Proofkin never merges the fix itself.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::the_build_failure_handler_plans_nothing_from_a_fork_and_only_plans_that_leave_the_merge_to_the_owner"
+      ]
+    },
+    {
+      "id": "INBOX-REPO-QUESTION-ANSWER-BY-REPOSITORY",
+      "area": "inbox",
+      "claim": "A repository question's answer is kept by request, revision and repository (#2618, src/inbox/actions/repo_question/answer.rs): a request triaged again about another repository at the same revision isn't answered with the first repository's answer, but starts an answer of its own there, or is declined, saying why.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_question_triaged_again_about_another_repository_doesnt_reuse_the_first_ones_answer"
+      ]
+    },
+    {
+      "id": "INBOX-REPO-QUESTION-ON-FOR-THE-INBOX",
+      "area": "inbox",
+      "claim": "A repository question starts its answer's task only while its repository is still connected and on for the Inbox (#2618, src/inbox/actions/repo_question.rs): turned off after triage named it, the request is declined, saying so, no task starts and nothing replies.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_question_about_a_repository_turned_off_for_the_inbox_starts_no_answer"
+      ]
+    },
+    {
+      "id": "INBOX-STATUS-QUESTION-PLAN-NUMBER-AND-RELEASE-TAGS",
+      "area": "inbox",
+      "claim": "A status question names a plan by a one-digit number too (\"plan 7\"), and triage keeps its kind (#2618, src/inbox/actions/status_question.rs). A merged pull request's release is told as unknown, never as in no release, when a release published since the merge has a tag Proofkin can't compare, such as one with a slash (status_question/facts.rs).",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::triage_names_the_question_and_build_failure_kinds_only_as_their_rules_allow",
+        "lib::inbox::actions::asked_kinds::a_status_question_on_a_fix_answers_its_checks_and_release_and_says_what_it_doesnt_know"
+      ]
+    },
+    {
+      "id": "INBOX-STATUS-QUESTION-WORK-ITEMS-PROJECT",
+      "area": "inbox",
+      "claim": "A status question reads an Azure Boards work item of an Azure Repos repository in the project where the repository's Inbox settings keep its work items, not only the repository's own project (#2618, src/inbox/actions/status_question/facts.rs): a work item there is told by its state, and one outside it isn't, saying so.",
+      "tests": [
+        "lib::inbox::actions::asked_kinds::a_status_question_reads_work_items_in_the_project_the_repositorys_settings_name"
+      ]
+    }
+  ]
+}
