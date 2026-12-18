@@ -29,8 +29,8 @@
 // The view's sections:
 // - `cards`: a card per plan and one for the wait no plan will meet, each plan's with its id,
 //   title and issue, its status with when it started or when and how it ended (an ended plan's
-//   card dimmed), its progress strip and its steps counted by status, and its running steps
-//   each naming its peer;
+//   card dimmed), its progress strip and its steps counted by status in words (never a status's
+//   key), and its running steps each naming its peer;
 // - `labels`: an arrow per wait, in wait order, each ending at its label, the line of the card
 //   it goes to that says what that plan waits for; a met wait's arrow, and none for a dropped one;
 // - `flagged`: each wait no plan will meet on a card of its own, flagged as holding its chain,
@@ -287,9 +287,9 @@ function plansCases() {
     const n = nodeOf(graph, id);
     return [n.total, n.counts.map((c) => `${c.count} ${c.status}`), n.steps.map((s) => `${s.step}:${s.status}`)];
   };
-  assert.deepEqual(progress(752), [3, ["1 done", "1 running", "1 waiting"], ["design:done", "impl:running", "ship:waiting"]]);
+  assert.deepEqual(progress(752), [3, ["1 running", "1 waiting", "1 done"], ["design:done", "impl:running", "ship:waiting"]]);
   assert.deepEqual(progress(668), [2, ["2 waiting"], ["graph:waiting", "ship:waiting"]]);
-  assert.deepEqual(progress(700), [2, ["1 done", "1 waiting"], ["queue:done", "ship:waiting"]]);
+  assert.deepEqual(progress(700), [2, ["1 waiting", "1 done"], ["queue:done", "ship:waiting"]]);
   assert.deepEqual(progress(640), [2, ["2 done"], ["hold:done", "ship:done"]]);
   assert.deepEqual(nodeOf(graph, 752).steps.map((s) => s.task), [7520, 7521, 7522], "each segment goes to its step's task");
 
@@ -651,8 +651,21 @@ function cardsCases() {
   assert.deepEqual(strip("plan:668"), ["graph:waiting", "ship:waiting"]);
   assert.deepEqual(strip("plan:640"), ["hold:done", "ship:done"]);
   assert.deepEqual(["plan:752", "plan:700", "plan:640"].map((key) => said(key, "counts")), [
-    "3 steps: 1 done, 1 running, 1 waiting", "2 steps: 1 done, 1 waiting", "2 steps: 2 done",
+    "3 steps: 1 running, 1 waiting, 1 done", "2 steps: 1 waiting, 1 done", "2 steps: 2 done",
   ]);
+  // Each status in words, as every roll-up of statuses says it (#2620): never its key.
+  {
+    const asked = graphOf(evening());
+    nodeOf(asked, 752).counts = [{ status: "needs_you", count: 1 }, { status: "lost_contact", count: 1 }, { status: "done", count: 1 }];
+    const other = new Element("div");
+    other.clientWidth = 1440;
+    document.body.append(other);
+    V.show(other, asked);
+    const counts = other.querySelectorAll(".pv-node").find((g) => g.getAttribute("data-key") === "plan:752")
+      .querySelectorAll('text[data-role="counts"]').map((t) => t.textContent).join(" ");
+    assert.equal(squash(counts), "3 steps: 1 needs you, 1 lost contact, 1 done");
+    other.remove();
+  }
   for (const n of planNodes(graph)) {
     const g = card(n.key);
     const w = Number(g.querySelector(".pg-box").getAttribute("width"));
@@ -673,7 +686,7 @@ function cardsCases() {
   // Its card's name says it all to a screen reader, as a step's card does in the plan view: its
   // priority while it hasn't ended too (#1839).
   assert.equal(squash(card("plan:752").getAttribute("aria-label")),
-    `Plan 752: Plan cards. For issue #1399. Running, started ${when(ago(50))}. Normal priority. 3 steps: 1 done, 1 running, 1 waiting. impl: running on belton-devbox`);
+    `Plan 752: Plan cards. For issue #1399. Running, started ${when(ago(50))}. Normal priority. 3 steps: 1 running, 1 waiting, 1 done. impl: running on belton-devbox`);
   assert.equal(squash(card("plan:640").getAttribute("aria-label")), `Plan 640: Merge holds. For issue #1053. Merged, ended ${when(ago(180))}. 2 steps: 2 done`);
   box.remove();
 }
@@ -1405,7 +1418,7 @@ async function openCases() {
   assert.equal(document.activeElement, cardIn(box, "peer:belton-devbox"), "the focus on its first card");
   // Each plan's card is a button that opens its plan view.
   assert.deepEqual(["role", "aria-label"].map((k) => cardIn(box, "plan:752").getAttribute(k)),
-    ["button", `Plan 752: Plan cards. For issue #1399. Running, started ${when(ago(50))}. Normal priority. 3 steps: 1 done, 1 running, 1 waiting. impl: running on belton-devbox. Open its plan view`]);
+    ["button", `Plan 752: Plan cards. For issue #1399. Running, started ${when(ago(50))}. Normal priority. 3 steps: 1 running, 1 waiting, 1 done. impl: running on belton-devbox. Open its plan view`]);
 
   // In a dialog that uses the window, as View graph's: up to about 1400 px wide and as tall as a
   // dialog may be, the view's canvas filling the height left and scrolling in itself.
@@ -1658,7 +1671,7 @@ async function liveCases() {
   assert.equal(cardIn(box, "plan:743").getAttribute("data-status"), "running");
   assert.deepEqual([said("plan:743", "status"), said("plan:743", "running")], [`Running · started ${when(ago(60))}`, "data: running on belton-devbox-office"]);
   assert.deepEqual(actsOf(box, "plan:743"), ["Pause plan", "Priority"], "its wait met, nothing to start now");
-  assert.equal(tasksCard(743).querySelector(".plan-bar").getAttribute("aria-valuetext"), "0 of 1 step done · 1 running");
+  assert.equal(tasksCard(743).querySelector(".plan-bar").getAttribute("aria-valuetext"), "1 running");
   assert.equal(document.activeElement, cardIn(box, "plan:668"));
   // Its owner pauses plan 718 elsewhere (the command line): its card says so, and offers Resume plan.
   sends(pausedPlan(evening(), 718), 718);

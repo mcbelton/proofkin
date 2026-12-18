@@ -80,7 +80,7 @@ function renderMonitors() {
       el("span", { class: "dot", "aria-hidden": "true" }),
       el("span", { class: "name", text: m.name }),
       el("span", { class: "muted small", text: [what, numbers].filter(Boolean).join(" · ") }),
-      el("span", { class: `status ${cls}`, text: label }),
+      el("span", { class: `tag ${cls}`, text: label }),
       el("button", {
         type: "button", class: "icon-btn", title: `Remove monitor ${m.name}`, "aria-label": `Remove monitor ${m.name}`,
         onclick: () => removeMonitor(m.name),

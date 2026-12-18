@@ -130,7 +130,7 @@ function chatActionCard(action) {
   return el("li", { class: "chat-action", "data-chat-action": id, "data-state": state.key },
     el("div", { class: "chat-action-top" },
       el("h4", { id: chatActionId(id, "h"), tabindex: "-1" }, action.kind_text ?? action.kind),
-      el("span", { class: `status ${state.tone}`, text: state.label }),
+      el("span", { class: `tag ${state.tone}`, text: state.label }),
       action.edited && action.state === "draft" ? el("span", { class: "badge neutral", text: "Edited" }) : null),
     el("p", { class: "chat-action-target" }, ...wholeWords(chatActionCapital(action.target))),
     el("p", { class: "chat-action-summary", id: chatActionId(id, "summary") }, ...wholeWords(action.summary)),

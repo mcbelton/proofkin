@@ -1299,6 +1299,11 @@ struct Inner {
     /// Tasks (and approval requests) left running when this agent stops (see
     /// [`Agent::keep_on_exit`]).
     kept: Mutex<HashSet<u64>>,
+    /// A run's steps this agent told their peers to stop, by task id, until each peer answers
+    /// that it stopped (see [`Agent::stops_confirmed`], #2620).
+    stopping: Mutex<HashMap<u64, delegation::Stopping>>,
+    /// Wakes [`Agent::stops_confirmed`] when a peer answers a stop.
+    stops: watch::Sender<()>,
     worktrees_dir: PathBuf,
     /// Approval requests waiting for this agent's user, by local id.
     approvals: Mutex<BTreeMap<u64, IncomingApproval>>,
@@ -1585,6 +1590,8 @@ impl Agent {
             task_ids_write: Mutex::new(()),
             pull_retries: config.pull_retries,
             kept: Mutex::new(HashSet::new()),
+            stopping: Mutex::new(HashMap::new()),
+            stops: watch::Sender::new(()),
             worktrees_dir: config.worktrees_dir,
             approvals: Mutex::new(BTreeMap::new()),
             answered: Mutex::new(HashMap::new()),

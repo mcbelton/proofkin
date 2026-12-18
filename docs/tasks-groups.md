@@ -26,6 +26,42 @@ or *Running 1 of 3* while the filters or the find hide some. A group they hide a
 so ("None shown: the filters or the find hide them."). What you collapse is kept per
 profile in the browser's storage; **Ended before today** starts collapsed.
 
+## The statuses on a card
+
+Each card, step and feed line shows its status as one chip from a closed set, worst first:
+**Failed**, **Timed out**, **Lost contact**, **Needs you**, **Cancelling…**, **Paused**,
+**Running**, **Waiting**, **Resumed**, **Cancelled**, **Skipped** and **Done**. Each has one
+word, one icon and one color, the same in Tasks, the feed, the Inbox and the plan's cards, and
+the icon and the word stay in forced colors. The table, with what each means, is in the
+[UX guidelines](ux-guidelines.md#components) (#2620).
+
+- **Paused** (it resumes) is apart from **Skipped** (it won't run).
+- **Timed out** (its `timeout=` stopped it) and **Lost contact** (its peer went away, and its
+  work may run still) are never shown as **Failed**.
+- **Cancelling…** shows until every peer running the work confirms the stop. A peer that went
+  away can't confirm, so it isn't waited for, and the run ends as **Cancelled** after 20 s
+  without an answer.
+- A plan's card rolls its steps up worst first, with counts in words: "1 failed · 2 need you ·
+  5 done".
+- What a waiting step waits for is beside its chip, in words (the chip **Waiting**, then "on
+  GitHub").
+
+## What needs you: the strip
+
+A strip above **Tasks** and the [Inbox](inbox.md) says "2 need you" (#2619). It pins each step
+or request that waits for you (a sign-off, a merge hold, a question) and says what it is, where,
+why and since when. An item stays in it until it is resolved, and can't be dismissed. The
+**Needs you** group below holds the same work with the rest of Tasks' cards.
+
+## Live updates
+
+**Pause live updates** (`aria-pressed`) pauses the feed, Tasks and the run stats: while paused it
+reads "Paused · 3 updates waiting", and nothing moves. A live part (the feed, Tasks, the evidence
+runs) says "Live · updated just now", then the time. When the event stream drops, its cards
+stay and each part says "Last seen 12:04", under one "Reconnecting…" banner that clears itself.
+A tab that was hidden refetches when it comes back, and says "Live · updated just now". A part
+whose peer was lost says **Lost contact**, never **Failed**.
+
 ## Filters and sorts
 
 The toolbar over the list shows the **Status** chips, and under **More filters** (which says

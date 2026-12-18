@@ -1,4 +1,5 @@
-// A step's badge and chip name and color its wait (#764); the pull request card also
+// A step's chip says its status from the one set, and beside it what it waits for (#764,
+// #2620); the pull request card also
 // says when the wait started and shows its last round's report (#713), and lists the review
 // threads its rounds leave for a person (#1213).
 const assert = require("node:assert/strict");
@@ -49,16 +50,22 @@ const step = (progress, more = {}) => ({
 });
 const activity = { tool_calls: 3, files: ["src/ci.rs"], edits: 2, idle_secs: 4 };
 
-function waitingStep(t, kind, text, title) {
+// A wait for someone outside its peer is Waiting; one for the owner, Needs you. Either way
+// the chip says only its status, and what it waits for shows beside it, in neutral words.
+function waitingStep(t, key, text, title) {
   const plan = planNode(t.plan, [t]);
   const task = byClass(plan, "task");
   const status = badge(task);
   const chip = byClass(plan, "step-chip");
-  assert.equal(status.className, "status waiting");
-  assert.match(chip.className, /^step-chip waiting(?: |$)/);
-  assert.equal(status.attrs["data-wait"], kind);
-  assert.equal(chip.attrs["data-wait"], kind);
-  assert.equal(status.textContent, text);
+  assert.equal(status.className, `status ${key}`);
+  assert.match(chip.className, new RegExp(`^step-chip ${key}(?: |$)`));
+  assert.equal(status.attrs["data-status"], key);
+  assert.equal(status.attrs["data-wait"], undefined, "no second look for one status");
+  assert.equal(chip.attrs["data-wait"], undefined, "no second look for one status");
+  assert.equal(status.textContent, { waiting: "Waiting", needs_you: "Needs you" }[key]);
+  const detail = text.replace(/^Waiting (?=on |to |for )/, "");
+  assert.equal(byClass(task, "status-detail")?.textContent,
+    text === "Waiting" || detail === "for you" ? undefined : detail);
   assert.equal(status.attrs.title, title);
   // The chip is named with what it shows first (its step, its peer and, waiting for an
   // approval, that wait), then what it waits for.
@@ -87,7 +94,7 @@ const pushedStep = step({
   phase: "pull_request", waiting: "github", activity,
   text: `pull request #711: waiting for GitHub checks on \`000ee40\` (Fix CI: \`test\`) (${url})`,
 }, { waiting_since_ms: 1700000000000, last_round: report });
-const pushed = waitingStep(pushedStep, "external", "Waiting on GitHub",
+const pushed = waitingStep(pushedStep, "waiting", "Waiting on GitHub",
   "Waiting on GitHub: its checks, a review or what it reports");
 // Under way that long, not running.
 assert.equal(byClass(pushed, "elapsed").textContent, "1 h so far");
@@ -105,25 +112,26 @@ assert.equal(find(round, (n) => n.tag === "markdown").textContent, report);
 const ready = waitingStep(
   step({ phase: "pull_request", waiting: "merge",
     text: `pull request #711: ready to merge: boss merges it once it's green (${url})` }),
-  "external", "Waiting to merge", "Waiting for the pull request to be merged",
+  "waiting", "Waiting to merge", "Waiting for the pull request to be merged",
 );
 assert.equal(byClass(ready, "task-activity"), undefined, "no since line without a start");
 
 // Other waits that go on by themselves: a retry, a peer finishing, or a free slot.
-waitingStep(step({ phase: "pull_request", waiting: "retry" }), "external", "Waiting to retry", "Waiting to try again");
-waitingStep(step({ waiting: "peer" }), "external", "Waiting for its peer", "Waiting for the peer to finish its work");
+waitingStep(step({ phase: "pull_request", waiting: "retry" }), "waiting", "Waiting to retry", "Waiting to try again");
+waitingStep(step({ waiting: "peer" }), "waiting", "Waiting for its peer", "Waiting for the peer to finish its work");
 waitingStep(step({ phase: "queued", text: "waiting for a free slot on belton-devbox (next in line)" }),
-  "external", "Queued for a slot", "Waiting for a free task slot on its peer");
+  "waiting", "Queued for a slot", "Waiting for a free task slot on its peer");
 // A squad step whose member's folder is busy (#1286): waiting for a folder, not running.
 waitingStep(step({ phase: "queued", waiting: "folder",
   text: "waiting for worker3's proofkin folder: plan 402's build is using it (next in line)" }),
-  "external", "Waiting for a folder", "Waiting for a free folder: it runs as many tasks as it may");
+  "waiting", "Waiting for a folder", "Waiting for a free folder: it runs as many tasks as it may");
 
-// Person and sign-off waits are amber; approvals still name the person asked.
+// A wait for a person is the owner's: Needs you. A sign-off its peer waits for is that peer's
+// owner's, and one the asked reviewer gives, theirs: Waiting, with whom it waits for.
 waitingStep(step({ phase: "pull_request", waiting: "person", text: "waiting for a person to fix CI" }),
-  "person", "Waiting for a person", "Waiting for a person");
+  "needs_you", "Waiting for a person", "Waiting for a person");
 waitingStep(step({ phase: "pull_request", waiting: "signoff", text: "waiting for its owner" }),
-  "person", "Waiting for a sign-off", "Waiting for a sign-off");
+  "waiting", "Waiting for a sign-off", "Waiting for a sign-off");
 
 // Review threads with comments from collaborators its rounds don't act on wait for a person
 // (#1213): the card lists each by file and line, with whose comments they are.
@@ -134,7 +142,7 @@ const heldReviews = [
 const holding = waitingStep(step({
   phase: "pull_request", waiting: "person", held_reviews: heldReviews,
   text: `pull request #711: waiting for a person: 2 unresolved review threads (${url})`,
-}), "person", "Waiting for a person", "Waiting for a person");
+}), "needs_you", "Waiting for a person", "Waiting for a person");
 const heldLine = byClass(holding, "held-reviews");
 assert.equal(heldLine.tag, "p");
 assert.equal(heldLine.textContent,
@@ -143,14 +151,14 @@ assert.equal(byClass(card(step({ phase: "pull_request", waiting: "person", held_
   undefined, "none held, no line");
 assert.equal(byClass(card(step({ waiting: "person", held_reviews: heldReviews }, { status: "done" })), "held-reviews"),
   undefined, "only while the step runs");
-for (const [owner, target, text] of [[true, "you", "Waiting for you"], [false, "reviewer", "Waiting for reviewer"]]) {
+for (const [owner, target, key, text] of [[true, "you", "needs_you", "Waiting for you"], [false, "reviewer", "waiting", "Waiting for reviewer"]]) {
   waitingStep(step(null, { step: "review", target, status: "waiting", pull_request: false,
-    approval: true, approval_wait: { kind: "answer", owner } }), "person", text);
+    approval: true, approval_wait: { kind: "answer", owner } }), key, text);
 }
 
 // Steps that haven't started and reasons from newer peers stay neutral.
-waitingStep(step(null, { status: "waiting" }), undefined, "Waiting");
-waitingStep(step({ phase: "queued", waiting: "other", text: "waiting" }), undefined, "Waiting",
+waitingStep(step(null, { status: "waiting" }), "waiting", "Waiting");
+waitingStep(step({ phase: "queued", waiting: "other", text: "waiting" }), "waiting", "Waiting",
   "Waiting for something outside its peer");
 
 // A peer that doesn't mark the wait still shows Running; finished steps show their outcome.
@@ -218,4 +226,4 @@ function waitingBadgeTextMeetsContrastInEveryTheme() {
 }
 waitingBadgeTextMeetsContrastInEveryTheme();
 
-console.log("ok: step badges and chips name and color the wait; pull request cards say since when and show the last round, the review threads left for a person, and why a model works without the checks tool");
+console.log("ok: step chips say their status from the one set and what they wait for beside it; pull request cards say since when and show the last round, the review threads left for a person, and why a model works without the checks tool");

@@ -41,11 +41,17 @@ const state = {
     refusal("teammate", "Refused a connection from teammate"),
   ],
 };
+const LIVE_PARTS = ["#live-pause", "#feed-live", "#tasks-live", "#runs-live", "#task-list", "#runs-list", "#live-banner"];
 let events;
 const page = Object.assign(loadApp({}), {
   state, authLost: false, token: "test", el, stamp: () => "now",
   localStorage: { getItem: () => null, setItem() {} },
-  $: (sel) => { assert.equal(sel, "#feed"); return feed; },
+  // The live parts' pause, stamps and banner (#2619, renderLive) aren't on this page.
+  $: (sel) => {
+    if (LIVE_PARTS.includes(sel)) return null;
+    assert.equal(sel, "#feed");
+    return feed;
+  },
   document: { querySelectorAll: actions },
   getStartedNode: () => null,
   api: async (route, options) => {

@@ -956,11 +956,13 @@ async function openNewLink(e) {
  * doubt is in the slow list: it then waits as long as it always did. Answering a request for
  * approval (#2349), under /api/develop/approvals/ or /api/approvals/, is too: a lead's approval
  * answers at once, its change made by the agent, but rejecting one, or answering a peer's,
- * reaches it. */
+ * reaches it. Cancelling a task or a plan's run, DELETE /api/tasks/{id}, is too: it answers once
+ * the peers told to stop its work confirm it, up to 20 s (#2620). */
 function requestLimit(path) {
   const route = path.split("?")[0];
   if (/^\/api\/(shares\/[^/]+\/checks\/try|checks\/run)$/.test(route)) return 0;
   const slow = [
+    /^\/api\/tasks\/\d+$/,
     /^\/api\/plans(\/draft|\/improve|\/check|\/conventions)?$/, /^\/api\/plans\/[^/]+\/steps\/[^/]+\/images$/,
     /^\/api\/ideas(\/check|\/preview)?$/, /^\/api\/standin\/(try|chats|teams|setup)(\/|$)/,
     /^\/api\/standin\/queue\/[^/]+\/(answer|send|draft)$/, /^\/api\/chat\/(ask|context-preview)$/,

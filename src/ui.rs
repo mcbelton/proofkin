@@ -32,9 +32,12 @@ use crate::agent::{Agent, Event, Network, PeerInfo};
 use crate::audit::{AuditLog, MergeHoldFrom, Outcome};
 use crate::keep_awake::{SleepWarnings, Snapshot};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
-use crate::plan::{ANY_SQUAD, AvailabilityStep, Plan, RunCancellation, SquadStore, StepState};
+use crate::plan::{
+    ANY_SQUAD, AvailabilityStep, Plan, RunCancellation, SquadStore, StepState, TimedOut,
+};
 use crate::profile::{KeepAwake, Profile, validate_name};
 use crate::runs::RunRecord;
+use crate::status::Status;
 use crate::tracker::{self, Slot, Tracker, TrackerConfig, WaitingRun};
 use crate::trust::{
     DefaultGrant, M365Grant, SHELL_CONSENT, Ticket, TrustStore, TrustedPeer, needs_shell_consent,
@@ -204,12 +207,14 @@ const APP_CSS: &str = include_str!("../ui/app.css");
 /// The page's one classic script (/app.js): the parts in ui/app/, in their names' order.
 const APP_JS: &str = concat!(
     include_str!("../ui/app/10-core.js"),
+    include_str!("../ui/app/12-status.js"),
     include_str!("../ui/app/15-rendering.js"),
     include_str!("../ui/app/20-chats.js"),
     include_str!("../ui/app/21-chat-context.js"),
     include_str!("../ui/app/22-chat-actions.js"),
     include_str!("../ui/app/23-chat-memory.js"),
     include_str!("../ui/app/25-first-steps.js"),
+    include_str!("../ui/app/27-needs-you.js"),
     include_str!("../ui/app/30-squads.js"),
     include_str!("../ui/app/35-plan-settings.js"),
     include_str!("../ui/app/40-schedules.js"),
@@ -312,6 +317,7 @@ pub struct UiInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(remote = "Self")]
 struct TaskView {
     id: u64,
     provider: Provider,
@@ -442,6 +448,37 @@ struct TaskView {
     /// (#2961, see [`crate::resume::retries`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     retry: Option<crate::resume::retries::Retry>,
+    /// How it ended where `status` says only "failed": Timed out or Lost contact apart from
+    /// Failed, as its step's state or its error said (#2620).
+    #[serde(skip)]
+    outcome: Option<Status>,
+    /// A cancel of its plan was asked for, and the peers haven't all confirmed it yet (#2620).
+    #[serde(skip)]
+    cancelling: bool,
+}
+
+/// A task as the page gets it: its fields, and its `state` in the closed set of statuses
+/// (#2620, see [`TaskView::state`]).
+impl Serialize for TaskView {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Fields<'a>(&'a TaskView);
+        impl Serialize for Fields<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                TaskView::serialize(self.0, serializer)
+            }
+        }
+        #[derive(Serialize)]
+        struct Shown<'a> {
+            #[serde(flatten)]
+            fields: Fields<'a>,
+            state: Status,
+        }
+        Shown {
+            fields: Fields(self),
+            state: self.state(),
+        }
+        .serialize(serializer)
+    }
 }
 
 /// A plan step's pauses as its card shows them: who paused its plan, and the step itself,
@@ -624,6 +661,56 @@ impl TeamView {
 impl TaskView {
     fn finished(&self) -> bool {
         !matches!(self.status, "running" | "waiting")
+    }
+
+    /// Its status in the closed set (#2620): how it ended, else what it does now. A stop asked
+    /// for says Cancelling until it ends; an approval its owner gives needs them; a step that
+    /// waits while its owner paused it or its plan is Paused; and what its peer last said
+    /// tells a wait, a person needed or a lost connection apart from running.
+    fn state(&self) -> Status {
+        match self.status {
+            "done" => return Status::Done,
+            "skipped" => return Status::Skipped,
+            "cancelled" => return Status::Cancelled,
+            "failed" => {
+                return match self.outcome {
+                    Some(outcome @ (Status::TimedOut | Status::LostContact)) => outcome,
+                    Some(_) => Status::Failed,
+                    None => match self.output.as_deref().and_then(TimedOut::of_error) {
+                        Some(_) => Status::TimedOut,
+                        None => Status::Failed,
+                    },
+                };
+            }
+            _ => {}
+        }
+        if self.cancelling {
+            return Status::Cancelling;
+        }
+        if let Some(ApprovalWait::Answer { owner }) = self.approval_wait {
+            return if owner {
+                Status::NeedsYou
+            } else {
+                Status::Waiting
+            };
+        }
+        let sent = self.status == "running";
+        if !sent && (self.paused.plan.is_some() || self.paused.step.is_some()) {
+            return Status::Paused;
+        }
+        let progress = self.progress.as_ref();
+        // A merge held while it is ready waits for whoever holds it to release it.
+        if self.paused.merge.is_some()
+            && progress
+                .is_some_and(|progress| progress.waiting == Some(crate::protocol::Waiting::Merge))
+        {
+            return Status::NeedsYou;
+        }
+        match progress.and_then(|progress| Status::of_progress(progress, sent)) {
+            Some(status) => status,
+            None if sent => Status::Running,
+            None => Status::Waiting,
+        }
     }
 
     fn clear_review(&mut self) {
@@ -3954,6 +4041,8 @@ mod tests {
             asked_again: None,
             restart: None,
             retry: None,
+            outcome: None,
+            cancelling: false,
         }
     }
 }

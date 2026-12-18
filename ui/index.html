@@ -118,6 +118,10 @@
       <button type="button" class="chip mono" id="me-id" title="Copy endpoint id" aria-label="Copy endpoint id">…</button>
       <span class="status-pill" id="net-status" role="status"><span class="dot" aria-hidden="true"></span><span class="label">Connecting…</span></span>
     </div>
+    <div class="live-control">
+      <button type="button" class="btn small" id="live-pause" aria-pressed="false" aria-describedby="live-paused" title="Hold new messages, tasks and evidence runs until you resume" data-icon="pause">Pause live updates</button>
+      <span class="muted small" id="live-paused" hidden></span>
+    </div>
     <button type="button" class="btn small" id="docs-open" title="Read the Markdown documents and diagrams of a run's result, a shared folder or a linked repository" data-icon="documents">Documents</button>
     <a class="btn small" id="start-open" href="#start" title="The steps from a model sign-in to the first plan on your repository" hidden data-icon="start">Get started</a>
     <a class="btn small settings-link" id="settings-open" href="#settings">
@@ -136,6 +140,7 @@
       </button>
     </div>
   </header>
+  <div class="live-banner" id="live-banner" hidden></div>
   <div class="restart-banner" id="restart-banner" hidden>
     <p id="restart-message" role="status"></p>
     <p class="muted small">Until it's back, it turns away new chat questions, plan drafts, Develop turns, tasks and checks: ask again then.</p>
@@ -181,6 +186,7 @@
         <button type="button" class="pane-btn" id="main-max" aria-expanded="false" aria-controls="main" aria-label="Maximize the conversation">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path></svg>
         </button>
+        <span class="live-stamp muted small" id="feed-live" hidden></span>
         <div class="feed-filter" id="feed-filter" role="radiogroup" aria-label="Show in the conversation">
           <button type="button" role="radio" data-feed-show="all" aria-checked="true">All</button>
           <button type="button" role="radio" data-feed-show="chat" aria-checked="false" tabindex="-1">Messages</button>
@@ -647,6 +653,12 @@
           <ul></ul>
         </nav>
       </div>
+      <section id="needs-you" class="needs-you-strip" aria-labelledby="needs-you-h" hidden>
+        <h2 id="needs-you-h" class="needs-you-head">Needs you</h2>
+        <ol class="needs-you-list" id="needs-you-list"></ol>
+        <div id="needs-you-fold"></div>
+      </section>
+      <p class="visually-hidden" id="needs-you-status" role="status"></p>
       <section id="approvals-panel" class="approvals-panel" aria-labelledby="approvals-h" hidden>
         <div class="card-head panel-head">
           <h2 id="approvals-h">Waiting for your approval</h2>
@@ -757,6 +769,7 @@
             <span class="count" id="task-count"></span>
           </span>
         </div>
+        <p class="live-stamp muted small" id="tasks-live" hidden></p>
         <div class="task-clear-bar" id="task-clear-bar" role="group" aria-label="Clear the selected tasks" hidden>
           <button type="button" class="btn small" id="select-failed-btn" data-icon="select">Select failed</button>
           <button type="button" class="btn small" id="select-finished-btn" data-icon="select">Select all finished</button>
@@ -827,6 +840,7 @@
             <span class="count" id="runs-count"></span>
           </span>
         </div>
+        <p class="live-stamp muted small" id="runs-live" hidden></p>
         <p class="muted small">Every plan run is saved with a verdict per claim, and so is every task that asked for checks or committed work. A claim is proven only by checks the peers' runtimes ran (or a sign-off), signed with their keys.</p>
         <div class="task-filter-host" id="runs-filter-host" hidden></div>
         <p class="form-error pane-pages-error pane-find-keep" id="runs-error" role="alert"></p>

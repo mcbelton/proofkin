@@ -102,7 +102,7 @@ function factoryWatchStatus(w) {
       : w.last ? FACTORY_DRIFT[w.last.outcome] ?? [w.last.outcome, "waiting"] : ["Not run yet", "waiting"];
   const failed = w.last?.failed ?? [];
   return el("dl", { class: "facts" },
-    el("dt", { text: "Now" }), el("dd", {}, el("span", { class: `status ${kind}`, text: label })),
+    el("dt", { text: "Now" }), el("dd", {}, el("span", { class: `tag ${kind}`, text: label })),
     el("dt", { text: "Next run" }), el("dd", { text: w.enabled ? factoryWhen(w.next_run) || "–" : "Paused: it runs nothing" }),
     el("dt", { text: "Last run" }), el("dd", { text: w.last
       ? `${factoryWhen(w.last.at)} · ${w.last.version}${w.last.worker ? ` on ${w.last.worker}` : ""} · ${factoryRunText(w.last)}`
@@ -145,7 +145,7 @@ function factoryIncidents(w) {
     el("ul", { class: "factory-items", role: "list" }, ...events.map((e) => {
       const [label, kind] = kinds[e.kind] ?? [e.kind, "waiting"];
       return el("li", { class: "factory-item" },
-        el("div", { class: "worker-head" }, el("span", { class: `status ${kind}`, text: label }),
+        el("div", { class: "worker-head" }, el("span", { class: `tag ${kind}`, text: label }),
           el("span", { class: "muted small", text: stamp(e.ts * 1000) })),
         el("span", { text: e.text }));
     })));
@@ -250,7 +250,7 @@ function factoryProposalItem(p) {
   return el("li", { class: "factory-item", "data-proposal": p.id },
     el("div", { class: "worker-head" },
       el("span", { class: "name mono", text: p.id }),
-      el("span", { class: `status ${kind}`, text: e ? `Evaluation ${label.toLowerCase()}` : label })),
+      el("span", { class: `tag ${kind}`, text: e ? `Evaluation ${label.toLowerCase()}` : label })),
     el("span", { class: "sub", text: `Of ${p.basis}, ${factoryWhen(p.at)}, by ${by}${from ? `, from ${from}` : ""}` }),
     el("details", { class: "factory-release-details", open: true },
       // An id, so focus stays on it while the page refreshes.
@@ -335,7 +335,7 @@ function factoryImportedBox(agent) {
   const versions = el("ul", { class: "factory-items", role: "list" }, ...(o.versions ?? []).map((v) => {
     const [label, kind] = FACTORY_IMPORT[v.state] ?? [v.state, "waiting"];
     return el("li", { class: "factory-item" },
-      el("div", { class: "worker-head" }, el("span", { class: "name mono", text: v.version }), el("span", { class: `status ${kind}`, text: label })),
+      el("div", { class: "worker-head" }, el("span", { class: "name mono", text: v.version }), el("span", { class: `tag ${kind}`, text: label })),
       el("span", { class: "sub", text: `Imported ${factoryWhen(v.at)}${v.accepted_report ? "; you accepted its publisher's report instead of evaluating it here" : ""}` }));
   }));
   const evaluate = agent.imported_version
@@ -431,7 +431,7 @@ function factoryCatalogItem(e) {
     avatar({ key: `agent:${e.publisher_id}/${e.name}`, kind: "factory" }),
     el("div", { class: "who" },
       el("span", { class: "worker-head" }, el("span", { class: "name", text: `${e.name} ${e.version}` }),
-        label ? el("span", { class: `status ${kind}`, text: label }) : null),
+        label ? el("span", { class: `tag ${kind}`, text: label }) : null),
       el("span", { class: "role", text: e.description }),
       el("span", { class: "factory-badges" },
         el("span", { class: "badge neutral", text: `From ${e.publisher}`, title: `Its publisher's key: ${e.publisher_id}` }),

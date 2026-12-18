@@ -1927,6 +1927,11 @@ pub struct Progress {
     /// try the merge again (#1132). Set by the boss.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_left: bool,
+    /// For a ready pull request step whose merge is its owner's to make, never the boss's
+    /// (`merge=owner`, or the profile's merge setting): it waits for them (#2620). Set by the
+    /// boss.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_owner: bool,
     /// When the boss received this text (Unix milliseconds, its clock): what the step does
     /// now has gone on since. Set by the boss (see [`crate::check_history::CheckHistory::time`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2193,6 +2198,11 @@ pub struct SubStep {
     pub target: String,
     /// waiting, running, done, failed or skipped.
     pub status: String,
+    /// Its status in the closed set (#2620, [`crate::status::Status::key`]): one that ended
+    /// because its peer went away says lost_contact, and one its timeout stopped timed_out,
+    /// where `status`, for older peers, says failed. None from an older lead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     /// What it is doing now, or why it failed or was skipped.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,

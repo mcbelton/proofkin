@@ -216,12 +216,14 @@ function helperCases() {
   ]);
   assert.deepEqual(json(made.plans), [{ plan: 7 }]);
 
-  // A plan's status, from its steps in Tasks.
+  // A plan's status, from its steps in Tasks: the worst of them (ui/app/12-status.js).
   const steps = (...statuses) => statuses.map((status) => ({ plan: 7, status }));
-  assert.equal(D.developPlanStatus(7, steps("done", "waiting")), "running");
+  assert.equal(D.developPlanStatus(7, steps("done", "waiting")), "waiting");
+  assert.equal(D.developPlanStatus(7, steps("done", "running", "waiting")), "running");
   assert.equal(D.developPlanStatus(7, steps("done", "failed", "cancelled")), "failed");
   assert.equal(D.developPlanStatus(7, steps("done", "cancelled")), "cancelled");
-  assert.equal(D.developPlanStatus(7, steps("done", "skipped")), "done");
+  assert.equal(D.developPlanStatus(7, steps("done", "skipped")), "skipped");
+  assert.equal(D.developPlanStatus(7, [{ plan: 7, status: "failed", state: "timed_out" }, ...steps("done")]), "timed_out");
   assert.equal(D.developPlanStatus(7, [{ plan: 8, status: "done" }]), "gone");
 
   // Why the owner can't send now, in plain words.
@@ -741,6 +743,8 @@ async function planCases() {
   // What it made: the plan, with its status in Tasks, showing its card there.
   const chip = $("#develop-made-list").children.at(-1);
   assert.equal(chip.querySelector(".status").textContent, "Running");
+  assert.equal(chip.querySelector(".status").getAttribute("title"), null, "its steps aren't only on hover");
+  assert.equal(chip.children.at(-1).textContent, "1 running · 1 done", "its steps, rolled up in words beside it");
   const planCard = new Element("li");
   planCard.id = "plan-9";
   document.body.append(planCard);

@@ -162,6 +162,7 @@ mod tests {
             resumed_by: Vec::new(),
             plan,
             resumes_plan: None,
+            state: None,
         }
     }
 

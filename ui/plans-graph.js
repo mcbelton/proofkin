@@ -29,8 +29,8 @@
 const plansGraph = (() => {
   /// How long an ended plan stays in the graph, in ms.
   const DAY = 24 * 60 * 60 * 1000;
-  /// The statuses a plan's steps are counted by, in this order (any other after them), as the
-  /// plan view's summary strip counts them.
+  /// The statuses a plan's steps are counted by, in this order (any other after them), on a page
+  /// without the one set (ui/app/12-status.js), whose order is worst first.
   const STATUSES = ["done", "running", "paused", "waiting", "failed", "skipped", "cancelled", "resumed"];
   /// The states of a wait: line that still holds its plan: it waits, or waits for its owner.
   const HOLDING = new Set(["waiting", "blocked"]);
@@ -122,7 +122,9 @@ const plansGraph = (() => {
     const started = steps.some((t) => t.status !== "waiting" || t.approval_wait);
     const pause = live ? steps.find((t) => t.paused?.plan)?.paused.plan ?? null : null;
     const statuses = steps.map((t) => planFamilyStatus(t, p, planGraph.liveStatus));
-    const order = [...STATUSES, ...new Set(statuses.filter((s) => !STATUSES.includes(s)))];
+    // Worst first, as every roll-up of statuses (ui/app/12-status.js; any other after them).
+    const known = typeof statusSet === "function" ? statusSet().map((s) => s.key) : STATUSES;
+    const order = [...known, ...new Set(statuses.filter((s) => !known.includes(s)))];
     const finished = steps.map((t) => t.finished_ms).filter(Number.isFinite);
     const startedAt = steps.map((t) => t.started_ms).filter(Number.isFinite);
     const lead = steps.find((t) => t.for_peer)?.for_peer ?? null;

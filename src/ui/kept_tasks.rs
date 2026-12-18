@@ -73,6 +73,11 @@ struct StoredTask {
     asked_again: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restart: Option<crate::plan::StepRestart>,
+    /// How a finished task ended, in the closed set of statuses (#2620): it tells Timed out
+    /// and Lost contact apart from Failed. None in files saved before it was kept, and a
+    /// status this release doesn't know reads as its `status` says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -131,6 +136,7 @@ impl From<&TaskView> for StoredTask {
             chat: t.chat.clone(),
             asked_again: t.asked_again,
             restart: t.restart.clone(),
+            state: t.finished().then(|| t.state().key().to_owned()),
         }
     }
 }
@@ -213,6 +219,8 @@ impl StoredTask {
             asked_again: self.asked_again,
             restart: self.restart,
             retry: None,
+            outcome: self.state.as_deref().and_then(Status::from_key),
+            cancelling: false,
         }
     }
 }
@@ -377,6 +385,52 @@ pub(super) fn keep_tasks(shared: &AppState) {
 mod tests {
     use super::super::plan_start::step_target;
     use super::*;
+
+    /// Issue #2620: a finished task keeps how it ended across a restart, Lost contact apart
+    /// from Failed; one saved before that was kept still loads, a timeout's failure reading as
+    /// Timed out by its words, and a status this release doesn't know reads as its `status`.
+    #[test]
+    fn a_tasks_state_is_kept_across_a_restart_and_older_files_still_read() {
+        let restored = |task: &TaskView, state: Option<&str>| {
+            let mut saved = serde_json::to_value(StoredTask::from(task)).unwrap();
+            match state {
+                Some(state) => saved["state"] = json!(state),
+                None => {
+                    saved.as_object_mut().unwrap().remove("state");
+                }
+            }
+            let view = serde_json::from_value::<StoredTask>(saved)
+                .unwrap()
+                .into_view();
+            serde_json::to_value(&view).unwrap()["state"].clone()
+        };
+        let mut gone = super::super::tasks::standalone_task(
+            7,
+            Provider::Copilot,
+            "Build it".into(),
+            "w1".into(),
+            None,
+        );
+        gone.status = "failed";
+        gone.output = Some("w1 is not connected".into());
+        gone.outcome = Some(Status::LostContact);
+        assert_eq!(
+            serde_json::to_value(StoredTask::from(&gone)).unwrap()["state"],
+            "lost_contact"
+        );
+        assert_eq!(restored(&gone, Some("lost_contact")), "lost_contact");
+        assert_eq!(restored(&gone, None), "failed", "saved before it was kept");
+        assert_eq!(restored(&gone, Some("blocked")), "failed", "a newer status");
+
+        let mut timed_out = gone.clone();
+        timed_out.outcome = None;
+        timed_out.output = Some("cancelled: it took longer than its timeout=10m".into());
+        assert_eq!(restored(&timed_out, None), "timed_out");
+
+        let mut skipped = gone.clone();
+        skipped.status = "skipped";
+        assert_eq!(restored(&skipped, Some("lost_contact")), "skipped");
+    }
 
     /// A chat question the agent stopped in the middle comes back cancelled with what it
     /// asked, so Tasks still offers Ask again after a restart, and the links between a

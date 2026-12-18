@@ -64,8 +64,13 @@ const planLayout = (() => {
     skipped: "Skipped",
     cancelled: "Cancelled",
     resumed: "Resumed",
+    timed_out: "Timed out",
+    lost_contact: "Lost contact",
+    needs_you: "Needs you",
+    cancelling: "Cancelling…",
   };
-  /// The statuses a part's header counts, in this order (any other after them).
+  /// The statuses a part's header counts, in this order (any other after them), on a page
+  /// without the one set (ui/app/12-status.js), whose order is worst first.
   const COUNTED = ["done", "running", "paused", "waiting", "failed", "skipped", "cancelled", "resumed"];
   /// The statuses of a step that is over here: a part of only these is finished.
   const ENDED = new Set(["done", "skipped", "cancelled", "resumed"]);
@@ -222,11 +227,14 @@ const planLayout = (() => {
         const status = steps[v].status;
         if (status) tally.set(status, (tally.get(status) ?? 0) + 1);
       }
-      const order = [...COUNTED.filter((s) => tally.has(s)), ...[...tally.keys()].filter((s) => !COUNTED.includes(s))];
+      const known = typeof statusSet === "function" ? statusSet().map((s) => s.key) : COUNTED;
+      const order = [...known.filter((s) => tally.has(s)), ...[...tally.keys()].filter((s) => !known.includes(s))];
+      // Worst first, in words, as every roll-up of statuses (ui/app/12-status.js).
+      const counted = (s) => (typeof statusCounted === "function" && known.includes(s) ? statusCounted(s, tally.get(s)) : `${tally.get(s)} ${s}`);
       const summary = [
         `${p.members.length} step${p.members.length === 1 ? "" : "s"}`,
         p.after.length ? `after part${p.after.length === 1 ? "" : "s"} ${andList(p.after)}` : "",
-        order.map((s) => `${tally.get(s)} ${s}`).join(", "),
+        order.map(counted).join(", "),
       ].filter(Boolean).join(" · ");
       said = [{ role: "name", text: name }, { role: "summary", text: summary }];
     }

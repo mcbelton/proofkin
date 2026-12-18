@@ -217,15 +217,23 @@ const inboxState = {
   assignedSeq: 0,
 };
 
-/** Where requests stand, in the order the panel lists them, each with its chip. */
+/** Where requests stand, in the order the panel lists them, each with its chip's status (the
+ * closed set, ui/app/12-status.js) and, beside it, the inbox's own words. */
 const INBOX_STATES = {
-  waiting: { rank: 0, chip: "waiting", text: "Waits for you" },
+  waiting: { rank: 0, chip: "needs_you", text: "Waits for you" },
   new: { rank: 1, chip: "waiting", text: "Not triaged yet" },
   triaged: { rank: 2, chip: "done", text: "Triaged" },
   done_elsewhere: { rank: 3, chip: "done", text: "Done elsewhere" },
-  snoozed: { rank: 4, chip: "skipped", text: "Snoozed" },
+  snoozed: { rank: 4, chip: "paused", text: "Snoozed" },
   ignored: { rank: 5, chip: "skipped", text: "Ignored" },
 };
+
+/** A status chip of the closed set (`key`) and, beside it after a space, `text`, what the inbox
+ * says of the item in its own words, where they say more than the chip. */
+function inboxStatusParts(key, text) {
+  const shown = text && text !== statusEntry(key)?.word && !(key === "needs_you" && text === "Waits for you");
+  return [statusNode(key), ...(shown ? [" ", el("span", { class: "status-detail", text })] : [])];
+}
 
 /** Why a request is done elsewhere (#2892), by its done_elsewhere.reason. */
 const INBOX_DONE_REASONS = {
@@ -515,6 +523,8 @@ function inboxWaitingAnswers() {
 function renderInbox() {
   const panel = $("#inbox-panel");
   if (!panel) return;
+  // The Needs you strip lists the requests that wait on you (ui/app/27-needs-you.js).
+  if (typeof renderNeedsYou === "function") renderNeedsYou();
   const info = inboxState.info;
   const all = info?.requests ?? [];
   // New requests wait for "N new – show" (#2893); the header counts them already.
@@ -855,7 +865,7 @@ function inboxRow(r, pickable = false) {
   },
     el("span", { class: "inbox-row-top" },
       el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(r.headline || "No subject")),
-      el("span", { class: `status ${look.chip}`, "data-wait": r.state === "waiting" && !inboxSnoozed(r) ? "person" : null, text: inboxStateText(r) })),
+      ...inboxStatusParts(look.chip, inboxStateText(r))),
     el("span", { class: "inbox-row-sub" },
       reason ? el("span", { class: "badge neutral inbox-reason", text: reason }) : null,
       hidden ? el("span", { class: "badge warn inbox-row-hidden", text: `${hidden} hidden character${hidden === 1 ? "" : "s"}` }) : null,
@@ -982,7 +992,7 @@ function inboxGroupRow(g, row) {
     onclick: () => inboxToggleGroup(g),
   },
     el("span", { class: "task-title", id: `${id}-title` }, ...wholeWords(title)),
-    el("span", { class: `status ${look.chip}`, "data-wait": first.state === "waiting" ? "person" : null, text: inboxStateText(first) }));
+    ...inboxStatusParts(look.chip, inboxStateText(first)));
   return el("li", { class: "task inbox-group", "data-group": g.id, "data-find-group": "", "aria-labelledby": `${id}-title` },
     el("div", { class: "inbox-group-head" },
       inboxPickBox(`group:${g.id}`, `Select the ${inboxGroupWhat(g)}`),
@@ -1750,6 +1760,26 @@ function inboxSelect(id) {
   renderInbox();
 }
 
+/** Selects request `id` and shows its row, whatever hid it (#2619): one waiting for "N new –
+ * show" is drawn, the toolbar's filters and the find are cleared when they hide it, and its
+ * folded group shows its rows. */
+function inboxReveal(id) {
+  inboxState.seen?.add(id);
+  inboxSelect(id);
+  const row = () => $(`#inbox-list [data-request="${id}"]`);
+  const hides = inboxFindTest();
+  if (inboxState.selected !== id || (row() && hides?.(row()))) {
+    if (typeof paneSectionsBars !== "undefined") paneSectionsBars.get("inbox")?.clear();
+    if (typeof paneFindClear === "function") paneFindClear();
+    inboxSelect(id);
+  }
+  const rows = row()?.closest(".inbox-group-rows");
+  if (rows?.hidden) {
+    rows.closest("li[data-group]")?.querySelector(".inbox-group-toggle")?.click();
+    inboxSelect(id);
+  }
+}
+
 /** A click on a row: selects it, or unselects it when it was selected. */
 function inboxToggleRow(id) {
   inboxSelect(inboxState.selected === id ? null : id);
@@ -2065,29 +2095,32 @@ const INBOX_OUTCOMES = {
   failed: "its model's answer wasn't what Proofkin asked for",
 };
 
-/** Where a follow stands, with its chip: between its looks it waits for others. */
+/** Where a follow stands, with its chip's status (ui/app/12-status.js) and its own words:
+ * between its looks it waits for others; one that ran out of time timed out, and one out of
+ * runs is the owner's again. */
 const INBOX_FOLLOW_STATES = {
-  following: { text: "Following", chip: "waiting", wait: "external" },
+  following: { text: "Following", chip: "waiting" },
   done: { text: "Done", chip: "done" },
-  "timed-out": { text: "Handed to you: out of time", chip: "cancelled" },
-  "runs-spent": { text: "Handed to you: out of runs", chip: "cancelled" },
-  stopped: { text: "Stopped", chip: "skipped" },
+  "timed-out": { text: "Handed to you: out of time", chip: "timed_out" },
+  "runs-spent": { text: "Handed to you: out of runs", chip: "needs_you" },
+  stopped: { text: "Stopped", chip: "cancelled" },
 };
 
-/** What became of a proposal by its policy, with its chip; a practice draft and a change that
- * wait for the owner wait for a person. */
+/** What became of a proposal by its policy, with its chip's status and its own words; a
+ * practice draft, a change that waits for the owner and one whose outcome isn't known need
+ * them. */
 const INBOX_PROPOSAL_STATES = {
   off: { text: "Off", chip: "skipped" },
-  practice: { text: "Waits for your grade", chip: "waiting", wait: "person" },
+  practice: { text: "Waits for your grade", chip: "needs_you" },
   graded: { text: "Graded", chip: "done" },
-  asking: { text: "Waits for your sign-off", chip: "waiting", wait: "person" },
-  declined: { text: "Declined", chip: "skipped" },
+  asking: { text: "Waits for your sign-off", chip: "needs_you" },
+  declined: { text: "Declined", chip: "cancelled" },
   making: { text: "Being made", chip: "running" },
   done: { text: "Done", chip: "done" },
   failed: { text: "Failed", chip: "failed" },
-  uncertain: { text: "Outcome unknown", chip: "cancelled" },
+  uncertain: { text: "Outcome unknown", chip: "needs_you" },
   undoing: { text: "Being undone", chip: "running" },
-  undone: { text: "Undone", chip: "skipped" },
+  undone: { text: "Undone", chip: "cancelled" },
   proposed: { text: "Not acted on", chip: "waiting" },
 };
 
@@ -2221,7 +2254,7 @@ function inboxFollowNode(f, view = "panel") {
     el("div", { class: "inbox-follow-top" },
       el("span", { class: "inbox-follow-what", id: `${id}-what`, tabindex: "-1", "data-inbox-focus": `${key}-what` },
         ...wholeWords(what)),
-      el("span", { class: `status ${look.chip}`, "data-wait": look.wait ?? null, text: look.text })),
+      ...inboxStatusParts(look.chip, look.text)),
     el("p", { class: "task-meta" }, ...wholeWords(meta)),
     f.why ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(f.why))) : null,
     f.evidence ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(`What showed it: ${f.evidence}`))) : null,
@@ -2572,7 +2605,7 @@ function inboxProposalNode(run, p, n) {
   return el("li", { class: "inbox-proposal", "data-proposal": key, "data-state": state },
     el("div", { class: "inbox-proposal-top" },
       el("span", { class: "inbox-proposal-title", id: `${id}-h` }, ...wholeWords(inboxAction(p.action)?.name ?? p.action)),
-      el("span", { class: `status ${look.chip}`, "data-wait": look.wait ?? null, text: look.text })),
+      ...inboxStatusParts(look.chip, look.text)),
     el("p", { class: "inbox-proposal-target" }, ...wholeWords([inboxCapital(p.target), p.repo ? `in ${p.repo}` : null].filter(Boolean).join(" · "))),
     el("p", { class: "muted small" }, ...wholeWords(inboxPolicyWords(p, acted))),
     form?.kind === "edit" ? null : el("div", { class: "inbox-proposal-change" },
@@ -4575,7 +4608,7 @@ function inboxAssignedFollowNode(f) {
     el("div", { class: "inbox-follow-top" },
       el("span", { class: "inbox-follow-what", id: `${id}-what`, tabindex: "-1", "data-assigned-focus": `${f.id}-what` },
         ...wholeWords(`${f.what} until ${f.until_shown}`)),
-      el("span", { class: `status ${look.chip}`, "data-wait": look.wait ?? null, text: look.text })),
+      ...inboxStatusParts(look.chip, look.text)),
     el("p", { class: "task-meta" }, ...wholeWords(meta)),
     f.why ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(f.why))) : null,
     f.evidence ? el("p", { class: "muted small" }, ...wholeWords(inboxSentence(`What showed it: ${f.evidence}`))) : null,

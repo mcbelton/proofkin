@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "STATUS-CLOSED-VOCABULARY-SERVER",
+      "area": "web ui",
+      "claim": "The server reports the states of steps, tasks and plans in one closed set of statuses (#2620): each task, each step of a run's graph and each run summary carries a `state` beside its older `status`, which stays as it was. Paused (it resumes: its owner paused it or its plan, or it waits unsent for its peer to resume) is apart from Skipped (it won't run). Needs you is a step that waits for its owner: an approval they give, a person's look at its pull request, a merge the boss left to them, a round that needs a person or a sign-off the boss waits for before it sends the step. Timed out (its timeout= stopped it) is apart from Failed. Cancelling is a plan step whose cancel was asked for until it ends, and a cancelled run ends its steps only once each peer told to stop one has answered that it stopped: another peer's answer doesn't count, a peer that went away isn't waited for, and the wait ends after 20 s without an answer. Lost contact (its connection dropped while it worked, or it ended because its peer stopped, went offline or wasn't reachable) is never Failed. A run summary rolls its steps up worst first in words (\"1 failed · 2 need you · 5 done\"). A finished task keeps its state across a restart; tasks saved before it was kept still load, a timeout's failure reading as Timed out, and a state this release doesn't know reads as its status says.",
+      "tests": [
+        "lib::status::paused_resumes_and_is_apart_from_skipped_which_wont_run",
+        "lib::status::a_step_that_waits_for_its_owner_needs_you",
+        "lib::status::a_step_its_timeout_stopped_timed_out_and_did_not_fail",
+        "lib::status::a_step_whose_peer_went_away_lost_contact_and_never_failed",
+        "lib::status::cancelling_is_a_lifecycle_state_until_it_is_cancelled",
+        "lib::status::a_roll_up_names_the_worst_part_first_with_counts_in_words",
+        "lib::status::each_status_has_one_key_and_an_unknown_key_is_none",
+        "lib::ui::tasks::a_tasks_state_tells_paused_needs_you_cancelling_and_lost_contact_apart",
+        "lib::ui::kept_tasks::a_tasks_state_is_kept_across_a_restart_and_older_files_still_read",
+        "lib::runs::a_runs_graph_and_summary_use_the_closed_set_of_statuses",
+        "lib::agent::connections::a_cancelled_runs_steps_wait_for_their_peers_to_confirm_the_stop"
+      ]
+    },
+    {
+      "id": "STATUS-CLOSED-VOCABULARY-UI",
+      "area": "web ui",
+      "claim": "The web UI shows statuses from one closed set, defined once in ui/app/12-status.js as the server's (src/status.rs) plus its own Resumed (#2620): each status has one or two words, exactly one icon and one color, and no two share a word or an icon. A task's chip shows the server's `state`, so Timed out and Lost contact never read as Failed, Needs you and Cancelling… have chips of their own, and Paused (it resumes) is apart from Skipped (it won't run), from an older boss too. A status the set doesn't have shows as Waiting, never as a word of its own. Roll-ups name the worst status first with counts in words (\"1 failed · 2 need you · 5 done\"). In forced colors a chip keeps its icon, its word and a border. The UX check's rule 7 (e2e/ux/status-vocabulary.mjs) gates on a chip outside the set, with other words or another icon than its status's, a word drawn in two colors or with two icons on one screen, and two words sharing an icon.",
+      "tests": [
+        "ui::the_page_defines_one_closed_set_of_statuses_as_the_server_does",
+        "ui::status_chips_come_from_the_set_and_roll_up_worst_first_in_words"
+      ]
+    }
+  ]
+}

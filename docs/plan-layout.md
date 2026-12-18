@@ -80,8 +80,10 @@ draws what it gives, and nothing else. The node tests in
     merges that step's earlier work in full
     ([more](../README.md#fan-in-steps)).
   - `pr`: true for a pull request step. Kind `pr` counts too.
-  - `status`: where a running step is (`waiting`, `running`, `paused`, `done`, `failed`,
-    `skipped`, `cancelled` or `resumed`). Optional. Its line starts `SIZE.statusIcon` (18 px)
+  - `status`: where a running step is: one of the [closed set](ux-guidelines.md#components)
+    (`failed`, `timed_out`, `lost_contact`, `needs_you`, `cancelling`, `paused`, `running`,
+    `waiting`, `resumed`, `cancelled`, `skipped` or `done`). Optional. Its line starts
+    `SIZE.statusIcon` (18 px)
     further in than the card's other lines, leaving room for the drawing's status icon.
   - `statusText`: what the status line says, in place of the status's own word ("Running on
     w1 for 4 min · attempt 2 of 3"). Optional. It wraps like the rest, every line of it after

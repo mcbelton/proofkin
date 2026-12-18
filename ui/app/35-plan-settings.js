@@ -223,8 +223,8 @@ async function loadMergeFreezeSetting() {
     $("#plan-merge-freeze-error").textContent = err.message;
   }
   renderMergeFreezeSetting();
-  // The pull request steps' cards say every merge is held.
-  renderTasks();
+  // The pull request steps' cards say every merge is held; paused, Tasks draws on Resume.
+  if (typeof liveHold !== "function" || !liveHold({ part: "tasks", count: 0 })) renderTasks();
 }
 
 /** Holds every merge, or releases them after asking: the boss then merges each ready one. */

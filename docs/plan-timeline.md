@@ -20,9 +20,10 @@ plan runs and after it ended. The plan editor's graph, a playbook's and an evide
   The Timeline shows every step, including those in parts the graph has folded.
 - **A bar for each step that started**, from when it was first sent to its peer (or a sign-off to
   its approver) to when it ended. A step that is still going has a bar that runs on to now. The
-  bar has its status's color, the same as its card's stripe: green when done, red when failed,
-  the accent while running, amber when paused, teal when another run resumed it, and gray while
-  waiting and when skipped or cancelled.
+  bar has its status's color, the same as its card's stripe: green when done, red when failed or
+  timed out, the accent while running, amber when paused, out of contact, waiting for you,
+  cancelling or cancelled, teal when another run resumed it, and gray while waiting and when
+  skipped (the [closed set](ux-guidelines.md#components)).
 - **Words under each bar**: its status, its peer, how long it took (or "so far" while it goes),
   why it failed, and its waits: "Done · w1 · 20 min · waited 5 min for a free slot", "Failed · w2 ·
   20 min · check lint failed", "Running · w3 · 20 min so far". The words go from the bar's start,

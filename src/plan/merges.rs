@@ -1237,6 +1237,8 @@ impl Merges {
             return;
         };
         show_ready_note(pull, progress);
+        // A ready pull request the boss doesn't merge is its owner's to merge (#2620).
+        progress.merge_owner = ready(progress).is_some() && !boss_merges(&pull.sent);
         // The boss's own word on the queue, whatever the folder's agent sent; while it waits
         // for pull requests in repositories that land before its own, why (#1158); while main
         // is failing, that it is held (#1879).
@@ -3562,21 +3564,25 @@ pub(super) async fn watch_without_peer(
         // Each progress says how CI stands on the head, as its step's card shows it, and the
         // issue of a failing main that holds it.
         let ci = head_seen.ci;
-        let mut waiting = |text: String, kind: Waiting, left: bool, held: Option<u64>| {
-            if last.0 != text || last.1 != ci {
-                let mut progress = watch_progress(pull, &text, kind);
-                progress.merge_left = left;
-                progress.ci = ci;
-                progress.main_failing = held.map(Box::new);
-                progress.merge_queue = held.map(crate::fix_main::hold::held_words);
-                report(progress);
-                last = (text, ci);
-            }
-        };
+        let mut waiting =
+            |text: String, kind: Waiting, left: bool, owner: bool, held: Option<u64>| {
+                if last.0 != text || last.1 != ci {
+                    let mut progress = watch_progress(pull, &text, kind);
+                    progress.merge_left = left;
+                    progress.merge_owner = owner;
+                    progress.ci = ci;
+                    progress.main_failing = held.map(Box::new);
+                    progress.merge_queue = held.map(crate::fix_main::hold::held_words);
+                    report(progress);
+                    last = (text, ci);
+                }
+            };
         match checked {
             Ok((creds, UnattendedPull::Merged, ..)) => break (true, false, creds, None),
             Ok((creds, UnattendedPull::Closed, ..)) => break (false, false, creds, None),
-            Ok((_, UnattendedPull::Waiting(why), ..)) => waiting(why, Waiting::Github, false, None),
+            Ok((_, UnattendedPull::Waiting(why), ..)) => {
+                waiting(why, Waiting::Github, false, false, None)
+            }
             Ok((creds, UnattendedPull::Ready { id, ready }, mode, freeze, failing)) => {
                 // The sign-offs that hold its merge as the run knows them now, not as they
                 // were before GitHub answered; one approved later wakes it below.
@@ -3586,6 +3592,7 @@ pub(super) async fn watch_without_peer(
                         "ready to merge; paused by the plan's owner until it is resumed".into(),
                         Waiting::Person,
                         false,
+                        false,
                         None,
                     );
                 } else if let Some(hold) = ctx.pauses.merge_hold(&step.id).or(freeze) {
@@ -3594,12 +3601,25 @@ pub(super) async fn watch_without_peer(
                         merge_held_words(&hold.by, boss),
                         Waiting::Merge,
                         false,
+                        !boss,
                         None,
                     );
                 } else if step.merge_owner || mode == PlanMerge::Owner {
-                    waiting("ready for you to merge".into(), Waiting::Merge, false, None);
+                    waiting(
+                        "ready for you to merge".into(),
+                        Waiting::Merge,
+                        false,
+                        true,
+                        None,
+                    );
                 } else if !holding.is_empty() {
-                    waiting(signoffs_words(&holding), Waiting::Signoff, false, None);
+                    waiting(
+                        signoffs_words(&holding),
+                        Waiting::Signoff,
+                        false,
+                        false,
+                        None,
+                    );
                 } else if let Some(issue) = failing {
                     waiting(
                         format!(
@@ -3608,10 +3628,11 @@ pub(super) async fn watch_without_peer(
                         ),
                         Waiting::Merge,
                         false,
+                        false,
                         Some(issue),
                     );
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
-                    waiting(note.clone(), Waiting::Person, true, None);
+                    waiting(note.clone(), Waiting::Person, true, false, None);
                 } else if let Some(left) =
                     unattended_left(creds.as_ref(), (host, slug), &ready, &released).await
                 {
@@ -3619,7 +3640,7 @@ pub(super) async fn watch_without_peer(
                         Ok(note) => {
                             sent.merge_attempts.insert(ready.head, note.clone());
                             keep(ctx, &step.id, &sent);
-                            waiting(note, Waiting::Person, true, None);
+                            waiting(note, Waiting::Person, true, false, None);
                         }
                         // Its owner merged or closed it meanwhile (#2805).
                         Err(PullEnd::Merged) => break (true, false, creds, None),
@@ -3687,7 +3708,7 @@ pub(super) async fn watch_without_peer(
                             );
                             sent.merge_attempts.insert(ready.head, note.clone());
                             keep(ctx, &step.id, &sent);
-                            waiting(note, Waiting::Person, true, None);
+                            waiting(note, Waiting::Person, true, false, None);
                         }
                     }
                 }
@@ -3698,6 +3719,7 @@ pub(super) async fn watch_without_peer(
                     waiting_reason(&error)
                 ),
                 Waiting::Person,
+                false,
                 false,
                 None,
             ),

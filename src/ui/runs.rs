@@ -506,6 +506,8 @@ pub(super) async fn open_run_pull_request(
         asked_again: None,
         restart: None,
         retry: None,
+        outcome: None,
+        cancelling: false,
     };
     s.add_task(&view);
     s.system(

@@ -13,8 +13,10 @@ editor's graph, a playbook's and an evidence run's have none.
 ## What it shows
 
 - **A segment per step**, in plan order. Each is a button in its step's status's color, the
-  same as its card's stripe: green when done, red when failed, the accent while running, amber
-  when paused, teal when another run resumed it, gray when skipped or cancelled. A step that
+  same as its card's stripe: green when done, red when failed or timed out, the accent while
+  running, amber when paused, out of contact, waiting for you, cancelling or cancelled, teal
+  when another run resumed it, gray when skipped (the
+  [closed set](ux-guidelines.md#components)). A step that
   hasn't started is only outlined. Each also has its status's icon, as its card does, so a
   status never shows by color alone. Its name, which is also its tooltip, says the step and its
   status in words, as its card's status line does: "Step impl: Running on w2 for 14 min,
@@ -24,8 +26,8 @@ editor's graph, a playbook's and an evidence run's have none.
   the table or the [Timeline](plan-timeline.md) did), the step's part opens if it was folded, as
   its header would open it, and its card takes the focus, scrolled into view. The part stays
   open as the plan moves on.
-- **The counts by status**, in words and in the order the part headers count them: "19 steps",
-  "5 done", "2 running", "11 waiting", "1 failed". Each has a swatch like its segments'. The
+- **The counts by status**, in words, worst first (as every roll-up is): "19 steps",
+  "1 failed", "2 need you", "2 running", "11 waiting", "5 done". Each has a swatch like its segments'. The
   counts, the running steps, the `wait:` chips and the plan's time share one line under the
   segments where they fit ([#1539](https://github.com/mcbelton/proofkin/issues/1539)), so the
   strip leaves the graph its room.
