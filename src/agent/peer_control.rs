@@ -1491,6 +1491,7 @@ mod tests {
             sessions: Default::default(),
             work,
             checks_tool: None,
+            log: None,
         };
         worker
             .inner

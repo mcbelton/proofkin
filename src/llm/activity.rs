@@ -6,6 +6,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::protocol::{Activity, ActivityCheck};
+use crate::step_activity::{AttemptLog, EventKind};
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT: Duration = Duration::from_secs(120);
@@ -38,15 +39,27 @@ struct State {
 
 /// A model attempt's activity, kept even when the attempt returns an error.
 #[derive(Clone)]
-pub struct ActivityReporter(watch::Sender<State>);
+pub struct ActivityReporter(watch::Sender<State>, Option<AttemptLog>);
 
 impl Default for ActivityReporter {
     fn default() -> Self {
-        Self(watch::channel(State::default()).0)
+        Self(watch::channel(State::default()).0, None)
     }
 }
 
 impl ActivityReporter {
+    /// A reporter that also logs the model's key events in its attempt's `log` (#2783).
+    pub fn logging(log: AttemptLog) -> Self {
+        Self(watch::channel(State::default()).0, Some(log))
+    }
+
+    /// Logs an event of the model's in its attempt's log, if it keeps one.
+    pub(crate) fn log(&self, kind: EventKind, ok: Option<bool>, text: &str) {
+        if let Some(log) = &self.1 {
+            log.push(kind, ok, text);
+        }
+    }
+
     /// Records a model event and, if it was a message, keeps a short redacted note.
     pub fn record(&self, message: Option<&str>, update: impl FnOnce(&mut Activity)) {
         let now = Instant::now();

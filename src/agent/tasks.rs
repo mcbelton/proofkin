@@ -23,6 +23,7 @@ use crate::factory::routing::{Fallback, Route, next_fallback};
 use crate::llm::{Access, ActivityReporter, Executor, LlmTask, Provider, TaskContext, Usage};
 use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::{DATA_SHARE, Share, effective_access};
+use crate::step_activity::EventKind;
 use crate::worktree::{UNFINISHED, Worktree, branch_part, conflicts_named};
 
 /// What a step's progress says while its last attempt goes on past its model's time limit
@@ -500,6 +501,8 @@ impl Inner {
             .as_ref()
             .and_then(|_| self.pull_asks(id, task_id))
             .and_then(|asks| asks.moved_round());
+        // What its attempt logged since it last reported reaches its requester (#2783).
+        self.flush_log(id, task_id);
         self.last_progress.lock().unwrap().remove(&(*id, task_id));
         let refused = stopping || (run.granted.is_none() && stop.is_none());
         let unsuccessful = match &result {
@@ -1430,6 +1433,20 @@ impl Inner {
                 }
             }
             let stopped = result.blocks(defer_to_ci) && result.stop_reason().is_some();
+            let how = if result.passed {
+                "passed"
+            } else if result.blocks(defer_to_ci) {
+                "failed"
+            } else {
+                "failed, left to pull request CI"
+            };
+            self.log_event(
+                id,
+                task_id,
+                EventKind::Check,
+                Some(result.passed),
+                &format!("check {name} {how}"),
+            );
             results.push(result);
             if stopped {
                 break;
@@ -1992,9 +2009,15 @@ Your task:
                 checks_tool: checks_tool.as_deref().map(Into::into),
                 ..Progress::new(Phase::Running, text)
             };
+            // Each attempt keeps its own activity log, and says first when its model works
+            // without the checks tool (#2783).
+            let log = self.start_log(id, task_id, None, Some(used));
+            if let Some(why) = &checks_tool {
+                log.push(EventKind::Tool, Some(false), why);
+            }
             self.send_progress(id, task_id, progress.clone());
             let activity = (prompt.provider == Provider::Copilot && !task.question_only && !kept)
-                .then(ActivityReporter::default);
+                .then(|| ActivityReporter::logging(log.clone()));
             let ran = if kept {
                 Ok(crate::llm::Ran::new(
                     crate::evidence::KEPT_WORK_COMMITTED,
@@ -2659,6 +2682,16 @@ Your task:
                     commit.merged = applied.merged.then_some(crate::evidence::Merged {
                         conflicts: applied.conflicts,
                     });
+                    if let Some(sha) = &commit.commit {
+                        let short: String = sha.chars().take(12).collect();
+                        let files = commit.files.len();
+                        let text = format!(
+                            "committed {short} on {} ({files} file{})",
+                            commit.branch,
+                            if files == 1 { "" } else { "s" }
+                        );
+                        self.log_event(id, task_id, EventKind::Commit, Some(true), &text);
+                    }
                     evidence.git = Some(commit);
                     patch = text;
                 }

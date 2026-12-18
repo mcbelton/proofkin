@@ -3023,9 +3023,15 @@ pub(crate) async fn run_plan_reporting(
                         .clone()
                         .reporting(step.id.clone(), progress_tx.clone());
                     let progress = ctx.ledger.watching(&step.id, progress);
+                    // Its attempts' activity logs are kept as they come, with its peer (#2783).
+                    let progress = ctx
+                        .ledger
+                        .activity()
+                        .keeping(&step.id, &peer.name, progress);
                     // Its timeout counts from when its member says its task runs (#1629).
                     clock = StepClock::at_member(step.timeout);
                     let progress = clock.clone().reporting(progress);
+                    let delegation = delegation.keeping_logs();
                     // Moved, a pull request step's peer hands on a round in progress (#1600).
                     let (hand_over, handing_over) = hand_over_channel(step);
                     let work: Work = match handing_over {
@@ -4133,6 +4139,15 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
             Woke::Progress(id, mut progress) => {
+                // Its attempt's activity log is kept beside the run's record, never in its
+                // state (#2783): as its delegation's reporter took it in, else here.
+                if let Some(log) = progress.log.take() {
+                    let peer = match states.get(&id) {
+                        Some(StepState::Running { peer, .. }) => Some(peer.as_str()),
+                        _ => None,
+                    };
+                    ctx.ledger.activity().saw(&id, peer, *log);
+                }
                 // A development fact goes to the run's lessons, never on the step's card.
                 let own = progress
                     .lesson_fact

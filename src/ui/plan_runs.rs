@@ -1333,6 +1333,14 @@ async fn run_plan_here(
     // Steps sent since the run (re)started: one its owner stops waits again, and isn't
     // waited for after a restart.
     let mut sent_steps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let activity = ctx.ledger.activity();
+    // The steps it took up as they ended, after a restart or from the run it resumes, show
+    // their activity logs from the start: their ends aren't shown again (#2783).
+    for (step, id) in &step_ids {
+        if let Some(view) = activity.view(step) {
+            shared.update_task(*id, |t| t.card.activity = Some(view));
+        }
+    }
     let states = crate::plan::run_plan_reporting(
         &agent,
         &squads,
@@ -1393,6 +1401,10 @@ async fn run_plan_here(
                     .flatten();
                 shared.update_task(id, |t| {
                     apply_state(&shared, t, state);
+                    // Its activity log, as kept beside the run's record (#2783).
+                    if let Some(view) = activity.view(step) {
+                        t.card.activity = Some(view);
+                    }
                     if let Some(to) = &moved {
                         t.target = moved_target(&t.target, to);
                         let who = moved_target(&t.card.who, to);

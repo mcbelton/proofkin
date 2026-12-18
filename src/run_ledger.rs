@@ -1223,6 +1223,8 @@ struct Book {
     /// [`Ledger::open`]), or by what its run told it since. None while nothing tells it so: a
     /// long wait then isn't taken for a sleep.
     awake_ms: Option<u64>,
+    /// Its steps' activity logs, kept beside it (#2783).
+    activity: crate::step_activity::RunActivity,
 }
 
 /// A run's ledger, as its run keeps it (see the module's doc). The default keeps nothing: a run
@@ -1293,7 +1295,18 @@ impl Ledger {
             failed: None,
             done: false,
             awake_ms: None,
+            activity: crate::step_activity::RunActivity::open(runs_dir, run, resumes),
         }))))
+    }
+
+    /// Its run's steps' activity logs (#2783), kept beside it in `runs/<run>/activity.json`, as
+    /// it is: going on after its agent restarted, or from the run it resumes. None for a run
+    /// that isn't saved.
+    pub fn activity(&self) -> crate::step_activity::RunActivity {
+        self.0
+            .as_ref()
+            .map(|book| book.lock().unwrap().activity.clone())
+            .unwrap_or_default()
     }
 
     /// Starts the ticker that tells the ledger the boss's machine is awake (see

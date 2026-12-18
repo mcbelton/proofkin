@@ -77,7 +77,7 @@ assert.equal(badge(fixing).className, "status running");
 assert.match(badge(fixing).textContent, /Running$/);
 assert.equal(badge(fixing).attrs.title, undefined);
 assert.equal(byClass(fixing, "task-progress").textContent,
-  "CI fix 2 of 2 · attempt 1 of 2: the model is fixing failed check `test`");
+  "CI fix 2 of 2 · attempt 1 of 2 · fixing `test`");
 assert.equal(byClass(fixing, "task-activity").textContent, "1 file changed (2 edits) · active 4\u00a0s ago");
 
 // After its push, the step waits for GitHub's checks on that commit: Waiting, since when, and

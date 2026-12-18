@@ -55,6 +55,36 @@ assert.equal(placedLine(card({ status: "done", finished_ms: 2, output: "Built it
 assert.equal(placedLine(card({ progress: working, card: {} })), null);
 assert.equal(placedLine(card({ progress: working })), null);
 
+// #2704's ship card on 12-14 (#2783): moved by you, CI fix 3 on its new peer says each fact once
+// in one line, and the pull request it took over and was asked to follow isn't said beside it.
+{
+  const from = "belton-devbox";
+  const checks = ["test", "windows / test-windows (half 1)", "windows / test-windows (half 2)", "windows / test-windows"];
+  const shipped = card({
+    step: "ship", target: "cpc3-peer2:proofkin", pull_request: true,
+    progress: {
+      phase: "running", since_ms: Date.now() - 14 * 60_000,
+      text: `moved by you from ${from}; CI fix 3, asked for · attempt 1 of 2: the model is fixing failed checks `
+        + `${checks.map((c) => `\`${c}\``).join(", ")}; took over the pull request from ${from}: moved by you`,
+    },
+    card: { peer: "cpc3-peer2", placed: `moved by you from ${from}; asked to follow the pull request from ${from}: moved by you` },
+  });
+  assert.equal(shipped.querySelector(".task-progress").textContent,
+    "CI fix 3 (asked for) · attempt 1 of 2 · fixing `test` and 3 Windows checks · on cpc3-peer2 (moved by you from belton-devbox) for 14 min");
+  assert.equal(placedLine(shipped), null, "the progress line says the move");
+  assert.equal(shipped.textContent.split("moved by you").length - 1, 1, shipped.textContent);
+  // A move with its reason keeps it, once; a move from another peer stays apart.
+  assert.equal(page.stepStatusLine("moved by you from w1: w1 is busy; the model is working; "
+    + "took over the pull request from w1: moved by you: w1 is busy; took over the pull request from w0: moved by you", "w2"),
+  "on w2 (moved by you from w1: w1 is busy); the model is working; took over the pull request from w0: moved by you");
+  // One check, or several of one workflow, said in short; other words as they were.
+  assert.equal(page.stepStatusLine("CI fix 1 of 2 · attempt 2 of 2: the model is fixing failed check `CI / build`, going on", "w2"),
+    "CI fix 1 of 2 · attempt 2 of 2 · fixing `CI / build`, going on");
+  assert.equal(page.stepStatusLine("pull request #7: CI fix 2 of 2: fixing failed checks `ci / a`, `ci / b`", "w2"),
+    "pull request #7: CI fix 2 of 2 · fixing 2 `ci` checks");
+  assert.equal(page.stepStatusLine("attempt 1 of 2: editing src/a.rs", "w2"), "attempt 1 of 2: editing src/a.rs");
+}
+
 // ---------- its plan graph card ----------
 const graphPage = loadApp({ document, Node, setTimeout, clearTimeout, console }, statement("const dayWords"));
 for (const file of ["plan-text.js", "plan-layout.js", "plan-summary.js", "plan-graph.js"]) {

@@ -949,9 +949,247 @@ fn is_run_check(data: &Value) -> bool {
 #[derive(Default)]
 struct ActivityEvents {
     checks: BTreeMap<String, usize>,
+    /// The shell commands running, with the shell each runs in if it says, the file edits,
+    /// with their tool, and the other tools' calls, by `toolCallId`, for the attempt's log
+    /// (#2783): an edit is logged once its call succeeded.
+    commands: BTreeMap<String, (String, Option<String>)>,
+    edits: BTreeMap<String, (String, Vec<String>)>,
+    tools: BTreeMap<String, String>,
+    /// The commands that run on in the background, by `shellId`, logged once a read of their
+    /// shell says how they ended; and the calls reading or stopping one, by `toolCallId`.
+    shells: BTreeMap<String, String>,
+    reads: BTreeMap<String, (bool, String)>,
+}
+
+/// The longest a command is in the attempt's log, in characters.
+const LOGGED_COMMAND: usize = 100;
+
+/// Shell `command` for the attempt's log: its first line, redacted before it is cut.
+fn logged_command(command: &str) -> String {
+    let first = command.lines().map(str::trim).find(|l| !l.is_empty());
+    let first = crate::redact::redact(first.unwrap_or_default()).0;
+    let more = command.trim().lines().count() > 1;
+    if first.chars().count() <= LOGGED_COMMAND && !more {
+        return first;
+    }
+    let cut: String = first.chars().take(LOGGED_COMMAND - 1).collect();
+    format!("{cut}…")
+}
+
+/// How many lines `text` adds or removes.
+fn line_count(text: Option<&str>) -> usize {
+    text.map_or(0, |text| text.lines().count())
+}
+
+/// Each file `patch` adds, changes or deletes, with the lines it adds and removes there.
+fn patch_counts(patch: &str) -> Vec<(String, usize, usize)> {
+    let mut files: Vec<(String, usize, usize)> = Vec::new();
+    for line in patch.lines() {
+        if let Some(header) = line.trim().strip_prefix("***") {
+            if let Some((name, path)) = header.split_once(':') {
+                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                let path = path.trim();
+                match name.to_lowercase().as_str() {
+                    "add file" | "update file" | "delete file" if !path.is_empty() => {
+                        files.push((path.to_owned(), 0, 0));
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if let Some(file) = files.last_mut() {
+            if line.starts_with('+') {
+                file.1 += 1;
+            } else if line.starts_with('-') {
+                file.2 += 1;
+            }
+        }
+    }
+    files
+}
+
+/// The text a tool call's result or error says, if any.
+fn said_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(text) => Some(text),
+        Value::Array(items) => items.iter().find_map(said_text),
+        Value::Object(fields) => ["message", "content", "textResultForLlm", "text"]
+            .iter()
+            .find_map(|key| fields.get(*key).and_then(said_text)),
+        _ => None,
+    }
+}
+
+/// The exit code a shell tool's result says its command ended with.
+fn exit_code(result: &str) -> Option<i64> {
+    let (_, after) = result.rsplit_once("exit code ")?;
+    let digits: String = after
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || *ch == '-')
+        .collect();
+    digits.parse().ok()
+}
+
+/// The shell a shell tool's result says its command runs on in.
+fn said_shell(result: &str) -> Option<&str> {
+    let (_, after) = result.split_once("shellId: ")?;
+    let id = after
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        .next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// How a command ended, for the attempt's log: by its exit code when it says one.
+fn command_ended(command: &str, ok: bool, code: Option<i64>) -> (Option<bool>, String) {
+    let how = match (ok, code) {
+        (true, _) => "ok".to_owned(),
+        (false, Some(code)) => format!("failed (exit code {code})"),
+        (false, None) => "failed".to_owned(),
+    };
+    (Some(ok), format!("ran `{command}`: {how}"))
 }
 
 impl ActivityEvents {
+    /// Logs the event of type `kind` with `data` in the attempt's log, when it is a key one:
+    /// a file edited, a command run and how it ended, the model's check and its result, a tool
+    /// that failed (#2783).
+    fn log(
+        &mut self,
+        activity: &ActivityReporter,
+        workspace: &Workspace,
+        kind: &str,
+        data: &Value,
+    ) {
+        let relative = |path: &str| match workspace.relative(path) {
+            Ok(path) => path
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+            // A path elsewhere on its machine is named by its file only.
+            Err(_) => {
+                let name = Path::new(path).file_name().unwrap_or_default();
+                format!("{} (outside the workspace)", name.to_string_lossy())
+            }
+        };
+        let id = data["toolCallId"].as_str().unwrap_or_default();
+        match kind {
+            "tool.execution_start" => {
+                let tool = data["toolName"].as_str().unwrap_or_default();
+                let builtin = data["mcpServerName"].is_null();
+                if is_run_check(data) {
+                    return;
+                }
+                if builtin && WRITE_TOOLS.contains(&tool) {
+                    let args = &data["arguments"];
+                    let edits = if tool == PATCH_TOOL {
+                        patch_counts(&patch_text(args))
+                    } else {
+                        let path = args["path"].as_str().unwrap_or_default().to_owned();
+                        let (added, removed) = if tool == "create" {
+                            (line_count(args["file_text"].as_str()), 0)
+                        } else {
+                            (
+                                line_count(args["new_str"].as_str()),
+                                line_count(args["old_str"].as_str()),
+                            )
+                        };
+                        vec![(path, added, removed)]
+                    };
+                    let verb = if tool == "create" {
+                        "created"
+                    } else {
+                        "edited"
+                    };
+                    let lines = edits
+                        .into_iter()
+                        .map(|(path, added, removed)| {
+                            format!("{verb} {} (+{added}/−{removed})", relative(&path))
+                        })
+                        .collect();
+                    self.edits.insert(id.to_owned(), (tool.to_owned(), lines));
+                } else if builtin && matches!(tool, "powershell" | "bash") {
+                    let args = &data["arguments"];
+                    let command = args["command"].as_str().unwrap_or_default();
+                    let shell = args["shellId"].as_str().map(str::to_owned);
+                    self.commands
+                        .insert(id.to_owned(), (logged_command(command), shell));
+                } else if !tool.is_empty() {
+                    if builtin
+                        && matches!(
+                            tool,
+                            "read_powershell" | "read_bash" | "stop_powershell" | "stop_bash"
+                        )
+                        && let Some(shell) = data["arguments"]["shellId"].as_str()
+                    {
+                        let stop = tool.starts_with("stop_");
+                        self.reads.insert(id.to_owned(), (stop, shell.to_owned()));
+                    }
+                    let name = match data["mcpServerName"].as_str() {
+                        Some(server) => format!("{server}/{tool}"),
+                        None => tool.to_owned(),
+                    };
+                    self.tools.insert(id.to_owned(), name);
+                }
+            }
+            "tool.execution_complete" => {
+                use crate::step_activity::EventKind;
+                let success = data["success"].as_bool();
+                let said = said_text(&data["result"]).or_else(|| said_text(&data["error"]));
+                let why = || {
+                    said_text(&data["error"])
+                        .or(said)
+                        .and_then(|why| why.lines().next())
+                        .unwrap_or("no reason given")
+                };
+                if let Some((tool, lines)) = self.edits.remove(id) {
+                    if success == Some(false) {
+                        let text = format!("tool {tool} failed: {}", why());
+                        activity.log(EventKind::Tool, Some(false), &text);
+                    } else {
+                        for line in lines {
+                            activity.log(EventKind::Edit, None, &line);
+                        }
+                    }
+                } else if let Some((command, shell)) = self.commands.remove(id) {
+                    let code = said.and_then(exit_code);
+                    // Run on in the background, it ends when a read of its shell says so.
+                    if code.is_none()
+                        && success != Some(false)
+                        && let Some(shell) = shell.as_deref().or_else(|| said.and_then(said_shell))
+                    {
+                        self.shells.insert(shell.to_owned(), command);
+                    } else {
+                        let ok = code.map_or(success != Some(false), |code| code == 0);
+                        let (ok, text) = command_ended(&command, ok, code);
+                        activity.log(EventKind::Command, ok, &text);
+                    }
+                } else {
+                    if let Some((stop, shell)) = self.reads.remove(id)
+                        && success != Some(false)
+                        && let Some(command) = self.shells.get(&shell)
+                    {
+                        let ended = match said.and_then(exit_code) {
+                            Some(code) => Some(command_ended(command, code == 0, Some(code))),
+                            None if stop => Some((None, format!("ran `{command}`: stopped"))),
+                            None => None,
+                        };
+                        if let Some((ok, text)) = ended {
+                            activity.log(EventKind::Command, ok, &text);
+                            self.shells.remove(&shell);
+                        }
+                    }
+                    if let Some(tool) = self.tools.remove(id)
+                        && success == Some(false)
+                    {
+                        let text = format!("tool {tool} failed: {}", why());
+                        activity.log(EventKind::Tool, Some(false), &text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn note(
         &mut self,
         activity: &ActivityReporter,
@@ -964,6 +1202,7 @@ impl ActivityEvents {
         } else {
             None
         };
+        let mut checked = None;
         activity.record(message, |summary| match kind {
             "tool.execution_start" => {
                 summary.tool_calls += 1;
@@ -1014,10 +1253,24 @@ impl ActivityEvents {
                 {
                     let check = &mut summary.checks[index];
                     check.status = check_status(&data["result"], &check.name);
+                    checked = Some((check.name.clone(), check.status));
                 }
             }
             _ => {}
         });
+        if let Some((name, status)) = checked {
+            let (ok, how) = match status {
+                ActivityCheckStatus::Passed => (Some(true), "passed"),
+                ActivityCheckStatus::Failed => (Some(false), "failed"),
+                _ => (None, "gave no result"),
+            };
+            activity.log(
+                crate::step_activity::EventKind::Check,
+                ok,
+                &format!("the model's check {name} {how}"),
+            );
+        }
+        self.log(activity, workspace, kind, data);
     }
 }
 
@@ -1653,6 +1906,216 @@ mod tests {
         let summary = activity.snapshot();
         assert_eq!((summary.tool_calls, summary.edits), (1, 1));
         assert_eq!(summary.files, ["src/new.rs", "src/lib.rs", "src/core.rs"]);
+    }
+
+    /// Issue #2783: a step's activity log keeps one short line for each key event of each round
+    /// and attempt, from the model's session events and from the runtime: an edit with its
+    /// `+n/−m`, a command and how it ended, a check and its result, a missing or failed tool,
+    /// a commit and a push. Its secrets are redacted, each attempt keeps its newest 200 lines
+    /// and counts the ones it left out, and the boss keeps it through the round's checks, the
+    /// step's end, its agent's restart and a run that resumes it, serving the newest 3 events
+    /// and the whole log by round and attempt, each with a line that sums it up.
+    #[test]
+    fn a_steps_activity_log_keeps_each_rounds_key_events_redacted_capped_and_after_a_restart() {
+        use crate::protocol::{Phase, Progress};
+        use crate::run_ledger::Ledger;
+        use crate::step_activity::{AttemptLog, EventKind, LogLine, MAX_LINES, RunActivity};
+        const START: &str = "tool.execution_start";
+        const END: &str = "tool.execution_complete";
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let runs = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(runs.path(), "run-1", None);
+        let secret = format!("ghp_{}", "a".repeat(40));
+        // Each progress carries its attempt's log whole, over the wire, and the boss keeps it.
+        let report = |phase: Phase, log: &AttemptLog| {
+            let sent = Progress {
+                log: Some(Box::new(log.snapshot())),
+                ..Progress::new(phase, "working")
+            };
+            let mut got: Progress =
+                serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+            let log = got.log.take().expect("the progress carries the log");
+            ledger.activity().saw("review", Some("worker"), *log);
+        };
+        let texts = |lines: &[LogLine]| -> Vec<String> {
+            lines.iter().map(|line| line.text.clone()).collect()
+        };
+
+        // A review round's first attempt, its model at work.
+        let first = AttemptLog::new(Some("review round 1 of 3".into()), Some(1));
+        let activity = ActivityReporter::logging(first.clone());
+        let mut events = ActivityEvents::default();
+        let mut note = |kind, data| events.note(&activity, &workspace, kind, &data);
+        let lib = workspace.root().join("src").join("lib.rs");
+        note(
+            START,
+            json!({"toolCallId": "e", "toolName": "edit", "arguments": {
+                "path": lib, "old_str": "a\nb", "new_str": "a\nb\nc"}}),
+        );
+        note(
+            START,
+            json!({"toolCallId": "p", "toolName": "apply_patch", "arguments": patch_args(
+                "*** Add File: src/new.rs\n+x\n+y\n*** Update File: README.md\n@@\n-old\n+new")}),
+        );
+        // An edit is logged once its call succeeded.
+        note(END, json!({"toolCallId": "e", "success": true}));
+        note(END, json!({"toolCallId": "p", "success": true}));
+        note(
+            START,
+            json!({"toolCallId": "c", "toolName": "powershell", "arguments": {
+                "command": format!("cargo test --locked --lib parser; echo {secret}")}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "c", "success": true,
+                   "result": {"content": format!("{secret}\n<exited with exit code 101>")}}),
+        );
+        note(
+            START,
+            json!({"toolCallId": "k", "mcpServerName": "mcp-proofkin-checks",
+                   "mcpToolName": "run_check", "arguments": {"name": "fmt"}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "k", "success": true,
+                   "result": {"content": "check fmt passed (exit code 0, 0.1 s)"}}),
+        );
+        note(START, json!({"toolCallId": "v", "toolName": "view"}));
+        note(
+            END,
+            json!({"toolCallId": "v", "success": false,
+                   "error": {"message": "Path does not exist"}}),
+        );
+        // An edit that failed edited nothing: its tool failed.
+        note(
+            START,
+            json!({"toolCallId": "f", "toolName": "edit", "arguments": {
+                "path": lib, "old_str": "gone", "new_str": "here"}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "f", "success": false,
+                   "error": {"message": "No match found for old_str"}}),
+        );
+        // A command run in the background ends when a read of its shell says how.
+        note(
+            START,
+            json!({"toolCallId": "a", "toolName": "bash", "arguments": {
+                "command": "cargo build", "mode": "async", "shellId": "b"}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "a", "success": true,
+                   "result": {"content": "<command started in background with shellId: b>"}}),
+        );
+        note(
+            START,
+            json!({"toolCallId": "r1", "toolName": "read_bash", "arguments": {"shellId": "b"}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "r1", "success": true,
+                   "result": {"content": "Compiling x\n<shellId: b is still running>"}}),
+        );
+        note(
+            START,
+            json!({"toolCallId": "r2", "toolName": "read_bash", "arguments": {"shellId": "b"}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "r2", "success": true,
+                   "result": {"content": "error[E0425]\n<shellId: b completed with exit code 2>"}}),
+        );
+        report(Phase::Running, &first);
+        // Its checks, then its push: the runtime's events, in the log of the same attempt.
+        first.push(EventKind::Check, Some(false), "check clippy failed");
+        report(Phase::Checking, &first);
+        first.push(EventKind::Push, Some(true), "pushed 0123456789ab to fix");
+        report(Phase::Checking, &first);
+
+        // Its next attempt's model works without the checks tool, and does much more.
+        let second = AttemptLog::new(Some("review round 1 of 3".into()), Some(2));
+        second.push(
+            EventKind::Tool,
+            Some(false),
+            "checks tool unavailable: task-checks exited 2 at start",
+        );
+        for n in 0..250 {
+            second.push(
+                EventKind::Command,
+                Some(true),
+                &format!("ran `step {n}`: ok"),
+            );
+        }
+        second.push(
+            EventKind::Commit,
+            Some(true),
+            "committed 0123456789ab on fix (2 files)",
+        );
+        report(Phase::Committing, &second);
+
+        let check = |activity: &RunActivity| {
+            let view = activity.view("review").expect("the step's log is kept");
+            let [one, two] = view.rounds.as_slice() else {
+                panic!("one log per attempt: {view:?}");
+            };
+            assert_eq!(
+                (one.round.as_deref(), one.attempt, one.peer.as_deref()),
+                (Some("review round 1 of 3"), Some(1), Some("worker"))
+            );
+            assert_eq!(
+                texts(&one.lines),
+                [
+                    "edited src/lib.rs (+3/−2)",
+                    "edited src/new.rs (+2/−0)",
+                    "edited README.md (+1/−1)",
+                    "ran `cargo test --locked --lib parser; echo [REDACTED:github-token]`: \
+                     failed (exit code 101)",
+                    "the model's check fmt passed",
+                    "tool view failed: Path does not exist",
+                    "tool edit failed: No match found for old_str",
+                    "ran `cargo build`: failed (exit code 2)",
+                    "check clippy failed",
+                    "pushed 0123456789ab to fix",
+                ]
+            );
+            assert_eq!(
+                one.summary,
+                "3 edits, 2 commands (2 failed), 2 checks (1 failed), 2 tool problems, pushed"
+            );
+            assert_eq!(one.left_out, 0);
+            // The newest 200 lines are kept, and the 52 before them counted: the missing tool
+            // and the first 51 commands.
+            assert_eq!(
+                (two.attempt, two.lines.len(), two.left_out),
+                (Some(2), MAX_LINES, 52)
+            );
+            assert_eq!(two.lines[0].text, "ran `step 51`: ok");
+            assert_eq!(
+                two.summary,
+                "199 commands, committed; 52 earlier lines left out"
+            );
+            assert_eq!(
+                texts(&view.latest),
+                [
+                    "ran `step 248`: ok",
+                    "ran `step 249`: ok",
+                    "committed 0123456789ab on fix (2 files)",
+                ]
+            );
+        };
+        // As the step runs, once it ended (its state no longer carries a log), after the boss's
+        // agent restarted, and in a run that resumes it.
+        check(&ledger.activity());
+        let file = std::fs::read_to_string(runs.path().join("run-1").join("activity.json"))
+            .expect("kept beside the run's record");
+        assert!(!file.contains(&secret), "{file}");
+        check(&Ledger::open(runs.path(), "run-1", None).activity());
+        check(&Ledger::open(runs.path(), "run-2", Some("run-1")).activity());
+        // A log sent again, or an older copy of it, changes nothing.
+        report(Phase::Committing, &second);
+        check(&ledger.activity());
     }
 
     #[test]

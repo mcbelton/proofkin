@@ -3,7 +3,9 @@
 //! and connects those online to itself over loopback. Each speaks the real protocol from
 //! its own endpoint: it says hello with the shares, capabilities and owner the file gives,
 //! reports the machine readings the file gives, and answers each plan step with what the
-//! file says for it (by default, that it is working on it, so the step stays running).
+//! file says for it (by default, that it is working on it, so the step stays running): its
+//! result, or progress, or a list of progress reports sent in their order (such as an earlier
+//! attempt's activity log, then the current one's).
 //! Nothing reaches the network, and an agent without the variable runs none.
 //!
 //! Anyone can derive a stand-in's secret key from its name (`TestPeer::key`), so only tests
@@ -82,7 +84,8 @@ fn online() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepAnswer {
-    /// A `progress` object of a `task_progress` message.
+    /// A `progress` object of a `task_progress` message, or a list of them, reported in their
+    /// order (an earlier attempt's activity log, then the current one's).
     Progress(Value),
     /// The fields of a `task_result` message besides its task's id (`ok` and `output` by
     /// default true and "done").
@@ -231,9 +234,10 @@ impl TestPeer {
             .collect()
     }
 
-    /// What it answers task `task_id`, plan step `step` if it is one.
-    fn answer(&self, task_id: u64, step: Option<&str>) -> Result<Message> {
-        let answer = match step.and_then(|step| self.steps.get(step)) {
+    /// What it answers task `task_id`, plan step `step` if it is one, in order.
+    fn answer(&self, task_id: u64, step: Option<&str>) -> Result<Vec<Message>> {
+        let progress = |progress: &Value| json!({ "type": "task_progress", "task_id": task_id, "progress": progress });
+        let answers = match step.and_then(|step| self.steps.get(step)) {
             Some(StepAnswer::Result(fields)) => {
                 let mut result = Map::from_iter([
                     ("ok".to_owned(), json!(true)),
@@ -242,16 +246,21 @@ impl TestPeer {
                 result.extend(fields.clone());
                 result.insert("type".into(), json!("task_result"));
                 result.insert("task_id".into(), json!(task_id));
-                Value::Object(result)
+                vec![Value::Object(result)]
             }
-            Some(StepAnswer::Progress(progress)) => {
-                json!({ "type": "task_progress", "task_id": task_id, "progress": progress })
-            }
-            None => json!({ "type": "task_progress", "task_id": task_id,
-                "progress": { "phase": "running", "text": "Working on it" } }),
+            Some(StepAnswer::Progress(Value::Array(each))) => each.iter().map(progress).collect(),
+            Some(StepAnswer::Progress(one)) => vec![progress(one)],
+            None => vec![progress(
+                &json!({ "phase": "running", "text": "Working on it" }),
+            )],
         };
-        serde_json::from_value(answer)
-            .with_context(|| format!("test peer {}'s answer to step {step:?}", self.name))
+        answers
+            .into_iter()
+            .map(|answer| {
+                serde_json::from_value(answer)
+                    .with_context(|| format!("test peer {}'s answer to step {step:?}", self.name))
+            })
+            .collect()
     }
 
     /// Talks with the agent on `conn` until it closes: hello, its messages (again every so
@@ -277,7 +286,7 @@ impl TestPeer {
                 }
                 line = lines.next_line() => {
                     let Some(line) = line? else { return Ok(()) };
-                    if let Some(answer) = self.reply(&line)? {
+                    for answer in self.reply(&line)? {
                         write_message(&mut writer, &answer).await?;
                     }
                 }
@@ -287,15 +296,15 @@ impl TestPeer {
 
     /// What it answers the agent's message `line` with, if anything: a task's answer, and a
     /// cancelled task's end.
-    fn reply(&self, line: &str) -> Result<Option<Message>> {
+    fn reply(&self, line: &str) -> Result<Vec<Message>> {
         Ok(match serde_json::from_str(line) {
             Ok(Message::TaskRequest {
                 task_id, origin, ..
             }) => {
                 let step = origin.as_ref().and_then(|o| o.step.as_deref());
-                Some(self.answer(task_id, step)?)
+                self.answer(task_id, step)?
             }
-            Ok(Message::TaskCancel { task_id, .. }) => Some(Message::TaskResult {
+            Ok(Message::TaskCancel { task_id, .. }) => vec![Message::TaskResult {
                 task_id,
                 ok: false,
                 output: "cancelled".into(),
@@ -309,8 +318,8 @@ impl TestPeer {
                 model_refused: None,
                 quota: None,
                 timing: None,
-            }),
-            _ => None,
+            }],
+            _ => Vec::new(),
         })
     }
 }
@@ -461,20 +470,21 @@ mod tests {
         assert!(readings >= 2, "machine readings: {readings}");
     }
 
-    /// A stand-in answers a plan step with what the file says for it, and any other task
-    /// with "Working on it", leaving both running.
+    /// A stand-in answers a plan step with what the file says for it, in order when that is a
+    /// list of progress reports, and any other task with "Working on it", leaving them running.
     #[test]
     fn a_test_peer_answers_each_step_as_its_file_says() {
         let peers = TestPeers::parse(PEERS).unwrap();
         let builder = &peers.peers[0];
-        let Message::TaskProgress { task_id, progress } =
-            builder.answer(7, Some("slow-step")).unwrap()
+        let [Message::TaskProgress { task_id, progress }] =
+            &builder.answer(7, Some("slow-step")).unwrap()[..]
         else {
             panic!("progress for slow-step");
         };
-        assert_eq!((task_id, progress.text.as_str()), (7, "Running test"));
+        assert_eq!((*task_id, progress.text.as_str()), (7, "Running test"));
         assert_eq!(progress.phase, crate::protocol::Phase::Checking);
-        let Message::TaskProgress { progress, .. } = builder.answer(8, Some("other")).unwrap()
+        let [Message::TaskProgress { progress, .. }] =
+            &builder.answer(8, Some("other")).unwrap()[..]
         else {
             panic!("progress for another step");
         };
@@ -483,11 +493,32 @@ mod tests {
             r#"{ "peers": [{ "name": "w", "steps": { "s": { "result": { "output": "Added it" } } } }] }"#,
         )
         .unwrap();
-        let Message::TaskResult { ok, output, .. } = done.peers[0].answer(9, Some("s")).unwrap()
+        let [Message::TaskResult { ok, output, .. }] =
+            &done.peers[0].answer(9, Some("s")).unwrap()[..]
         else {
             panic!("a result for s");
         };
-        assert!(ok);
+        assert!(*ok);
         assert_eq!(output, "Added it");
+        let rounds = TestPeers::parse(
+            r#"{ "peers": [{ "name": "w", "steps": { "s": { "progress": [
+                { "phase": "running", "text": "attempt 1", "log": { "attempt": 1, "started_ms": 1,
+                  "lines": [{ "at_ms": 2, "kind": "check", "ok": false, "text": "check test failed" }] } },
+                { "phase": "running", "text": "attempt 2", "log": { "attempt": 2, "started_ms": 3 } }
+            ] } } }] }"#,
+        )
+        .unwrap();
+        let answers = rounds.peers[0].answer(10, Some("s")).unwrap();
+        let logs: Vec<(&str, Option<u32>, usize)> = answers
+            .iter()
+            .map(|answer| match answer {
+                Message::TaskProgress { progress, .. } => {
+                    let log = progress.log.as_deref().expect("its log");
+                    (progress.text.as_str(), log.attempt, log.lines.len())
+                }
+                other => panic!("progress, not {other:?}"),
+            })
+            .collect();
+        assert_eq!(logs, [("attempt 1", Some(1), 1), ("attempt 2", Some(2), 0)]);
     }
 }

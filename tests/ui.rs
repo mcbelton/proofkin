@@ -12099,6 +12099,74 @@ async fn a_cancelled_plan_is_saved_and_can_be_resumed_through_the_api() {
     server.stopped().await.unwrap();
 }
 
+/// Issue #2783: a run that resumes another shows, on the card of each step it reuses as it
+/// ended there, that step's activity log from the run it resumes.
+#[tokio::test]
+async fn a_resumed_runs_reused_step_shows_its_activity_log_from_the_run_it_resumes() {
+    use proofkin::step_activity::{EventKind, RoundLog, RunActivity};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (page, server) = signoff_page(profile.clone(), None).await;
+    let text =
+        "track: off\nretro: off\nfirst approve @me First\nsecond after first approve @me Second";
+    let plan = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let plan = plan.json();
+    let progress = profile
+        .runs_in_progress_dir()
+        .join(format!("{}.json", plan["plan"]));
+    let first = open_signoff(&page).await;
+    let approved = page
+        .call("POST", &first, Some(json!({ "approved": true })))
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    assert_ne!(open_signoff(&page).await, first);
+    let kept: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
+    let id = kept["run_id"].as_str().unwrap().to_owned();
+    let task = format!("/api/tasks/{}", plan["steps"]["second"]);
+    let cancelled = page.call("DELETE", &task, None).await;
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    // The step it reuses logged its activity in the run it resumes.
+    let mut log = RoundLog::new(None, Some(1));
+    log.push(EventKind::Check, Some(true), "check test passed");
+    RunActivity::open(&profile.runs_dir(), &id, None).saw("first", Some("worker"), log);
+
+    let started = page
+        .call("POST", &format!("/api/runs/{id}/resume"), Some(json!({})))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started = started.json();
+    let reused = started["steps"]["first"].clone();
+    assert!(reused.is_u64(), "{started}");
+    let card = tokio::time::timeout(wait(), async {
+        loop {
+            let state = page.call("GET", "/api/state", None).await.json();
+            let card = state["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == reused)
+                .map(|t| t["card"].clone());
+            if let Some(card) = card.filter(|card| !card["activity"].is_null()) {
+                return card;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reused step's card shows its activity log");
+    assert_eq!(
+        card["activity"]["latest"][0]["text"], "check test passed",
+        "{card}"
+    );
+    assert_eq!(card["activity"]["rounds"][0]["peer"], "worker", "{card}");
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 #[tokio::test]
 async fn cancelling_a_plan_keeps_why_on_its_steps_and_in_its_saved_report() {
     let home = tempfile::tempdir().unwrap();
@@ -21012,6 +21080,30 @@ fn resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A step's activity log (#2783): its card shows its latest 3 events, newest last, while it
+/// runs and once it ended, with an Activity… button; the dialog shows the log by round and
+/// attempt, newest first and only it open, with its newest 20 lines and the earlier ones folded
+/// behind a control that counts them and the lines left out over the 200-line cap, an older
+/// attempt folded to its summary. Drawn again as the log grows, it keeps the folds you opened
+/// and the one you were on, has no live region, and closed gives the focus back to the button,
+/// found again on its redrawn card. The cases (tests/step_activity.test.cjs) run in node on
+/// the small fake page of tests/fake-page.cjs.
+#[test]
+fn a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_activity.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step activity tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A failed step while its run goes on (#2961): its card says when an automatic resume tries
 /// it again, with no action; offers Try again when the run stops, whose Resume… dialog in
 /// queue mode sends the step, how it goes on and its time to POST /api/runs/ID/queued-resume;
@@ -21060,7 +21152,9 @@ fn the_peers_pane_and_the_allowlist_say_when_each_peer_is_usually_away() {
 /// ran (#1943), once its peer's progress says other things: a queued step moved off a member
 /// whose connection dropped, a pinned step moved to a squad after its grace, a member skipped
 /// before its usual absence, and a step run again with more time after its timeout cancelled
-/// it while it merged; never what its progress or note says already. The cases
+/// it while it merged; never what its progress or note says already. A running step's progress
+/// line says each fact once (#2783): #2704's CI fix 3 after its move says moved by you once,
+/// with its round, attempt, checks in short and peer in one line. The cases
 /// (tests/step_placed.test.cjs) run in node on the small fake page of tests/fake-page.cjs.
 #[test]
 fn a_steps_card_says_why_the_boss_sent_it_where_it_runs() {

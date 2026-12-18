@@ -395,6 +395,40 @@ export const SCREENS = [
     },
   },
   {
+    name: "Tasks: Activity…",
+    root: "#activity-dialog",
+    sizes: [{ width: 1440, height: 900 }, { width: 390, height: 844 }],
+    open: async (page, { plans }) => {
+      // A step's activity log (#2783): its card shows its latest 3 events, newest last, and says
+      // "moved by you" once at most; Activity… shows its whole log by attempt, the newest open
+      // with its newest 20 lines and its earlier ones folded, the older folded to its summary.
+      await openTasks(page, plans);
+      const card = page.locator(`#plan-${plans.running} li.task`, {
+        has: page.locator(".task-title", { hasText: "Step wire-passkey-sign-in" }),
+      }).first();
+      const latest = card.locator(".step-log-latest li");
+      await expect(latest).toHaveCount(3, { timeout: 30000 });
+      await expect(latest.last()).toContainText("edited src/login/passkey-button.tsx (+3/−1)");
+      expect(((await card.innerText()).match(/moved by you/g) ?? []).length).toBeLessThanOrEqual(1);
+      await card.locator("button[data-activity]").click();
+      const dialog = page.locator("#activity-dialog");
+      await expect(dialog).toBeVisible();
+      await expect(page.locator("#activity-h")).toHaveText("Activity of step wire-passkey-sign-in");
+      const rounds = dialog.locator(".activity-round");
+      await expect(rounds).toHaveCount(2);
+      const [newest, older] = [rounds.nth(0), rounds.nth(1)];
+      await expect(newest.locator(".activity-round-title")).toContainText("Attempt 2 · on builder-one");
+      await expect(newest).toHaveJSProperty("open", true);
+      await expect(newest.locator(".activity-lines").last().locator("li")).toHaveCount(20);
+      await expect(newest.locator(".activity-earlier > summary")).toHaveText("Show 3 earlier lines");
+      await expect(newest.locator(".activity-earlier")).toHaveJSProperty("open", false);
+      await expect(older).toHaveJSProperty("open", false);
+      await expect(older.locator(".activity-summary")).toBeVisible();
+      await expect(older.locator(".activity-summary")).toHaveText("2 edits, 1 command (1 failed), 1 check (1 failed)");
+      await expect(older.locator(".activity-lines")).toBeHidden();
+    },
+  },
+  {
     name: "Tasks: find",
     root: "#tasks-pane",
     open: async (page, { plans }) => {

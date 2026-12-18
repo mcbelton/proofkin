@@ -3680,7 +3680,11 @@ below:
   ([#1677](docs/troubleshooting.md#when-a-rounds-model-times-out)).
 - Its card says who moved it, from where and why (*moved by you from w1: w1 is
   overloaded*) while it runs there and once it is done, and so does the run's record
-  (`note` of the step's state in its `run.json`).
+  (`note` of the step's state in its `run.json`). While it runs, its progress line says each
+  fact once (#2783): its round and why it ran, its attempt, what it fixes (several checks of
+  one workflow counted) and the peer it runs on with that move, such as *CI fix 3 (asked
+  for) · attempt 1 of 2 · fixing `test` and 3 Windows checks · on w2 (moved by you from
+  w1) for 14 min*; the pull request it took over from w1 isn't said again beside it.
 - **Or it moves once its attempt ends**, so the attempt isn't lost. Moved with **Move when
   this attempt ends** (`"when": "attempt_end"`), the step goes on on its peer until the
   attempt its model is on ends (for a pull request step, its review, CI or conflict round in
@@ -5262,6 +5266,20 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
   conflicts, addresses review comments, or fixes CI, and go back to plain progress when it
   finishes. If one of these Copilot runs stops, its next attempt is told what files changed,
   which checks the run reported and how they ended, and what the model last said.
+- **Activity log** (#2783): each step keeps a short log by round and attempt, one timestamped
+  line per key event: a file edited (its path, `+n/−m`), a command or test and how it ended, a
+  check and its result, a missing or failed tool (such as the checks tool), and a commit made
+  or pushed. Never diffs or output, and redacted like the run record. Each attempt keeps its
+  newest 200 lines and says how many it left out. The boss keeps it in
+  `runs/<run>/activity.json`, so it stays through the step's checks, after it ends, after a
+  restart and in a run that resumes it. The step's card shows its latest 3 events, newest
+  last, as they come in, while it runs, while its checks run and after it ends. Its
+  **Activity…** button opens the whole log by round and attempt, newest first: the newest
+  attempt is open with its newest 20 lines, its earlier lines folded behind a control that
+  counts them and those left out, and older attempts fold to their one-line summary. The
+  dialog follows the log while it is open and keeps what you unfolded
+  ([its data](docs/plan-view-data.md#each-step)). Commands and tool failures come from
+  Copilot's events; checks, commits and pushes are logged for every provider.
 - **How long, and how long usually**: a plan step's progress line says how long its text
   has stood (the boss times it from when it got the text, so peers on older versions show
   it too) and, for a check, how long that check usually takes on the member running it:
