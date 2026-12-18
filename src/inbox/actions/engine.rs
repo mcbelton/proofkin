@@ -81,7 +81,7 @@ use crate::standin::away::{Connect, Log};
 use crate::standin::channels::Thread;
 use crate::standin::{Asking, ModelUse, StandIn};
 use crate::workiq::audit::{CallContext, Clock, Purpose, SystemClock};
-use crate::workiq::client::Client;
+use crate::workiq::client::{Client, ToolResult};
 use crate::workiq::context::WorkContext;
 
 /// The step the model is asked for, as its model use names it.
@@ -710,7 +710,8 @@ impl Look<'_> {
     /// `offered` answers, before the model drafts it (see [`crate::draft_context`]): its Teams
     /// chat or thread, or its mail's conversation, as the owner's Context choice for the request
     /// says. Each read is one Work IQ call, taken from the handler's `calls` (its calls, its
-    /// share a day, and today) first; one the budget refuses, or without Work IQ, leaves the
+    /// share a day, and today) first, and each earlier page of a chat it reads one more (see
+    /// [`Metered`]); one the budget refuses, or without Work IQ, leaves the
     /// draft with the message alone, saying why. Each with its item's number in the prompt and
     /// what it answers.
     async fn read_around(
@@ -754,9 +755,21 @@ impl Look<'_> {
             } else {
                 None
             };
-            let work: std::result::Result<&dyn WorkContext, &str> = match (&refused, &through) {
+            // A chat's earlier pages each take a call of their own (see
+            // [`draft_context::read_thread`]); the first was taken above.
+            let metered = through.as_ref().map(|through| Metered {
+                through,
+                meter: std::sync::Mutex::new(Meter::new(
+                    &mut *calls,
+                    per_day,
+                    today,
+                    self.client.and_then(Client::audit),
+                )),
+                first: std::sync::atomic::AtomicBool::new(true),
+            });
+            let work: std::result::Result<&dyn WorkContext, &str> = match (&refused, &metered) {
                 (Some(why), _) => Err(why.as_str()),
-                (None, Some(through)) => Ok(through),
+                (None, Some(metered)) => Ok(metered),
                 (None, None) => Err(NO_WORKIQ),
             };
             let asking = draft_context::Request {
@@ -975,6 +988,49 @@ pub(super) fn work_item_repo(request: &Request, named: &Ref) -> Option<String> {
 
 /// Why a reply's draft reads nothing around its message without Work IQ.
 const NO_WORKIQ: &str = "Proofkin couldn't connect to Work IQ";
+
+/// Work IQ's fetch for a reply's reads, through `through`, on the handler's `meter`: the
+/// first fetch was taken before the read, and each later one, such as a chat's earlier page,
+/// takes a call of its own, or fails saying why, which ends the read there.
+struct Metered<'a, 'm> {
+    through: &'a draft_context::Through<'a>,
+    meter: std::sync::Mutex<Meter<'m>>,
+    first: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for Metered<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Metered")
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkContext for Metered<'_, '_> {
+    async fn retrieve(
+        &self,
+        context: &CallContext,
+        query: &str,
+        strategy: &str,
+        capabilities: &[&str],
+    ) -> Result<ToolResult> {
+        self.through
+            .retrieve(context, query, strategy, capabilities)
+            .await
+    }
+
+    async fn fetch(&self, context: &CallContext, urls: &[&str]) -> Result<ToolResult> {
+        if !self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let taken = match self.meter.lock() {
+                Ok(mut meter) => meter.take(),
+                Err(_) => Err(Stop::Budget("its calls couldn't be counted".to_owned())),
+            };
+            if let Err(Stop::Budget(why) | Stop::Failed { why, .. }) = taken {
+                return Err(draft_context::Refused(why).into());
+            }
+        }
+        self.through.fetch(context, urls).await
+    }
+}
 
 /// What Proofkin read around an item a reply answers (see [`Look::read_around`]).
 struct Around {

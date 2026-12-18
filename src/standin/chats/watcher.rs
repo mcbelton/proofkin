@@ -12,8 +12,13 @@ enum Page {
     Mailbox,
     /// A page of the chat list.
     Chats(String),
-    /// A page of a chat's messages.
-    Messages { chat: String, url: String },
+    /// A page of a chat's messages; `back` when it is older than the chat's checkpoint, read
+    /// only for the messages before a question it found (see [`short_of_context`]).
+    Messages {
+        chat: String,
+        url: String,
+        back: bool,
+    },
 }
 
 impl Page {
@@ -24,6 +29,20 @@ impl Page {
             Self::Chats(url) | Self::Messages { url, .. } => url.as_str(),
         }
     }
+}
+
+/// Whether a question the owner hasn't read, found in `chat` this poll, has fewer than
+/// [`crate::standin::MAX_THREAD_MESSAGES`] messages before it among those `read` there, so the
+/// page before them is worth reading for topic routing and the answer (#3043).
+fn short_of_context(questions: &[Asked], chat: &str, read: Option<&Vec<(i64, Said)>>) -> bool {
+    let read = read.map_or(&[][..], Vec::as_slice);
+    questions
+        .iter()
+        .filter(|asked| asked.chat == chat && !asked.read)
+        .any(|asked| {
+            read.iter().filter(|(at, _)| *at < asked.at).count()
+                < crate::standin::MAX_THREAD_MESSAGES
+        })
 }
 
 /// A chat whose preview is newer than its checkpoint, where the stand-in listens now.
@@ -498,7 +517,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
     /// Besides the questions it hears, it hears the answer each clarifying question of the
     /// stand-in awaits (see [`log::awaiting`]): its asker's first message there. Each question
     /// comes with the messages before and after it in its chat or thread that it read, for the
-    /// model (see [`thread_around`]), which nothing keeps.
+    /// model (see [`thread_around`]), which nothing keeps: past a chat's checkpoint too, while
+    /// an unread question has fewer than [`crate::standin::MAX_THREAD_MESSAGES`] before it
+    /// (see [`short_of_context`]).
     async fn read(
         &mut self,
         client: &Client,
@@ -634,6 +655,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
                                 queue.push(Page::Messages {
                                     chat: id.clone(),
                                     url,
+                                    back: false,
                                 });
                             }
                             candidates.insert(id, candidate);
@@ -642,13 +664,16 @@ impl<Tz: TimeZone> Watcher<Tz> {
                             queue.push(Page::Chats(next));
                         }
                     }
-                    Page::Messages { chat, url } => {
+                    Page::Messages { chat, url, back } => {
                         let Some(candidate) = candidates.get_mut(chat) else {
                             continue;
                         };
                         candidate.pages += 1;
                         if !ok {
-                            polled.unreadable += 1;
+                            // A page read only for context leaves the question with what it has.
+                            if !back {
+                                polled.unreadable += 1;
+                            }
                             continue;
                         }
                         candidate.given = true;
@@ -661,7 +686,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
                             mode: candidate.mode,
                             awaited: &awaited,
                         };
-                        let mut reached = false;
+                        let mut reached = *back;
                         for message in values(data)? {
                             let Some(at) = time_of(message.get("createdDateTime")) else {
                                 continue;
@@ -701,11 +726,16 @@ impl<Tz: TimeZone> Watcher<Tz> {
                                 });
                             }
                         }
-                        let next = if reached { None } else { next_link(data, url) };
+                        // Past the checkpoint, only for a question short of the messages before
+                        // it (#3043), within the poll's pages.
+                        let more = !reached
+                            || short_of_context(&polled.questions, chat, threads.get(chat));
+                        let next = if more { next_link(data, url) } else { None };
                         if let Some(next) = next {
                             queue.push(Page::Messages {
                                 chat: chat.clone(),
                                 url: next,
+                                back: reached,
                             });
                         }
                     }
@@ -716,6 +746,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
         let mut waiting = HashSet::new();
         for page in &queue {
             match page {
+                Page::Messages { back: true, .. } => {}
                 Page::Messages { chat, .. } => match candidates.get(chat) {
                     Some(candidate) if candidate.pages == 0 => {
                         waiting.insert(chat.clone());
@@ -1329,6 +1360,80 @@ mod tests {
         let chats = BTreeMap::from([
             (ONE, ms("2026-12-15 09:01:50")),
             (two, ms("2026-12-15 09:01:50")),
+        ]);
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(
+            alice.kept(),
+            Some(json!({ "since": since, "chats": chats }))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_question_short_of_earlier_messages_reads_the_pages_before_its_checkpoint() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        let two = "19:adele_bob@unq.gbl.spaces";
+        let chats = vec![
+            chat(ONE, "oneOnOne", "2026-12-15 09:01", None),
+            chat(two, "oneOnOne", "2026-12-15 09:01:40", None),
+        ];
+        alice.serve(CHATS, list(chats, None));
+        let earlier = |n: usize| {
+            let at = format!("2026-12-15 08:{}", 40 + n);
+            message(
+                &format!("one-e{n}"),
+                adele(),
+                &at,
+                &format!("<p>earlier {n}</p>"),
+                &[],
+            )
+        };
+        // The newest page holds the question and one message before it, then the checkpoint.
+        let ask = format!("<p>{QUESTION} Who signs off?</p>");
+        let first = vec![
+            message("one-q", adele(), "2026-12-15 09:01", &ask, &[]),
+            earlier(13),
+        ];
+        alice.serve(&messages(ONE), list(first, Some(&next_page(ONE, 2))));
+        // The page before it, all older than the checkpoint, links to one more.
+        let second: Vec<Value> = (1..=12).rev().map(earlier).collect();
+        let page = |n: usize| format!("/chats/{ONE}/messages?$skiptoken={n}");
+        alice.serve(&page(2), list(second, Some(&next_page(ONE, 3))));
+        // The other chat's page before its checkpoint can't be read.
+        let text = format!("<p>{QUESTION} two</p>");
+        let other = vec![
+            message("two-1", adele(), "2026-12-15 09:01:40", &text, &[]),
+            message("two-0", adele(), "2026-12-15 08:30", "<p>hello</p>", &[]),
+        ];
+        alice.serve(&messages(two), list(other, Some(&next_page(two, 2))));
+
+        alice.at("2026-12-15 09:02").await;
+
+        // One page back for each, read together, and no more once the question has enough.
+        let batches = alice.batches();
+        assert_eq!(batches.len(), 4, "{batches:?}");
+        assert_eq!(batches[2], [messages(ONE), messages(two)]);
+        let two_back = format!("/chats/{two}/messages?$skiptoken=2");
+        assert_eq!(batches[3], [page(2), two_back]);
+        let found = alice.found().concat();
+        let one = found.iter().find(|asked| asked.id == "one-q").unwrap();
+        let before: Vec<&str> = one.before.iter().map(|said| said.text.as_str()).collect();
+        let expected: Vec<String> = (4..=13).map(|n| format!("earlier {n}")).collect();
+        assert_eq!(before, expected, "the last 10, oldest first");
+        let other = found.iter().find(|asked| asked.id == "two-1").unwrap();
+        assert_eq!(other.before.len(), 1);
+        // The unreadable page counts neither as an unreadable chat nor as skipped messages.
+        assert_eq!(
+            alice.logged(),
+            [
+                AWAY,
+                "stand-in: found 2 new questions to you in your Teams chats (a dry run: nothing \
+                 is posted)",
+            ]
+        );
+        let chats = BTreeMap::from([
+            (ONE, ms("2026-12-15 09:01")),
+            (two, ms("2026-12-15 09:01:40")),
         ]);
         let since = ms("2026-12-15 09:00");
         assert_eq!(

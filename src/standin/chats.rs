@@ -1466,8 +1466,8 @@ pub(crate) mod tests {
             message("one-1", adele(), "2026-12-15 09:00:20", &read, &[]),
             message("one-0", adele(), "2026-12-15 08:59", &private, &[]),
         ];
-        // It reached the checkpoint: the next page isn't read (it would be a 404).
-        alice.serve(&messages(ONE), list(one, Some(&next_page(ONE, 2))));
+        // It reached the checkpoint, and the chat starts there: no page before it.
+        alice.serve(&messages(ONE), list(one, None));
         let owner = OWNER.to_uppercase();
         let build =
             format!("<p>Hi <at id=\"0\">Alice Smith</at>, {QUESTION} is the build green?</p>");

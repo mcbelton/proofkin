@@ -711,8 +711,10 @@ the owner's to edit and send. It drafts from:
 - the question and its Teams chat or channel thread as it stands now, read through Work IQ
   right before the draft, one read on the stand-in's budget
   ([#2826](https://github.com/mcbelton/proofkin/issues/2826)): the messages before *and
-  after* the question, each marked `[before]` or `[after]`, the newest at most 20 and 8,000
-  characters. The model is told to read those after it first: when someone already answered
+  after* the question, each marked `[before]` or `[after]`, oldest first, within 8,000
+  characters. For a Teams chat that is the messages around the question: up to about 15
+  before it and up to about 5 after it (see [The thread as context](#the-thread-as-context)).
+  The model is told to read those after it first: when someone already answered
   the question, or the asker withdrew or changed it, the draft says so instead of answering it
   again, and answers what the asker asks now. It takes no fact of the answer from the thread;
   the facts come only from the question and the material below. The owner chooses what it reads
@@ -734,11 +736,14 @@ the owner's to edit and send. It drafts from:
 `GET /api/standin/queue/{id}/context` lists, for the reading pane, what a draft would read:
 each source with its `key`, `kind`, `label` with its count, whether it is `on`, on by default
 (`default_on`), and why it goes without when it does (`why`), for example "This thread: 14
-messages (3 after the question)", "Topic payments-release: 2 sources", "Microsoft 365 search
+messages before the question, 3 after it", "Topic payments-release: 2 sources", "Microsoft 365 search
 \"payments release\" in email" or "MCP team-wiki (search_pages)"; the thread's messages
-(`thread`, each with its `id`, `at`, `by`, `text` and `when`, `before` or `after`), what it
+(`thread`, each with its `id`, `at`, `by`, `text` and `when`, `before` or `after`), how the
+thread's read went (`reading`: how many messages it keeps `before` and `after` the question,
+and, when it stopped early, where it `stopped` and `why`, in words, as the label ends), what it
 goes without (`without`), how many messages came `since` the question, and the line of what
-it uses (`used`). It reads the thread once, one read on the stand-in's Work IQ budget, and
+it uses (`used`). It reads the thread once (a chat's earlier pages are one more read each, see
+[The thread as context](#the-thread-as-context)), on the stand-in's Work IQ budget, and
 asks no model. The thread and the topic's
 sources are on by default; the MCP tools of the place's other topics are listed off, and can
 be added for one draft. Draft and Redraft take the owner's choice as `context`:
@@ -746,8 +751,9 @@ be added for one draft. Draft and Redraft take the owner's choice as `context`:
 source that is on costs at most one read on the budget, and one turned off none.
 
 Each draft comes back with `used`, the line of what it read and what it went without, and
-why, and how much the thread changed since the question, like `Used: This thread: 3 messages
-(1 after the question); Topic payments-release: 1 source. 1 new message since the question.`,
+why, and how much the thread changed since the question, like `Used: This thread: 2 messages
+before the question, 1 after it; Topic payments-release: 1 source. 1 new message since the
+question.`,
 or `Used the message alone. Drafted without the thread couldn't be read: Microsoft Graph
 answered 403.` A thread that can't be read, or that the owner turned off, leaves the draft
 with the message alone; `queue draft` prints the same line.
@@ -755,7 +761,9 @@ with the message alone; `queue draft` prints the same line.
 In the reply pane, **Context…** beside Draft shows what a draft reads, read from the agent the
 first time it opens and asking no model: how many messages came since the question, then each
 source as a box with its count, ticked when the draft reads it, those the owner may add marked
-"(you may add)" and off, and under them why a source goes without. The thread's messages
+"(you may add)" and off, and under them why a source goes without. For a Teams chat it says how
+many messages it found before the question and how many after it and, when it stopped
+early, why, so a chat with none before the question says so. The thread's messages
 follow, each a box to leave it out of the draft, while the thread is ticked. Draft and
 Redraft send the choice only when it differs from what a draft reads unless told otherwise;
 a choice the agent refuses shows under the boxes in its words, keeping what was ticked. The
@@ -2701,8 +2709,13 @@ of the topics offered there as none.
 A question in a Teams chat comes with the messages before it in that chat, and a reply in a
 watched channel's thread with the messages before it in that thread, the thread's first
 message included ([#1846](https://github.com/mcbelton/proofkin/issues/1846)). They are the
-messages the watcher's poll read with the question, so they cost no Work IQ call of their own,
-and a question may come with fewer when the poll read fewer. A message that starts a channel
+messages the watcher's poll read with the question, and a question may come with fewer when
+the poll read fewer. A poll stops reading a chat at its checkpoint, so when a question it found
+there has fewer than 10 messages with text before it among those read, it also reads the pages
+before the checkpoint, following `@odata.nextLink` back, until the question has 10 or the
+chat's first page, within the poll's 5 pages
+([#3043](https://github.com/mcbelton/proofkin/issues/3043)). A page read only for that and
+not read leaves the question with what it has. A message that starts a channel
 thread has none before it, and so do questions from peers and agents, `proofkin standin ask`
 and the try-it box.
 
@@ -2750,14 +2763,34 @@ The others read right before the model drafts, through Work IQ's `fetch`, and wh
 is:
 
 - **Teams.** The chat, or the watched channel's thread with its first message, before *and
-  after* the message, each message marked "before the question" or "after the question". It
-  keeps the newest messages with text, at most 20, and of those only the newest that fit in
-  8,000 characters, counting each sender's name and text: the newest that doesn't fit whole is
-  cut, ending with "…", and those before it are left out. They go oldest first, each on one
+  after* the message, each message marked "before the question" or "after the question". A
+  chat is read around the question ([#3043](https://github.com/mcbelton/proofkin/issues/3043)):
+  `fetch` gives a chat's newest messages first, 50 a page (`$top=50`), so in a busy chat the
+  newest page may hold none of the messages before the question. It reads that page, then
+  follows its `@odata.nextLink` back, one more read each, for at most 5 pages, until it has
+  found 15 messages with text before the question or those it keeps fill 8,000 characters. It
+  keeps up to 15 messages before the question and 5 after it, the nearest first in turn (the
+  nearest before, the nearest after, the next before, …), while they fit in 8,000 characters,
+  counting each sender's name and text: the first that doesn't fit whole is cut, ending with
+  "…", and the rest are left out. A channel thread is one read of its replies, and keeps the
+  newest messages with text, at most 20, and of those only the newest that fit in the same
+  8,000 characters, cut the same way. They go oldest first, each on one
   line as "*sender*: *text*" after its mark, by the name the sender shows in Teams, the
   owner's own messages and the stand-in's earlier replies included. A message that starts a
   channel thread has none before it. If someone has already answered, or the asker withdrew or
   changed the question, the draft says so instead of answering again.
+
+  When a chat's read stops before it has 15 messages before the question, the thread's label
+  in the Context choice says why: "no earlier messages in the chat" (the chat starts there),
+  "stopped at 5 pages", "stopped at the 8000-character cap", "Work IQ couldn't page further
+  back" (a full page came without a link to the one before it, so the draft has that one page
+  of 50), or "an earlier page couldn't be read: …" (with why, such as the budget refusing it).
+  Only the first page must be read: an earlier page that can't be read leaves the draft with
+  what it has.
+- **Triage and topic routing.** They don't read the chat again: they get the messages the
+  watcher's poll read with the question, which reads back past its checkpoint when a question
+  has fewer than 10 messages before it (see above), so a question in a busy chat reaches them
+  with the messages before it, not only the newest page.
 - **Mail.** The mail's conversation (`conversationId`): each mail's own new part
   (`uniqueBody`) as text, oldest first, within the same limits, newest kept. The draft replies
   to the latest mail in it, not to an older one.
@@ -2782,7 +2815,8 @@ nothing of it outlasts the draft. The grounding check never gets it (see
 [4. The grounding check](#4-the-grounding-check)), so an answer's claims rest on the topic's
 sources, never on what someone wrote in the thread or the mail. Each read counts on the Work
 IQ budget of whoever drafts (the stand-in's, an Inbox handler's, or Ask's `chat-action` calls),
-taken before the read: one read per source per draft, and none for a source turned off. A
+taken before the read: one read per source per draft, one more for each earlier page of a
+chat it reads, and none for a source turned off. A
 thread or a conversation that can't be read, or that the budget refuses, doesn't stop the
 draft: it goes on with the message alone and says why.
 
@@ -2791,7 +2825,8 @@ draft: it goes on with the message alone and says why.
 Before **Draft**, in the reply in the reading pane, the **Context** choice lists what the draft
 would read. Each source has a checkbox and a count:
 
-- "This thread: 14 messages (3 after the question)";
+- "This thread: 14 messages before the question, 3 after it" (with why its read stopped
+  early, when it did, like "(stopped at 5 pages)");
 - "The mail's conversation: 5 mails";
 - "Topic payments-release: 2 sources";
 - "Microsoft 365 search …";
@@ -3481,7 +3516,7 @@ the stand-in uses from each reply and what it must not keep.
 | Is the owner away | `fetch /me/mailboxSettings`, when the stand-in starts and every 15 minutes: `automaticRepliesSetting.status` is `disabled`, `alwaysEnabled` or `scheduled` (with `scheduledStartDateTime`/`scheduledEndDateTime`). `$select` is ignored and the reply texts come back too: keep only the status, the schedule and the working hours. | `automaticRepliesSetting.status`, the schedule's start and end when it is `scheduled`, and `workingHours` (days, times and time zone), for the polling rate (kept from [#837](https://github.com/mcbelton/proofkin/issues/837), which polls; [#835](https://github.com/mcbelton/proofkin/issues/835) keeps only the status and the schedule) | The automatic reply texts (`internalReplyMessage`, `externalReplyMessage`), and the other mailbox settings that come back |
 | Owner's ID | `fetch /me?$select=id` | `id`, to find mentions of the owner and to tell the owner's own messages apart | Anything else that comes back |
 | Chats with new messages | `fetch /me/chats?$expand=lastMessagePreview,members`, comparing each preview with the stand-in's checkpoint for that chat (and `viewpoint.lastMessageReadDateTime`). If Work IQ refuses it (HTTP 4xx), `fetch /me/chats?$expand=lastMessagePreview` until the agent restarts ([#1785](https://github.com/mcbelton/proofkin/issues/1785)) | Each chat's ID and type (`chatType`; a `meeting` chat counts as a group chat), its last message preview's ID and time, and `viewpoint.lastMessageReadDateTime`, to skip the messages the owner has read (sent at or before it); for a group or meeting chat, whether its members (`@odata.type`, `tenantId`, `roles`) are all in the owner's organization (see [Who can read the reply](#who-can-read-the-reply)) | The preview texts, chat names and members. For a chat that didn't ask the owner anything, nothing but its checkpoint |
-| New messages in those chats | batch `fetch /chats/{chatId}/messages` (no `$top`, no date filter: filter locally). Count only `messageType` `message` from someone else. | For each message after the checkpoint with `messageType` `message` from someone else: its ID, time, sender (`from`: a user, with their tenant and identity type `userIdentityType`, or an application for a bot) and body. For a question, only the question: the thread around it is read again, right before the model drafts, as the row below says (see [The thread as context](#the-thread-as-context)) | The rest of the chat's history, the owner's own messages, system messages, and new messages that aren't a question to the owner |
+| New messages in those chats | batch `fetch /chats/{chatId}/messages` (no `$top`, no date filter: filter locally), following `@odata.nextLink` to the checkpoint, and past it while a question found has fewer than 10 messages before it ([#3043](https://github.com/mcbelton/proofkin/issues/3043)). Count only `messageType` `message` from someone else. | For each message after the checkpoint with `messageType` `message` from someone else: its ID, time, sender (`from`: a user, with their tenant and identity type `userIdentityType`, or an application for a bot) and body. For a question, only the question: the thread around it is read again, right before the model drafts, as the row below says (see [The thread as context](#the-thread-as-context)) | The rest of the chat's history, the owner's own messages, system messages, and new messages that aren't a question to the owner |
 | Mentions of the owner | read messages without `$select` so `mentions` is returned; match `mentions[].mentioned.user.id` to the owner's ID | Whether a `mentions[].mentioned.user.id` matches the owner's ID | The other mentions |
 | The owner's teams, for `channel add` | `fetch /me/joinedTeams`, following `@odata.nextLink` (at most 5 pages) | Each team's `id` and `displayName`, to find the team the owner named; only the one picked is kept | Descriptions, settings and everything else that comes back, and the other teams |
 | A team's channels, for `channel add` | `fetch /teams/{teamId}/channels`, following `@odata.nextLink` (at most 5 pages) | Each channel's `id` and `displayName`, to find the channel the owner named; only the one picked is kept | Descriptions, addresses, links and everything else that comes back, and the other channels |
@@ -3489,8 +3524,8 @@ the stand-in uses from each reply and what it must not keep.
 | Who can read a reply in a channel, for the watcher, `channel add` and the Where it listens tab | `fetch /teams/{teamId}/channels/{channelId}` (its `membershipType`), then `/teams/{teamId}/members` for a standard channel or `/teams/{teamId}/channels/{channelId}/members` for a private or shared one; for a shared channel, also `…/sharedWithTeams` and, for each of the organization's own teams there, `…/sharedWithTeams/{teamId}/allowedMembers`; batched, following `@odata.nextLink` (at most 5 fetches). The watcher reads them at most once in 15 minutes, and the tab reads all of a team's channels together, its members once ([#1785](https://github.com/mcbelton/proofkin/issues/1785)) | The channel's `membershipType`; each member's `@odata.type`, `tenantId` and `roles`; each team it is shared with's `id` and `tenantId`. The watcher keeps the result and its time in memory for at most 15 minutes; `channel add` and the tab only say it | The channel's other details, the members and the teams it is shared with |
 | Watched channels | `call_function /teams/{teamId}/channels/{channelId}/messages/delta`, keeping the delta link as the checkpoint; the first call filters `lastModifiedDateTime gt` the start of the away period | The delta link, as the channel's checkpoint, and each new message that @mentions the owner: its ID, time, sender and body | The channel's other messages |
 | Mentions in channel thread replies | `fetch /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`, for each root message the channel delta returns | Each reply after the checkpoint that @mentions the owner: its ID, time, sender and body. For a question, the thread's first message and the replies before it that were read, which the model gets again, with the replies after it, right before it drafts (see [The thread as context](#the-thread-as-context)) | The thread's other replies; the thread goes to the model only, never to a file |
-| The context for an AI draft that answers a message: the stand-in's own reply, **Draft** and **Redraft**, the Inbox's `reply` and `reply-mail`, and Ask's reply cards ([#2826](https://github.com/mcbelton/proofkin/issues/2826)) | Right before the model drafts, one read per source per draft, on the stand-in's budget: for Teams, `fetch /chats/{chatId}/messages`, or the thread's `/teams/{teamId}/channels/{channelId}/messages/{rootId}/replies`, for the messages before and after the question; for mail, the mail's conversation (`conversationId`), each mail's `uniqueBody`; a topic's Microsoft 365 search source and MCP tools as in the row above. Only the sources the owner left on in the **Context** choice | The messages (each sender's display name, text and whether it came before or after the question; at most 20 and 8,000 characters, the newest kept) or the conversation's mails (each one's new part as text, oldest first), for the draft's model call, in memory only (see [The thread as context](#the-thread-as-context)) | The rest of the chat or mailbox; everything it reads goes to the model only, in envelopes as data, never to a file |
-| The owner's draft of an answer from the queue, on **Draft** or `queue draft` without `--text` ([#2489](https://github.com/mcbelton/proofkin/issues/2489)) | The context above, and, where the question's own topic has a Microsoft 365 search source, a `retrieve` with that source's query over its kinds, never with the question's words. Both on the stand-in's budget | The thread or conversation as above, and what the search found with its sensitivity labels, used only when the stand-in's askers may get them, for the draft's model call, in memory only (see [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model)) | Everything it reads: the thread, the conversation and what the search found go to the model only, never to a file |
+| The context for an AI draft that answers a message: the stand-in's own reply, **Draft** and **Redraft**, the Inbox's `reply` and `reply-mail`, and Ask's reply cards ([#2826](https://github.com/mcbelton/proofkin/issues/2826)) | Right before the model drafts, one read per source per draft, on the stand-in's budget: for Teams, `fetch /chats/{chatId}/messages?$top=50`, and for a busy chat each earlier page by its `@odata.nextLink` (at most 5 pages, one read each; or one page of 50 where the fetch cannot page back), or the thread's `/teams/{teamId}/channels/{channelId}/messages/{rootId}/replies`, for the messages before and after the question; for mail, the mail's conversation (`conversationId`), each mail's `uniqueBody`; a topic's Microsoft 365 search source and MCP tools as in the row above. Only the sources the owner left on in the **Context** choice | The messages (each sender's display name, text and whether it came before or after the question; for a chat at most 15 before and 5 after, the nearest kept, for a channel thread at most 20, the newest kept, and 8,000 characters) or the conversation's mails (each one's new part as text, oldest first), for the draft's model call, in memory only (see [The thread as context](#the-thread-as-context)) | The rest of the chat or mailbox; everything it reads goes to the model only, in envelopes as data, never to a file |
+ |>, on **Draft** or `queue draft` without `--text` ([#2489](https://github.com/mcbelton/proofkin/issues/2489)) | The context above, and, where the question's own topic has a Microsoft 365 search source, a `retrieve` with that source's query over its kinds, never with the question's words. Both on the stand-in's budget | The thread or conversation as above, and what the search found with its sensitivity labels, used only when the stand-in's askers may get them, for the draft's model call, in memory only (see [Drafting the answer with the stand-in's model](#drafting-the-answer-with-the-stand-ins-model)) | Everything it reads: the thread, the conversation and what the search found go to the model only, never to a file |
 | Reply in a chat | `do_action /chats/{chatId}/messages/replyWithQuote` (quotes the question) | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | Reply in a channel thread | `create_entity /teams/{teamId}/channels/{channelId}/messages/{messageId}/replies`; the owner's answer from the queue to a channel's question goes the same way, in the thread its log entry keeps | The posting result: the reply's ID, or the error | Nothing more: the reply is already in the log |
 | The owner's presence | `fetch /me/presence`, before setting the status message and when the owner is back | Whether the owner has a status message, and whether it is still the stand-in's own | The owner's availability and activity, and the owner's own status message |
