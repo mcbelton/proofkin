@@ -120,6 +120,11 @@ struct Reviewer {
     /// Each CI fix's prompt for what GitHub keeps of another CI app's failed check (#1892),
     /// with the files the round saved under `.proofkin-tmp/ci/`, by name.
     kept_prompts: Mutex<Vec<KeptPrompt>>,
+    /// The checks a CI fix's model runs by name through its checks tool once it fixed the
+    /// README (#3052).
+    tool_checks: Mutex<Vec<String>>,
+    /// What that tool listed (the check names its tool takes), then its answer to each run.
+    tool_said: Mutex<Vec<String>>,
 }
 
 /// A CI fix's prompt for what GitHub keeps of a failed check, with the files the round saved
@@ -294,6 +299,11 @@ impl Executor for Reviewer {
                 format!("valid CI fix {attempt}")
             };
             writeln!(fs::File::create(ctx.workspace.join("README.md"))?, "{text}")?;
+            let tool_checks = self.tool_checks.lock().unwrap().clone();
+            if !tool_checks.is_empty() {
+                let said = call_checks_tool(ctx, &tool_checks).await?;
+                self.tool_said.lock().unwrap().extend(said);
+            }
             if self.mode == Mode::ManyCiFiles && attempt == 1 {
                 for number in 10..=40 {
                     fs::write(ctx.workspace.join(format!("fix-{number}.txt")), "CI fix")?;
@@ -1065,6 +1075,8 @@ impl Fixture {
             ci_logs: Mutex::default(),
             ci_prompts: Mutex::default(),
             kept_prompts: Mutex::default(),
+            tool_checks: Mutex::default(),
+            tool_said: Mutex::default(),
         });
         let mut worker = AgentConfig::new("worker", worker_key);
         if let Some(version) = worker_version {
@@ -8210,50 +8222,163 @@ fn a_ci_fix_pushes_after_the_quick_checks_when_ci_ran_the_failed_check_faster_th
     );
 }
 
+/// What the checks tool its worker gave the task (`proofkin task-checks`) lists, as the names
+/// its tool takes, then its answer to a run of each of `checks`, as a model would call it: it
+/// starts the MCP server it was given and calls the tool.
+async fn call_checks_tool(ctx: &TaskContext, checks: &[String]) -> Result<Vec<String>> {
+    use anyhow::Context as _;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let server = ctx
+        .mcp
+        .get(proofkin::checks_mcp::SERVER)
+        .context("the task has no checks tool")?;
+    let mut child = tokio::process::Command::new(server.command.as_deref().unwrap())
+        .args(&server.args)
+        .envs(&server.env)
+        .current_dir(&ctx.workspace)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut messages = vec![json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/list" })];
+    for (id, name) in (1..).zip(checks) {
+        messages.push(json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": proofkin::checks_mcp::TOOL, "arguments": { "name": name } } }));
+    }
+    let mut said = Vec::new();
+    for message in messages {
+        stdin.write_all(format!("{message}\n").as_bytes()).await?;
+        let line = replies
+            .next_line()
+            .await?
+            .context("the task-checks process closed its output")?;
+        let reply: Value = serde_json::from_str(&line)?;
+        let result = &reply["result"];
+        said.push(
+            match result["tools"][0]["inputSchema"]["properties"]["name"]["enum"] {
+                Value::Array(ref names) => serde_json::to_string(names)?,
+                _ => result["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("no answer")
+                    .to_owned(),
+            },
+        );
+    }
+    Ok(said)
+}
+
+impl Fixture {
+    /// Fails CI's `test` job on the head with a log that names the Node test file
+    /// `round.test.cjs`, which the base has, as failing: the CI fix runs its `failing-tests`
+    /// check, then the round's `fmt` and `test` ([`Mode::RoundChecks`]).
+    fn fail_ci_in_a_node_test(&mut self) {
+        // The base has the Node test file CI's log names; the round merges it in first.
+        let log = serde_json::to_string(&self.dir.path().join("check-runs.jsonl")).unwrap();
+        self.advance_main(
+            "round.test.cjs",
+            &format!(
+                "const fs = require('node:fs');
+const text = fs.readFileSync('README.md', 'utf8');
+const run = {{ name: 'failing-tests', readme: text.trim(), main: false }};
+fs.appendFileSync({log}, JSON.stringify(run) + String.fromCharCode(10));
+if (!text.startsWith('valid')) process.exitCode = 1;
+"
+            ),
+        );
+        *self.reviewer.checks.lock().unwrap() =
+            vec!["failing-tests".into(), "fmt".into(), "test".into()];
+        self.fail_ci_named("test");
+        let mut lines: Vec<String> = self.state["jobLog"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines[100] = "not ok 1 - round.test.cjs".to_owned();
+        self.state["jobLog"] = json!(lines.join(&char::from(10).to_string()));
+        self.save();
+    }
+}
+
 #[test]
 fn a_ci_fix_runs_the_failing_tests_its_log_names_before_the_check_named_like_the_failed_one() {
     with_fake_gh(
         "a_ci_fix_runs_the_failing_tests_its_log_names_before_the_check_named_like_the_failed_one",
         async |gh| {
             let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
-            // The base has the Node test file CI's log names; the round merges it in first.
-            let log = serde_json::to_string(&f.dir.path().join("check-runs.jsonl")).unwrap();
-            f.advance_main(
-                "round.test.cjs",
-                &format!(
-                    "const fs = require('node:fs');
-const text = fs.readFileSync('README.md', 'utf8');
-const run = {{ name: 'failing tests', readme: text.trim(), main: false }};
-fs.appendFileSync({log}, JSON.stringify(run) + String.fromCharCode(10));
-if (!text.startsWith('valid')) process.exitCode = 1;
-"
-                ),
-            );
-            *f.reviewer.checks.lock().unwrap() =
-                vec!["failing tests".into(), "fmt".into(), "test".into()];
-            f.fail_ci_named("test");
-            let mut lines: Vec<String> = f.state["jobLog"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .map(str::to_owned)
-                .collect();
-            lines[100] = "not ok 1 - round.test.cjs".to_owned();
-            f.state["jobLog"] = json!(lines.join(&char::from(10).to_string()));
-            f.save();
+            f.fail_ci_in_a_node_test();
             let run = f.start();
             wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
             assert_eq!(
                 f.round_checks_on("valid CI fix 1"),
                 [
-                    ("failing tests".to_owned(), false),
+                    ("failing-tests".to_owned(), false),
                     ("fmt".to_owned(), false),
                     ("test".to_owned(), false),
                 ]
             );
             let comments = f.ci_comments();
             assert!(
-                comments[0].contains("Checks passed: `failing tests`, `fmt`, `test`."),
+                comments[0].contains("Checks passed: `failing-tests`, `fmt`, `test`."),
+                "{comments:?}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3052: a CI fix that runs the failing tests CI's log names starts its model's checks
+/// tool (`proofkin task-checks`) with that check, `failing-tests`, among the round's checks:
+/// the tool lists it and `test`, and the model runs each by name through it.
+#[test]
+fn a_ci_fix_s_model_runs_its_failing_tests_check_and_test_by_name_through_the_checks_tool() {
+    with_fake_gh(
+        "a_ci_fix_s_model_runs_its_failing_tests_check_and_test_by_name_through_the_checks_tool",
+        async |gh| {
+            let mut f = Fixture::build(
+                gh,
+                Mode::RoundChecks,
+                Vec::new(),
+                None,
+                None,
+                None,
+                |worker, _| worker.task_checks = Some(env!("CARGO_BIN_EXE_proofkin").into()),
+            )
+            .await;
+            f.fail_ci_in_a_node_test();
+            *f.reviewer.tool_checks.lock().unwrap() = vec!["failing-tests".into(), "test".into()];
+            let run = f.start();
+            wait_for("the CI fix comment", || f.ci_comments().len() == 1).await;
+            let said = f.reviewer.tool_said.lock().unwrap().clone();
+            let [listed, failing, test] = said.as_slice() else {
+                panic!("the tool listed its checks and ran two: {said:?}");
+            };
+            let listed: Vec<String> = serde_json::from_str(listed).unwrap();
+            assert!(
+                ["failing-tests", "fmt", "test"]
+                    .iter()
+                    .all(|name| listed.iter().any(|l| l == name)),
+                "{listed:?}"
+            );
+            assert!(
+                failing.starts_with("check failing-tests passed"),
+                "{failing}"
+            );
+            assert!(test.starts_with("check test passed"), "{test}");
+            // The tool ran the Node test file CI's log names on the model's fix.
+            assert!(
+                f.round_checks_on("valid CI fix 1")
+                    .contains(&("failing-tests".to_owned(), false)),
+                "{:?}",
+                f.round_checks_on("valid CI fix 1")
+            );
+            let comments = f.ci_comments();
+            assert!(
+                comments[0].contains("Checks passed: `failing-tests`, `fmt`, `test`."),
                 "{comments:?}"
             );
             f.finish(run, true).await;
@@ -8297,7 +8422,7 @@ impl Fixture {
         )
         .unwrap();
         *self.reviewer.checks.lock().unwrap() =
-            vec!["failing tests".into(), "fmt".into(), "test".into()];
+            vec!["failing-tests".into(), "fmt".into(), "test".into()];
         self.fail_ci_named("test");
         let mut lines: Vec<String> = self.state["jobLog"]
             .as_str()
@@ -8365,7 +8490,7 @@ fn a_ci_fix_pushes_when_ci_s_failing_tests_pass_and_another_fails_only_on_the_wo
             let comments = f.ci_comments();
             for expected in [
                 "Fixed CI: `test`",
-                "Checks run: `failing tests`, `fmt`, `test`; passed: `failing tests`, `fmt`.",
+                "Checks run: `failing-tests`, `fmt`, `test`; passed: `failing-tests`, `fmt`.",
                 "Warning: `test` fails on this worker, passed in CI: \
                  `tests::other_flaky_test`. CI verifies the fix on the new head.",
             ] {

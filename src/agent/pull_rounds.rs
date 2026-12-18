@@ -846,8 +846,9 @@ fn declared_symbols(text: &str) -> HashSet<String> {
     symbols
 }
 
-/// The name a CI fix gives the run of the tests CI's log says failed.
-const FAILING_TESTS: &str = "failing tests";
+/// The name a CI fix gives the run of the tests CI's log says failed: a name
+/// [`crate::profile::validate_name`] takes, as the checks tool serves only such names (#3052).
+const FAILING_TESTS: &str = "failing-tests";
 
 /// The tests a CI log says failed: Rust tests (from cargo's `test <name> ... FAILED` and the
 /// claims check's `TEST FAILED <id>`) and Node test files (`not ok N - <file>`, `✖ <file>`).
@@ -1140,7 +1141,7 @@ fn passed_in_ci_warning(check: &str, tests: &[String]) -> String {
 
 /// The checks of a CI fix's round that failed only in tests CI's own run passed, with those
 /// tests (issue #1301). A CI fix is judged by the tests CI's `log` names: once they pass here
-/// (its `failing tests` check passed), a check whose `cargo test` output names every failure
+/// (its `failing-tests` check passed), a check whose `cargo test` output names every failure
 /// it reports (see [`cargo_test_failures`]) doesn't stop the round when none of those tests is
 /// one CI's log names, the log shows CI ran all its tests (see [`ci_ran_every_test`]), and
 /// the pull request's `head`, which CI ran on, has each test's function. Empty unless every
@@ -3322,6 +3323,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         // Why its server failed to start, which its result says too.
         let mut failed_start = None;
+        // The round's checks its server left out, as it can't serve them, each with why (#3052).
+        let mut tool_left_out = Vec::new();
         if let Some(program) = &self.task_checks
             && checks_tool.is_none()
         {
@@ -3357,6 +3360,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 checks_tool = Some(why);
             } else {
                 ctx.mcp.insert(crate::checks_mcp::SERVER.to_owned(), server);
+                tool_left_out = crate::checks_mcp::left_out(&commands);
             }
         }
         if let Some(asks) = self.pull_asks(id, task_id) {
@@ -3559,6 +3563,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 let log = self.start_log(id, task_id, Some(round), Some(used));
                 if let Some(why) = &checks_tool {
                     log.push(EventKind::Tool, Some(false), why);
+                }
+                for note in &tool_left_out {
+                    log.push(EventKind::Tool, Some(false), note);
                 }
                 let doing = match resumed.take() {
                     Some(resumed) => format!("the model is {action}, {resumed}"),
@@ -3941,6 +3948,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
                 if let Some(why) = &failed_start {
                     details += &format!(" Its model worked without the checks tool ({why}).");
+                }
+                for note in &tool_left_out {
+                    details += &format!(" The {note}.");
                 }
                 let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
                 let passed: Vec<_> = results

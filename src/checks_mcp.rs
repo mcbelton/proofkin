@@ -80,9 +80,9 @@ pub fn server(
         "--dir".to_owned(),
         dir.display().to_string(),
     ];
-    for (name, command) in checks {
+    for def in check_defs(checks) {
         args.push("--check".to_owned());
-        args.push(format!("{name}={command}"));
+        args.push(def);
     }
     if let Some(manifests) = deps {
         args.push(DEPS_ARG.to_owned());
@@ -126,6 +126,25 @@ pub fn server(
         timeout_secs: Some(CALL_TIMEOUT.as_secs()),
         ..McpServer::local(program.display().to_string(), args)
     })
+}
+
+/// The `--check` arguments [`server`] gives for `checks` (name, command).
+fn check_defs(checks: &[(String, String)]) -> Vec<String> {
+    checks
+        .iter()
+        .map(|(name, command)| format!("{name}={command}"))
+        .collect()
+}
+
+/// The checks of `checks` (name, command) the server [`server`] starts leaves out, as it can't
+/// serve them, each as "checks tool left out check …: why" for the task's progress and result
+/// (#3052). The server serves the others.
+pub fn left_out(checks: &[(String, String)]) -> Vec<String> {
+    crate::shares::servable_checks(&check_defs(checks))
+        .1
+        .into_iter()
+        .map(|note| format!("checks tool left out {note}"))
+        .collect()
 }
 
 /// Why a task's model gets no checks tool though it has work the tool would run (#2781), as
@@ -1166,6 +1185,8 @@ pub struct Checks {
     slots: Result<CheckSlots>,
     /// The longest a call's runs may take: [`RUN_TIMEOUT`], or less ([`Checks::with_run_timeout`]).
     timeout: Duration,
+    /// The checks it was given but can't serve, each with why ([`Checks::leaving_out`]).
+    left_out: Vec<String>,
 }
 
 impl Checks {
@@ -1180,7 +1201,15 @@ impl Checks {
             runs_file: None,
             slots: CheckSlots::for_user(),
             timeout: RUN_TIMEOUT,
+            left_out: Vec::new(),
         }
+    }
+
+    /// These checks, its description naming `left_out`, the checks it was given but can't
+    /// serve, each with why ([`crate::shares::servable_checks`], #3052).
+    pub fn leaving_out(mut self, left_out: Vec<String>) -> Self {
+        self.left_out = left_out;
+        self
     }
 
     /// These checks, each call's runs taking at most `limit`: never more than [`RUN_TIMEOUT`],
@@ -1318,6 +1347,9 @@ impl Checks {
             " Use it to find mistakes while you work. Each call is one run: at most {MAX_RUNS} in this task, each up to {}; only the runs after you finish count.{deps}",
             crate::pulls::duration_words(self.timeout)
         );
+        if !self.left_out.is_empty() {
+            description += &format!(" It can't run, and left out: {}.", self.left_out.join("; "));
+        }
         let mut properties = serde_json::Map::new();
         if !names.is_empty() {
             properties.insert(
@@ -1429,10 +1461,14 @@ impl Checks {
         } else if name == CLAIMS_GATE && self.offers.claims_tests.is_some() {
             Ok(Asked::ClaimsGate)
         } else {
-            Err(format!(
+            let mut why = format!(
                 "there is no check {name:?}; this step's checks are: {}",
                 self.names().join(", ")
-            ))
+            );
+            if !self.left_out.is_empty() {
+                why += &format!("; it left out {}", self.left_out.join("; "));
+            }
+            Err(why)
         }
     }
 
@@ -2368,16 +2404,20 @@ fn subset_of(skipped: &crate::changed_tests::Skipped) -> Option<(String, String)
 /// `deps` is what the workspace's manifests were when it last ran ([`Checks::with_deps`]).
 /// With `runs_file`, its runs count with those of the task's earlier model runs
 /// ([`TaskRuns`]). With `run_timeout`, a call's runs take at most that, if it is shorter than
-/// [`RUN_TIMEOUT`] ([`Checks::with_run_timeout`]).
+/// [`RUN_TIMEOUT`] ([`Checks::with_run_timeout`]). Its tool names `left_out`, the checks it was
+/// given but can't serve ([`Checks::leaving_out`]).
 pub async fn serve(
     dir: PathBuf,
     checks: BTreeMap<String, String>,
+    left_out: Vec<String>,
     deps: Option<String>,
     offers: Offers,
     runs_file: Option<PathBuf>,
     run_timeout: Option<Duration>,
 ) -> Result<()> {
-    let mut server = Checks::new(dir, checks).with_offers(offers);
+    let mut server = Checks::new(dir, checks)
+        .with_offers(offers)
+        .leaving_out(left_out);
     if let Some(manifests) = deps {
         server = server.with_deps(manifests);
     }
