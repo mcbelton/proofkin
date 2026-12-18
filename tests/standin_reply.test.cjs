@@ -998,7 +998,9 @@ atEachWidth("A draft says which kind of response it suggests and why, above Your
 atEachWidth("An FYI leaves Your answer empty, whatever advice the model wrote, and Mark done marks the message done", async () => {
   await open("m1m1m1m1");
   await press("m1m1m1m1", ".standin-answer");
-  drafts("m1m1m1m1", { kind: "fyi", why: "Megan only shares the new date", answer: "No reply needed: just note the date.", sources: [] });
+  drafts("m1m1m1m1",
+    { kind: "fyi", why: "Megan only shares the new date", answer: "No reply needed: just note the date.", sources: [] },
+    { kind: "fyi", why: "Megan only shares the new date (the model wrote no reply, though you asked for one)", answer: "Skip the reply here", sources: [] });
   part("m1m1m1m1", "draft").focus();
   await fire(part("m1m1m1m1", "draft"), "click");
   assert.equal(part("m1m1m1m1", "text").value, "", "advice about replying never reaches Your answer");
@@ -1007,13 +1009,20 @@ atEachWidth("An FYI leaves Your answer empty, whatever advice the model wrote, a
   assert.equal(part("m1m1m1m1", "kind-send"), null);
   assert.equal(focused(), part("m1m1m1m1", "kind-done"));
   assert.equal(toasts.at(-1), "The stand-in suggests: Nothing needed: it's for your information");
+  // Draft a reply anyway, when the model still suggests an FYI, leaves Your answer as it was.
+  await type(part("m1m1m1m1", "text"), "Noted, thanks");
+  await fire(part("m1m1m1m1", "anyway"), "click");
+  assert.deepEqual(draftBodies(), [{}, { kind: "answer" }]);
+  assert.equal(part("m1m1m1m1", "text").value, "Noted, thanks", "the advice never takes the place of the owner's words");
+  assert.equal(words(part("m1m1m1m1", "kind-body").querySelector("p")), "Suggested: Nothing needed: it's for your information.");
+  assert.equal(toasts.at(-1), "The model still suggests: Nothing needed: it's for your information. Write the reply yourself, or draft again");
   routes["POST /api/standin/queue/m1m1m1m1/done"] = () => {
     const m1 = agent.queue.find((e) => e.id === "m1m1m1m1");
     const done = agentDone("m1m1m1m1", { ...m1, waits: false, done_ms: AT });
     return { queue: agent.queue, done };
   };
   await fire(part("m1m1m1m1", "kind-done"), "click");
-  assert.deepEqual(posts().map((r) => r.path), ["/api/standin/queue/m1m1m1m1/draft", "/api/standin/queue/m1m1m1m1/done"]);
+  assert.deepEqual(posts().map((r) => r.path), ["/api/standin/queue/m1m1m1m1/draft", "/api/standin/queue/m1m1m1m1/draft", "/api/standin/queue/m1m1m1m1/done"]);
   assert.equal(toasts.at(-1), "Marked done: Megan Bowen's question");
   assert.deepEqual(rows(), ["m2m2m2m2", "m3m3m3m3", "m4m4m4m4"]);
   assert.equal(S.standinState.selected, "m2m2m2m2", "the next message that waits shows");

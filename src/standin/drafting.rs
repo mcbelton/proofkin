@@ -25,7 +25,8 @@
 //! nothing (for the owner's information), or the owner's own decision. Only the kinds that
 //! send text come with text, and the text never holds advice about whether to reply: that
 //! goes in the reason. Asked for a written answer (the dialog's Draft a reply anyway), it
-//! writes one.
+//! writes one; where the model still suggests a kind that sends no text, the draft has none,
+//! and its reason says the model wrote no reply.
 //!
 //! Before that, when the conversation leaves something only the owner can say (what they did,
 //! decided or know), the draft asks them up to [`MAX_QUESTIONS`] short questions instead of
@@ -759,13 +760,18 @@ struct Suggested {
 
 /// Why a reaction outside the stand-in's set is left to the owner.
 const NO_SUCH_REACTION: &str = "the model suggested a reaction the stand-in doesn't use";
+/// What a draft asked for in writing says when the model still suggests a kind that sends no
+/// text.
+const NOT_WRITTEN: &str = "the model wrote no reply, though you asked for one";
 
 /// The suggestion `written` makes. A missing or unknown kind is an answer when there is text,
 /// else the owner's to decide; a reaction outside the stand-in's set (see [`emoji_of`]) is
 /// the owner's to decide too. A kind without text (react, fyi, owner) gets none, whatever the
-/// model wrote there. With `asked_written` (a written answer asked for, or a redraft), the
-/// kind is the model's when it sends text, else an answer. Fails, saying why, for a kind that
-/// sends text without any, and one that sends none without saying why.
+/// model wrote there, so its advice never becomes a reply (#3044). With `asked_written` (a
+/// written answer asked for, or a redraft), a missing or unknown kind is an answer, and a
+/// kind without text stays the model's, its why saying that it wrote no reply. Fails, saying
+/// why, for a kind that sends text without any, and one that sends none without saying why
+/// (unless asked for in writing).
 fn suggested(written: &Written, asked_written: bool) -> Result<Suggested, String> {
     let text = cleaned(&written.answer);
     let mut why = written
@@ -775,10 +781,17 @@ fn suggested(written: &Written, asked_written: bool) -> Result<Suggested, String
         .unwrap_or_default();
     let named = written.kind.as_deref().and_then(Kind::of);
     let mut kind = match named {
-        Some(kind) if !asked_written || kind.sends_text() => kind,
-        _ if asked_written || !text.is_empty() => Kind::Answer,
-        _ => Kind::Owner,
+        Some(kind) => kind,
+        None if asked_written || !text.is_empty() => Kind::Answer,
+        None => Kind::Owner,
     };
+    if asked_written && !kind.sends_text() {
+        why = if why.is_empty() {
+            NOT_WRITTEN.to_owned()
+        } else {
+            format!("{why} ({NOT_WRITTEN})")
+        };
+    }
     let mut emoji = None;
     if kind == Kind::React {
         emoji = written.emoji.as_deref().and_then(emoji_of);
@@ -2171,7 +2184,8 @@ mod tests {
 
     /// A message that says someone will look gets ack, with a short acknowledgement and never
     /// advice in its text: the prompt says advice goes in why. Draft a reply anyway asks for a
-    /// written answer, and an fyi the model suggests then is read as one.
+    /// written answer, but an fyi the model still suggests then has no text either, whatever
+    /// the model wrote in its answer, and its why says the model wrote no reply.
     #[tokio::test]
     async fn a_message_that_says_someone_will_look_gets_fyi_or_ack_never_advice() {
         let dir = tempfile::tempdir().unwrap();
@@ -2199,12 +2213,29 @@ mod tests {
         });
         let (_, drafted, prompt) = suggesting(&profile, message, &[], output, true).await;
 
-        assert_eq!(drafted.kind, Kind::Answer);
-        assert_eq!(drafted.text, "Thanks for picking it up, Megan.");
+        assert_eq!(drafted.kind, Kind::Fyi);
+        assert_eq!(
+            drafted.text, "",
+            "a kind that sends no text has none to send"
+        );
+        assert_eq!(
+            drafted.why,
+            format!("It's only news, but Alice asked for a reply. ({NOT_WRITTEN})")
+        );
         assert!(
             prompt.contains("Alice Smith chose to reply in writing: the kind is \"answer\""),
             "{prompt}"
         );
+
+        let output = json!({ "kind": "fyi", "answer": "Skip the reply here" });
+        let (_, drafted, _) = suggesting(&profile, message, &[], output, true).await;
+
+        assert_eq!(drafted.kind, Kind::Fyi);
+        assert_eq!(drafted.text, "", "the advice never becomes the reply");
+        assert_eq!(drafted.why, NOT_WRITTEN);
+        let shown = drafted.describe();
+        assert!(!shown.contains("Skip the reply"), "{shown}");
+        assert!(!shown.contains("queue answer"), "{shown}");
     }
 
     /// Advice the model writes in the answer of a kind that sends no text is never shown as

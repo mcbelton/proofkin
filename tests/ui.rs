@@ -31507,7 +31507,9 @@ fn a_standin_draft_shows_its_suggested_kind_and_why_with_that_kinds_action() {
 }
 
 /// At both widths, an FYI draft leaves Your answer empty even when the model wrote advice in
-/// its answer, focus on Mark done, which marks the message done and shows the next one.
+/// its answer, focus on Mark done; Draft a reply anyway that still gets an FYI leaves Your
+/// answer as the owner left it, saying so; Mark done marks the message done and shows the next
+/// one.
 #[test]
 fn a_standin_fyi_draft_leaves_the_answer_empty_and_mark_done_marks_it_done() {
     standin_reply_case(

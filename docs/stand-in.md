@@ -813,7 +813,9 @@ first, and for a kind without text says to mark the question done once dealt wit
 
 `"kind": "answer"` in the Draft body (**Draft a reply anyway**) asks for a written reply
 whatever the message needs: the model is told the owner chose to reply in writing, and the
-draft is an `answer` with its text. A Redraft is always written.
+draft is an `answer` with its text. A Redraft is always written. Where the model still
+suggests a kind that sends no text, the draft keeps that kind with no `answer`, whatever text
+the model wrote, and `why` adds that the model wrote no reply.
 
 ##### Questions for the owner first
 
@@ -903,7 +905,9 @@ reply shows the suggestion and why, with the kind's action:
 - a message only the owner can decide leaves **Your answer** empty.
 
 **Draft a reply anyway**, shown with every kind, always asks for a written answer
-(`kind: "answer"`). **Undo** brings back the suggestion with the text.
+(`kind: "answer"`). When the model still suggests a kind that sends no text, **Your answer**
+stays as the owner left it, and the reply says the model wrote no reply. **Undo** brings back
+the suggestion with the text.
 
 When only the owner can supply something, the draft asks up to 3 questions
 ([#3045](https://github.com/mcbelton/proofkin/issues/3045)), `questions`, each with `from`,
@@ -947,7 +951,8 @@ say.
   model answer puts text in `answer` for a kind that sends none, such as advice with the kind
   `fyi`, the dialog shows the kind, with its reason, and **Your answer** stays empty.
 - **The dialog shows the kind and its reason above Your answer**, with its action. **Draft a
-  reply anyway** is there with every kind, and drafts an `answer`, as **Draft** did before; the
+  reply anyway** is there with every kind, and drafts an `answer`, as **Draft** did before (when
+  the model still suggests a kind without text, **Your answer** stays as it was); the
   owner's own words and **Redraft** work as above. **Send**, **Mark done** and **React** send
   or mark nothing until the owner presses them, and a draft sends nothing by itself.
 - **React** adds the emoji to the message through the stand-in's reaction code (see

@@ -5477,7 +5477,9 @@ function standinComposeError(state, err, fallback = "error") {
 /// answered and those whose kept answer was cleared, unless `how.skip`; `how.kind` asks for that kind ("answer": Draft a reply
 /// anyway, Skip and draft); `how.button` is the button pressed, Draft or Redraft by default.
 /// The draft replaces Your answer, which Undo brings back, with its text only for a kind that
-/// sends text, and shows the kind it suggests and its questions (#3044); a draft that fails
+/// sends text, and shows the kind it suggests and its questions (#3044); asked for a reply in
+/// writing (`how.kind`, or a redraft), a draft that still suggests a kind that sends no text
+/// leaves Your answer as it was, and says so; a draft that fails
 /// keeps what was typed and says why, by the field the server names. The owner may read other
 /// messages, or hide the reply, meanwhile: the draft lands in this reply all the same, unless
 /// it was discarded.
@@ -5536,17 +5538,22 @@ async function standinComposeDraft(state, redraft, how = {}) {
   }
   const { drafted: was, sources, leftOut, searched, used, kind: suggested } = state;
   state.before = { text: parts.text.value, drafted: was, sources, leftOut, searched, used, kind: suggested };
-  const said = standinDraftedText(drafted);
-  parts.text.value = said;
-  state.drafted = Boolean(said);
-  // A redraft names no sources of its own: the text it rewrote keeps its draft's.
-  if (!drafted.redraft || !was) {
-    state.sources = drafted.sources ?? [];
-    state.leftOut = drafted.left_out ?? [];
-    state.searched = drafted.searched ?? null;
-  }
-  state.used = drafted.used || state.used;
   state.kind = standinKindOf(drafted);
+  // Asked for a reply in writing, a draft that still suggests a kind that sends no text wrote
+  // no reply: Your answer stays as the owner left it (#3044).
+  const unwritten = (redraft || how.kind === "answer") && state.kind && !STANDIN_KINDS[state.kind.kind].text;
+  const said = unwritten ? parts.text.value : standinDraftedText(drafted);
+  if (!unwritten) {
+    parts.text.value = said;
+    state.drafted = Boolean(said);
+    // A redraft names no sources of its own: the text it rewrote keeps its draft's.
+    if (!drafted.redraft || !was) {
+      state.sources = drafted.sources ?? [];
+      state.leftOut = drafted.left_out ?? [];
+      state.searched = drafted.searched ?? null;
+    }
+    state.used = drafted.used || state.used;
+  }
   standinComposeDrafted(state);
   standinComposeKindShow(state);
   const asked = drafted.questions ?? [];
@@ -5557,9 +5564,10 @@ async function standinComposeDraft(state, redraft, how = {}) {
   // Hidden, its start shows the draft.
   else if (state.hidden) renderStandinReader();
   const kind = state.kind && !STANDIN_KINDS[state.kind.kind].text ? state.kind : null;
-  toast(asked.length && !said ? "The stand-in asks you first: answer its questions, then Draft again"
-    : kind ? `The stand-in suggests: ${STANDIN_KINDS[kind.kind].shown}`
-      : drafted.redraft ? "Redrafted your answer: read it before you send it" : "Drafted your answer: read it before you send it");
+  toast(unwritten ? `The model still suggests: ${STANDIN_KINDS[kind.kind].shown}. Write the reply yourself, or draft again`
+    : asked.length && !said ? "The stand-in asks you first: answer its questions, then Draft again"
+      : kind ? `The stand-in suggests: ${STANDIN_KINDS[kind.kind].shown}`
+        : drafted.redraft ? "Redrafted your answer: read it before you send it" : "Drafted your answer: read it before you send it");
 }
 
 /// Gives back what a draft the model is working on held: Your answer to edit, its button's
