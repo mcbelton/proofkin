@@ -16,7 +16,7 @@
 //! pull request labeled `windows`.
 //!
 //! GitHub adds the check run of a job that needs others only once they finished, as
-//! windows.yml's `test-windows` needs its two halves of the Windows tests (#2059). So a run of
+//! windows.yml's `test-windows` needs its parts of the Windows tests (#2059). So a run of
 //! such a workflow, or of one that calls it, that hasn't finished holds the merge for a while
 //! after its check runs did: such a job may yet start (see [`LabeledState::settling`]).
 
@@ -771,7 +771,7 @@ mod tests {
     }
 
     /// Issue #2059: GitHub adds the check run of a job that needs others only once they
-    /// finished, as windows.yml's `test-windows` needs its two halves of the Windows tests. So
+    /// finished, as windows.yml's `test-windows` needs its parts of the Windows tests. So
     /// while a run of a workflow the labels start, or of a workflow that calls it, hasn't
     /// finished, though its check runs that count did, they are pending and settling, for up to
     /// LABELED_CHECKS_WAIT after the last one finished; then they pass. Once that job's check
