@@ -71,6 +71,11 @@ pub(super) struct StepCard {
     /// boss only said it sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) placed: Option<String>,
+    /// Its activity log (#2783): its newest events, and each of its attempts' and rounds' log
+    /// with what it left out and a line that sums it up, as kept beside the run's record (see
+    /// [`crate::step_activity`]). Kept once it ended, and after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) activity: Option<crate::step_activity::ActivityView>,
     /// It waits to be sent again, by the boss: what it says once sent is why it went there.
     #[serde(skip)]
     pub(super) unsent: bool,

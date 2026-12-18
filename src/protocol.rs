@@ -1949,6 +1949,12 @@ pub struct Progress {
     /// [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Box<TimeoutUse>>,
+    /// The activity log of the attempt it is on (#2783), or of the pull request step's latest
+    /// round's: its newest lines (see [`crate::step_activity`]). Sent whole with each progress
+    /// while it runs; the boss takes it off and keeps it beside the run's record. Older agents
+    /// don't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<Box<crate::step_activity::RoundLog>>,
 }
 
 /// How much of its `timeout=` a step has used (see [`Progress::timeout`]).

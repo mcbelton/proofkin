@@ -1097,6 +1097,9 @@ struct ServedTask {
     /// Why its model works without the checks tool (#2781): each progress it reports says so,
     /// its checks' and commit's too. A pull request step's rounds keep theirs in [`PullAsks`].
     checks_tool: Option<Box<str>>,
+    /// The activity log of the attempt it runs now, or of its pull request step's latest
+    /// round's (#2783): each progress it reports carries it.
+    log: Option<crate::step_activity::AttemptLog>,
 }
 
 impl ServedTask {

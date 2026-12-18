@@ -40,7 +40,41 @@
       ],
       "steps": {
         "draft-login-form": { "result": { "output": "Drafted the login form with email and passkey fields." } },
-        "wire-passkey-sign-in": { "progress": { "phase": "running", "text": "Writing the passkey ceremony for sign-in", "attempt": 1, "attempts": 3 } }
+        "wire-passkey-sign-in": { "progress": [
+          { "phase": "running", "text": "Writing the passkey ceremony for sign-in", "attempt": 1, "attempts": 3,
+            "log": { "attempt": 1, "started_ms": 1767254400000, "lines": [
+              { "at_ms": 1767254460000, "kind": "edit", "text": "created src/auth/passkey.ts (+64/−0)" },
+              { "at_ms": 1767254520000, "kind": "edit", "text": "edited src/login/form.tsx (+12/−3)" },
+              { "at_ms": 1767254580000, "kind": "command", "ok": false, "text": "ran `npm test -- passkey`: failed (exit code 1)" },
+              { "at_ms": 1767254640000, "kind": "check", "ok": false, "text": "check test failed" }
+            ] } },
+          { "phase": "running", "text": "Writing the passkey ceremony for sign-in", "attempt": 2, "attempts": 3,
+            "log": { "attempt": 2, "started_ms": 1767255000000, "lines": [
+              { "at_ms": 1767255030000, "kind": "edit", "text": "edited src/auth/passkey.ts (+8/−4)" },
+              { "at_ms": 1767255060000, "kind": "edit", "text": "edited src/auth/challenge.ts (+21/−2)" },
+              { "at_ms": 1767255090000, "kind": "command", "ok": false, "text": "ran `npm test -- passkey`: failed (exit code 1)" },
+              { "at_ms": 1767255120000, "kind": "edit", "text": "edited src/auth/challenge.ts (+3/−1)" },
+              { "at_ms": 1767255150000, "kind": "command", "ok": true, "text": "ran `npm test -- passkey`: ok" },
+              { "at_ms": 1767255180000, "kind": "edit", "text": "edited src/login/form.tsx (+6/−2)" },
+              { "at_ms": 1767255210000, "kind": "edit", "text": "created src/login/passkey-button.tsx (+40/−0)" },
+              { "at_ms": 1767255240000, "kind": "edit", "text": "edited src/login/form.tsx (+4/−1)" },
+              { "at_ms": 1767255270000, "kind": "command", "ok": true, "text": "ran `npm run lint`: ok" },
+              { "at_ms": 1767255300000, "kind": "edit", "text": "created src/auth/passkey.test.ts (+52/−0)" },
+              { "at_ms": 1767255330000, "kind": "command", "ok": false, "text": "ran `npm test -- passkey`: failed (exit code 1)" },
+              { "at_ms": 1767255360000, "kind": "edit", "text": "edited src/auth/passkey.test.ts (+2/−2)" },
+              { "at_ms": 1767255390000, "kind": "command", "ok": true, "text": "ran `npm test -- passkey`: ok" },
+              { "at_ms": 1767255420000, "kind": "edit", "text": "edited src/auth/session.ts (+9/−1)" },
+              { "at_ms": 1767255450000, "kind": "edit", "text": "edited src/auth/index.ts (+1/−0)" },
+              { "at_ms": 1767255480000, "kind": "command", "ok": true, "text": "ran `npm run build`: ok" },
+              { "at_ms": 1767255510000, "kind": "edit", "text": "edited src/login/form.tsx (+2/−2)" },
+              { "at_ms": 1767255540000, "kind": "edit", "text": "edited docs/sign-in.md (+14/−0)" },
+              { "at_ms": 1767255570000, "kind": "command", "ok": true, "text": "ran `npm run lint`: ok" },
+              { "at_ms": 1767255600000, "kind": "check", "ok": true, "text": "the model's check test passed" },
+              { "at_ms": 1767255630000, "kind": "edit", "text": "edited src/auth/passkey.ts (+5/−1)" },
+              { "at_ms": 1767255660000, "kind": "command", "ok": true, "text": "ran `npm test -- passkey`: ok" },
+              { "at_ms": 1767255690000, "kind": "edit", "text": "edited src/login/passkey-button.tsx (+3/−1)" }
+            ] } }
+        ] }
       }
     },
     {

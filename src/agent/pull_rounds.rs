@@ -29,6 +29,7 @@ use crate::pulls::{
     Updated,
 };
 use crate::shares::{Share, effective_access};
+use crate::step_activity::EventKind;
 use crate::worktree::{BaseMerge, PendingMerge, Worktree, conflicts_named, markers_named};
 
 #[derive(Clone, Copy)]
@@ -1859,6 +1860,8 @@ impl Inner {
                     .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, &commit, late)
                     .await?;
                 kept.pushed = true;
+                let pushed = kept.tip().unwrap_or(&commit);
+                self.log_push(id, task_id, pushed, &tip.branch);
             }
             let pushed = kept.tip().cloned().unwrap_or(commit);
             let mut summary = kept.report.clone();
@@ -2509,6 +2512,7 @@ impl Inner {
                 )
                 .await?;
             let commit = late.commit.unwrap_or(commit);
+            self.log_push(id, task_id, &commit, branch);
             if let Some(late) = late.note {
                 note += &format!("\n\n{late}");
             }
@@ -3550,6 +3554,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 if let Some(here) = &here {
                     here.round_answered(None);
                 }
+                // Each attempt of the round keeps its own activity log, and says first when
+                // its model works without the checks tool (#2783).
+                let log = self.start_log(id, task_id, Some(round), Some(used));
+                if let Some(why) = &checks_tool {
+                    log.push(EventKind::Tool, Some(false), why);
+                }
                 let doing = match resumed.take() {
                     Some(resumed) => format!("the model is {action}, {resumed}"),
                     None => format!("the model is {action}"),
@@ -3589,7 +3599,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     (Ran::new(answer.output, answer.model), by)
                 } else {
                     self.send_progress(id, task_id, progress.clone());
-                    let activity = (provider == Provider::Copilot).then(ActivityReporter::default);
+                    let activity = (provider == Provider::Copilot)
+                        .then(|| ActivityReporter::logging(log.clone()));
                     let started = std::time::Instant::now();
                     let ran = if let Some(activity) = &activity {
                         activity

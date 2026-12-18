@@ -900,6 +900,7 @@ impl Inner {
                 sessions: crate::housekeeping::SessionIds::default(),
                 work: peer_upgrade::WorkSlot::default(),
                 checks_tool: None,
+                log: None,
             },
         );
         Some(stop)
@@ -1161,6 +1162,86 @@ impl Inner {
         said
     }
 
+    /// Starts the activity log of task `task_id`'s next attempt (#2783), of its pull request
+    /// step's `round` if it is one: what it reports from now on carries it. The attempt before
+    /// it reports its log as it ended first, so the events it logged since its last progress,
+    /// such as its last check, aren't lost.
+    pub(super) fn start_log(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        round: Option<&str>,
+        attempt: Option<u32>,
+    ) -> crate::step_activity::AttemptLog {
+        let log = crate::step_activity::AttemptLog::new(round.map(str::to_owned), attempt);
+        let before = self
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .get_mut(&(*peer, task_id))
+            .and_then(|task| task.log.replace(log.clone()));
+        if let Some(before) = before {
+            self.resend_with(peer, task_id, Some(Box::new(before.snapshot())));
+        }
+        log
+    }
+
+    /// Logs an event of `kind` that ended `ok` in the activity log of task `task_id`'s current
+    /// attempt, if it keeps one (#2783), and reports it at once: the attempt may end, or the
+    /// next one start, before it reports anything else.
+    pub(super) fn log_event(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        kind: crate::step_activity::EventKind,
+        ok: Option<bool>,
+        text: &str,
+    ) {
+        let log = self
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .get(&(*peer, task_id))
+            .and_then(|task| task.log.clone());
+        if let Some(log) = log {
+            log.push(kind, ok, text);
+            self.resend_with(peer, task_id, None);
+        }
+    }
+
+    /// Logs that task `task_id`'s round pushed `commit` to `branch` (#2783).
+    pub(super) fn log_push(&self, peer: &EndpointId, task_id: u64, commit: &str, branch: &str) {
+        let short: String = commit.chars().take(12).collect();
+        self.log_event(
+            peer,
+            task_id,
+            crate::step_activity::EventKind::Push,
+            Some(true),
+            &format!("pushed {short} to {branch}"),
+        );
+    }
+
+    /// Reports task `task_id`'s last progress again with activity log `log`, else its current
+    /// attempt's as it is now (#2783): for an event logged after it, such as its commit.
+    fn resend_with(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        log: Option<Box<crate::step_activity::RoundLog>>,
+    ) {
+        let last = self
+            .last_progress
+            .lock()
+            .unwrap()
+            .get(&(*peer, task_id))
+            .cloned();
+        if let Some(last) = last {
+            self.send_progress(peer, task_id, Progress { log, ..last });
+        }
+    }
+
     /// Reports progress to the requester and keeps the last live update for a reconnect. A
     /// pull request step's progress names its pull request and how CI stands on its head.
     pub(super) fn send_progress(&self, peer: &EndpointId, task_id: u64, mut progress: Progress) {
@@ -1187,6 +1268,14 @@ impl Inner {
                     .running
                     .get(&(*peer, task_id))
                     .and_then(|task| task.checks_tool.clone());
+            }
+            // And the activity log of its attempt or round, as it is now (#2783).
+            if progress.log.is_none() {
+                progress.log = served
+                    .running
+                    .get(&(*peer, task_id))
+                    .and_then(|task| task.log.as_ref())
+                    .map(|log| Box::new(log.snapshot()));
             }
         }
         if progress.retro.is_none() {
@@ -3031,6 +3120,54 @@ pub(super) mod tests {
     /// ones it runs or has queued for a slot, and the ones whose results it keeps for the
     /// requester to ask again, while it keeps them. Never another requester's, whose task ids
     /// can be the same numbers.
+    /// Issue #2783: an event logged after its attempt's last progress, such as its last check,
+    /// reaches the requester at once, and a new attempt reports the log of the one before it as
+    /// it ended before its own: neither is lost when the attempt fails, or the next replaces it.
+    #[tokio::test]
+    async fn an_attempts_last_logged_events_reach_the_requester_before_the_next_attempt() {
+        use crate::step_activity::EventKind;
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let boss = SecretKey::generate().public();
+        let mut sent = connected_peer(&worker, boss, 1);
+        let task = LlmTask::new(Provider::Copilot, "work");
+        let _stop = inner.begin_serving(1, (boss, 9), &task, None).unwrap();
+        let mut logs = || {
+            let mut logs = Vec::new();
+            while let Ok(message) = sent.try_recv() {
+                if let Message::TaskProgress {
+                    task_id: 9,
+                    progress,
+                } = message
+                {
+                    let log = progress.log.expect("each progress carries its log");
+                    let texts: Vec<String> = log.lines.into_iter().map(|l| l.text).collect();
+                    logs.push((log.attempt, texts));
+                }
+            }
+            logs
+        };
+
+        inner.start_log(&boss, 9, None, Some(1));
+        inner.send_progress(
+            &boss,
+            9,
+            Progress::new(Phase::Checking, "running check test"),
+        );
+        assert_eq!(logs(), [(Some(1), vec![])]);
+        inner.log_event(&boss, 9, EventKind::Check, Some(false), "check test failed");
+        assert_eq!(logs(), [(Some(1), vec!["check test failed".to_owned()])]);
+        inner.log_event(&boss, 9, EventKind::Tool, Some(false), "tool view failed");
+        inner.start_log(&boss, 9, None, Some(2));
+        let first = vec![
+            "check test failed".to_owned(),
+            "tool view failed".to_owned(),
+        ];
+        assert_eq!(logs(), [(Some(1), first.clone()), (Some(1), first)]);
+        inner.send_progress(&boss, 9, Progress::new(Phase::Running, "attempt 2 of 2"));
+        assert_eq!(logs(), [(Some(2), vec![])]);
+    }
+
     #[tokio::test]
     async fn a_hello_names_the_tasks_the_worker_holds_for_that_requester_only() {
         let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();

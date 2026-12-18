@@ -116,6 +116,7 @@ pub mod spec;
 pub mod spec_import;
 pub mod standin;
 pub mod start;
+pub mod step_activity;
 pub mod store;
 pub mod team;
 pub mod telemetry;

@@ -21012,6 +21012,30 @@ fn resume_gives_a_step_its_timeout_cancelled_more_time_and_its_card_says_what_it
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// A step's activity log (#2783): its card shows its latest 3 events, newest last, while it
+/// runs and once it ended, with an Activity… button; the dialog shows the log by round and
+/// attempt, newest first and only it open, with its newest 20 lines and the earlier ones folded
+/// behind a control that counts them and the lines left out over the 200-line cap, an older
+/// attempt folded to its summary. Drawn again as the log grows, it keeps the folds you opened
+/// and the one you were on, has no live region, and closed gives the focus back to the button,
+/// found again on its redrawn card. The cases (tests/step_activity.test.cjs) run in node on
+/// the small fake page of tests/fake-page.cjs.
+#[test]
+fn a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/step_activity.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the step activity tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// A failed step while its run goes on (#2961): its card says when an automatic resume tries
 /// it again, with no action; offers Try again when the run stops, whose Resume… dialog in
 /// queue mode sends the step, how it goes on and its time to POST /api/runs/ID/queued-resume;
@@ -21060,7 +21084,9 @@ fn the_peers_pane_and_the_allowlist_say_when_each_peer_is_usually_away() {
 /// ran (#1943), once its peer's progress says other things: a queued step moved off a member
 /// whose connection dropped, a pinned step moved to a squad after its grace, a member skipped
 /// before its usual absence, and a step run again with more time after its timeout cancelled
-/// it while it merged; never what its progress or note says already. The cases
+/// it while it merged; never what its progress or note says already. A running step's progress
+/// line says each fact once (#2783): #2704's CI fix 3 after its move says moved by you once,
+/// with its round, attempt, checks in short and peer in one line. The cases
 /// (tests/step_placed.test.cjs) run in node on the small fake page of tests/fake-page.cjs.
 #[test]
 fn a_steps_card_says_why_the_boss_sent_it_where_it_runs() {

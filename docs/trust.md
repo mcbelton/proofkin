@@ -94,6 +94,14 @@ section is the source.
   ([step options](../README.md#evidence-driven-development-with-agents)). The facts of
   development lessons are redacted before they are cut
   ([redaction, limits and the audit](skills.md#redaction-limits-and-the-audit)).
+- **The activity log keeps what a model did, redacted and short**
+  ([#2783](https://github.com/mcbelton/proofkin/issues/2783)). A step's card shows what its
+  model did (the files it edited, the commands, tests and checks it ran and how they ended,
+  tools that were missing or failed, and commits made and pushed) and keeps it beside the run's
+  record, in `runs/<run>/activity.json`. Secrets are redacted from each line before it is cut.
+  It keeps no diffs and no full output, only one line per event, and at most each attempt's
+  newest 200 lines, with a count of the lines left out
+  ([the activity log](plan-view-data.md#a-steps-activity-log)).
 - **What a task may change in `.proofkin/`**
   ([#2300](https://github.com/mcbelton/proofkin/issues/2300),
   [#2795](https://github.com/mcbelton/proofkin/issues/2795),

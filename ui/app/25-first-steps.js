@@ -600,6 +600,113 @@ function progressParts(text) {
   return parts.filter((p) => p !== "");
 }
 
+/** The move a part of a step's progress line says (#2783): "moved by you from w1: why", or that
+ * its pull request step took over, or was asked to follow, the pull request of the peer its
+ * owner moved it from ("took over the pull request from w1: moved by you: why"). Null for any
+ * other part. */
+function stepMoveOf(part) {
+  const took = part.match(/^(?:took over|asked to follow) the pull request from (\S+): moved by (.+?)(?:: (.+))?$/);
+  if (took) return { by: took[2], from: took[1], why: took[3] ?? null };
+  const moved = part.match(/^moved by (.+?) from (.+?)(?:: (.+))?$/);
+  return moved ? { by: moved[1], from: moved[2], why: moved[3] ?? null } : null;
+}
+
+/** The parts of a step's progress line `text`, with the parts that say the same move folded
+ * into one `move` (see stepMoveOf); a move from elsewhere stays a part of its own. */
+function stepMoveFolded(text) {
+  let move = null;
+  const parts = [];
+  for (const part of text.split("; ")) {
+    const said = stepMoveOf(part);
+    if (said && (!move || (said.from === move.from && said.by === move.by))) {
+      move = move ? { ...move, why: move.why ?? said.why } : said;
+    } else {
+      parts.push(part);
+    }
+  }
+  return { move, parts };
+}
+
+/** Failed checks `names` in short (#2783): each named, but several of one workflow, such as
+ * `windows / …`, counted: "`test` and 3 Windows checks". */
+function checksSummary(names) {
+  const OS = { windows: "Windows", linux: "Linux", macos: "macOS", ubuntu: "Ubuntu" };
+  const kindOf = (name) => name.includes(" / ") ? name.slice(0, name.indexOf(" / ")) : null;
+  const counts = new Map();
+  for (const name of names) {
+    const kind = kindOf(name);
+    if (kind !== null) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  }
+  const said = [];
+  const counted = new Set();
+  for (const name of names) {
+    const kind = kindOf(name);
+    if (kind === null || counts.get(kind) < 2) {
+      said.push(`\`${name}\``);
+    } else if (!counted.has(kind)) {
+      counted.add(kind);
+      said.push(`${counts.get(kind)} ${OS[kind.toLowerCase()] ?? `\`${kind}\``} checks`);
+    }
+  }
+  return said.length < 2 ? said.join("") : `${said.slice(0, -1).join(", ")} and ${said[said.length - 1]}`;
+}
+
+/** What a round does, as its progress line's part says it after the round (#2783): "the model
+ * is fixing failed checks `test`, `windows / a`, `windows / b`" in short, "fixing `test` and 2
+ * Windows checks"; anything else as it is. */
+function stepRoundDoes(text) {
+  const fixing = text.match(/^(?:the model is )?fixing failed checks? /);
+  if (!fixing) return text;
+  let rest = text.slice(fixing[0].length);
+  const names = [];
+  for (let code = rest.match(/^`([^`]*)`/); code; code = rest.match(/^`([^`]*)`/)) {
+    names.push(code[1]);
+    rest = rest.slice(code[0].length);
+    if (!rest.startsWith(", `")) break;
+    rest = rest.slice(2);
+  }
+  return names.length ? `fixing ${checksSummary(names)}${rest}` : text;
+}
+
+/** A pull request step's round as a part of its progress line says it, each fact once and
+ * apart (#2783): "CI fix 3, asked for · attempt 1 of 2: the model is fixing failed check `test`"
+ * as "CI fix 3 (asked for) · attempt 1 of 2 · fixing `test`". Null for a part that names no
+ * round. */
+function stepRoundLine(part) {
+  const lead = part.match(/^pull request #\d+: /)?.[0] ?? "";
+  const rest = part.slice(lead.length);
+  if (!/^(?:review round|CI fix|conflict update with|update with) /.test(rest)) return null;
+  const at = rest.indexOf(": ");
+  const head = at < 0 ? rest : rest.slice(0, at);
+  const said = head.split(" · ").map((fact) => fact.replace(/^(.+), asked for$/, "$1 (asked for)"));
+  if (at >= 0) said.push(stepRoundDoes(rest.slice(at + 2)));
+  return lead + said.join(" · ");
+}
+
+/** A running step's progress line, each fact once (#2783): its round, why it ran, its attempt and
+ * what it fixes, then the peer `peer` it runs on with who moved it there, from where and why,
+ * however many parts of `text` say that move: "CI fix 3 (asked for) · attempt 1 of 2 · fixing
+ * `test` and 3 Windows checks · on w2 (moved by you from w1)". */
+function stepStatusLine(text, peer) {
+  const { move, parts } = stepMoveFolded(text);
+  const round = parts.findIndex((part) => stepRoundLine(part) !== null);
+  if (round >= 0) parts[round] = stepRoundLine(parts[round]);
+  if (move) {
+    const moved = `moved by ${move.by} from ${move.from}${move.why ? `: ${move.why}` : ""}`;
+    const on = peer ? `on ${peerShown(peer)} (${moved})` : moved;
+    if (round >= 0) parts[round] += ` · ${on}`;
+    else parts.unshift(on);
+  }
+  return parts.join("; ");
+}
+
+/** The peer running step task `t` runs on, as its card names it; null for a squad's step its
+ * card doesn't name a member of. */
+function stepRunsOn(t) {
+  const peer = t.card?.peer ?? String(t.target ?? "").split(":")[0].replace(/^@/, "");
+  return peer && !peer.startsWith("#") ? peer : null;
+}
+
 /** `ms` in words, as the CLI says it: "3.1 s", "12 s", "4 min 5 s", "12 min", "1 h 5 min". */
 function spanText(ms) {
   if (ms < 9950) return `${(ms / 1000).toFixed(1)} s`;
@@ -733,6 +840,162 @@ function taskActivityNode(activity) {
   return [line, el("p", { class: "task-note", title: "What its model said last", text: activity.note })];
 }
 
+/** How many of an attempt's newest lines the Activity… dialog shows open; its earlier ones
+ * fold behind a control (#2783). */
+const ACTIVITY_OPEN_LINES = 20;
+/** The most lines an attempt's log keeps (step_activity::MAX_LINES). */
+const ACTIVITY_MAX_LINES = 200;
+
+/** The step whose log the Activity… dialog shows: its task's id, the log as last drawn, and
+ * which folds you opened or closed, by their key, so a live redraw keeps them (#2783). */
+let activityShown = null;
+
+/** A step's or task's name in the activity log's words: "step build", "task #12". */
+function activityTaskName(t) {
+  return t.step ? `step ${t.step}` : `task #${t.id}`;
+}
+
+/** One event of a step's activity log (#2783): when, how it ended (the text says it too, so
+ * the mark is only for the eye), and what happened. */
+function activityLineNode(line) {
+  return el("li", { class: `activity-line${line.ok === false ? " failed" : ""}` },
+    el("span", { class: "activity-when", text: stamp(line.at_ms) }),
+    line.ok == null ? null
+      : el("span", { class: "activity-mark", "aria-hidden": "true", text: line.ok ? "✓" : "✗" }),
+    el("span", { class: "activity-text" }, ...wholeWords(line.text)));
+}
+
+/** Step `t`'s latest events from its activity log (#2783), newest last, and the Activity…
+ * button that opens its whole log. None before it has logged any. */
+function stepLogNode(t) {
+  const latest = t.card?.activity?.latest;
+  if (!latest?.length) return null;
+  const name = activityTaskName(t);
+  return el("div", { class: "step-log" },
+    el("ol", { class: "step-log-latest", "aria-label": `Latest activity of ${name}` },
+      ...latest.map(activityLineNode)),
+    el("button", {
+      type: "button", class: "btn small", "data-activity": t.id,
+      title: "Every event it logged, by round and attempt",
+      "aria-label": `Activity log of ${name}`,
+      onclick: (e) => openActivityDialog(t.id, e.currentTarget),
+    }, "Activity…"));
+}
+
+/** Which attempt `round` is, in words: "Review round 1 of 3 · attempt 2 · on w1 · started
+ * 10:02". */
+function activityRoundTitle(round) {
+  const parts = [];
+  if (round.round) parts.push(round.round);
+  if (round.attempt != null) parts.push(`attempt ${round.attempt}`);
+  if (!parts.length) parts.push("run");
+  if (round.peer) parts.push(`on ${peerShown(round.peer)}`);
+  if (round.started_ms) parts.push(`started ${stamp(round.started_ms)}`);
+  const text = parts.join(" · ");
+  return text.charAt(0).toLocaleUpperCase() + text.slice(1);
+}
+
+/** How the dialog tells attempt `round` apart from the others of its step. */
+function activityRoundKey(round) {
+  return [round.peer ?? "", round.round ?? "", round.attempt ?? "", round.started_ms ?? 0].join("|");
+}
+
+/** A fold of the Activity… dialog, open as you left it, else as `open` says, that remembers
+ * what you do with it under `key`. */
+function activityFold(key, open, attrs, summary, ...children) {
+  const opened = activityShown?.opened;
+  const was = opened?.has(key) ? opened.get(key) : open;
+  const details = el("details", { ...attrs, open: was || undefined },
+    el("summary", { "data-key": key }, ...summary), ...children);
+  details.addEventListener("toggle", () => opened?.set(key, details.open));
+  return details;
+}
+
+/** One attempt's log in the Activity… dialog (#2783): its title and what it did in a line,
+ * then its newest lines, its earlier ones folded behind a control that counts them and the
+ * ones it left out. Only the newest attempt starts open. */
+function activityRoundNode(round, newest) {
+  const key = activityRoundKey(round);
+  const title = activityRoundTitle(round);
+  const lines = round.lines ?? [];
+  const earlier = lines.slice(0, Math.max(0, lines.length - ACTIVITY_OPEN_LINES));
+  const recent = lines.slice(earlier.length);
+  const leftOut = round.left_out ?? 0;
+  const dropped = leftOut
+    ? `${nOf(leftOut, "older line")} left out: each attempt keeps its newest ${ACTIVITY_MAX_LINES}`
+    : null;
+  const body = [];
+  if (earlier.length) {
+    const label = `Show ${nOf(earlier.length, "earlier line")}${dropped ? ` (${dropped})` : ""}`;
+    body.push(activityFold(`earlier:${key}`, false, { class: "activity-earlier" }, [label],
+      el("ol", { class: "activity-lines", "aria-label": `Earlier events of ${title}` },
+        ...earlier.map(activityLineNode))));
+  } else if (dropped) {
+    body.push(el("p", { class: "muted small", text: `${dropped}.` }));
+  }
+  body.push(recent.length
+    ? el("ol", { class: "activity-lines", "aria-label": `Events of ${title}` }, ...recent.map(activityLineNode))
+    : el("p", { class: "muted small", text: "No events logged yet." }));
+  return activityFold(`round:${key}`, newest, { class: "activity-round" }, [
+    el("span", { class: "activity-round-title" }, ...wholeWords(title)),
+    el("span", { class: "activity-summary muted small" }, ...wholeWords(round.summary ?? "")),
+  ], ...body);
+}
+
+/** Draws the Activity… dialog's log again, as its step's card has it now; nothing while it is
+ * as drawn. It keeps its folds as you left them, where it scrolled to and the fold you were
+ * on. */
+function drawActivityDialog() {
+  const shown = activityShown;
+  if (!shown) return;
+  const t = (state.tasks ?? []).find((task) => task.id === shown.id);
+  const activity = t?.card?.activity ?? { latest: [], rounds: [] };
+  const drawn = JSON.stringify(activity);
+  if (drawn === shown.drawn) return;
+  shown.drawn = drawn;
+  const body = $("#activity-body");
+  const active = document.activeElement;
+  const focusKey = active && body.contains(active) ? active.closest("[data-key]")?.dataset.key : null;
+  const top = body.scrollTop;
+  const rounds = [...(activity.rounds ?? [])].reverse();
+  const nodes = rounds.map((round, i) => activityRoundNode(round, i === 0));
+  if (!nodes.length) nodes.push(el("p", { class: "muted", text: "Nothing logged yet." }));
+  if (activity.rounds_left_out) {
+    nodes.push(el("p", {
+      class: "muted small",
+      text: `${nOf(activity.rounds_left_out, "older attempt")} left out: the boss keeps a step's newest 30.`,
+    }));
+  }
+  body.replaceChildren(...nodes);
+  body.scrollTop = top;
+  if (focusKey) {
+    const again = [...body.querySelectorAll("[data-key]")].find((node) => node.dataset.key === focusKey);
+    (again ?? body).focus();
+  }
+}
+
+/** Opens task `id`'s whole activity log (#2783) by round and attempt, from `opener`, which it
+ * focuses again once closed. It follows the log while it is open. */
+function openActivityDialog(id, opener) {
+  const t = (state.tasks ?? []).find((task) => task.id === id);
+  const name = activityTaskName(t ?? { id });
+  const dialog = $("#activity-dialog");
+  $("#activity-h").textContent = `Activity of ${name}`;
+  $("#activity-desc").textContent = `What ${name} did, by round and attempt, the newest first. `
+    + `Each attempt shows its newest ${ACTIVITY_OPEN_LINES} events, with its earlier ones folded.`;
+  activityShown = { id, drawn: null, opened: new Map() };
+  drawActivityDialog();
+  dialog.addEventListener("close", () => {
+    activityShown = null;
+    // Its card may have redrawn while it was open.
+    const back = opener.isConnected ? opener
+      : document.querySelector(`[data-task="${id}"] button[data-activity]`);
+    (back ?? $("#tasks-h")).focus();
+  }, { once: true });
+  dialog.showModal();
+  $("#activity-body").focus();
+}
+
 /** Why plan step `t`, which runs a model, isn't on peers whose provider refused that model a
  * short while ago (#1963), from the warnings the boss keeps on its connected peers: for a squad
  * step, each member its placement skips ("skipped w1: Copilot refused claude-opus-5.5 at
@@ -765,14 +1028,20 @@ function stepModelSkips(t, shown, nowMs = Date.now()) {
 }
 
 /** What step task `t`'s card says of why the boss sent it where it runs or ran (`card.placed`,
- * #1943), but for what its card says already: its progress (while that shows) or its note.
- * Null when that leaves nothing. */
+ * #1943), but for what its card says already: its progress (while that shows) or its note,
+ * including a move they say in other words (#2783). Null when that leaves nothing. */
 function stepPlacedText(t) {
   const placed = t.card?.placed;
   if (!placed) return null;
   const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
   const shown = [t.status === "running" || paused ? t.progress?.text : null, t.note].filter(Boolean);
-  const parts = placed.split("; ").filter((part) => part && !shown.some((text) => text.includes(part)));
+  const moves = shown.map((text) => stepMoveFolded(text).move).filter(Boolean);
+  const said = (part) => {
+    const move = stepMoveOf(part);
+    return shown.some((text) => text.includes(part))
+      || (move && moves.some((m) => m.from === move.from && m.by === move.by));
+  };
+  const parts = placed.split("; ").filter((part) => part && !said(part));
   return parts.length ? parts.join("; ") : null;
 }
 
@@ -926,7 +1195,7 @@ function taskNode(t, planGoing = false) {
   }
   // What its peer last said it is doing (queued, attempt 2 of 3, running a check…).
   if ((t.status === "running" || paused) && t.progress?.text) {
-    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(t.progress.text),
+    node.append(el("p", { class: `task-progress ${t.progress.phase ?? ""}` }, ...progressParts(stepStatusLine(t.progress.text, stepRunsOn(t))),
       progressTimeNode(t.progress)));
     // How much of its timeout it has used, as the boss says it once its task runs (#1629), and
     // that the time it merges its base branch in doesn't count, until it has merged as long as
@@ -948,6 +1217,10 @@ function taskNode(t, planGoing = false) {
       node.append(...taskActivityNode(t.progress.activity));
     }
   }
+  // Its latest events and the button to its whole activity log (#2783), while it runs and
+  // after it ended.
+  const log = stepLogNode(t);
+  if (log) node.append(log);
   // Why the boss sent it where it runs or ran (#1943), once its peer's progress says other
   // things: why it moved there, the members it skipped and why, or that it runs again with
   // more time.
@@ -2088,6 +2361,8 @@ function renderTasks() {
   if (typeof renderDevelopMade === "function") renderDevelopMade();
   // A plan's graph, open, shows its steps as they run.
   if ($("#graph-dialog")?.open && graphShown?.plan != null) drawGraphDialog();
+  // A step's activity log, open, follows it (#2783).
+  if ($("#activity-dialog")?.open) drawActivityDialog();
   renderPlansDialog();
 }
 

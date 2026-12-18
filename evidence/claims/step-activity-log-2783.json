@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "STEP-ACTIVITY-LOG",
+      "area": "plans",
+      "claim": "A plan step keeps an activity log by round and attempt (#2783): one short timestamped line for each key event, never a diff or output. From the Copilot model's session it logs each file edited with its path and +n/−m (edit, create and each file of apply_patch), each shell command and how it ended (its exit code when it failed), each check the model ran through the checks tool and its result, and each tool that failed with its reason; the member's runtime adds the step's own checks and their results, a missing checks tool, the commit and each push into the same attempt's log. Lines are redacted before they are cut, so a GitHub token in a command or its output is never kept, not in the log nor in runs/<run>/activity.json. Each attempt keeps its newest 200 lines and counts the ones it left out. Every progress the member reports carries its attempt's log over the wire, including while its checks run and as it commits, and an event logged after the last progress, such as a check, a commit or a push, is reported at once; a new attempt first reports the log of the one before it as it ended, so its last check isn't lost when the attempt fails or the next replaces it; the boss keeps each attempt's log, apart from the others, beside the run's record, so it stays once the step moved to its checks or ended, after the boss's agent restarted, and in a run that resumes it, and a log sent again changes nothing. A step's card serves its newest 3 events, newest last, and the whole log by round and attempt, each with its member, its left-out count and a one-line summary such as '3 edits, 1 command (1 failed), 2 checks (1 failed), 1 tool problem, pushed'.",
+      "tests": [
+        "lib::llm::copilot::a_steps_activity_log_keeps_each_rounds_key_events_redacted_capped_and_after_a_restart",
+        "lib::agent::connections::an_attempts_last_logged_events_reach_the_requester_before_the_next_attempt"
+      ]
+    },
+    {
+      "id": "STEP-ACTIVITY-LOG-UI",
+      "area": "plans",
+      "claim": "A step's card in Tasks shows the latest 3 events of its activity log (#2783), newest last, each with its time and how it ended, while the step runs, while its checks run and after it ended, and updates as the log grows. Its Activity… button opens a dialog of the whole log by round and attempt, newest first: only the newest attempt starts open, showing its newest 20 lines with the earlier ones folded behind a control that says how many lines it holds and how many were left out over the 200-line cap, and older attempts fold to their one-line summary. The dialog follows the log while open, keeping the folds you opened and the fold you were on, with no live region announcing each edit; it closes with Escape or Close and gives the focus back to its button.",
+      "tests": [
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round"
+      ]
+    }
+  ]
+}

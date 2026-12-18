@@ -459,6 +459,7 @@ impl RunRecord {
                     } = &mut state
                     {
                         progress.activity = None;
+                        progress.log = None;
                     }
                     StepRecord {
                         step: s.clone(),

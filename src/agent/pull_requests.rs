@@ -3029,6 +3029,7 @@ impl Inner {
                     .await?;
                 kept.pushed = true;
                 let pushed = kept.tip().cloned().unwrap_or_else(|| commit.clone());
+                self.log_push(id, task_id, &pushed, &tip.branch);
                 if let Err(error) =
                     Self::record_pull_update(&wt, opened.number, original, &pushed).await
                 {

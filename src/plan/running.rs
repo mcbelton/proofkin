@@ -4132,6 +4132,15 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
             Woke::Progress(id, mut progress) => {
+                // Its attempt's activity log is kept beside the run's record, never in its
+                // state (#2783).
+                if let Some(log) = progress.log.take() {
+                    let peer = match states.get(&id) {
+                        Some(StepState::Running { peer, .. }) => Some(peer.as_str()),
+                        _ => None,
+                    };
+                    ctx.ledger.activity().saw(&id, peer, *log);
+                }
                 // A development fact goes to the run's lessons, never on the step's card.
                 let own = progress
                     .lesson_fact
