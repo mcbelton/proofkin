@@ -458,6 +458,8 @@ pub(super) fn rejoin(
             agent.keep_through_restart(sent.task_id);
             let report = retro.clone().reporting(step.to_owned(), progress.clone());
             let report = ledger.watching(step, report);
+            // Its attempts' activity logs are kept as they come, with its peer (#2783).
+            let report = ledger.activity().keeping(step, &sent.peer, report);
             let report = clock.clone().reporting(report);
             match pull {
                 Some((pauses, hand_over)) => {

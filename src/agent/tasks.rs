@@ -501,6 +501,8 @@ impl Inner {
             .as_ref()
             .and_then(|_| self.pull_asks(id, task_id))
             .and_then(|asks| asks.moved_round());
+        // What its attempt logged since it last reported reaches its requester (#2783).
+        self.flush_log(id, task_id);
         self.last_progress.lock().unwrap().remove(&(*id, task_id));
         let refused = stopping || (run.granted.is_none() && stop.is_none());
         let unsuccessful = match &result {

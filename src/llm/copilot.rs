@@ -949,10 +949,16 @@ fn is_run_check(data: &Value) -> bool {
 #[derive(Default)]
 struct ActivityEvents {
     checks: BTreeMap<String, usize>,
-    /// The shell commands running, and the other tools' calls, by `toolCallId`, for the
-    /// attempt's log (#2783).
-    commands: BTreeMap<String, String>,
+    /// The shell commands running, with the shell each runs in if it says, the file edits,
+    /// with their tool, and the other tools' calls, by `toolCallId`, for the attempt's log
+    /// (#2783): an edit is logged once its call succeeded.
+    commands: BTreeMap<String, (String, Option<String>)>,
+    edits: BTreeMap<String, (String, Vec<String>)>,
     tools: BTreeMap<String, String>,
+    /// The commands that run on in the background, by `shellId`, logged once a read of their
+    /// shell says how they ended; and the calls reading or stopping one, by `toolCallId`.
+    shells: BTreeMap<String, String>,
+    reads: BTreeMap<String, (bool, String)>,
 }
 
 /// The longest a command is in the attempt's log, in characters.
@@ -1025,6 +1031,25 @@ fn exit_code(result: &str) -> Option<i64> {
     digits.parse().ok()
 }
 
+/// The shell a shell tool's result says its command runs on in.
+fn said_shell(result: &str) -> Option<&str> {
+    let (_, after) = result.split_once("shellId: ")?;
+    let id = after
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        .next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// How a command ended, for the attempt's log: by its exit code when it says one.
+fn command_ended(command: &str, ok: bool, code: Option<i64>) -> (Option<bool>, String) {
+    let how = match (ok, code) {
+        (true, _) => "ok".to_owned(),
+        (false, Some(code)) => format!("failed (exit code {code})"),
+        (false, None) => "failed".to_owned(),
+    };
+    (Some(ok), format!("ran `{command}`: {how}"))
+}
+
 impl ActivityEvents {
     /// Logs the event of type `kind` with `data` in the attempt's log, when it is a key one:
     /// a file edited, a command run and how it ended, the model's check and its result, a tool
@@ -1070,23 +1095,35 @@ impl ActivityEvents {
                         };
                         vec![(path, added, removed)]
                     };
-                    for (path, added, removed) in edits {
-                        let verb = if tool == "create" {
-                            "created"
-                        } else {
-                            "edited"
-                        };
-                        let path = relative(&path);
-                        activity.log(
-                            crate::step_activity::EventKind::Edit,
-                            None,
-                            &format!("{verb} {path} (+{added}/−{removed})"),
-                        );
-                    }
+                    let verb = if tool == "create" {
+                        "created"
+                    } else {
+                        "edited"
+                    };
+                    let lines = edits
+                        .into_iter()
+                        .map(|(path, added, removed)| {
+                            format!("{verb} {} (+{added}/−{removed})", relative(&path))
+                        })
+                        .collect();
+                    self.edits.insert(id.to_owned(), (tool.to_owned(), lines));
                 } else if builtin && matches!(tool, "powershell" | "bash") {
-                    let command = data["arguments"]["command"].as_str().unwrap_or_default();
-                    self.commands.insert(id.to_owned(), logged_command(command));
+                    let args = &data["arguments"];
+                    let command = args["command"].as_str().unwrap_or_default();
+                    let shell = args["shellId"].as_str().map(str::to_owned);
+                    self.commands
+                        .insert(id.to_owned(), (logged_command(command), shell));
                 } else if !tool.is_empty() {
+                    if builtin
+                        && matches!(
+                            tool,
+                            "read_powershell" | "read_bash" | "stop_powershell" | "stop_bash"
+                        )
+                        && let Some(shell) = data["arguments"]["shellId"].as_str()
+                    {
+                        let stop = tool.starts_with("stop_");
+                        self.reads.insert(id.to_owned(), (stop, shell.to_owned()));
+                    }
                     let name = match data["mcpServerName"].as_str() {
                         Some(server) => format!("{server}/{tool}"),
                         None => tool.to_owned(),
@@ -1095,33 +1132,58 @@ impl ActivityEvents {
                 }
             }
             "tool.execution_complete" => {
+                use crate::step_activity::EventKind;
                 let success = data["success"].as_bool();
                 let said = said_text(&data["result"]).or_else(|| said_text(&data["error"]));
-                if let Some(command) = self.commands.remove(id) {
-                    let code = said.and_then(exit_code);
-                    let ok = code.map_or(success != Some(false), |code| code == 0);
-                    let how = match (ok, code) {
-                        (true, _) => "ok".to_owned(),
-                        (false, Some(code)) => format!("failed (exit code {code})"),
-                        (false, None) => "failed".to_owned(),
-                    };
-                    activity.log(
-                        crate::step_activity::EventKind::Command,
-                        Some(ok),
-                        &format!("ran `{command}`: {how}"),
-                    );
-                } else if let Some(tool) = self.tools.remove(id)
-                    && success == Some(false)
-                {
-                    let why = said_text(&data["error"])
+                let why = || {
+                    said_text(&data["error"])
                         .or(said)
                         .and_then(|why| why.lines().next())
-                        .unwrap_or("no reason given");
-                    activity.log(
-                        crate::step_activity::EventKind::Tool,
-                        Some(false),
-                        &format!("tool {tool} failed: {why}"),
-                    );
+                        .unwrap_or("no reason given")
+                };
+                if let Some((tool, lines)) = self.edits.remove(id) {
+                    if success == Some(false) {
+                        let text = format!("tool {tool} failed: {}", why());
+                        activity.log(EventKind::Tool, Some(false), &text);
+                    } else {
+                        for line in lines {
+                            activity.log(EventKind::Edit, None, &line);
+                        }
+                    }
+                } else if let Some((command, shell)) = self.commands.remove(id) {
+                    let code = said.and_then(exit_code);
+                    // Run on in the background, it ends when a read of its shell says so.
+                    if code.is_none()
+                        && success != Some(false)
+                        && let Some(shell) = shell.as_deref().or_else(|| said.and_then(said_shell))
+                    {
+                        self.shells.insert(shell.to_owned(), command);
+                    } else {
+                        let ok = code.map_or(success != Some(false), |code| code == 0);
+                        let (ok, text) = command_ended(&command, ok, code);
+                        activity.log(EventKind::Command, ok, &text);
+                    }
+                } else {
+                    if let Some((stop, shell)) = self.reads.remove(id)
+                        && success != Some(false)
+                        && let Some(command) = self.shells.get(&shell)
+                    {
+                        let ended = match said.and_then(exit_code) {
+                            Some(code) => Some(command_ended(command, code == 0, Some(code))),
+                            None if stop => Some((None, format!("ran `{command}`: stopped"))),
+                            None => None,
+                        };
+                        if let Some((ok, text)) = ended {
+                            activity.log(EventKind::Command, ok, &text);
+                            self.shells.remove(&shell);
+                        }
+                    }
+                    if let Some(tool) = self.tools.remove(id)
+                        && success == Some(false)
+                    {
+                        let text = format!("tool {tool} failed: {}", why());
+                        activity.log(EventKind::Tool, Some(false), &text);
+                    }
                 }
             }
             _ => {}
@@ -1896,6 +1958,9 @@ mod tests {
             json!({"toolCallId": "p", "toolName": "apply_patch", "arguments": patch_args(
                 "*** Add File: src/new.rs\n+x\n+y\n*** Update File: README.md\n@@\n-old\n+new")}),
         );
+        // An edit is logged once its call succeeded.
+        note(END, json!({"toolCallId": "e", "success": true}));
+        note(END, json!({"toolCallId": "p", "success": true}));
         note(
             START,
             json!({"toolCallId": "c", "toolName": "powershell", "arguments": {
@@ -1921,6 +1986,46 @@ mod tests {
             END,
             json!({"toolCallId": "v", "success": false,
                    "error": {"message": "Path does not exist"}}),
+        );
+        // An edit that failed edited nothing: its tool failed.
+        note(
+            START,
+            json!({"toolCallId": "f", "toolName": "edit", "arguments": {
+                "path": lib, "old_str": "gone", "new_str": "here"}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "f", "success": false,
+                   "error": {"message": "No match found for old_str"}}),
+        );
+        // A command run in the background ends when a read of its shell says how.
+        note(
+            START,
+            json!({"toolCallId": "a", "toolName": "bash", "arguments": {
+                "command": "cargo build", "mode": "async", "shellId": "b"}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "a", "success": true,
+                   "result": {"content": "<command started in background with shellId: b>"}}),
+        );
+        note(
+            START,
+            json!({"toolCallId": "r1", "toolName": "read_bash", "arguments": {"shellId": "b"}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "r1", "success": true,
+                   "result": {"content": "Compiling x\n<shellId: b is still running>"}}),
+        );
+        note(
+            START,
+            json!({"toolCallId": "r2", "toolName": "read_bash", "arguments": {"shellId": "b"}}),
+        );
+        note(
+            END,
+            json!({"toolCallId": "r2", "success": true,
+                   "result": {"content": "error[E0425]\n<shellId: b completed with exit code 2>"}}),
         );
         report(Phase::Running, &first);
         // Its checks, then its push: the runtime's events, in the log of the same attempt.
@@ -1969,13 +2074,15 @@ mod tests {
                      failed (exit code 101)",
                     "the model's check fmt passed",
                     "tool view failed: Path does not exist",
+                    "tool edit failed: No match found for old_str",
+                    "ran `cargo build`: failed (exit code 2)",
                     "check clippy failed",
                     "pushed 0123456789ab to fix",
                 ]
             );
             assert_eq!(
                 one.summary,
-                "3 edits, 1 command (1 failed), 2 checks (1 failed), 1 tool problem, pushed"
+                "3 edits, 2 commands (2 failed), 2 checks (1 failed), 2 tool problems, pushed"
             );
             assert_eq!(one.left_out, 0);
             // The newest 200 lines are kept, and the 52 before them counted: the missing tool

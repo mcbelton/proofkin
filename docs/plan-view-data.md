@@ -69,8 +69,10 @@ the checks start; the log is not.
 
 **What it records.** One short line per key event of each attempt, each with its time:
 
-- a file edited, with its path and the lines it added and removed (`+n/−m`);
-- a command or test run, and how it ended (its exit code when it failed);
+- a file edited, with its path and the lines it added and removed (`+n/−m`), once its edit
+  succeeded (an edit that failed is logged as its tool failing);
+- a command or test run, and how it ended (its exit code when it failed); one run in the
+  background, once a read of its shell says how it ended;
 - a check run, and its result: the model's own through the checks tool, and the step's;
 - a tool that was missing (the checks tool, and why) or failed;
 - a commit made, and a commit pushed.
@@ -90,7 +92,9 @@ run's record without limit.
 its attempt's log with each progress, and the boss keeps it in `runs/<run>/activity.json`,
 beside the run's record. It stays after the round moves on to its checks, after the step ends,
 and across a restart of the boss's agent, and a run that resumes it starts from its logs, so a
-resumed or continued run shows them too.
+resumed or continued run shows them too, on the cards of the steps it reuses as well. What the
+model logged after its attempt's last progress is sent before its task ends, even when it is
+stopped.
 
 **On the card.**
 

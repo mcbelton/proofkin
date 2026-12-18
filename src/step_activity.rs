@@ -349,6 +349,25 @@ struct Kept {
     failed: Option<String>,
 }
 
+impl Kept {
+    /// Writes the logs beside the run's record.
+    fn write(&mut self) {
+        let written = serde_json::to_vec(&self.file)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| crate::store::write_atomic(&self.path, &bytes));
+        match written {
+            Ok(()) => self.failed = None,
+            Err(error) => {
+                let said = format!("{error:#}");
+                if self.failed.as_deref() != Some(said.as_str()) {
+                    eprintln!("run {}'s activity log isn't kept: {said}", self.file.run);
+                }
+                self.failed = Some(said);
+            }
+        }
+    }
+}
+
 /// A run's steps' activity logs, kept beside its record as they come in (see the module's
 /// doc). The default keeps nothing: a run that isn't saved has none.
 #[derive(Clone, Default)]
@@ -372,9 +391,14 @@ impl RunActivity {
         if crate::profile::validate_name(run).is_err() {
             return Self::default();
         }
-        let file = ActivityFile::load(runs_dir, run)
-            .filter(|file| file.run == run)
-            .or_else(|| resumes.and_then(|earlier| ActivityFile::load(runs_dir, earlier)))
+        let own = ActivityFile::load(runs_dir, run).filter(|file| file.run == run);
+        let inherited = match own {
+            Some(_) => None,
+            None => resumes.and_then(|earlier| ActivityFile::load(runs_dir, earlier)),
+        };
+        let carried = inherited.is_some();
+        let file = own
+            .or(inherited)
             .map(|file| ActivityFile {
                 run: run.to_owned(),
                 ..file
@@ -383,11 +407,17 @@ impl RunActivity {
                 run: run.to_owned(),
                 steps: BTreeMap::new(),
             });
-        Self(Some(Arc::new(Mutex::new(Kept {
+        let mut kept = Kept {
             file,
             path: ActivityFile::path(runs_dir, run),
             failed: None,
-        }))))
+        };
+        // The logs it carries on are kept as its own at once: a run that resumes it takes them
+        // up even when it logs nothing more.
+        if carried {
+            kept.write();
+        }
+        Self(Some(Arc::new(Mutex::new(kept))))
     }
 
     /// Takes in the log of an attempt of step `step` that `peer` sent, and keeps it.
@@ -396,27 +426,37 @@ impl RunActivity {
             return;
         };
         let mut kept = kept.lock().unwrap();
-        if !kept
+        let changed = kept
             .file
             .steps
             .entry(step.to_owned())
             .or_default()
-            .saw(peer, log)
-        {
-            return;
+            .saw(peer, log);
+        // A log that changes nothing is written again while the last write failed: what it
+        // took in before isn't kept yet.
+        if changed || kept.failed.is_some() {
+            kept.write();
         }
-        let written = serde_json::to_vec(&kept.file)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| crate::store::write_atomic(&kept.path, &bytes));
-        match written {
-            Ok(()) => kept.failed = None,
-            Err(error) => {
-                let said = format!("{error:#}");
-                if kept.failed.as_deref() != Some(said.as_str()) {
-                    eprintln!("run {}'s activity log isn't kept: {said}", kept.file.run);
-                }
-                kept.failed = Some(said);
+    }
+
+    /// `report`, keeping first the activity log in what `peer`, which runs step `step`, reports
+    /// of it, with `peer`, and leaving it out of what goes on: kept as it comes, even when the
+    /// run takes in the step's end before its last progress.
+    pub(crate) fn keeping<F>(
+        &self,
+        step: &str,
+        peer: &str,
+        mut report: F,
+    ) -> impl FnMut(crate::protocol::Progress) + use<F>
+    where
+        F: FnMut(crate::protocol::Progress),
+    {
+        let (activity, step, peer) = (self.clone(), step.to_owned(), peer.to_owned());
+        move |mut progress| {
+            if let Some(log) = progress.log.take() {
+                activity.saw(&step, Some(&peer), *log);
             }
+            report(progress);
         }
     }
 
@@ -425,5 +465,89 @@ impl RunActivity {
         let kept = self.0.as_ref()?.lock().unwrap();
         let log = kept.file.steps.get(step)?;
         (!log.rounds.is_empty()).then(|| log.view())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Phase, Progress};
+
+    fn logged(text: &str) -> RoundLog {
+        let mut log = RoundLog::new(None, Some(1));
+        log.push(EventKind::Check, Some(false), text);
+        log
+    }
+
+    fn texts(activity: &RunActivity, step: &str) -> Vec<(Option<String>, String)> {
+        let view = activity
+            .view(step)
+            .map(|view| view.rounds)
+            .unwrap_or_default();
+        view.into_iter()
+            .flat_map(|round| {
+                let peer = round.peer;
+                round.lines.into_iter().map(move |l| (peer.clone(), l.text))
+            })
+            .collect()
+    }
+
+    /// Issue #2783: a step's member's report keeps its attempt's log, with that member, as it
+    /// comes, and goes on without it: the run may take in the step's end first.
+    #[test]
+    fn a_delegations_report_keeps_its_attempts_log_with_its_peer_as_it_comes() {
+        let runs = tempfile::tempdir().unwrap();
+        let activity = RunActivity::open(runs.path(), "run-1", None);
+        let mut passed = Vec::new();
+        let mut report = activity.keeping("build", "worker", |progress: Progress| {
+            passed.push(progress.log.is_some());
+        });
+        report(Progress {
+            log: Some(Box::new(logged("check test failed"))),
+            ..Progress::new(Phase::Checking, "checking")
+        });
+        drop(report);
+        assert_eq!(passed, [false]);
+        let want = [(Some("worker".to_owned()), "check test failed".to_owned())];
+        assert_eq!(texts(&activity, "build"), want);
+        let reopened = RunActivity::open(runs.path(), "run-1", None);
+        assert_eq!(texts(&reopened, "build"), want);
+    }
+
+    /// Issue #2783: a run that resumes another keeps the logs it took up as its own at once,
+    /// so a run that resumes it in turn has them even when it logged nothing.
+    #[test]
+    fn a_resumed_runs_logs_are_kept_under_it_before_it_logs_anything() {
+        let runs = tempfile::tempdir().unwrap();
+        RunActivity::open(runs.path(), "run-1", None).saw(
+            "build",
+            Some("worker"),
+            logged("check test failed"),
+        );
+        RunActivity::open(runs.path(), "run-2", Some("run-1"));
+        let third = RunActivity::open(runs.path(), "run-3", Some("run-2"));
+        assert_eq!(
+            texts(&third, "build"),
+            [(Some("worker".to_owned()), "check test failed".to_owned())]
+        );
+    }
+
+    /// Issue #2783: a log its run couldn't write is written once the same log comes again.
+    #[test]
+    fn a_log_not_written_is_written_when_it_comes_again() {
+        let runs = tempfile::tempdir().unwrap();
+        let blocked = runs.path().join("run-1");
+        std::fs::write(&blocked, "a file where the run's folder goes").unwrap();
+        let activity = RunActivity::open(runs.path(), "run-1", None);
+        let log = logged("check test failed");
+        activity.saw("build", Some("worker"), log.clone());
+        assert!(ActivityFile::load(runs.path(), "run-1").is_none());
+        std::fs::remove_file(&blocked).unwrap();
+        activity.saw("build", Some("worker"), log);
+        let kept = RunActivity::open(runs.path(), "run-1", None);
+        assert_eq!(
+            texts(&kept, "build"),
+            [(Some("worker".to_owned()), "check test failed".to_owned())]
+        );
     }
 }

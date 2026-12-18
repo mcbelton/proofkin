@@ -1334,6 +1334,13 @@ async fn run_plan_here(
     // waited for after a restart.
     let mut sent_steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     let activity = ctx.ledger.activity();
+    // The steps it took up as they ended, after a restart or from the run it resumes, show
+    // their activity logs from the start: their ends aren't shown again (#2783).
+    for (step, id) in &step_ids {
+        if let Some(view) = activity.view(step) {
+            shared.update_task(*id, |t| t.card.activity = Some(view));
+        }
+    }
     let states = crate::plan::run_plan_reporting(
         &agent,
         &squads,

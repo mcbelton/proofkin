@@ -1223,6 +1223,32 @@ impl Inner {
         );
     }
 
+    /// Reports task `task_id`'s current attempt's activity log once more if it logged anything
+    /// since its last progress (#2783), such as its model's last edits, which its live report
+    /// holds back for a while: before its task ends, stopped or not.
+    pub(super) fn flush_log(&self, peer: &EndpointId, task_id: u64) {
+        let now = self
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .get(&(*peer, task_id))
+            .and_then(|task| task.log.as_ref())
+            .map(crate::step_activity::AttemptLog::snapshot);
+        let Some(now) = now else {
+            return;
+        };
+        let sent = self
+            .last_progress
+            .lock()
+            .unwrap()
+            .get(&(*peer, task_id))
+            .and_then(|last| last.log.clone());
+        if sent.as_deref() != Some(&now) {
+            self.resend_with(peer, task_id, Some(Box::new(now)));
+        }
+    }
+
     /// Reports task `task_id`'s last progress again with activity log `log`, else its current
     /// attempt's as it is now (#2783): for an event logged after it, such as its commit.
     fn resend_with(
@@ -3166,6 +3192,47 @@ pub(super) mod tests {
         assert_eq!(logs(), [(Some(1), first.clone()), (Some(1), first)]);
         inner.send_progress(&boss, 9, Progress::new(Phase::Running, "attempt 2 of 2"));
         assert_eq!(logs(), [(Some(2), vec![])]);
+    }
+
+    /// Issue #2783: the events the model logged after its attempt's last report, which its live
+    /// report holds back, reach the requester before its task ends, once.
+    #[tokio::test]
+    async fn an_attempts_unreported_events_reach_the_requester_before_its_task_ends() {
+        use crate::step_activity::EventKind;
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let boss = SecretKey::generate().public();
+        let mut sent = connected_peer(&worker, boss, 1);
+        let task = LlmTask::new(Provider::Copilot, "work");
+        let _stop = inner.begin_serving(1, (boss, 9), &task, None).unwrap();
+        let mut logs = || {
+            let mut logs = Vec::new();
+            while let Ok(message) = sent.try_recv() {
+                if let Message::TaskProgress {
+                    task_id: 9,
+                    progress,
+                } = message
+                {
+                    let log = progress.log.expect("each progress carries its log");
+                    logs.push(log.lines.into_iter().map(|l| l.text).collect::<Vec<_>>());
+                }
+            }
+            logs
+        };
+
+        let log = inner.start_log(&boss, 9, None, Some(1));
+        inner.send_progress(
+            &boss,
+            9,
+            Progress::new(Phase::Running, "the model is working"),
+        );
+        assert_eq!(logs(), [Vec::<String>::new()]);
+        // The model's events, as its activity logs them, without a report.
+        log.push(EventKind::Edit, None, "edited src/lib.rs (+1/−0)");
+        inner.flush_log(&boss, 9);
+        assert_eq!(logs(), [vec!["edited src/lib.rs (+1/−0)".to_owned()]]);
+        inner.flush_log(&boss, 9);
+        assert!(logs().is_empty());
     }
 
     #[tokio::test]
