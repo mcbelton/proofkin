@@ -672,8 +672,10 @@ change, once.
   `mail_reply_all` card's draft is written from the conversation as it stands, read right
   before the model drafts, through Work IQ's MCP tools, by the same context gatherer as the
   stand-in's drafts (see [The thread as context](stand-in.md#the-thread-as-context)): for a
-  Teams reply, the chat or thread before *and after* the message, each marked, the newest kept
-  up to 20 messages and 8,000 characters (if someone already answered, or the asker withdrew or
+  Teams reply, the chat or thread before *and after* the message, each marked: a chat read
+  around the message, paging back through it for at most 5 pages, up to 15 messages before it
+  and 5 after it, the nearest kept, and a channel thread the newest kept up to 20 messages,
+  each within 8,000 characters (if someone already answered, or the asker withdrew or
   changed the question, the draft says so); for a mail reply, the mail's conversation
   (`conversationId`), each mail's own new part (`uniqueBody`) as text, oldest first, and the
   reply answers the latest mail in it. **Context…** on the card lists each source with a

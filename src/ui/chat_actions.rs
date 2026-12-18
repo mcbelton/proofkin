@@ -648,7 +648,8 @@ const NO_FETCH: &str = "Work IQ doesn't offer fetch to this account";
 /// Reads around each reply among `actions` before its card shows it (#2826, see
 /// [`chat_actions::asked`]), as the owner chose in `choices` by action id (the default for the
 /// others): its Teams chat or channel thread, or its mail's conversation, each in one Work IQ
-/// call (purpose `chat-action`). This agent's model redrafts, in one call, the replies that
+/// call (purpose `chat-action`), and a chat's earlier pages one more call each (see
+/// [`draft_context::read_thread`]). This agent's model redrafts, in one call, the replies that
 /// read anything, from `turn` (the owner's question and its answer); a mail reply's draft gets
 /// only the mails each of its recipients was on (see [`chat_actions::reply_recipients`]), and
 /// it then answers the newest of those from someone else than the owner, once its words fit it

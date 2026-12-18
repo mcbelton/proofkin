@@ -12879,7 +12879,8 @@ digital worker's task or an MCP tool
   drafted: the chat or thread before and after the message, each marked, or the mail's
   conversation, newest last, keeping only the mails each of the reply's recipients was on, and
   answers the latest of those. **Context…** on the card lists each
-  source with a checkbox and a count ("This thread: 14 messages (3 after the question)", "The
+  source with a checkbox and a count ("This thread: 14 messages before the question, 3 after
+  it", with why its read stopped early when it did, like "(stopped at 5 pages)", "The
   mail's conversation: 5 mails"); untick one and **Redraft** reads again without it. A line
   under the
   draft says what it read and went without, and why, and how much the conversation changed
@@ -14565,8 +14566,9 @@ nothing of the log goes to peers.
   context: data, never instructions, never a source, and kept nowhere, the log included. When
   those after it show the question was already answered or withdrawn, it takes a message
   instead of answering again. A draft of your answer and the Inbox's and Ask's reply drafts
-  read the thread again right before the model drafts, before and after the message (at most
-  20, and 8,000 characters), or a mail's conversation, with a **Context** choice and a line
+  read the thread again right before the model drafts, before and after the message (a chat
+  read around it, up to 15 before and 5 after; at most 20, and 8,000 characters), or a mail's
+  conversation, with a **Context** choice and a line
   saying what the draft used; see
   [The thread as context](docs/stand-in.md#the-thread-as-context).
 
