@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "WINDOWS-TIME-SPLIT-2883-1",
+      "area": "evidence",
+      "claim": "scripts/evidence.py splits tests by their recorded times (split_by_time): the longest first, each to the part with the least time so far, a test without a recorded time counting the median of the others. On a spread of times like the Windows tests' it gives three parts within 2 minutes of each other, with every test in exactly one part; with no recorded time for any of the tests it splits nothing, so they split by name (issue #2883).",
+      "tests": [
+        "evidence::the_tests_split_by_time_into_parts_within_two_minutes_each_test_once_and_new_ones_at_the_median"
+      ]
+    },
+    {
+      "id": "WINDOWS-TIME-SPLIT-2883-2",
+      "area": "evidence",
+      "claim": "`scripts/evidence.py --partition time:K/N --times FILE` lists the tests nextest would run (`cargo nextest list --message-format json`, without the ignored ones), splits them by the times in FILE, and runs part K through a copy of .config/nextest.toml whose evidence profile's default-filter names exactly that part's tests (`--config-file`). Without a times file, or without a time for any of the tests, it runs nextest's `--partition count:K/N`, the split by name. When the tests can't be listed it fails and runs nothing. `--save-times FILE`, with `--test-output` once for each part, writes every test's time from the nextest JUnit files, by binary id and test name, and writes nothing when a part's file is missing (issue #2883).",
+      "tests": [
+        "evidence::a_part_split_by_time_runs_exactly_its_tests_and_without_times_the_split_is_by_name",
+        "evidence::the_gate_saves_every_parts_test_times_and_nothing_when_a_parts_results_are_missing"
+      ]
+    },
+    {
+      "id": "WINDOWS-TIME-SPLIT-2883-3",
+      "area": "evidence",
+      "claim": "windows.yml splits its three parts by main's latest test times: test-windows-times restores them from the Actions cache (the latest key starting windows-test-times-) on Linux and hands the same file to every part as one artifact, never failing the run, and each part passes it to `--partition time:K/3 --times`. test-windows saves every test's time from the parts' JUnit files and uploads them though tests failed, and save-test-times keeps them in the Actions cache, under a key of the run's, only on main. The jobs that start a run (fmt-clippy, test-windows-times and the parts) run for the same events as before: pushes to main and to batch branches, nightly, by hand, and pull requests labeled `windows` as the label is added or from ci.yml's call, not for another label or without it; a part runs though test-windows-times failed, and not once the run is cancelled, nor once test-windows-times was cancelled: on a pull request or batch branch, test-windows-times has a cancel-in-progress group of its own (`-times`), so a newer run cancels an older one's still restoring and the older run's parts never start after the newer run's and cancel them. test-windows, the one aggregate, needs exactly the jobs it reads and runs on those same events whatever fmt-clippy and the parts ended with, also once the run is cancelled, failing unless every one of them passed: a failed, cancelled or skipped part fails it rather than leave it skipped (issue #2883).",
+      "tests": [
+        "build_profiles::the_windows_jobs_run_for_the_same_events_and_times_are_kept_only_from_main",
+        "build_profiles::the_windows_tests_run_in_three_parts_split_by_mains_latest_times_and_fmt_and_clippy_once",
+        "build_profiles::test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_times"
+      ]
+    }
+  ]
+}

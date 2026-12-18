@@ -1,7 +1,8 @@
 //! The claims gate, scripts/evidence.py, refuses claims without an id of their own.
 
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// The Python the gate runs on: `python3` as CI runs it, else `python`.
 fn python() -> Option<&'static str> {
@@ -25,9 +26,10 @@ fn gate_with(files: &[(&str, &str)], args: &[&str]) -> Option<Output> {
 }
 
 /// A stand-in for cargo, run through PROOFKIN_CARGO: it logs its arguments to cargo-args.log,
-/// has nextest only when FAKE_NEXTEST is `installed`, writes junit.xml where nextest writes its
-/// JUnit file (and fails, as nextest does, when a test in it failed), and prints cargo-test.log
-/// for `cargo test`.
+/// has nextest only when FAKE_NEXTEST is `installed`, lists the tests in list.json for
+/// `nextest list` (and fails, as when they don't build, without it), writes junit.xml where
+/// nextest writes its JUnit file (and fails, as nextest does, when a test in it failed), and
+/// prints cargo-test.log for `cargo test`.
 const FAKE_CARGO: &str = r#"import os, shutil, sys
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
@@ -39,6 +41,14 @@ if args[:1] == ["nextest"]:
         sys.exit(101)
     if args[1:] == ["--version"]:
         print("cargo-nextest 0.9.100")
+        sys.exit(0)
+    if args[1:2] == ["list"]:
+        listing = os.path.join(here, "list.json")
+        if not os.path.exists(listing):
+            print("error: could not compile `proofkin`", file=sys.stderr)
+            sys.exit(101)
+        with open(listing) as saved:
+            sys.stdout.write(saved.read())
         sys.exit(0)
     junit = os.path.join(os.environ.get("CARGO_TARGET_DIR") or "target", "nextest", "evidence")
     os.makedirs(junit, exist_ok=True)
@@ -544,6 +554,313 @@ fn the_gate_runs_one_part_of_the_tests_with_nextest_and_leaves_the_claims_to_eve
         text.contains("cargo-nextest, which isn't installed"),
         "{text}"
     );
+}
+
+/// The tests in each part of a split by time, and each part's seconds.
+type Split = (Vec<Vec<(String, String)>>, Vec<f64>);
+
+/// The tests split_by_time in scripts/evidence.py puts in each of `parts` parts, and each part's
+/// seconds, for `tests` (binary id, name) with the recorded `times` (binary id, name, seconds):
+/// None when it splits nothing. None (and a note) when there is no Python.
+fn split_by_time(
+    tests: &[(&str, &str)],
+    times: &[(&str, &str, f64)],
+    parts: usize,
+) -> Option<Option<Split>> {
+    let Some(python) = python() else {
+        eprintln!("skipping: no python3 or python on PATH to run scripts/evidence.py");
+        return None;
+    };
+    let script = "import json, sys\n\
+                  sys.path.insert(0, sys.argv[1])\n\
+                  import evidence\n\
+                  given = json.load(sys.stdin)\n\
+                  tests = [tuple(test) for test in given['tests']]\n\
+                  times = {(b, n): s for b, n, s in given['times']}\n\
+                  print(json.dumps(evidence.split_by_time(tests, times, given['parts'])))\n";
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+    let given = serde_json::json!({"tests": tests, "times": times, "parts": parts});
+    let mut child = Command::new(python)
+        .arg("-c")
+        .arg(script)
+        .arg(&scripts)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(given.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(serde_json::from_slice(&out.stdout).unwrap())
+}
+
+/// Issue #2883: split_by_time, which splits the Windows tests by main's recorded times, gives
+/// parts within 2 minutes of each other on a spread of times like the Windows tests' (a few
+/// over 80 s, most under a second), puts every test in exactly one part, counts a test without
+/// a recorded time as the median of the others, and splits nothing when no test has a time,
+/// so the parts split by name.
+#[test]
+fn the_tests_split_by_time_into_parts_within_two_minutes_each_test_once_and_new_ones_at_the_median()
+{
+    // 900 tests, as many binaries' worth: a few slow, many quick, and 40 without a time.
+    let names: Vec<(String, String)> = (0..900)
+        .map(|i| (format!("proofkin::t{}", i % 7), format!("test_{i:03}")))
+        .collect();
+    let tests: Vec<(&str, &str)> = names
+        .iter()
+        .map(|(b, n)| (b.as_str(), n.as_str()))
+        .collect();
+    let mut seed: u64 = 2883;
+    let mut times = Vec::new();
+    for (i, (binary, name)) in tests.iter().enumerate() {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let draw = (seed >> 33) as f64 / (1u64 << 31) as f64;
+        let secs = match i % 100 {
+            0 | 1 => 80.0 + 58.0 * draw,
+            2..=11 => 5.0 + 25.0 * draw,
+            _ => 2.0 * draw,
+        };
+        if i % 23 != 5 {
+            times.push((*binary, *name, secs));
+        }
+    }
+    let Some(split) = split_by_time(&tests, &times, 3) else {
+        return;
+    };
+    let (groups, loads) = split.expect("a split by time");
+    assert_eq!(groups.len(), 3);
+    let mut each: Vec<(String, String)> = groups.concat();
+    each.sort();
+    let mut all = names.clone();
+    all.sort();
+    assert_eq!(each, all, "every test in exactly one part");
+
+    let mut known: Vec<f64> = times.iter().map(|(_, _, secs)| *secs).collect();
+    known.sort_by(f64::total_cmp);
+    let median = (known[(known.len() - 1) / 2] + known[known.len() / 2]) / 2.0;
+    for (group, load) in groups.iter().zip(&loads) {
+        let sum: f64 = group
+            .iter()
+            .map(|(b, n)| {
+                times
+                    .iter()
+                    .find(|(tb, tn, _)| tb == b && tn == n)
+                    .map_or(median, |(_, _, secs)| *secs)
+            })
+            .sum();
+        assert!((sum - load).abs() < 1e-6, "{sum} {load}");
+    }
+    let most = loads.iter().copied().fold(f64::MIN, f64::max);
+    let least = loads.iter().copied().fold(f64::MAX, f64::min);
+    assert!(most - least <= 120.0, "{loads:?}");
+
+    // a 10 s, b 20 s, c 30 s, and d new, at the median, 20 s: the longest first, each to the
+    // part with the least time so far. Counted as 0 s, d would join c.
+    let few = [("p", "a"), ("p", "b"), ("p", "c"), ("p", "d")];
+    let few_times = [("p", "a", 10.0), ("p", "b", 20.0), ("p", "c", 30.0)];
+    let (groups, loads) = split_by_time(&few, &few_times, 2).unwrap().unwrap();
+    let pair = |a: &str, b: &str| {
+        [a, b]
+            .map(|name| ("p".to_owned(), name.to_owned()))
+            .to_vec()
+    };
+    assert_eq!(groups, [pair("c", "a"), pair("b", "d")]);
+    assert_eq!(loads, [40.0, 40.0]);
+
+    // No recorded time for any of the tests, as before main's first run records them, or only
+    // for tests no longer there: no split by time.
+    assert_eq!(split_by_time(&few, &[], 2), Some(None));
+    assert_eq!(split_by_time(&few, &[("p", "gone", 5.0)], 2), Some(None));
+}
+
+/// The four tests of [`NEXTEST_JUNIT`] as `cargo nextest list --message-format json` lists them,
+/// with an ignored one, which no part runs.
+const NEXTEST_LIST: &str = r#"{"rust-build-meta": {}, "test-count": 5, "rust-suites": {
+  "proofkin": {"binary-id": "proofkin", "testcases": {
+    "shares::tests::a_share_is_listed": {"ignored": false, "filter-match": {"status": "matches"}}}},
+  "proofkin::bin/proofkin": {"binary-id": "proofkin::bin/proofkin", "testcases": {
+    "tests::parses_args": {"ignored": false, "filter-match": {"status": "matches"}}}},
+  "proofkin::agents": {"binary-id": "proofkin::agents", "testcases": {
+    "a_quick_one": {"ignored": false, "filter-match": {"status": "matches"}},
+    "a_slow_one": {"ignored": false, "filter-match": {"status": "matches"}},
+    "an_ignored_one": {"ignored": true,
+                       "filter-match": {"status": "mismatch", "reason": "ignored"}}}}
+}}"#;
+
+/// The times of [`NEXTEST_JUNIT`]'s tests as `--save-times` writes them.
+const SAVED_TIMES: &str = r#"{"tests": {
+  "proofkin": {"shares::tests::a_share_is_listed": 0.12},
+  "proofkin::agents": {"a_quick_one": 0.25, "a_slow_one": 38.5},
+  "proofkin::bin/proofkin": {"tests::parses_args": 0.01}}}"#;
+
+const NEXTEST_CONFIG: &str =
+    "[profile.evidence]\nfail-fast = false\n\n[profile.evidence.junit]\npath = \"junit.xml\"\n";
+
+/// Issue #2883: `--partition time:K/N --times FILE` lists the tests nextest would run and runs
+/// part K of their split by the times in FILE, through a copy of the nextest config whose
+/// evidence profile's default-filter names exactly that part's tests: the slow test alone in
+/// the first part, the two quickest together in the third. Without recorded times (no file, or
+/// none for these tests), it splits them by name, nextest's count:K/N. When the tests can't be
+/// listed, it fails and runs nothing.
+#[test]
+fn a_part_split_by_time_runs_exactly_its_tests_and_without_times_the_split_is_by_name() {
+    let run_args = "nextest run --locked --no-fail-fast --profile evidence --color never";
+    let list_args = "nextest list --locked --profile evidence --color never --message-format json";
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("junit.xml", FIRST_HALF_JUNIT),
+        ("list.json", NEXTEST_LIST),
+        ("times.json", SAVED_TIMES),
+        (".config/nextest.toml", NEXTEST_CONFIG),
+    ];
+    for (part, filter) in [
+        (1, "(binary_id(=proofkin::agents) & (test(=a_slow_one)))"),
+        (
+            3,
+            "(binary_id(=proofkin) & (test(=shares::tests::a_share_is_listed))) | \
+             (binary_id(=proofkin::bin/proofkin) & (test(=tests::parses_args)))",
+        ),
+    ] {
+        let spec = format!("time:{part}/3");
+        let args = ["--no-gates", "--partition", &spec, "--times", "times.json"];
+        let Some((out, repo)) = gate_in(&files, &args, Some(true)) else {
+            return;
+        };
+        let text = stdout(&out);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("4 tests split by time"), "{text}");
+        let config = repo
+            .path()
+            .join("target")
+            .join("evidence")
+            .join(format!("nextest-part-{part}-of-3.toml"));
+        let called = cargo_args(repo.path());
+        assert_eq!(called[..2], ["nextest --version", list_args], "{text}");
+        let given = called[2]
+            .strip_prefix(&format!("{run_args} --config-file "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            given.ends_with(&format!("nextest-part-{part}-of-3.toml")),
+            "{given}"
+        );
+        assert_eq!(called.len(), 3, "{text}");
+        let written = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert_eq!(
+            written,
+            NEXTEST_CONFIG.replace(
+                "[profile.evidence]\n",
+                &format!("[profile.evidence]\ndefault-filter = \"{filter}\"\n")
+            )
+        );
+    }
+
+    // No times file, or no time for any of these tests: by name, as before.
+    let gone = r#"{"tests": {"proofkin::gone": {"an_old_one": 5.0}}}"#;
+    for (times, lists) in [(None, false), (Some(gone), true)] {
+        let mut files = vec![
+            ("evidence/claims.json", FOUR_TESTS_CLAIM),
+            ("junit.xml", FIRST_HALF_JUNIT),
+            ("list.json", NEXTEST_LIST),
+        ];
+        files.extend(times.map(|times| ("times.json", times)));
+        let args = [
+            "--no-gates",
+            "--partition",
+            "time:2/3",
+            "--times",
+            "times.json",
+        ];
+        let (out, repo) = gate_in(&files, &args, Some(true)).unwrap();
+        let text = stdout(&out);
+        assert!(out.status.success(), "{text}");
+        let by_name = format!("{run_args} --partition count:2/3");
+        let expected: Vec<&str> = if lists {
+            vec!["nextest --version", list_args, &by_name]
+        } else {
+            vec!["nextest --version", &by_name]
+        };
+        assert_eq!(cargo_args(repo.path()), expected, "{text}");
+        assert!(text.contains("(count:2/3)"), "{text}");
+    }
+
+    // The tests don't build, so they can't be listed: the part fails without running.
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("junit.xml", FIRST_HALF_JUNIT),
+        ("times.json", SAVED_TIMES),
+    ];
+    let args = [
+        "--no-gates",
+        "--partition",
+        "time:1/3",
+        "--times",
+        "times.json",
+    ];
+    let (out, repo) = gate_in(&files, &args, Some(true)).unwrap();
+    let text = stdout(&out);
+    assert!(!out.status.success(), "{text}");
+    assert_eq!(
+        cargo_args(repo.path()),
+        ["nextest --version", list_args],
+        "{text}"
+    );
+    assert!(text.contains("could not compile"), "{text}");
+}
+
+/// Issue #2883: as test-windows runs it, `--save-times FILE` with every part's JUnit file
+/// writes each test's time to FILE, by nextest's binary ids and test names, which `--times`
+/// reads back. When a part's file is missing, it writes nothing, so a run that lost a part's
+/// results never becomes the latest times.
+#[test]
+fn the_gate_saves_every_parts_test_times_and_nothing_when_a_parts_results_are_missing() {
+    let args = [
+        "--no-gates",
+        "--test-output",
+        "part-1.xml",
+        "--test-output",
+        "part-2.xml",
+        "--save-times",
+        "target/test-times/windows.json",
+    ];
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("part-1.xml", FIRST_HALF_JUNIT),
+        ("part-2.xml", SECOND_HALF_JUNIT),
+    ];
+    let Some((out, repo)) = gate_in(&files, &args, None) else {
+        return;
+    };
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("saved the times of 4 tests"), "{text}");
+    let saved =
+        std::fs::read_to_string(repo.path().join("target/test-times/windows.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(SAVED_TIMES).unwrap();
+    assert_eq!(saved, expected);
+
+    let (out, repo) = gate_in(&files[..2], &args, None).unwrap();
+    let text = stdout(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("not saving the test times: part-2.xml has none"),
+        "{text}"
+    );
+    assert!(!repo.path().join("target/test-times").exists());
 }
 
 #[test]
