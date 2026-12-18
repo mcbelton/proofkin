@@ -22,8 +22,6 @@ use crate::agent::PeerInfo;
 use crate::github::{Repo, RepoStore};
 use crate::llm::LlmTask;
 use crate::profile::Profile;
-use crate::pulls::retry::PullRef;
-use crate::pulls::{LessonsRepair, PullRequestAsk};
 use crate::repo_lessons::{
     self, Answer, By, Candidate, LessonsPull, MergeMode, Misses, RepairAsk, RepairMode, Worker,
 };
@@ -668,48 +666,9 @@ impl repo_lessons::Workers for AgentWorkers {
             })?
             .name
             .clone();
-        let title = format!("Repair lessons pull request #{}", pull.number);
-        let ask = PullRequestAsk {
-            branch: pull.branch.clone(),
-            commit: head.to_owned(),
-            title: title.clone(),
-            signoffs: Vec::new(),
-            reviewers: Vec::new(),
-            // The boss updates it with its base itself, keeping its lines.
-            update_off: true,
-            comments_off: false,
-            ci_off: false,
-            ci_cancel_off: false,
-            draft: false,
-            labels: Vec::new(),
-            retry_profile: None,
-            takeover: None,
-            // The boss merges it as the repository's merge setting says, never the step.
-            boss_merges: false,
-            people: crate::pulls::approvals::PeopleAsk::Now,
-            requester_github: None,
-            copilot_review: false,
-            work_item: None,
-            supersedes: Vec::new(),
-            lessons: Some(Box::new(LessonsRepair {
-                pull: PullRef {
-                    number: pull.number,
-                    url: pull.url.clone(),
-                },
-                file: pull.file.clone(),
-                head: head.to_owned(),
-                round,
-                // Those it rejected left the pull request's lessons as it removed their lines.
-                lessons: pull.lessons.clone(),
-            })),
-        };
-        let prompt = format!(
-            "Repair lessons pull request {} on its branch {}: fix its failed checks and answer \
-             its review threads, changing only the Lessons section of {}, and adding no lesson",
-            pull.url, pull.branch, pull.file
-        );
+        let (ask, prompt) = repo_lessons::repair_request(pull, head, round);
         let mut llm = LlmTask::new(Provider::Copilot, prompt).in_share(folder);
-        llm.title = Some(title);
+        llm.title = Some(ask.title.clone());
         llm.pull_request = Some(Box::new(ask));
         // Its worker keeps a repair round running while the boss restarts, for it to rejoin
         // (#2848).
