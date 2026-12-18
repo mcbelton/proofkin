@@ -74,7 +74,11 @@ const ciChecks = (commit) => !ciOn(commit) ? [] : [running.includes(ciOn(commit)
 const ciState = (commit) => !ciOn(commit) ? undefined : running.includes(ciOn(commit)) ? "PENDING"
   : ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(ciOn(commit)) ? "SUCCESS" : "FAILURE";
 // The checks a test gives for `commit`: the boss's own list, or the list for its check head.
-const givenChecks = (commit) => boss && state.bossChecks ? state.bossChecks
+// With `state.bossChecksAfterCompare`, the boss's checks are those once it compared a ready head
+// with main, as when a check run was re-run right after the boss's check (#3042).
+const comparedOnce = () => prior.some((c) => c.op === "BossCompare");
+const givenChecks = (commit) => boss && state.bossChecksAfterCompare && comparedOnce()
+  ? state.bossChecksAfterCompare : boss && state.bossChecks ? state.bossChecks
   : state.checkHead === commit && state.checks ? state.checks : undefined;
 // The checks GitHub reports for `commit`: those the test gives, else the `ci` check; with
 // Proofkin's status when honored.
@@ -353,6 +357,11 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
     { encoding: "utf8" }).trim();
     const moved = git("commit-tree", "main^{tree}", "-p", "main", "-m", "Merged by hand");
     git("update-ref", "refs/heads/main", moved);
+  }
+  // With `state.mergedByHandAfterCheck`, its owner merges the pull request with the boss's account
+  // right after the boss's first compare that finds it up to date, before the boss merges it.
+  if (state.mergedByHandAfterCheck && behind === 0 && pullState(prior) !== "MERGED") {
+    record({ op: "Merged", variables: { head: match[1], byHand: true } });
   }
   record({ op: "BossCompare", variables: moves ? { head: match[1], behind, mainMoved: true }
     : { head: match[1], behind } });

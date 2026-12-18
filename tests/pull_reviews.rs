@@ -4268,6 +4268,120 @@ fn a_pull_request_whose_turn_passed_while_the_boss_checked_it_waits_for_its_turn
     );
 }
 
+/// Issue #3042: under the strict merge queue, CI runs again on the head right after the boss's
+/// check, so its check right before the merge waits for it; meanwhile the pull request loses its
+/// turn. That check stops at once, so the pull request now first isn't held up behind it: it
+/// waits for its turn again, and merges then.
+#[test]
+fn the_check_before_a_strict_merge_stops_waiting_for_ci_once_its_turn_passed() {
+    with_fake_gh(
+        "the_check_before_a_strict_merge_stops_waiting_for_ci_once_its_turn_passed",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossChecks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["bossChecksAfterCompare"] = ci_check("IN_PROGRESS", None);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says("1st in the merge queue for acme/app").await;
+            wait_for("the boss's check", || !f.calls("BossCompare").is_empty()).await;
+            boss_checks_again(&f, 2).await;
+            // While its check before the merge waits for CI, #5 takes the first place.
+            queue_other(&profile, 5, "first");
+            merge_queue::leave(&profile.merge_queue_path(), "boss-merge-test", &["ship"]).unwrap();
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge it out of turn"
+            );
+            f.state["bossChecksAfterCompare"] = Value::Null;
+            f.save();
+            unqueue_others(&profile, &["first"]);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3042: the strict merge queue was turned on while the boss waited for the CI of a pull
+/// request it merged off the queue. It doesn't merge it ahead of the queue: the pull request
+/// joins the queue's end, and merges in its turn.
+#[test]
+fn a_pull_request_checked_before_the_strict_queue_was_turned_on_joins_it_before_its_merge() {
+    with_fake_gh(
+        "a_pull_request_checked_before_the_strict_queue_was_turned_on_joins_it_before_its_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossChecks"] = ci_check("IN_PROGRESS", None);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Off);
+            queue_other(&profile, 5, "first");
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            boss_checks_again(&f, 2).await;
+            // While the boss waits for its checks, the strict merge queue is turned on.
+            f.queue_profile(PlanMergeQueue::Strict);
+            f.state["bossChecks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.save();
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            f.wait_polls(3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge it ahead of the queue"
+            );
+            unqueue_others(&profile, &["first"]);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Under the strict merge queue, its owner merged the pull request by hand with the boss's
+/// account after the boss's check, before the boss's first merge try. The boss finds it merged
+/// and doesn't record that merge as its own: no audit record, no comment.
+#[test]
+fn a_merge_by_hand_before_the_boss_tried_is_not_recorded_as_the_boss_merge() {
+    with_fake_gh(
+        "a_merge_by_hand_before_the_boss_tried_is_not_recorded_as_the_boss_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["mergedByHandAfterCheck"] = json!(true);
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(!f.calls("BossCompare").is_empty(), "the boss checked it");
+            assert!(
+                !f.calls("BossPullRequestUpdateComment").iter().any(|call| {
+                    call["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("merged this pull request for its owner")
+                }),
+                "the boss didn't comment on a merge it didn't make"
+            );
+            let audits = AuditLog::read(&profile.audit_path(), 10).unwrap_or_default();
+            assert!(audits.iter().all(|audit| !audit.is_automatic_merge()));
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Where the other plan's step `step` is in the merge queue for acme/app.
 fn place_of(profile: &Profile, step: &str) -> Option<String> {
     let entries = merge_queue::read(&profile.merge_queue_path());

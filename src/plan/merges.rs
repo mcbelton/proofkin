@@ -2490,6 +2490,10 @@ fn merge_retry_wait(wait: Duration) -> Duration {
         .map_or(wait, Duration::from_millis)
 }
 
+/// How often a pull request checked again before its merge looks whether it still has its turn
+/// (see [`MergeFor::has_turn`]).
+const TURN_POLL: Duration = Duration::from_secs(5);
+
 /// How long an adopted pull request checked again may wait for its host to compute its
 /// mergeability or finish its checks before the boss tries its merge again.
 const UNATTENDED_RECHECK: Duration = Duration::from_secs(120);
@@ -2604,11 +2608,14 @@ impl MergeFor<'_> {
     /// it again first if another merge moved the base branch meanwhile. Under the strict merge
     /// queue it checks it again right before each try, the first too (#3042): the line counts
     /// only the boss's own merges, and a person or another boss may have moved the base branch
-    /// since its check; and it merges only while it still has its turn in its merge queue. When
+    /// since its check; and it merges only while it still has its turn in its merge queue,
+    /// which a check waiting for CI gives up as soon as its turn passed. One merging off the
+    /// queue joins it once the strict merge queue is turned on. When
     /// GitHub's refusal passes, it tries again after each of [`MERGE_RETRY_WAITS`], checking
     /// the pull request again before each try as it did for the first; a try whose answer was
-    /// lost may have merged it, and the boss then records that merge once and doesn't merge
-    /// again. Any other refusal, or the last, is an error that says when GitHub refused and
+    /// lost may have merged it, and the boss then records that merge once, even if its turn
+    /// passed meanwhile, and doesn't merge again; a merge found before its first try isn't the
+    /// boss's. Any other refusal, or the last, is an error that says when GitHub refused and
     /// what it said. `without_ci`: the check that let it merge found no CI, and the checks
     /// the step's agent ran without CI decided (#1153).
     async fn merge(
@@ -2625,22 +2632,38 @@ impl MergeFor<'_> {
             turn = line.turn(seen) => turn,
         };
         let strict = matches!(recheck, Recheck::Ready { strict: true, .. });
+        let off_queue = matches!(recheck, Recheck::Ready { strict: false, .. });
         let mut tries = 0;
         loop {
-            if !self.has_turn() {
-                return Ok(MergeDone::NotTurn);
-            }
-            if tries > 0 || moved || strict {
+            let check = tries > 0 || moved || strict;
+            if check {
+                // A try whose answer was lost may have merged it: that merge is recorded even if
+                // its turn passed meanwhile. Before its first try, a merge isn't the boss's.
                 match self.creds.merged(self.slug, self.ready).await? {
-                    Some(true) => {
+                    Some(true) if tries > 0 => {
                         line.merged();
                         self.record(&id, without_ci).await;
                         return Ok(MergeDone::ByBoss);
                     }
-                    Some(false) => return Ok(MergeDone::ByOther),
+                    Some(_) => return Ok(MergeDone::ByOther),
                     None => {}
                 }
-                match self.recheck(recheck).await? {
+            }
+            if !self.has_turn(off_queue) {
+                return Ok(MergeDone::NotTurn);
+            }
+            if check {
+                // The check may wait for CI or the base branch's rules, while the others wait
+                // for the repository's turn: it stops once its place passed.
+                let checked = tokio::select! {
+                    biased;
+                    checked = self.recheck(recheck) => checked?,
+                    () = self.until_turn_lost(off_queue) => return Ok(MergeDone::NotTurn),
+                };
+                if !self.has_turn(off_queue) {
+                    return Ok(MergeDone::NotTurn);
+                }
+                match checked {
                     PlanMergeCheck::Ready(again) => (id, without_ci) = (again, false),
                     PlanMergeCheck::WithoutCi(again) => (id, without_ci) = (again, true),
                     PlanMergeCheck::Behind { base } => return Ok(MergeDone::Behind { base }),
@@ -2648,11 +2671,6 @@ impl MergeFor<'_> {
                         bail!("CI's `{check}` check was stuck in progress")
                     }
                     PlanMergeCheck::LabeledMissing(note) => bail!("{note}"),
-                }
-                // The check may have waited for CI or the base branch's rules: its turn may have
-                // passed meanwhile.
-                if !self.has_turn() {
-                    return Ok(MergeDone::NotTurn);
                 }
             }
             if self.held()? {
@@ -2851,11 +2869,31 @@ impl MergeFor<'_> {
         }
     }
 
-    /// Whether it still has the turn it took in its merge queue, if it took one (#3042).
-    fn has_turn(&self) -> bool {
-        self.turn
-            .as_ref()
-            .is_none_or(|turn| merge_queue::read_all(&turn.path).has_turn(&turn.run, self.step))
+    /// Whether it still has the turn it took in its merge queue, if it took one (#3042). One
+    /// that merges `off_queue` has none once the strict merge queue is turned on: it joins it.
+    fn has_turn(&self, off_queue: bool) -> bool {
+        match &self.turn {
+            Some(turn) => merge_queue::read_all(&turn.path).has_turn(&turn.run, self.step),
+            None if off_queue => !self.profile.reload().is_ok_and(|current| {
+                current.config.plan_merge == PlanMerge::Auto
+                    && current.config.plan_merge_queue == PlanMergeQueue::Strict
+            }),
+            None => true,
+        }
+    }
+
+    /// Resolves once it no longer has its turn (see [`Self::has_turn`]), looked at every few
+    /// seconds; never when it took none.
+    async fn until_turn_lost(&self, off_queue: bool) {
+        if self.turn.is_none() && !off_queue {
+            return std::future::pending().await;
+        }
+        loop {
+            tokio::time::sleep(merge_retry_wait(TURN_POLL)).await;
+            if !self.has_turn(off_queue) {
+                return;
+            }
+        }
     }
 
     /// Whether its repository's main started failing while the boss checked it, so the plan
