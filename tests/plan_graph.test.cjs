@@ -958,7 +958,7 @@ function waitsCases() {
     ci: "Waiting for CI for 7 min",
     person: "Needs you · waiting for a person for 25 min",
     merge: "Waiting to merge for 1 min",
-    "held-merge": "Merge held by you for 1 min: the boss merges it once the hold is released and CI is green",
+    "held-merge": "Needs you · merge held by you for 1 min: the boss merges it once the hold is released and CI is green",
     carol: "Waiting for carol's approval for 1 h 5 min",
     mine: "Needs you · waiting for your approval for 2 min",
     redo: "Waiting: it asks carol again once impl is redone (round 1 of 2)",
@@ -967,8 +967,9 @@ function waitsCases() {
     slot: "Waiting for a free slot on w4 for 2 min",
     checks: "Waiting for CI",
   });
-  // Each in its status: one that waits for its owner needs them, and a paused one is paused.
-  const statusOf = { person: "needs_you", mine: "needs_you", held: "paused" };
+  // Each in its status: one that waits for its owner, or for its held merge's release, needs
+  // them, and a paused one is paused.
+  const statusOf = { person: "needs_you", mine: "needs_you", "held-merge": "needs_you", held: "paused" };
   for (const t of waiting) {
     const status = statusOf[t.step] ?? "waiting";
     assert.equal(page.card(t.step).getAttribute("data-status"), status, `${t.step} is ${status}`);
