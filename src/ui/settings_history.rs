@@ -13,9 +13,9 @@ use super::peers::{ShellConsentNeeded, check_repo_grant, granted_shares, trust_e
 use super::{ApiError, AppState, ConfirmAsYou, bad_request, internal};
 use crate::inbox::actions::{builtin, handlers};
 use crate::profile::Profile;
-use crate::settings_history::{History, NotRestorable, Origin, Values};
+use crate::settings_history::{Change, History, NotRestorable, Origin};
 use crate::standin::StandIn;
-use crate::trust::{Own, PEER_SETTING, PeerSettings, needs_shell_consent};
+use crate::trust::{Own, PEER_SETTING, PeerSettings, TrustStore, needs_shell_consent};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,18 +36,44 @@ pub(super) async fn list(
 
 fn listed(profile: &Profile, only: Option<&str>) -> Result<Value, ApiError> {
     let history = History::load(&History::path(&profile.dir)).map_err(failed)?;
-    let current = current_values(profile).map_err(failed)?;
-    Ok(history.to_json(&current, only))
+    let standin = StandIn::load(&profile.standin_path()).map_err(failed)?;
+    let trust = profile.trust().map_err(failed)?;
+    let mut current = crate::standin::history::values(&standin);
+    current.extend(trust.setting_values());
+    current.extend(handlers::Handlers::load(profile).map_err(failed)?.values());
+    // A change that still holds is listed as not restorable all the same where its restore
+    // would be refused, saying why.
+    Ok(history.to_json_checked(&current, only, |setting, change| {
+        if let Some(kind) = setting
+            .strip_prefix("handler.")
+            .and_then(|rest| rest.strip_suffix(".policies"))
+        {
+            handlers::policies_restore_refused(kind, change)
+        } else if let Some(id) = setting.strip_prefix(PEER_SETTING) {
+            peer_restore_refused(&trust, id, change)
+        } else {
+            crate::standin::history::restore_refused(&standin, setting)
+        }
+    }))
 }
 
-/// What each setting the history records holds now.
-fn current_values(profile: &Profile) -> anyhow::Result<Values> {
-    let standin = StandIn::load(&profile.standin_path())?;
-    let mut values = crate::standin::history::values(&standin);
-    values.extend(profile.trust()?.setting_values());
-    values.extend(handlers::Handlers::load(profile)?.values());
-    Ok(values)
+/// Why restoring `change` of allowlisted peer `id`'s settings is refused though it still
+/// holds: it removed the peer, which takes its ticket or an invite, or another peer has the
+/// name it would get back.
+fn peer_restore_refused(trust: &TrustStore, id: &str, change: &Change) -> Option<String> {
+    if change.before.is_null() {
+        return None;
+    }
+    if change.after.is_null() {
+        return Some(NOT_ALLOWED.to_owned());
+    }
+    let peer: EndpointId = id.parse().ok()?;
+    let before: PeerSettings = serde_json::from_value(change.before.clone()).ok()?;
+    trust.settings_refused(&peer, &before)
 }
+
+const NOT_ALLOWED: &str =
+    "that peer is no longer on the allowlist: allow it again with its ticket or an invite";
 
 fn failed(e: anyhow::Error) -> ApiError {
     internal(format!("{e:#}"))
@@ -168,12 +194,7 @@ async fn restore_peer(
                 return Ok(false);
             };
             let Some(before) = trust.get(&peer).cloned() else {
-                return Err(NotRestorable::Refused(
-                    "that peer is no longer on the allowlist: allow it again with its ticket or \
-                     an invite"
-                        .to_owned(),
-                )
-                .into());
+                return Err(NotRestorable::Refused(NOT_ALLOWED.to_owned()).into());
             };
             let other = target.other_person;
             if target.can_delegate && needs_shell_consent(target.access, other) && !body.allow_shell

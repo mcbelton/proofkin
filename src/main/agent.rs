@@ -1110,7 +1110,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                         &peers,
                         &squads_now,
                         &skills,
-                        profile.config.plan_checks,
+                        &|folder| profile.config.plan_checks_in(folder),
                         None,
                     ));
                     problems.extend(clones.problems());

@@ -3410,6 +3410,22 @@ async function historyCases() {
   sandbox.settingsTick();
   await tick();
   assert.equal(reads(), 2, "only once");
+  // A read a card's change asked for that fails is tried again on the next tick, until it reads.
+  answer("GET /api/settings/history", () => {
+    throw Object.assign(new Error("unavailable"), { status: 503, body: { error: "unavailable" } });
+  });
+  answer("GET /api/inbox/actions", handlers);
+  await S.loadInboxHandlers();
+  sandbox.settingsTick();
+  await tick();
+  assert.equal(reads(), 3);
+  answer("GET /api/settings/history", () => history);
+  sandbox.settingsTick();
+  await tick();
+  assert.equal(reads(), 4, "tried again");
+  sandbox.settingsTick();
+  await tick();
+  assert.equal(reads(), 4, "only until it reads");
 
   // History… lists the setting's changes newest first, with what each changed: Restore previous
   // value only on the one that still holds; the other says why not.
@@ -3446,8 +3462,21 @@ async function historyCases() {
     return { keep: 20, settings: [restored] };
   });
   restore.focus();
+  // Its earlier policies do more than now: it asks first, naming what they do, and Cancel sends
+  // nothing.
+  const cancelled = await writes(async () => {
+    const asked = fire(restore, "click");
+    await tick();
+    assert.match(words($("#confirm-dialog")), /Restore the handler review's earlier policies\?.* at ask, not practice\./);
+    confirmWith(false);
+    await asked;
+  });
+  assert.deepEqual(cancelled, [], "Cancel sends nothing");
+  assert.equal(document.activeElement, restore);
   const hold = holdAnswers();
   const restoring = fire(restore, "click");
+  await tick();
+  confirmWith(true);
   await tick();
   assert.deepEqual([restore.textContent, restore.getAttribute("aria-disabled"), restore.disabled], ["Restoring…", "true", false]);
   assert.equal(document.activeElement, restore);
@@ -3528,6 +3557,24 @@ async function historyCases() {
   await asking;
   assert.deepEqual(plain(bodies), [{ setting: "peer.a1", change: 6, confirm: false }, { setting: "peer.a1", change: 6, confirm: true }]);
   assert.equal(words($("#settings-history-list").children[0].querySelector(".settings-history-who")), "Restored by you at 10:30 · web UI");
+  await fire($("#settings-history-close"), "click");
+
+  // Restoring a peer's addition removes it: it asks first, as Remove does, and Cancel sends
+  // nothing.
+  const added = { setting: "peer.b2", label: "Allowlist: bob", changes: [
+    change(10, today, "you", "web UI", null, { name: "bob", access: "read-only" }, { restorable: true })] };
+  history = { keep: 20, settings: [restored, ...standin, peer, added] };
+  await sandbox.openSettingsHistory("peer.b2", "bob's allowlist entry", $("#trust-list [data-history-open]"));
+  const removal = $("#settings-history-list").children[0].querySelector("[data-history-restore]");
+  removal.focus();
+  const kept = await writes(async () => {
+    const asked = fire(removal, "click");
+    await tick();
+    assert.match(words($("#confirm-dialog")), /Remove bob from the allowlist\?/);
+    confirmWith(false);
+    await asked;
+  });
+  assert.deepEqual(kept, [], "Cancel sends nothing");
   await fire($("#settings-history-close"), "click");
 }
 

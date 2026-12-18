@@ -15,13 +15,17 @@ const settingsHistory = { answer: null, stale: false, seen: new Map(), seq: 0, o
 
 /// Reads the history, then fills each card's last change and the dialog open. An agent before
 /// #2622 has none, and a read that fails keeps what loaded: the lines only add to the cards.
+/// A read a card's change asked for that fails is tried again on the page's next tick, unless
+/// the agent has no history.
 async function loadSettingsHistory() {
   const seq = ++settingsHistory.seq;
+  const wanted = settingsHistory.stale;
   settingsHistory.stale = false;
   let answer;
   try {
     answer = await api("/api/settings/history");
-  } catch {
+  } catch (error) {
+    if (seq === settingsHistory.seq && wanted && error?.status !== 404) settingsHistory.stale = true;
     return;
   }
   if (seq !== settingsHistory.seq) return;
@@ -204,10 +208,39 @@ function settingsHistoryGivesShell(item) {
   return item.setting.startsWith("peer.") && Boolean(before?.can_delegate && before.other_person && before.access === "full");
 }
 
+/// What restoring `item`, an Inbox handler's policies, raises: each action that would then do
+/// more than now, for other repositories or in a repository ("review at auto, not ask"), and
+/// its auto actions acting always, not only while you are away. Empty for any other setting.
+function settingsHistoryRaises(item) {
+  const kind = /^handler\.(.+)\.policies$/.exec(item.setting)?.[1];
+  const { before, after } = item.change;
+  if (!kind || !before || !after) return [];
+  const rank = (policy) => ["off", "practice", "ask", "auto"].indexOf(policy);
+  const policy = (a) => (typeof a === "string" ? a : a?.policy);
+  const repos = (a) => Object.fromEntries(Object.entries(a?.repos ?? {}).map(([r, p]) => [r.toLowerCase(), p]));
+  const raises = [];
+  const autoActs = (actions) => Object.values(actions ?? {}).some((a) => policy(a) === "auto" || Object.values(a?.repos ?? {}).includes("auto"));
+  for (const [action, back] of Object.entries(before.actions ?? {})) {
+    const now = after.actions?.[action];
+    const name = (typeof inboxAction === "function" ? inboxAction(action)?.name : null) ?? action;
+    if (rank(policy(back)) > rank(policy(now))) raises.push(`${name} at ${policy(back)}, not ${policy(now) ?? "off"}`);
+    const [was, is] = [repos(back), repos(now)];
+    for (const repo of new Set([...Object.keys(was), ...Object.keys(is)])) {
+      const [then, today] = [was[repo] ?? policy(back), is[repo] ?? policy(now)];
+      if (rank(then) > rank(today)) raises.push(`${name} in ${repo} at ${then}, not ${today ?? "off"}`);
+    }
+  }
+  if (before.auto === "always" && after.auto !== "always" && autoActs(before.actions)) {
+    raises.push("its auto actions acting always, not only while you are away");
+  }
+  return raises;
+}
+
 /// Restore previous value of `item`, from `button`: busy meanwhile ("Restoring…"); confirmed,
 /// as the allowlist's Change… is, where it lets another person's peer act as you or run shell
-/// commands. Done, the list and the cards show it; refused, the agent's words show in the
-/// dialog, and its list is read again.
+/// commands, as a handler's Reset is where it raises what its actions do, and as Remove is
+/// where it takes a peer off the allowlist. Done, the list and the cards show it; refused, the
+/// agent's words show in the dialog, and its list is read again.
 async function restoreSettingsHistory(item, button) {
   if (buttonBusy(button)) return;
   const error = $("#settings-history-error");
@@ -217,6 +250,20 @@ async function restoreSettingsHistory(item, button) {
     title: `Give ${item.change.before.name ?? "this peer"} full access again?`,
     body: "Its earlier settings give another person's peer full access: its tasks may run shell commands on this machine (in an offline sandbox).",
     confirm: "Restore full access",
+    irreversible: true,
+  }))) return;
+  const raises = settingsHistoryRaises(item);
+  if (raises.length && !(await confirmDialog({
+    title: `Restore the handler ${/^handler\.(.+)\.policies$/.exec(item.setting)[1]}'s earlier policies?`,
+    body: `They do more than its policies now: ${raises.join("; ")}.`,
+    confirm: "Restore policies",
+  }))) return;
+  const peerName = item.change.after?.name ?? "this peer";
+  if (item.setting.startsWith("peer.") && item.change.before == null && !(await confirmDialog({
+    title: `Remove ${peerName} from the allowlist?`,
+    body: `That change added ${peerName}: restoring it disconnects it, and it can no longer connect or run tasks here. You can add it again with its ticket.`,
+    confirm: "Remove peer",
+    danger: true,
     irreversible: true,
   }))) return;
   let answer;

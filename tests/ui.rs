@@ -28842,12 +28842,14 @@ impl Permissions for FixedGithub {
 /// changing a peer's folders to include one, needs the GitHub account the peer proved to
 /// read the repository, as a fake GitHub says: otherwise it is refused with why and the
 /// allowlist stays as it was. The owner's own peers aren't checked, and a peer whose
-/// account can only read gets the folder read-only, as the activity says.
+/// account can only read gets the folder read-only, as the activity says. Reset of a peer's
+/// folders (#2622) is checked the same way.
 #[tokio::test]
 async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account_can_read_it() {
     let home = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(home.path(), "alice").unwrap();
     let mut shares = ShareStore::with_data(home.path().join("data"));
+    let data = shares.get("data").unwrap().path.clone();
     std::fs::create_dir(home.path().join("app")).unwrap();
     let path = shares
         .add("app", &home.path().join("app"), Access::Full)
@@ -28982,6 +28984,30 @@ async fn the_api_shares_a_linked_repository_only_with_peers_whose_github_account
         ),
         "{said}"
     );
+
+    // Reset of a peer's folders gives it the data folder, checked the same way once that
+    // folder holds a linked repository, and a refusal keeps the folders it had.
+    let none = call("PUT", format!("/api/trust/{carol}"), grant(&[])).await;
+    assert_eq!(none.status, 200, "{}", none.body);
+    let mut repos = proofkin::github::RepoStore::load(&profile.repos_path()).unwrap();
+    repos.repos.push(proofkin::github::Repo {
+        name: "notes".into(),
+        slug: "acme/notes".into(),
+        host: "github.com".into(),
+        path: data.join("notes"),
+        branch: "main".into(),
+    });
+    repos.save(&profile.repos_path()).unwrap();
+    let reset = json!({ "setting": "shares" });
+    let refused = call("POST", format!("/api/trust/{carol}/reset"), reset).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "carol has proven no GitHub account to read acme/notes with, so it can't have folder \
+         data"
+    );
+    let trust = profile.trust().unwrap();
+    assert!(trust.get_by_name("carol").unwrap().shares.is_empty());
     agent.shutdown().await;
 }
 

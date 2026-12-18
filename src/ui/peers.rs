@@ -623,6 +623,16 @@ pub(super) async fn reset_peer_grant(
 ) -> Result<Json<Value>, ApiError> {
     let Json(body) = body.map_err(|error| bad_request(error.body_text()))?;
     let setting = body.setting;
+    // Its default folder may hold a linked repository: checked as Change… checks a grant.
+    let mut repo_notes = Vec::new();
+    if setting == crate::overrides::PeerSetting::Shares
+        && let Ok(peer) = id.parse::<iroh::EndpointId>()
+    {
+        let trust = s.profile_now().trust().map_err(internal)?;
+        let delegate = trust.get(&peer).is_some_and(|p| p.can_delegate);
+        let shares = granted_shares(&s, delegate, None)?;
+        repo_notes = check_repo_grant(&s, &peer, None, None, None, delegate, &shares).await?;
+    }
     let (peer, other) = s
         .edit_trust(
             |trust| {
@@ -642,13 +652,15 @@ pub(super) async fn reset_peer_grant(
             },
         )
         .map_err(trust_edit_error)?;
+    let mut words = grant_words(&peer);
+    words.extend(repo_notes);
     s.system(
         "info",
         format!(
             "Reset {} for {} to its default: {}",
             setting.name(),
             peer.name,
-            grant_words(&peer).join("; ")
+            words.join("; ")
         ),
     );
     s.broadcast_peers();

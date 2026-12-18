@@ -1538,11 +1538,29 @@ fn policies_of(handler: &Handler) -> Value {
     json!({ "actions": handler.actions, "auto": handler.auto })
 }
 
+/// Why restoring `change` of the policies of the handler of the kind `kind` is refused though
+/// it still holds: it added the handler (remove it instead), or removed it (add it again).
+pub fn policies_restore_refused(kind: &str, change: &settings_history::Change) -> Option<String> {
+    let kind = kind.trim();
+    if change.before.is_null() {
+        Some(format!(
+            "that change added the handler {kind:?}: remove it instead"
+        ))
+    } else if change.after.is_null() {
+        Some(format!(
+            "that change removed the handler {kind:?}: add it again instead"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Restores the change `id` of the policies of `profile`'s handler of the kind `kind`, by
 /// `origin` (#2622): sets the policies it had before back, checked as [`set`] checks a
 /// change, and records the restore as a change of its own. Refused, changing nothing, when
 /// the handler no longer has the policies that change set (see
-/// [`History::restorable`]), or that change added the handler: remove it instead.
+/// [`History::restorable`]), or that change added or removed the handler (see
+/// [`policies_restore_refused`]).
 pub fn restore_policies(
     profile: &Profile,
     kind: &str,
@@ -1559,11 +1577,7 @@ pub fn restore_policies(
         let change = history
             .restorable(&setting, id, &current)
             .map_err(|e| ("change", anyhow::Error::new(e)))?;
-        if change.before.is_null() {
-            let why = format!(
-                "that change added the handler {:?}: remove it instead",
-                kind.trim()
-            );
+        if let Some(why) = policies_restore_refused(kind, change) {
             return Err(("change", NotRestorable::Refused(why).into()));
         }
         let shape = "the earlier policies can't be read back";

@@ -756,7 +756,8 @@ function drawTrustList() {
   // An entry changed since it was drawn: its history is read again (#2622).
   if (typeof settingsHistoryWatch === "function") {
     settingsHistoryWatch("peer.", state.trusted.map((t) => [t.id, t.name, t.can_delegate, t.access, t.tasks_per_hour, t.shares,
-      t.m365, t.paused, t.own, t.other_person, t.machine_readings, t.github]));
+      t.m365, t.paused, t.own, t.other_person, t.machine_readings, t.github, t.can_upgrade, t.can_control, t.control_scope,
+      t.follow_ups]));
   }
   if (!state.trusted.length) {
     trust.append(el("li", { class: "empty", text: "Only allowlisted peers can connect to this agent." }));

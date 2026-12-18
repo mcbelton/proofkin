@@ -279,6 +279,17 @@ impl History {
     /// what it is and its changes, newest first, each with whether it can be restored now that
     /// the settings hold `current`, and why not.
     pub fn to_json(&self, current: &Values, only: Option<&str>) -> Value {
+        self.to_json_checked(current, only, |_, _| None)
+    }
+
+    /// [`History::to_json`], where `refused` says why a change of a setting that still holds
+    /// can't be restored all the same, as its store would refuse it.
+    pub fn to_json_checked(
+        &self,
+        current: &Values,
+        only: Option<&str>,
+        refused: impl Fn(&str, &Change) -> Option<String>,
+    ) -> Value {
         let settings: Vec<Value> = self
             .settings
             .iter()
@@ -289,7 +300,10 @@ impl History {
                     .iter()
                     .rev()
                     .map(|change| {
-                        let why_not = self.restorable(setting, change.id, now).err();
+                        let why_not = match self.restorable(setting, change.id, now) {
+                            Ok(change) => refused(setting, change),
+                            Err(why) => Some(why.to_string()),
+                        };
                         json!({
                             "id": change.id,
                             "at_ms": change.at_ms,
@@ -301,7 +315,7 @@ impl History {
                             "after": change.after,
                             "restores": change.restores,
                             "restorable": why_not.is_none(),
-                            "why_not": why_not.map(|why| why.to_string()),
+                            "why_not": why_not,
                         })
                     })
                     .collect();

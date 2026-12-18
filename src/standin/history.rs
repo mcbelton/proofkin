@@ -97,11 +97,8 @@ pub fn restore(profile: &Profile, setting: &str, id: u64, origin: Origin) -> Res
 fn set(profile: &Profile, standin: &mut StandIn, setting: &str, value: Value) -> Result<()> {
     if let Some(place) = setting.strip_prefix(BRIEF) {
         let brief = value.as_str().unwrap_or_default().to_owned();
-        let target = place_brief(standin, place).ok_or_else(|| {
-            NotRestorable::Refused(
-                "the stand-in no longer listens in that place: list it again first".to_owned(),
-            )
-        })?;
+        let target = place_brief(standin, place)
+            .ok_or_else(|| NotRestorable::Refused(NOT_LISTED.to_owned()))?;
         *target = brief;
         return Ok(());
     }
@@ -130,6 +127,31 @@ fn set(profile: &Profile, standin: &mut StandIn, setting: &str, value: Value) ->
         }
     }
     Ok(())
+}
+
+const NOT_LISTED: &str = "the stand-in no longer listens in that place: list it again first";
+
+/// Why a restore of the stand-in's setting `setting` would be refused now, though its change
+/// still holds: the place of a brief is no longer listed.
+pub fn restore_refused(standin: &StandIn, setting: &str) -> Option<String> {
+    let place = setting.strip_prefix(BRIEF)?;
+    (!lists_place(standin, place)).then(|| NOT_LISTED.to_owned())
+}
+
+/// Whether the stand-in still lists the place `place` (as [`values`] names it).
+fn lists_place(standin: &StandIn, place: &str) -> bool {
+    let Some((kind, id)) = place.split_once('.') else {
+        return false;
+    };
+    match kind {
+        "chat" => standin.chats.iter().any(|chat| chat.id == id),
+        "team" => standin.teams.iter().any(|team| team.id == id),
+        "channel" => standin
+            .channels
+            .iter()
+            .any(|channel| channel_key(channel) == place),
+        _ => false,
+    }
 }
 
 /// The brief of the place `place` (as [`values`] names it), if the stand-in still lists it.
@@ -261,6 +283,13 @@ mod tests {
             refused.to_string(),
             "the stand-in no longer listens in that place: list it again first"
         );
+        let standin = StandIn::load(&path).unwrap();
+        assert_eq!(
+            restore_refused(&standin, setting).as_deref(),
+            Some(NOT_LISTED),
+            "the history lists it as not restorable, saying why"
+        );
+        assert_eq!(restore_refused(&standin, "standin.label"), None);
         assert!(id < change.id);
     }
 }

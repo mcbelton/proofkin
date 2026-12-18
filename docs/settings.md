@@ -50,6 +50,12 @@ peer or automatic).
   changed again, an older entry has no Restore and says why. A restore made anyway, from an
   older page, is refused and changes nothing. A restore is a change of its own, so it can be
   restored in turn.
+- **Some restores are never offered, and the entry says why:** the change that added or removed
+  an Inbox handler (remove or add it instead), a place's brief once the stand-in no longer
+  listens there, and a peer's earlier name once another peer on the allowlist has it.
+- **A restore that gives more, or removes a peer, asks first:** earlier handler policies that
+  let it do more (say `auto` where it now practices), another person's peer getting full access
+  again, and restoring a peer's addition, which removes it from the allowlist.
 
 What the history records and shows is listed in
 [Trust, privacy and compliance](trust.md#settings-history-and-remote-access).

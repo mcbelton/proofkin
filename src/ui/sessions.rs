@@ -138,7 +138,8 @@ impl Auth {
     }
 
     /// Ends every session `ends` picks, at once: their next request is refused, and their
-    /// open live streams close. The names of the devices ended.
+    /// open live streams close. The names of the devices ended that [`Self::devices`] listed:
+    /// an expired session it picks goes too, but isn't named.
     fn end_where(&self, ends: impl Fn(&Session) -> bool) -> Result<Vec<String>> {
         let mut recent = self.recent.lock().unwrap();
         let _lock = FileLock::acquire(&self.path)?;
@@ -146,6 +147,12 @@ impl Auth {
         if ended.is_empty() {
             return Ok(Vec::new());
         }
+        let now = now_ns();
+        let names: Vec<String> = ended
+            .iter()
+            .filter(|entry| live(entry, &recent, now))
+            .map(Session::name)
+            .collect();
         for entry in &ended {
             recent.remove(&entry.sha256);
         }
@@ -153,7 +160,7 @@ impl Auth {
         drop(recent);
         self.ended
             .send_modify(|count| *count = count.wrapping_add(1));
-        Ok(ended.iter().map(Session::name).collect())
+        Ok(names)
     }
 
     /// The signed-in devices, the most recently seen first; `caller` (the hash of the
@@ -681,7 +688,8 @@ mod tests {
         assert!(!opens(&alice, &at_tunnel(&["alice"])), "12 hours old");
     }
 
-    /// A GitHub sign-in is listed with its account and host (#2622), until its 12 hours are up.
+    /// A GitHub sign-in is listed with its account and host (#2622), until its 12 hours are up;
+    /// Revoke all others then ends it without naming it, as the list no longer shows it.
     #[test]
     fn the_devices_list_says_which_github_account_signed_in_where_until_it_ends() {
         let home = tempfile::tempdir().unwrap();
@@ -704,6 +712,17 @@ mod tests {
         saved[0].created_ns = now_ns() - GITHUB_NS;
         write_atomic_private(&auth.path, &serde_json::to_vec(&saved).unwrap()).unwrap();
         assert_eq!(listed(), json!([]), "a GitHub sign-in 12 hours old is gone");
+
+        // Revoke all others names only the devices the list showed, and ends the expired
+        // sessions too.
+        auth.create(None, Some("Edge on Windows".to_owned()))
+            .unwrap();
+        let this = auth.create(None, None).unwrap();
+        let ended = auth.revoke_others(Some(&digest(&this))).unwrap();
+        assert_eq!(ended, ["Edge on Windows"], "not the expired GitHub sign-in");
+        let left = load(&auth.path).unwrap();
+        assert_eq!(left.len(), 1, "the expired one is ended too");
+        assert!(same_secret(&digest(&this), &left[0].sha256));
     }
 
     /// The first chunk of `res`'s body, or `None` if it ends first; within a second.

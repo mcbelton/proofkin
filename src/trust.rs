@@ -843,8 +843,12 @@ impl TrustStore {
 
     /// Gives allowlisted peer `id` the settings `settings` (see [`PeerSettings`]), as a
     /// restore from the settings history sets them back. Refused when it isn't on the
-    /// allowlist.
+    /// allowlist, or when another peer has their name now (see
+    /// [`TrustStore::settings_refused`]).
     pub fn set_peer_settings(&mut self, id: &EndpointId, settings: &PeerSettings) -> Result<()> {
+        if let Some(why) = self.settings_refused(id, settings) {
+            return Err(settings_history::NotRestorable::Refused(why).into());
+        }
         let peer = self
             .peers
             .iter_mut()
@@ -868,6 +872,21 @@ impl TrustStore {
         self.set_control_scope(id, settings.control_scope);
         self.set_devbox_wake(*id, settings.devbox_wake);
         Ok(())
+    }
+
+    /// Why allowlisted peer `id` can't be given `settings` back now, if it can't: another
+    /// peer on the allowlist has their name, and two entries of one name would make the
+    /// allowlist and the live one disagree.
+    pub fn settings_refused(&self, id: &EndpointId, settings: &PeerSettings) -> Option<String> {
+        self.peers
+            .iter()
+            .find(|p| &p.id != id && p.name == settings.name)
+            .map(|p| {
+                format!(
+                    "another peer on the allowlist is named {} now: rename it first",
+                    p.name
+                )
+            })
     }
 
     fn open_holds(&mut self) {
@@ -2581,6 +2600,39 @@ mod tests {
         assert_eq!(restored.after, changes[1].before);
         let (_, saved) = TrustStore::update(&path, |t| Ok(t.release(&id))).unwrap();
         assert_eq!(saved.get(&id).unwrap(), &carol);
+
+        // Its earlier name, which another peer took since, isn't set back: the allowlist
+        // would hold two entries of one name.
+        let renamed = TrustedPeer {
+            name: "cara".into(),
+            ..carol.clone()
+        };
+        TrustStore::update(&path, |t| {
+            t.allow(renamed.clone());
+            Ok(())
+        })
+        .unwrap();
+        TrustStore::update(&path, |t| {
+            t.allow(peer("carol"));
+            Ok(())
+        })
+        .unwrap();
+        let history = History::load(&History::path(dir.path())).unwrap();
+        let rename = history.changes(&setting).last().unwrap();
+        let before: PeerSettings = serde_json::from_value(rename.before.clone()).unwrap();
+        assert_eq!(before.name, "carol");
+        let refused = TrustStore::update(&path, |t| t.set_peer_settings(&id, &before));
+        let error = refused.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::settings_history::NotRestorable>(),
+                Some(crate::settings_history::NotRestorable::Refused(why)) if why.contains("named carol")
+            ),
+            "{error:#}"
+        );
+        let saved = TrustStore::load(&path).unwrap();
+        assert_eq!(saved.get(&id).unwrap().name, "cara");
+        assert_eq!(saved.peers.iter().filter(|p| p.name == "carol").count(), 1);
     }
 
     #[test]

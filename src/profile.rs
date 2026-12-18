@@ -1672,7 +1672,18 @@ impl Profile {
     }
 
     pub fn set_peer_paused(&self, peer: &str, paused: bool) -> Result<String> {
-        let (name, _) = self.update_trust(|trust| {
+        self.set_peer_paused_from(peer, paused, &crate::settings_history::Origin::automatic())
+    }
+
+    /// [`Profile::set_peer_paused`], recording the change in the settings history as made by
+    /// `origin`.
+    pub fn set_peer_paused_from(
+        &self,
+        peer: &str,
+        paused: bool,
+        origin: &crate::settings_history::Origin,
+    ) -> Result<String> {
+        let (name, _) = self.update_trust_from(origin, |trust| {
             let entry = trust
                 .peers
                 .iter_mut()

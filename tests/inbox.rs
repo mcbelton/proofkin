@@ -3079,5 +3079,29 @@ async fn the_settings_history_lists_a_handlers_changes_and_restores_only_the_las
     assert_eq!(changes[0]["after"]["actions"], practice);
     let handlers = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
     assert_eq!(handlers.body["handlers"][0]["actions"], practice);
+
+    // A change that removed the handler still holds, but is listed as not restorable, saying
+    // why, and its restore is refused: the handler is added again instead.
+    let removed = call(
+        port,
+        owner,
+        "DELETE",
+        "/api/inbox/actions/review",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    let listed = call(port, owner, "GET", history, Value::Null).await;
+    let removal = &listed.body["settings"][0]["changes"][0];
+    assert_eq!(removal["after"], Value::Null, "{}", listed.body);
+    assert_eq!(removal["restorable"], false);
+    assert_eq!(
+        removal["why_not"],
+        "that change removed the handler \"review\": add it again instead"
+    );
+    let again = json!({ "setting": "handler.review.policies", "change": removal["id"] });
+    let refused = call(port, owner, "POST", restore, again).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.body["error"], removal["why_not"]);
     agent.shutdown().await;
 }

@@ -345,7 +345,12 @@ pub(super) async fn change_peer_pause(
     }
     shared
         .agent
-        .set_peer_paused(&shared.info.profile, &id, body.paused)
+        .set_peer_paused_from(
+            &shared.info.profile,
+            &id,
+            body.paused,
+            &crate::settings_history::Origin::web_ui(),
+        )
         .map_err(internal)?;
     Ok(Json(json!({ "paused": body.paused })))
 }

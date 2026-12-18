@@ -409,7 +409,7 @@ pub(super) struct PeerStateArgs {
 async fn change_peer_state(args: PeerStateArgs, state: ControlState) -> Result<()> {
     let profile = Profile::open(&args.profile.name)?;
     if state == ControlState::Paused && !profile.is_running() {
-        let name = profile.set_peer_paused(&args.peer, true)?;
+        let name = profile.set_peer_paused_from(&args.peer, true, &Origin::cli())?;
         println!("{}", proofkin::agent::PauseSource::You.notice(&name, true));
         return Ok(());
     }
@@ -806,7 +806,8 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         PeersCommand::Online(args) => change_peer_state(args, ControlState::Online).await?,
         PeersCommand::Offline(args) => change_peer_state(args, ControlState::Offline).await?,
         PeersCommand::Resume { peer, profile } => {
-            let name = Profile::open(&profile.name)?.set_peer_paused(&peer, false)?;
+            let name =
+                Profile::open(&profile.name)?.set_peer_paused_from(&peer, false, &Origin::cli())?;
             println!("{}", proofkin::agent::PauseSource::You.notice(&name, false));
         }
         PeersCommand::Control {
@@ -956,7 +957,8 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
-            let said = proofkin::devbox_wake::set_waking(&profile, &peer, setting == Switch::On)?;
+            let on = setting == Switch::On;
+            let said = proofkin::devbox_wake::set_waking_from(&profile, &peer, on, &Origin::cli())?;
             println!("profile '{}': {said}", profile.name);
         }
         PeersCommand::Upgrade { peer, profile } => {

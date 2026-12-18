@@ -1606,9 +1606,11 @@ async fn run_standin_channel(command: StandinChannelCommand) -> Result<()> {
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
-            let removed = StandIn::update_channels(&profile.standin_path(), |standin| {
-                standin.remove_channel(&team, &channel)
-            })?;
+            let removed = StandIn::update_channels_from(
+                &profile.standin_path(),
+                &Origin::cli(),
+                |standin| standin.remove_channel(&team, &channel),
+            )?;
             println!(
                 "profile '{}': the stand-in no longer watches {}",
                 profile.name,
