@@ -65,7 +65,9 @@ section is the source.
   text, the thread around it and a failed job's log are untrusted. Each reaches a model only
   inside the external content envelope, as data, with its hidden characters stripped, never as
   the owner's own instructions. The status-question handler asks no model at all: its answer is
-  Proofkin's own words. A repository question is answered by a task on the repository's squad
+  Proofkin's own words, and names no private tool (not Proofkin, nor a plan's number, a run, a
+  step or a peer), which only the run's summary keeps for the owner. A repository question is
+  answered by a task on the repository's squad
   that only reads (`access=read`): its member runs its model read-only, with read tools only,
   no shell and no writes, whatever access the folder gives, and only a member whose release
   enforces that runs it. A change it returns anyway is refused, its patch deleted, and the

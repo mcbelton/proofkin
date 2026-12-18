@@ -706,7 +706,9 @@ async fn a_question_about_a_repository_turned_off_for_the_inbox_starts_no_answer
 /// Proofkin knows: widgets keeps its work items as its own issues, so it reads issue 42 on
 /// GitHub, open, and finds plan 7, going on, whose step works on it, with where each of its
 /// steps is. Its reply goes in the Teams thread it was asked in, at practice, and knows it all,
-/// so it says nothing of the owner answering.
+/// so it says nothing of the owner answering. The reply is outward text: it tells the work in
+/// plain words and names no private tool, not Proofkin, nor the plan's number, its run, its
+/// steps or its peer; the run's summary, which only Alice sees, keeps those.
 #[tokio::test]
 async fn a_status_question_on_a_work_item_answers_its_state_and_its_plans_steps_with_no_model() {
     let alice = alice();
@@ -753,10 +755,29 @@ async fn a_status_question_on_a_work_item_answers_its_state_and_its_plans_steps_
     assert_eq!(
         answer.text,
         format!(
-            "{}\n- work item 42, issue {WIDGETS}#42: It is open. Proofkin's plan 7 is going on: \
-             step `fix` is done, and step `ship` is running.",
+            "{}\n- work item 42, issue {WIDGETS}#42: It is open. Work on it is under way: of its \
+             2 steps, 1 is done and 1 is running.",
             status_question::ANSWER
         )
+    );
+    for private in [
+        "Proofkin",
+        "plan 7",
+        "20261201-090000-abcde",
+        "`fix`",
+        "`ship`",
+        "worker",
+    ] {
+        assert!(!answer.text.contains(private), "{private}: {}", answer.text);
+    }
+    assert!(
+        run.summary.ends_with(
+            ". The plans it told of, which its reply doesn't name: work item 42: plan 7 (run \
+             `20261201-090000-abcde`) is going on: step `fix` is done, and step `ship` is \
+             running."
+        ),
+        "{}",
+        run.summary
     );
     assert!(reply.made().is_empty(), "a practice reply makes nothing");
 }
@@ -812,8 +833,7 @@ async fn a_status_question_reads_work_items_in_the_project_the_repositorys_setti
     let other = told("43");
     assert!(
         other.contains(&format!(
-            "It isn't in the project where {APP} keeps its work items, where Proofkin reads \
-             them."
+            "It isn't in the project where {APP} keeps its work items, where I read them."
         )) && !other.contains("Closed"),
         "{lines:?}"
     );
@@ -908,9 +928,9 @@ async fn a_status_question_on_a_fix_answers_its_checks_and_release_and_says_what
         format!(
             "{}\n- pull request {WIDGETS}#7: It was merged on 2026-12-01. None is required, and \
              its checks passed: `build`. It shipped in release `v1.4.0`, published on \
-             2026-12-02. Proofkin's plan 5 ended: step `fix` is done, and step `ship` is done.\n\
-             - plan 12: Proofkin has no such plan of {WIDGETS} here.\n\nWhere Proofkin doesn't \
-             know, it doesn't guess: Alice Smith will answer that.",
+             2026-12-02. Work on it ended: both its steps are done.\n\
+             - the plan you asked about: I know of no such plan in {WIDGETS}.\n\nWhere I don't \
+             know, I don't guess: Alice Smith will answer that.",
             status_question::ANSWER
         )
     );
@@ -920,9 +940,8 @@ async fn a_status_question_on_a_fix_answers_its_checks_and_release_and_says_what
         run.proposals[0].text,
         format!(
             "{}\n- pull request {WIDGETS}#8: It was merged on 2026-12-01. None is required, and \
-             its checks passed: `build`. Proofkin can't tell which release it shipped in. No \
-             plan of Proofkin's here works on it.\n\nWhere Proofkin doesn't know, it doesn't \
-             guess: Alice Smith will answer that.",
+             its checks passed: `build`. I can't tell which release it shipped in. I know of no \
+             work on it.\n\nWhere I don't know, I don't guess: Alice Smith will answer that.",
             status_question::ANSWER
         )
     );
@@ -939,8 +958,8 @@ async fn a_status_question_on_a_fix_answers_its_checks_and_release_and_says_what
         run.proposals[0].text,
         format!(
             "{}\n- pull request {WIDGETS}#8: It was merged on 2026-12-01. None is required, and \
-             its checks passed: `build`. It isn't in a published release yet. No plan of \
-             Proofkin's here works on it.",
+             its checks passed: `build`. It isn't in a published release yet. I know of no work \
+             on it.",
             status_question::ANSWER
         )
     );

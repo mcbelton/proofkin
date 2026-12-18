@@ -1612,7 +1612,8 @@ item, a plan, a pull request or a release. Its actions are `reply` and `reply-ma
 `practice` until you change it, and it replies as a repository question does, with the AI
 label. The facts need no model: Proofkin takes them from what it already knows, the issue or
 work item, the plan that works on it and its steps, the pull request and its checks, and the
-release it shipped in. No model words the reply either: Proofkin writes it in its own words.
+release it shipped in. No model words the reply either: Proofkin writes it in its own words,
+and names no private tool in it (see below).
 
 **Build failures on your pull requests** (**build-failure**) handle a check that failed on a
 pull request you opened by hand, not a plan's, in a connected repository: a required check, or
@@ -1705,13 +1706,19 @@ it reads, with the repository's account:
   there is no such release;
 - Proofkin's plans, going on or saved on this agent, that work on it (they track it, a step
   names it, a step opened the pull request, or the handler started the plan for it), each with
-  where its steps are; or a plan you name by its number, of that repository.
+  where its steps are; or a plan the question names by its number, of that repository.
 
 It proposes one reply, where the question was last asked, in Teams or in mail, under your
-policy for replying there, with the AI label, starting "From what Proofkin knows now:" and a
-line for each thing, in Proofkin's own words, never in a title or other text from the host.
-Where it can't read something, or doesn't read such a thing yet, it says so and that you will
-answer that: it never guesses. A question with nothing it can answer is refused.
+policy for replying there, with the AI label, starting "From what I know now:" and a line for
+each thing, in Proofkin's own words, never in a title or other text from the host. The reply is
+outward text, so it names no private tool: not Proofkin, nor a plan's number (not even one the
+question named: that line is "the plan you asked about"), a run's ID, a step's ID or a peer. It
+tells the work in plain words, naming only what the asker can see: "Work on it is under way: of
+its 2 steps, 1 is done and 1 is running. It opened pull request github.com/o/r#7." The run's
+summary in the request's details, which only you see, keeps each plan it told of with its
+number, its run and where each step is. Where it can't read something, or doesn't read such a
+thing yet, it says so and that you will answer that: it never guesses. A question with nothing
+it can answer is refused.
 
 The build-failure handler's plan is drafted by Proofkin's own rules. Just before drafting, Proofkin reads the pull request
 again and plans only if the handler still takes it. The drafter gets a goal in Proofkin's own

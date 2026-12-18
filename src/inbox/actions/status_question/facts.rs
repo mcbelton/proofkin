@@ -1,8 +1,9 @@
 //! What the hosts say of what a status question asks about (see [`super::StatusQuestion`]):
 //! an issue's state, a pull request's, its checks and the release it shipped in, a release's,
 //! and a work item's state in Azure Boards, each read with its repository's account and told
-//! in Proofkin's own words, never in the host's text, such as a title. Where a read fails, or
-//! Proofkin doesn't read such a thing yet, what it tells says that it doesn't know.
+//! in Proofkin's own words, never in the host's text, such as a title, and in the first person,
+//! naming no private tool, Proofkin included. Where a read fails, or Proofkin doesn't read such
+//! a thing yet, what it tells says that it doesn't know.
 
 use serde_json::Value;
 
@@ -54,7 +55,7 @@ impl Told {
 async fn reach(about: &About<'_>, repo: &str) -> Result<Repository, Told> {
     Repository::reached(about.profile, about.gh, about.az, about.store, repo)
         .await
-        .map_err(|_| Told::unknown(format!("Proofkin can't read {repo} now.")))
+        .map_err(|_| Told::unknown(format!("I can't read {repo} now.")))
 }
 
 /// Whether GitHub's refusal `why` (see [`Repository::github_read`]) says the thing isn't there.
@@ -118,7 +119,7 @@ pub(super) async fn issue(about: &About<'_>, repo: &str, number: u64) -> Result<
         .github_read(&format!("repos/{slug}/issues/{number}"))
         .await?
     else {
-        return Ok(Told::unknown("GitHub didn't show it to Proofkin."));
+        return Ok(Told::unknown("GitHub didn't show it to me."));
     };
     if issue["pull_request"].is_object() {
         return pull_in(&repository, number).await;
@@ -149,7 +150,7 @@ pub(super) async fn pull(about: &About<'_>, repo: &str, number: u64) -> Result<T
 async fn pull_in(repository: &Repository, number: u64) -> Result<Told, String> {
     if !repository.on_github() {
         return Ok(Told::unknown(
-            "Proofkin doesn't read pull requests on Azure Repos for an answer yet.",
+            "I don't read pull requests on Azure Repos for an answer yet.",
         ));
     }
     let slug = &repository.repo().slug;
@@ -157,7 +158,7 @@ async fn pull_in(repository: &Repository, number: u64) -> Result<Told, String> {
         .github_read(&format!("repos/{slug}/pulls/{number}"))
         .await?
     else {
-        return Ok(Told::unknown("GitHub didn't show it to Proofkin."));
+        return Ok(Told::unknown("GitHub didn't show it to me."));
     };
     let merged = pull["merged"].as_bool() == Some(true) || pull["merged_at"].is_string();
     let mut told = if merged {
@@ -177,7 +178,7 @@ async fn pull_in(repository: &Repository, number: u64) -> Result<Told, String> {
         Ok(Checks::Passed(said)) => Told::known(sentence(&said)),
         Ok(Checks::Pending(said)) => Told::known(format!("Its checks aren't done: {said}.")),
         Ok(Checks::Failed(said)) => Told::known(format!("Its checks failed: {said}.")),
-        Err(_) => Told::unknown("Proofkin couldn't read its checks."),
+        Err(_) => Told::unknown("I couldn't read its checks."),
     });
     if merged {
         let sha = pull["merge_commit_sha"].as_str().unwrap_or_default();
@@ -193,7 +194,7 @@ async fn pull_in(repository: &Repository, number: u64) -> Result<Told, String> {
 /// isn't in one yet, once every release that could have it doesn't. A release since then whose
 /// tag can't be compared (see [`name_ok`]) leaves it unsure.
 async fn shipped(repository: &Repository, sha: &str, merged_at: &str) -> Result<Told, String> {
-    let unsure = || Told::unknown("Proofkin can't tell which release it shipped in.");
+    let unsure = || Told::unknown("I can't tell which release it shipped in.");
     if !commit_ok(sha) || merged_at.is_empty() {
         return Ok(unsure());
     }
@@ -248,7 +249,7 @@ async fn shipped(repository: &Repository, sha: &str, merged_at: &str) -> Result<
         }
         return Ok(
             Told::known(format!("It is in {kind} `{tag}`, published{day}.")).and(Told::unknown(
-                "Proofkin can't tell whether an earlier release has it.",
+                "I can't tell whether an earlier release has it.",
             )),
         );
     }
@@ -267,9 +268,7 @@ pub(super) async fn release(about: &About<'_>, repo: &str, version: &str) -> Res
         Err(told) => return Ok(told),
     };
     if !repository.on_github() {
-        return Ok(Told::unknown(
-            "Proofkin reads releases only on GitHub, for now.",
-        ));
+        return Ok(Told::unknown("I read releases only on GitHub, for now."));
     }
     let other = match version.strip_prefix(['v', 'V']) {
         Some(bare) => bare.to_owned(),
@@ -286,7 +285,7 @@ pub(super) async fn release(about: &About<'_>, repo: &str, version: &str) -> Res
         let release = match found {
             Ok(release) => release,
             Err(why) if not_found(&why) => continue,
-            Err(_) => return Ok(Told::unknown("GitHub didn't show it to Proofkin.")),
+            Err(_) => return Ok(Told::unknown("GitHub didn't show it to me.")),
         };
         return Ok(if release["draft"].as_bool() == Some(true) {
             Told::known(format!(
@@ -301,7 +300,7 @@ pub(super) async fn release(about: &About<'_>, repo: &str, version: &str) -> Res
         });
     }
     Ok(Told::known(format!(
-        "Proofkin found no release `{version}` of {repo} on GitHub."
+        "I found no release `{version}` of {repo} on GitHub."
     )))
 }
 
@@ -319,11 +318,10 @@ pub(super) async fn work_item(
         Ok(repository) => repository,
         Err(told) => return Ok(told),
     };
-    let unread = || Told::unknown("Proofkin couldn't read it in Azure Boards.");
+    let unread = || Told::unknown("I couldn't read it in Azure Boards.");
     if repository.on_github() {
         return Ok(Told::unknown(
-            "Proofkin reads Azure Boards work items only for a repository on Azure Repos, for \
-             now.",
+            "I read Azure Boards work items only for a repository on Azure Repos, for now.",
         ));
     }
     let Ok(azure) = repository.azure() else {
@@ -337,8 +335,8 @@ pub(super) async fn work_item(
         }) => {
             if !organization.eq_ignore_ascii_case(&azure.organization) {
                 return Ok(Told::unknown(format!(
-                    "{repo} keeps its work items in another organization, where Proofkin \
-                     doesn't read them yet."
+                    "{repo} keeps its work items in another organization, where I don't read \
+                     them yet."
                 )));
             }
             project
@@ -347,7 +345,7 @@ pub(super) async fn work_item(
     };
     if organization.is_some_and(|org| !org.eq_ignore_ascii_case(&azure.organization)) {
         return Ok(Told::unknown(format!(
-            "It isn't in the organization of {repo}, where Proofkin reads work items."
+            "It isn't in the organization of {repo}, where I read work items."
         )));
     }
     let (named, org) = (
@@ -370,8 +368,7 @@ pub(super) async fn work_item(
     let project = fields["System.TeamProject"].as_str().unwrap_or_default();
     if !project.eq_ignore_ascii_case(&kept_in) {
         return Ok(Told::unknown(format!(
-            "It isn't in the project where {repo} keeps its work items, where Proofkin reads \
-             them."
+            "It isn't in the project where {repo} keeps its work items, where I read them."
         )));
     }
     let state = fields["System.State"].as_str().unwrap_or_default();

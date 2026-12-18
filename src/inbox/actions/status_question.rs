@@ -13,11 +13,13 @@
 //! and acts on its own only while the owner is away (see [`super::limits`]).
 //!
 //! It answers from what Proofkin knows, and asks no model (see [`StatusQuestion::gather`]): the
-//! issue or work item and its state, each plan of Proofkin's that works on it and where its
-//! steps are, the pull request with its checks and the release it shipped in, read from their
-//! hosts with the repository's account (see [`facts`]) and from this agent's runs (see
-//! [`plans`]), in Proofkin's own words. What it doesn't know, it says so, and that the owner
-//! will answer: it never guesses.
+//! issue or work item and its state, the work Proofkin's plans do on it and where their steps
+//! are, the pull request with its checks and the release it shipped in, read from their hosts
+//! with the repository's account (see [`facts`]) and from this agent's runs (see [`plans`]), in
+//! Proofkin's own words. Its answer is outward text, so it names no private tool: not Proofkin,
+//! nor a plan's number, a run's ID, a step's ID or a peer; it tells the work in plain words, and
+//! the run's summary, which only the owner sees, keeps the plans, runs and steps it told of.
+//! What it doesn't know, it says so, and that the owner will answer: it never guesses.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -55,7 +57,7 @@ pub const ACTIONS: &[ActionKind] = &[ActionKind::Reply, ActionKind::ReplyMail];
 /// The most subjects a run takes.
 pub const MAX_SUBJECTS: usize = 5;
 /// How its answer starts.
-pub const ANSWER: &str = "From what Proofkin knows now:";
+pub const ANSWER: &str = "From what I know now:";
 
 /// What kind of thing a question names by its number alone (see [`Subject::Numbered`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +223,16 @@ fn label(subject: &Subject, what: &Ref) -> String {
     }
 }
 
+/// How an answer names the `nth` (from 1) of the `of` plans a question asks about: never by
+/// its number, which is Proofkin's own.
+fn plan_label(nth: usize, of: usize) -> String {
+    const NTH: [&str; MAX_SUBJECTS] = ["first", "second", "third", "fourth", "fifth"];
+    match NTH.get(nth.wrapping_sub(1)) {
+        Some(nth) if of > 1 => format!("the {nth} plan you asked about"),
+        _ => "the plan you asked about".to_owned(),
+    }
+}
+
 /// A run that acts on nothing: it is refused, and no model is asked.
 fn nothing() -> Gathered {
     Gathered::Read {
@@ -234,14 +246,15 @@ pub struct StatusQuestion;
 
 impl StatusQuestion {
     /// What Proofkin knows of `what`, asked about in the repository `repo` (`host/slug`), with
-    /// the plans `known`: what its host says, then what Proofkin's plans do of it. An `Err` is a
-    /// read that failed for now: the run is retried later.
+    /// the plans `known`: what its host says, then the work Proofkin's plans do on it; with
+    /// what the owner's record keeps of those plans (see [`plans::Said`]). An `Err` is a read
+    /// that failed for now: the run is retried later.
     async fn told(
         about: &About<'_>,
         repo: &str,
         what: &Ref,
         known: &[plans::Seen],
-    ) -> Result<Told, String> {
+    ) -> Result<(Told, Vec<String>), String> {
         let host = match what {
             Ref::Issue { repo: at, number } => facts::issue(about, at, *number).await?,
             Ref::PullRequest { repo: at, number } => facts::pull(about, at, *number).await?,
@@ -250,7 +263,8 @@ impl StatusQuestion {
             }
             Ref::Repository { .. } => Told::default(),
         };
-        Ok(host.and(Told::known(plans::of(about.profile, known, what))))
+        let said = plans::of(about.profile, known, what, repo);
+        Ok((host.and(Told::known(said.told)), said.kept))
     }
 }
 
@@ -359,32 +373,47 @@ impl BuiltIn for StatusQuestion {
             return Ok(nothing());
         }
         let known = plans::known(about.profile);
+        let plans_asked = asked
+            .iter()
+            .filter(|(subject, _)| matches!(subject, Subject::Plan(_)))
+            .count();
+        let mut plan_asked = 0;
         let mut lines = Vec::new();
+        let mut kept = Vec::new();
         let mut unknown = false;
         for (subject, what) in &asked {
-            let (named, told) = match (subject, what) {
-                (_, Some(what)) => (
-                    label(subject, what),
-                    Self::told(about, repo, what, &known).await?,
-                ),
-                (Subject::Plan(id), None) => (
-                    subject.to_string(),
-                    match plans::named(about.profile, &known, id, repo) {
-                        Some(said) => Told::known(said),
-                        None => Told::unknown(format!("Proofkin has no such plan of {repo} here.")),
-                    },
-                ),
+            let (named, told, plans) = match (subject, what) {
+                (_, Some(what)) => {
+                    let (told, plans) = Self::told(about, repo, what, &known).await?;
+                    (label(subject, what), told, plans)
+                }
+                (Subject::Plan(id), None) => {
+                    plan_asked += 1;
+                    let (told, plans) = match plans::named(about.profile, &known, id, repo) {
+                        Some(said) => (Told::known(said.told), said.kept),
+                        None => (
+                            Told::unknown(format!("I know of no such plan in {repo}.")),
+                            Vec::new(),
+                        ),
+                    };
+                    (plan_label(plan_asked, plans_asked), told, plans)
+                }
                 (Subject::Release(version), None) => (
                     subject.to_string(),
                     facts::release(about, repo, version).await?,
+                    Vec::new(),
                 ),
                 (_, None) => (
                     subject.to_string(),
-                    Told::unknown(format!("Proofkin can't tell which one of {repo} it is.")),
+                    Told::unknown(format!("I can't tell which one of {repo} it is.")),
+                    Vec::new(),
                 ),
             };
             unknown |= told.unknown;
             lines.push(format!("- {named}: {}", told.said.join(" ")));
+            if !plans.is_empty() {
+                kept.push(format!("{subject}: {}", plans.join(" ")));
+            }
         }
         let mut text = format!("{ANSWER}\n{}", lines.join("\n"));
         let mut summary = format!(
@@ -397,9 +426,15 @@ impl BuiltIn for StatusQuestion {
         if unknown {
             let owner = about.profile.display_name();
             text.push_str(&format!(
-                "\n\nWhere Proofkin doesn't know, it doesn't guess: {owner} will answer that."
+                "\n\nWhere I don't know, I don't guess: {owner} will answer that."
             ));
             summary.push_str(", and said what it doesn't know");
+        }
+        if !kept.is_empty() {
+            summary.push_str(&format!(
+                ". The plans it told of, which its reply doesn't name: {}",
+                kept.join(" ")
+            ));
         }
         Ok(Gathered::Ruled(Ruled {
             replies: vec![ReplyTo {
