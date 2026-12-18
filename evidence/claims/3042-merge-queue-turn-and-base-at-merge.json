@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-QUEUE-BASE-AT-MERGE-3042",
+      "area": "pull-requests",
+      "claim": "Under the strict merge queue, the boss checks again that a pull request contains main's current commit right before each merge try, the first too. When someone else merged into main after the boss's check and before its merge, the boss doesn't merge the head tested on the older main: its agent merges main in, the pull request keeps its first place, and the boss merges the new head once its CI passed.",
+      "tests": [
+        "pull_reviews::main_moving_after_the_strict_check_gets_the_pull_request_updated_before_its_merge"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-TURN-AT-MERGE-3042",
+      "area": "pull-requests",
+      "claim": "Under the strict merge queue, the boss merges a pull request only while it still has its turn in its repository's queue. When it lost its turn while the boss checked it and another pull request is first, the boss doesn't merge it out of turn: it waits for its turn again, joining at the end of the queue if it left it, and the boss merges it once its turn comes.",
+      "tests": [
+        "pull_reviews::a_pull_request_whose_turn_passed_while_the_boss_checked_it_waits_for_its_turn_again"
+      ]
+    }
+  ]
+}

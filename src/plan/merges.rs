@@ -456,19 +456,23 @@ enum AttemptKind {
     /// Just before its merge, the ready head (this one) was found held while its repository's
     /// main is failing (#1879): not a merge attempt, the plan holds it.
     Held(String),
+    /// Just before its merge, the ready head (this one) no longer had its turn in its merge
+    /// queue (#3042): not a merge attempt, it waits for its turn again.
+    NotTurn(String),
 }
 
 /// What [`try_merge`] did: it merged, found the head behind its base, re-ran the job of
 /// check `check`, stuck in progress (#1623), stopped waiting for the checks the step's
-/// labels start (#1646), or found it held while main is failing (#1879). `Merged` too when
-/// its pull request was merged meanwhile, and `Closed` when it was closed without a merge
-/// (#2805).
+/// labels start (#1646), found it held while main is failing (#1879), or found its turn in
+/// its merge queue gone (#3042). `Merged` too when its pull request was merged meanwhile, and
+/// `Closed` when it was closed without a merge (#2805).
 enum MergeOutcome {
     Merged,
     Behind { base: String },
     Reran { check: String },
     LabeledMissing { note: String },
     Held,
+    NotTurn,
     Closed,
 }
 
@@ -1106,6 +1110,16 @@ impl Merges {
             pull.checking = true;
             let sent = pull.sent.clone();
             let github_queue = pull.github_queue.clone();
+            // It took its turn in its merge queue: it merges only while it still has it.
+            let turn = self
+                .queue
+                .path
+                .clone()
+                .filter(|_| strict && self.queue.contains(&step))
+                .map(|path| QueueTurn {
+                    path,
+                    run: self.queue.run.clone(),
+                });
             self.jobs.spawn(async move {
                 let result = try_merge(
                     &agent,
@@ -1118,6 +1132,7 @@ impl Merges {
                     &limits,
                     labeled_waited,
                     strict,
+                    turn,
                     released,
                     stopped,
                     cancelled,
@@ -1131,6 +1146,7 @@ impl Merges {
                         (AttemptKind::Merge(ready.head), CLOSED_UNMERGED.to_owned())
                     }
                     Ok(MergeOutcome::Held) => (AttemptKind::Held(ready.head), String::new()),
+                    Ok(MergeOutcome::NotTurn) => (AttemptKind::NotTurn(ready.head), String::new()),
                     Ok(MergeOutcome::Behind { base }) => (
                         AttemptKind::Behind {
                             head: ready.head,
@@ -1477,6 +1493,13 @@ impl Merges {
             }
             AttemptKind::Held(head) => {
                 // Not a merge attempt: the plan holds it while main is failing (#1879).
+                pull.sent.merge_attempts.remove(&head);
+                keep(ctx, &step, &pull.sent);
+                false
+            }
+            AttemptKind::NotTurn(head) => {
+                // Not a merge attempt: it waits for its turn again, and joins at the end if it
+                // left its merge queue meanwhile (#3042).
                 pull.sent.merge_attempts.remove(&head);
                 keep(ctx, &step, &pull.sent);
                 false
@@ -2156,6 +2179,7 @@ async fn try_merge(
     limits: &CheckLimits,
     labeled_waited: bool,
     strict: bool,
+    turn: Option<QueueTurn>,
     released: Option<u64>,
     stopped: RunCancellation,
     cancelled: RunCancellation,
@@ -2174,6 +2198,7 @@ async fn try_merge(
         limits,
         labeled_waited,
         strict,
+        turn,
         released,
         stopped.clone(),
         cancelled.clone(),
@@ -2216,6 +2241,7 @@ async fn merge_ready(
     limits: &CheckLimits,
     labeled_waited: bool,
     strict: bool,
+    turn: Option<QueueTurn>,
     released: Option<u64>,
     stopped: RunCancellation,
     cancelled: RunCancellation,
@@ -2293,6 +2319,7 @@ async fn merge_ready(
         started,
         released,
         github_queue: Some(github_queue),
+        turn,
     };
     let recheck = Recheck::Ready {
         host: &host,
@@ -2304,6 +2331,7 @@ async fn merge_ready(
     match merge.merge(id, without_ci, &recheck, &line, seen).await? {
         MergeDone::Behind { base } => Ok(MergeOutcome::Behind { base }),
         MergeDone::Held => Ok(MergeOutcome::Held),
+        MergeDone::NotTurn => Ok(MergeOutcome::NotTurn),
         MergeDone::ByBoss | MergeDone::ByOther => Ok(MergeOutcome::Merged),
     }
 }
@@ -2462,6 +2490,10 @@ fn merge_retry_wait(wait: Duration) -> Duration {
         .map_or(wait, Duration::from_millis)
 }
 
+/// How often a pull request checked again before its merge looks whether it still has its turn
+/// (see [`MergeFor::has_turn`]).
+const TURN_POLL: Duration = Duration::from_secs(5);
+
 /// How long an adopted pull request checked again may wait for its host to compute its
 /// mergeability or finish its checks before the boss tries its merge again.
 const UNATTENDED_RECHECK: Duration = Duration::from_secs(120);
@@ -2538,6 +2570,15 @@ enum MergeDone {
     Behind { base: String },
     /// Its repository's main started failing meanwhile: it is held (#1879).
     Held,
+    /// It no longer has its turn in its merge queue (#3042): it waits for it again.
+    NotTurn,
+}
+
+/// Where a pull request took its turn alone in its repository's merge queue: the queues' file
+/// and its run's key there (see [`merge_queue::Queues::has_turn`]).
+struct QueueTurn {
+    path: PathBuf,
+    run: String,
 }
 
 /// A pull request the boss merges for its owner, and where it says so.
@@ -2558,15 +2599,23 @@ struct MergeFor<'a> {
     released: Option<u64>,
     /// Where its card says it is in GitHub's merge queue, if it has a card (#2496).
     github_queue: Option<GithubQueue>,
+    /// Its turn in its repository's merge queue, if it took one (#3042).
+    turn: Option<QueueTurn>,
 }
 
 impl MergeFor<'_> {
     /// Merges the pull request once it is the repository's turn (see [`RepoLine`]), checking
-    /// it again first if another merge moved the base branch meanwhile. When GitHub's
-    /// refusal passes, it tries again after each of [`MERGE_RETRY_WAITS`], checking the pull
-    /// request again before each try as it did for the first; a try whose answer was lost
-    /// may have merged it, and the boss then records that merge once and doesn't merge
-    /// again. Any other refusal, or the last, is an error that says when GitHub refused and
+    /// it again first if another merge moved the base branch meanwhile. Under the strict merge
+    /// queue it checks it again right before each try, the first too (#3042): the line counts
+    /// only the boss's own merges, and a person or another boss may have moved the base branch
+    /// since its check; and it merges only while it still has its turn in its merge queue,
+    /// which a check waiting for CI gives up as soon as its turn passed. One merging off the
+    /// queue joins it once the strict merge queue is turned on. When
+    /// GitHub's refusal passes, it tries again after each of [`MERGE_RETRY_WAITS`], checking
+    /// the pull request again before each try as it did for the first; a try whose answer was
+    /// lost may have merged it, and the boss then records that merge once, even if its turn
+    /// passed meanwhile, and doesn't merge again; a merge found before its first try isn't the
+    /// boss's. Any other refusal, or the last, is an error that says when GitHub refused and
     /// what it said. `without_ci`: the check that let it merge found no CI, and the checks
     /// the step's agent ran without CI decided (#1153).
     async fn merge(
@@ -2582,19 +2631,39 @@ impl MergeFor<'_> {
             why = self.until_stopped() => bail!("{why}"),
             turn = line.turn(seen) => turn,
         };
+        let strict = matches!(recheck, Recheck::Ready { strict: true, .. });
+        let off_queue = matches!(recheck, Recheck::Ready { strict: false, .. });
         let mut tries = 0;
         loop {
-            if tries > 0 || moved {
+            let check = tries > 0 || moved || strict;
+            if check {
+                // A try whose answer was lost may have merged it: that merge is recorded even if
+                // its turn passed meanwhile. Before its first try, a merge isn't the boss's.
                 match self.creds.merged(self.slug, self.ready).await? {
-                    Some(true) => {
+                    Some(true) if tries > 0 => {
                         line.merged();
                         self.record(&id, without_ci).await;
                         return Ok(MergeDone::ByBoss);
                     }
-                    Some(false) => return Ok(MergeDone::ByOther),
+                    Some(_) => return Ok(MergeDone::ByOther),
                     None => {}
                 }
-                match self.recheck(recheck).await? {
+            }
+            if !self.has_turn(off_queue) {
+                return Ok(MergeDone::NotTurn);
+            }
+            if check {
+                // The check may wait for CI or the base branch's rules, while the others wait
+                // for the repository's turn: it stops once its place passed.
+                let checked = tokio::select! {
+                    biased;
+                    checked = self.recheck(recheck) => checked?,
+                    () = self.until_turn_lost(off_queue) => return Ok(MergeDone::NotTurn),
+                };
+                if !self.has_turn(off_queue) {
+                    return Ok(MergeDone::NotTurn);
+                }
+                match checked {
                     PlanMergeCheck::Ready(again) => (id, without_ci) = (again, false),
                     PlanMergeCheck::WithoutCi(again) => (id, without_ci) = (again, true),
                     PlanMergeCheck::Behind { base } => return Ok(MergeDone::Behind { base }),
@@ -2800,6 +2869,33 @@ impl MergeFor<'_> {
         }
     }
 
+    /// Whether it still has the turn it took in its merge queue, if it took one (#3042). One
+    /// that merges `off_queue` has none once the strict merge queue is turned on: it joins it.
+    fn has_turn(&self, off_queue: bool) -> bool {
+        match &self.turn {
+            Some(turn) => merge_queue::read_all(&turn.path).has_turn(&turn.run, self.step),
+            None if off_queue => !self.profile.reload().is_ok_and(|current| {
+                current.config.plan_merge == PlanMerge::Auto
+                    && current.config.plan_merge_queue == PlanMergeQueue::Strict
+            }),
+            None => true,
+        }
+    }
+
+    /// Resolves once it no longer has its turn (see [`Self::has_turn`]), looked at every few
+    /// seconds; never when it took none.
+    async fn until_turn_lost(&self, off_queue: bool) {
+        if self.turn.is_none() && !off_queue {
+            return std::future::pending().await;
+        }
+        loop {
+            tokio::time::sleep(merge_retry_wait(TURN_POLL)).await;
+            if !self.has_turn(off_queue) {
+                return;
+            }
+        }
+    }
+
     /// Whether its repository's main started failing while the boss checked it, so the plan
     /// holds it (#1879, see [`main_failing`]).
     fn held(&self) -> Result<bool> {
@@ -2970,6 +3066,7 @@ async fn record_batch_merge(
         started: SystemTime::now(),
         released: None,
         github_queue: None,
+        turn: None,
     };
     merge.record(&outcome.id, false).await;
 }
@@ -3552,6 +3649,7 @@ pub(super) async fn watch_without_peer(
                         started,
                         released: ctx.pauses.merged_anyway(&step.id),
                         github_queue: None,
+                        turn: None,
                     };
                     let recheck = Recheck::Unattended {
                         host,
@@ -3563,7 +3661,7 @@ pub(super) async fn watch_without_peer(
                     match done.and_then(|done| match done {
                         MergeDone::ByBoss => Ok(Some(true)),
                         MergeDone::ByOther => Ok(Some(false)),
-                        MergeDone::Held => Ok(None),
+                        MergeDone::Held | MergeDone::NotTurn => Ok(None),
                         MergeDone::Behind { base } => bail!("{base} moved since its CI ran"),
                     }) {
                         Ok(Some(by_boss)) => break (true, by_boss, creds, Some(merging)),
