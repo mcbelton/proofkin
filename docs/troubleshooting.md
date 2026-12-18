@@ -903,7 +903,9 @@ each job does to stay short (issue #1120):
   Actions cache, and `test-windows-times` restores the latest of them at the next run's start
   and hands the same file to every part. Pull requests and batch branches read `main`'s
   times but never save their own. Until a run on `main` has saved them, or when the cache
-  can't be read, the parts split the tests by name (`count:K/3`). Then its `test-windows`
+  can't be read, the parts split the tests by name (`count:K/3`). A push to a pull request or
+  batch branch cancels the older run's `test-windows-times`, and that run's parts then don't
+  start: started after the newer run's, they would cancel them. Then its `test-windows`
   job checks the claims on every part's JUnit files (`--test-output` once for each), with
   fmt and clippy's results as its gates (`--gate`), and keeps the report, summary and
   `evidence-report-windows` artifact the one job had. It is the one required check: it runs

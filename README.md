@@ -518,7 +518,9 @@ time:K/3`; a test without a recorded time counts the median), and fmt and clippy
 `fmt-clippy`. `test-windows-times` hands every part the same recorded times, which
 `test-windows` saves from every part's JUnit results and `save-test-times` keeps in the
 Actions cache from `main` only; until a run on `main` has recorded them, the parts split the
-tests by name (nextest's `--partition count:K/3`). Then
+tests by name (nextest's `--partition count:K/3`). On a pull request or batch branch, a newer
+run cancels an older run's `test-windows-times`, and the older run's parts then don't start,
+so they can't cancel the newer run's. Then
 the `test-windows` job checks the claims on every part's JUnit results, with the same report,
 step summary and `evidence-report-windows` artifact as the one job that ran them all before,
 so a check named `test-windows` still stands for all of them. It runs whatever the parts

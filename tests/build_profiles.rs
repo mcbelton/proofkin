@@ -231,16 +231,16 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     // The caller grants every permission the called jobs ask for.
     let windows_jobs = [
         "fmt-clippy",
+        "test-windows-times",
         "test-windows-part",
         "wait-for-test-windows",
         "test-windows",
     ];
-    for name in windows_jobs.into_iter().chain([
-        "test-windows-times",
-        "save-test-times",
-        "report-failure",
-        "close-failure-issue",
-    ]) {
+    for name in
+        windows_jobs
+            .into_iter()
+            .chain(["save-test-times", "report-failure", "close-failure-issue"])
+    {
         let Some((_, permissions)) = job(&windows, name).split_once("    permissions:\n") else {
             continue;
         };
@@ -650,15 +650,15 @@ fn the_windows_tests_run_in_three_parts_split_by_mains_latest_times_and_fmt_and_
                github.sha }}";
     for (job, end) in [
         (lint, "-fmt-clippy"),
+        (times, "-times"),
         (parts, "-part-${{ matrix.part }}"),
         (claims, "-claims"),
     ] {
         assert_eq!(job_block(job, "permissions"), ["contents: read"], "{job}");
         assert_eq!(concurrency_group(job), format!("{run}{end}"), "{job}");
     }
-    for job in [times, job(&windows, "save-test-times")] {
-        assert_eq!(job_block(job, "permissions"), ["contents: read"], "{job}");
-    }
+    let save = job(&windows, "save-test-times");
+    assert_eq!(job_block(save, "permissions"), ["contents: read"], "{save}");
 }
 
 /// Issues #2059 and #2883: test-windows, named as the one job that ran all the Windows tests,
@@ -1060,7 +1060,8 @@ struct WindowsEvent {
 /// to main and batch branches, nightly, by hand, and on pull requests labeled `windows` (as the
 /// label is added or from ci's call), and not for another label or without it. A part runs
 /// though test-windows-times failed (then it splits by name), and not once the run is
-/// cancelled. test-windows, the one aggregate, runs on the same events whatever fmt-clippy and
+/// cancelled, nor once a newer run cancelled test-windows-times. test-windows, the one
+/// aggregate, runs on the same events whatever fmt-clippy and
 /// the parts ended with, also once the run is cancelled, so a failed, cancelled or skipped part
 /// fails it rather than skip it, and every job needs exactly the jobs it reads. Its last step
 /// fails it unless both passed. save-test-times keeps the times
@@ -1172,6 +1173,16 @@ fn the_windows_jobs_run_for_the_same_events_and_times_are_kept_only_from_main() 
             !holds(&condition("test-windows-part"), &context, true),
             "no part once {what}'s run is cancelled"
         );
+        // A part splits by name though test-windows-times failed, and doesn't start once a
+        // newer run cancelled that job: it would cancel the newer run's parts.
+        for times in ["success", "failure", "cancelled"] {
+            context.insert("needs.test-windows-times.result", text(times));
+            assert_eq!(
+                holds(&condition("test-windows-part"), &context, false),
+                event.runs && times != "cancelled",
+                "the parts on {what} after test-windows-times {times}"
+            );
+        }
         assert_eq!(
             holds(&condition("wait-for-test-windows"), &context, false),
             event.waits,
@@ -1204,11 +1215,13 @@ fn the_windows_jobs_run_for_the_same_events_and_times_are_kept_only_from_main() 
             }
         }
     }
-    // A part doesn't wait on test-windows-times's result: !cancelled() makes GitHub run it
-    // though that job failed.
+    // A part waits on test-windows-times only for its cancellation: !cancelled() makes GitHub
+    // run it though that job failed.
     let part = condition("test-windows-part");
-    assert!(part.starts_with("!cancelled() && ("), "{part}");
-    assert!(!part.contains("needs."), "{part}");
+    assert!(
+        part.starts_with("!cancelled() && needs.test-windows-times.result != 'cancelled' && ("),
+        "{part}"
+    );
 
     // Each job needs every job whose results or outputs it reads.
     let jobs = &windows[workflow_header(&windows).len()..];

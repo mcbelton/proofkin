@@ -909,6 +909,7 @@ mod tests {
         let main = "refs/heads/main";
         let windows_jobs = [
             "fmt-clippy",
+            "test-windows-times",
             "test-windows-part",
             "wait-for-test-windows",
             "test-windows",

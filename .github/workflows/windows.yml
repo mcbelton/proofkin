@@ -97,6 +97,18 @@ jobs:
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
       && contains(github.event.pull_request.labels.*.name, 'windows'))
+    # A group of its own, keyed as the parts' are: a newer run's cancels an older run's still
+    # restoring, whose parts then don't start, so they can't start after the newer run's parts
+    # and cancel them.
+    concurrency:
+      group: >-
+        windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
+        && github.run_id || github.event.pull_request.number
+        || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+        || github.sha }}-times
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request'
+        || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -132,9 +144,11 @@ jobs:
   test-windows-part:
     name: test-windows (part ${{ matrix.part }})
     needs: test-windows-times
-    # Though test-windows-times failed: then the parts split the tests by name.
+    # Though test-windows-times failed: then the parts split the tests by name. Not when a newer
+    # run cancelled it: this run is superseded, and its parts would cancel the newer run's.
     if: >-
-      !cancelled() && (github.event_name != 'pull_request'
+      !cancelled() && needs.test-windows-times.result != 'cancelled'
+      && (github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
       && contains(github.event.pull_request.labels.*.name, 'windows')))
