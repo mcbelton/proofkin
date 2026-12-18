@@ -660,6 +660,22 @@ impl Queues {
             .any(|outcome| outcome.is(run, step, head))
     }
 
+    /// Whether the step's pull request still has its turn alone in its repository's queue
+    /// (#3042): it is queued, no batch is tested there, and only held pull requests are before
+    /// it.
+    pub fn has_turn(&self, run: &str, step: &str) -> bool {
+        let Some(me) = self.entry(run, step) else {
+            return false;
+        };
+        !self.batches.iter().any(|batch| batch.repo == me.repo)
+            && self
+                .entries
+                .iter()
+                .filter(|entry| entry.repo == me.repo)
+                .take_while(|entry| !entry.is(run, step))
+                .all(|entry| entry.held)
+    }
+
     /// The batch the step's pull request is in, if it is.
     pub fn batch_of(&self, run: &str, step: &str) -> Option<&Batch> {
         self.batches.iter().find(|batch| batch.has(run, step))

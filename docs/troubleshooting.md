@@ -1281,6 +1281,14 @@ request again, clears its wait note and polls at once, and never reports the hea
 the reading it took before the round. If the pull request was merged during the round, no
 ready report goes out for the old head and the step ends as merged at once.
 
+Right before each merge try, the boss checks the pull request again: that it still contains
+main's current commit, and that it is still first in its queue (issue
+[#3042](https://github.com/mcbelton/proofkin/issues/3042)). Main may have moved since its
+CI check, through a person's merge or another boss's, and the pull request may have lost its
+place while the boss waited for its CI. If main moved, its agent merges main in as above and
+it keeps its place; if it isn't first anymore, it waits for its turn again, at the end of
+the queue if it left it.
+
 The queue is in `merge-queue.json` in the boss's profile folder, shared by its running
 plans. A plan that stops takes its pull requests out; if a boss stopped without doing so,
 its entries are dropped after 5 minutes without being marked seen.

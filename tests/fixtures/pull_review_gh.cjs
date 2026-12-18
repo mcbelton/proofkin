@@ -343,7 +343,19 @@ if (args.at(-1).startsWith("repos/acme/app/compare/")) {
   assert.ok(match, args.join(" "));
   const behind = Number(execFileSync("git", ["--git-dir", state.origin, "rev-list", "--count",
     `${match[1]}..main`], { encoding: "utf8" }).trim());
-  record({ op: "BossCompare", variables: { head: match[1], behind } });
+  // With `state.mainMovesAfterCheck`, someone else merges into main right after the boss's first
+  // compare that finds the head up to date, before the boss merges it (#3042).
+  const moves = state.mainMovesAfterCheck && behind === 0
+    && !prior.some((call) => call.op === "BossCompare" && call.variables.mainMoved);
+  if (moves) {
+    const git = (...more) => execFileSync("git", ["--git-dir", state.origin, "-c",
+      "user.name=someone", "-c", "user.email=someone@example.com", ...more],
+    { encoding: "utf8" }).trim();
+    const moved = git("commit-tree", "main^{tree}", "-p", "main", "-m", "Merged by hand");
+    git("update-ref", "refs/heads/main", moved);
+  }
+  record({ op: "BossCompare", variables: moves ? { head: match[1], behind, mainMoved: true }
+    : { head: match[1], behind } });
   console.log(JSON.stringify({ behind_by: behind }));
   process.exit(0);
 }

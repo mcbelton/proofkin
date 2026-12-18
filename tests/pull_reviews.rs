@@ -2086,7 +2086,8 @@ fn the_boss_merges_a_clean_approved_pull_request_with_its_own_account_pinned_to_
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
-            assert_eq!(f.calls("BossPullRequestFailedChecks").len(), 2);
+            // The strict merge queue's check right before the merge reads them again (#3042).
+            assert_eq!(f.calls("BossPullRequestFailedChecks").len(), 4);
             assert_eq!(f.calls("MergedPullRequestChecks").len(), 2);
             let comments = f.calls("BossPullRequestUpdateComment");
             assert_eq!(comments.len(), 1);
@@ -4086,9 +4087,13 @@ fn ready_pull_requests_merge_one_at_a_time_in_the_order_they_became_ready() {
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            // Under strict, the boss checks the base again right before it merges (#3042).
             assert_eq!(
                 f.calls("BossCompare"),
-                [json!({"head": f.signed, "behind": 0})]
+                [
+                    json!({"head": f.signed, "behind": 0}),
+                    json!({"head": f.signed, "behind": 0})
+                ]
             );
             assert_eq!(queued(&profile), [9]);
             f.shutdown().await;
@@ -4167,6 +4172,97 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 Some(&json!({"head": head, "behind": 0}))
             );
             assert_eq!(queued(&profile), [9]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3042: under the strict merge queue, someone else merged into main after the boss
+/// checked that the pull request contained it, and before the boss merged it. The boss checks
+/// again right before its merge: it doesn't merge a head tested on an older main, and has main
+/// merged in first.
+#[test]
+fn main_moving_after_the_strict_check_gets_the_pull_request_updated_before_its_merge() {
+    with_fake_gh(
+        "main_moving_after_the_strict_check_gets_the_pull_request_updated_before_its_merge",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            // Main moves right after the boss's first check finds the head up to date.
+            f.state["mainMovesAfterCheck"] = json!(true);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.queue_plan(&profile, "ci=off");
+            run.queue_says(
+                "1st in the merge queue for acme/app: waiting for its agent to merge main in, and \
+                 for CI on the merge; it keeps its place. GitHub's Ready to merge isn't enough: \
+                 main moved since its CI ran",
+            )
+            .await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge a head tested on an older main"
+            );
+            assert_eq!(
+                f.calls("BossCompare")[..2],
+                [
+                    json!({"head": f.signed, "behind": 0, "mainMoved": true}),
+                    json!({"head": f.signed, "behind": 1})
+                ]
+            );
+            wait_for("the merge of main", || f.head() != f.signed).await;
+            let head = f.head();
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3042: under the strict merge queue, the pull request lost its turn while the boss
+/// checked it, and another pull request is 1st now. The boss doesn't merge it out of turn: it
+/// waits for its turn again, and merges it then.
+#[test]
+fn a_pull_request_whose_turn_passed_while_the_boss_checked_it_waits_for_its_turn_again() {
+    with_fake_gh(
+        "a_pull_request_whose_turn_passed_while_the_boss_checked_it_waits_for_its_turn_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["bossChecks"] = ci_check("IN_PROGRESS", None);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says("1st in the merge queue for acme/app").await;
+            boss_checks_again(&f, 2).await;
+            // While the boss waits for its checks, #5 takes the first place.
+            queue_other(&profile, 5, "first");
+            merge_queue::leave(&profile.merge_queue_path(), "boss-merge-test", &["ship"]).unwrap();
+            f.state["bossChecks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.save();
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            f.wait_polls(3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge it out of turn"
+            );
+            unqueue_others(&profile, &["first"]);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
             f.shutdown().await;
         },
     );
