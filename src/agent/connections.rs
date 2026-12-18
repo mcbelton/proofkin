@@ -2505,9 +2505,8 @@ impl Inner {
                     patch: None,
                     refused: refused || model_refused.is_some(),
                     stopped: machine_stop.or_else(|| {
-                        e.downcast_ref::<crate::github::PushRefused>().map(|e| {
-                            format!("GitHub refused the push ({}) after retries", e.reason)
-                        })
+                        e.downcast_ref::<crate::github::PushRefused>()
+                            .map(crate::github::PushRefused::stop)
                     }),
                     model: None,
                     usage: None,

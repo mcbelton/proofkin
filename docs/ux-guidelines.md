@@ -218,7 +218,7 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
     | `failed` | Failed | ✕ | danger | It ended with an error of its own. |
     | `timed_out` | Timed out | ◔ | danger | Its `timeout=` stopped it. Never shown as Failed. |
     | `lost_contact` | Lost contact | ↯ | warn | Its peer went away (the connection dropped, or it stopped or went offline), and the work may be running still. Never shown as Failed. |
-    | `needs_you` | Needs you | ! | warn | It waits for its owner: a sign-off, a person's look at its pull request, a merge left to them, a question. |
+    | `needs_you` | Needs you | ! | warn | It waits for its owner: a sign-off, a person's look at its pull request, a merge left to them, held, or theirs to make, a question. |
     | `cancelling` | Cancelling… | ◌ | warn | A stop was asked for and the peers running its work haven't all confirmed it. |
     | `paused` | Paused | ‖ | warn | It doesn't run now and resumes: its owner paused it or its plan, or it waits for its peer to resume. |
     | `running` | Running | ▸ | accent | Work happens for it now (a model or a check). |
@@ -611,8 +611,8 @@ what the page shows true, still while someone reads it, and honest when it can't
 - **Needs you is a state of its own.** Its chip says **Needs you** wherever the work waits for
   the owner. The **Needs you** strip (`ui/app/27-needs-you.js`, #2619) pins it at the top of
   the tasks pane, above the approvals, the Inbox and Tasks, headed "N need you": approvals,
-  merge holds and merges left to you, steps that need a person, and Inbox requests, sign-offs
-  and drafts to grade. Each row says what, where, why and since when, with the Needs you chip
+  merge holds, merges left to you or yours to make, steps that need a person, plans whose start
+  waits on you, and Inbox requests, sign-offs and drafts to grade. Each row says what, where, why and since when, with the Needs you chip
   (never Failed), and goes to it; sign-offs and merges first, then questions, then grading,
   each oldest first, and past five the rest fold under "N more". It has no dismiss and no
   collapse: a row goes once it is resolved. Tasks still groups such work under **Needs you**.

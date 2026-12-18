@@ -29,8 +29,8 @@
 // The view's sections:
 // - `cards`: a card per plan and one for the wait no plan will meet, each plan's with its id,
 //   title and issue, its status with when it started or when and how it ended (an ended plan's
-//   card dimmed), its progress strip and its steps counted by status, and its running steps
-//   each naming its peer;
+//   card dimmed), its progress strip and its steps counted by status in words (never a status's
+//   key), and its running steps each naming its peer;
 // - `labels`: an arrow per wait, in wait order, each ending at its label, the line of the card
 //   it goes to that says what that plan waits for; a met wait's arrow, and none for a dropped one;
 // - `flagged`: each wait no plan will meet on a card of its own, flagged as holding its chain,
@@ -653,6 +653,19 @@ function cardsCases() {
   assert.deepEqual(["plan:752", "plan:700", "plan:640"].map((key) => said(key, "counts")), [
     "3 steps: 1 running, 1 waiting, 1 done", "2 steps: 1 waiting, 1 done", "2 steps: 2 done",
   ]);
+  // Each status in words, as every roll-up of statuses says it (#2620): never its key.
+  {
+    const asked = graphOf(evening());
+    nodeOf(asked, 752).counts = [{ status: "needs_you", count: 1 }, { status: "lost_contact", count: 1 }, { status: "done", count: 1 }];
+    const other = new Element("div");
+    other.clientWidth = 1440;
+    document.body.append(other);
+    V.show(other, asked);
+    const counts = other.querySelectorAll(".pv-node").find((g) => g.getAttribute("data-key") === "plan:752")
+      .querySelectorAll('text[data-role="counts"]').map((t) => t.textContent).join(" ");
+    assert.equal(squash(counts), "3 steps: 1 needs you, 1 lost contact, 1 done");
+    other.remove();
+  }
   for (const n of planNodes(graph)) {
     const g = card(n.key);
     const w = Number(g.querySelector(".pg-box").getAttribute("width"));

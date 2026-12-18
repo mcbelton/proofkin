@@ -634,12 +634,31 @@ pub(super) async fn list_handlers(State(s): State<AppState>) -> Result<Json<Valu
     Ok(Json(handlers_of(&profile)?))
 }
 
-/// The handlers' latest runs, newest first: at most 100.
+/// The handlers' latest runs, newest first: at most 100, and any older one with a change that
+/// waits for the owner's sign-off or a practice draft for their grade, so the Inbox and the
+/// Needs you strip still show it.
 pub(super) async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let runs = Runs::load(&profile).map_err(failed)?;
-    let listed: Vec<Value> = runs.runs.iter().rev().take(100).map(run_json).collect();
+    let listed: Vec<Value> = listed_runs(&runs.runs).map(run_json).collect();
     Ok(Json(json!({ "runs": listed })))
+}
+
+/// The runs [`list_runs`] lists of `runs` (oldest first), newest first.
+fn listed_runs(runs: &[Run]) -> impl Iterator<Item = &Run> {
+    let waits = |run: &Run| {
+        run.proposals.iter().any(|p| {
+            p.acted.as_ref().is_some_and(|acted| {
+                acted.status == actions::Status::Asking
+                    || (acted.status == actions::Status::Practice && acted.graded.is_none())
+            })
+        })
+    };
+    runs.iter()
+        .rev()
+        .enumerate()
+        .filter(move |(i, run)| *i < 100 || waits(run))
+        .map(|(_, run)| run)
 }
 
 /// The number of the proposal a route names, from 1, or refused naming the field `n`.
@@ -1600,6 +1619,41 @@ mod tests {
             "{drafted}"
         );
         agent.shutdown().await;
+    }
+
+    /// #2619: past the latest 100 runs, an older one still listed is one whose change waits
+    /// for the owner's sign-off or whose practice draft waits for their grade, so the Inbox and
+    /// the Needs you strip don't lose it.
+    #[test]
+    fn older_runs_that_wait_on_the_owner_are_still_listed() {
+        let run = |id: usize, acted: Value| -> Run {
+            serde_json::from_value(json!({
+                "id": format!("{id:08x}"), "handler": "deploy", "request": format!("r{id}"),
+                "revision": 1, "triaged": 1, "at": id, "outcome": "proposed", "why": "",
+                "proposals": [{ "action": "reply", "target": "the thread", "policy": "ask",
+                    "text": "Done.", "acted": acted }],
+            }))
+            .unwrap()
+        };
+        let done = json!({ "status": "done", "policy": "auto", "at": 1 });
+        let mut runs = vec![
+            run(0, json!({ "status": "asking", "policy": "ask", "at": 1 })),
+            run(
+                1,
+                json!({ "status": "practice", "policy": "practice", "at": 1 }),
+            ),
+            run(
+                2,
+                json!({ "status": "practice", "policy": "practice", "at": 1,
+                "graded": { "grade": "good", "at": 2 } }),
+            ),
+            run(3, done.clone()),
+        ];
+        runs.extend((4..104).map(|id| run(id, done.clone())));
+        let listed: Vec<&str> = listed_runs(&runs).map(|run| run.request.as_str()).collect();
+        assert_eq!(listed.len(), 102, "{listed:?}");
+        assert_eq!((listed[0], listed[99]), ("r103", "r4"));
+        assert_eq!(&listed[100..], ["r1", "r0"]);
     }
 
     /// #2672: removing a handler through the API answers how long it can be brought back, and

@@ -658,10 +658,20 @@ function upsertTask(task) {
   renderTasks();
   syncAskTurn(task);
   if (!isNew && !["running", "waiting"].includes(task.status)) {
-    const verb = { done: "finished", failed: "failed", cancelled: "cancelled", skipped: "skipped" }[task.status];
-    const label = task.step ? `Step ${task.step}` : `Task #${task.id}`;
-    toast(`${label} ${verb}`, task.status === "failed" ? "error" : "");
+    const [text, kind] = taskEndedToast(task);
+    toast(text, kind);
   }
+}
+
+/** What the toast says of task or step `t` that ended, and its kind: its status as its chip says
+ * it (statusOfTask), so a timed-out step reads "timed out" and one whose peer went away "lost
+ * contact", never "failed"; only Failed and Timed out are errors. */
+function taskEndedToast(t) {
+  const key = statusOfTask(t);
+  const verb = { done: "finished", lost_contact: "lost contact", cancelling: "is cancelling" }[key]
+    ?? (statusEntry(key)?.word ?? key).toLowerCase();
+  const label = t.step ? `Step ${t.step}` : `Task #${t.id}`;
+  return [`${label} ${verb}`, statusEntry(key)?.tone === "danger" ? "error" : ""];
 }
 
 async function cancelTask(t, button) {
@@ -929,10 +939,12 @@ function approvalItem(a) {
 
 // ---------- evidence runs ----------
 let runsRequest = 0;
-async function loadRuns() {
+/** Reads the evidence runs and draws them, unless `hold()`, asked once they are read, says they
+ * wait (live updates paused, #2619). */
+async function loadRuns({ hold = null } = {}) {
   const request = ++runsRequest;
   const res = await api("/api/runs");
-  if (request !== runsRequest) return;
+  if (request !== runsRequest || hold?.()) return;
   const list = $("#runs-list");
   // Keep active resumptions for their step links, but only list saved evidence runs here.
   const runs = [...res.runs, ...(res.resuming ?? [])];

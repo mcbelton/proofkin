@@ -2,8 +2,9 @@
 // ---------- needs you ----------
 // The Needs you strip (#2619), pinned at the top of the tasks pane, above the approvals, the
 // Inbox and Tasks: everything that waits on the owner, in one place. Sign-offs (the approvals
-// waiting for you, and Inbox actions' changes to sign off), merge holds and merges left to you,
-// pull request steps that need a person, and requests and drafts in the Inbox. Each item says
+// waiting for you, and Inbox actions' changes to sign off), merge holds, merges left to you or yours,
+// pull request steps that need a person, plans whose start waits on them, and requests and
+// drafts in the Inbox. Each item says
 // what, where, why and since when, with the closed set's Needs you chip (ui/app/12-status.js),
 // never Failed: what failed, timed out or lost contact doesn't wait on you here. No item has a
 // dismiss: it goes once it is resolved, and the strip with the last of them.
@@ -26,9 +27,22 @@ function needsYouTaskWhy(t) {
   }
   if (t.status !== "running") return null;
   if (p.merge_left) return { rank: 0, why: "The boss left its merge to you", since_ms: since };
+  if (p.merge_owner) return { rank: 0, why: "Its pull request is ready for you to merge", since_ms: since };
   if (p.retry) return { rank: 1, why: "A maintenance round of its pull request didn't succeed: it needs you", since_ms: since };
   if (p.waiting === "person") return { rank: 1, why: p.text ? `Waits for a person: ${p.text}` : "Waits for a person", since_ms: since };
   return null;
+}
+
+/** Why the plan of step `t` waits on the owner to start, if its `wait:` lines hold it for them
+ * (#1094): one they must decide, or an overlap with other work they may say isn't real (as
+ * Tasks puts it in Needs you, ui/task-groups.js). Else null. */
+function needsYouPlanWhy(t) {
+  if (t.plan == null || (t.status !== "running" && t.status !== "waiting")) return null;
+  const waits = t.paused?.waits ?? [];
+  const blocked = waits.find((w) => w.blocked);
+  if (blocked) return `Its start waits for you: ${blocked.text}`;
+  const overlap = waits.find((w) => w.files?.length);
+  return overlap ? `Its start waits on an overlap with other work: ${overlap.text}` : null;
 }
 
 /** Approval request `a` (state.approvals) as the strip says why it waits on the owner. */
@@ -41,31 +55,38 @@ function needsYouApprovalWhy(a) {
 }
 
 /** The Inbox's requests that wait on the owner (`inbox`, ui/inbox.js's inboxState), each as
- * { r, rank, why }: one waiting for an answer, or one whose Inbox actions wait for a sign-off or
- * a practice draft's grade. Those done elsewhere, ignored or snoozed don't. */
+ * { r, rank, why, since_ms }: one waiting for an answer, since it was asked, or one whose Inbox
+ * actions wait for a sign-off or a practice draft's grade, since the first of them was proposed.
+ * Those done elsewhere, ignored or snoozed don't. */
 function needsYouInbox(inbox) {
   const requests = inbox?.info?.requests ?? [];
   const asking = new Map();
   const drafts = new Map();
+  const add = (waits, request, at) => {
+    const was = waits.get(request) ?? { n: 0, since_ms: null };
+    const ms = Number.isFinite(at) ? at * 1000 : null;
+    waits.set(request, { n: was.n + 1, since_ms: ms !== null && (was.since_ms === null || ms < was.since_ms) ? ms : was.since_ms });
+  };
   for (const run of inbox?.runs ?? []) {
     for (const p of run.proposals ?? []) {
-      if (p.acted?.status === "asking") asking.set(run.request, (asking.get(run.request) ?? 0) + 1);
-      else if (p.acted?.status === "practice" && !p.acted.graded) drafts.set(run.request, (drafts.get(run.request) ?? 0) + 1);
+      if (p.acted?.status === "asking") add(asking, run.request, p.acted.at);
+      else if (p.acted?.status === "practice" && !p.acted.graded) add(drafts, run.request, p.acted.at);
     }
   }
   const out = [];
   for (const r of requests) {
     if (r.state === "done_elsewhere" || r.state === "ignored" || r.snoozed) continue;
-    const signOffs = asking.get(r.id) ?? 0;
-    const grades = drafts.get(r.id) ?? 0;
+    const signOffs = asking.get(r.id);
+    const grades = drafts.get(r.id);
+    const asked = r.asked_ms ?? null;
     if (signOffs) {
-      out.push({ r, rank: 0, why: signOffs === 1 ? "An Inbox action's change waits for your sign-off"
-        : `${signOffs} Inbox action changes wait for your sign-off` });
+      out.push({ r, rank: 0, since_ms: signOffs.since_ms ?? asked, why: signOffs.n === 1 ? "An Inbox action's change waits for your sign-off"
+        : `${signOffs.n} Inbox action changes wait for your sign-off` });
     } else if (r.state === "waiting") {
       const reason = typeof INBOX_ASKS === "object" && Object.hasOwn(INBOX_ASKS, r.ask ?? "") ? INBOX_ASKS[r.ask] : null;
-      out.push({ r, rank: 1, why: reason ? `${reason}: it waits for your answer` : "It waits for your answer" });
+      out.push({ r, rank: 1, since_ms: asked, why: reason ? `${reason}: it waits for your answer` : "It waits for your answer" });
     } else if (grades) {
-      out.push({ r, rank: 2, why: grades === 1 ? "A practice draft waits for your grade" : `${grades} practice drafts wait for your grade` });
+      out.push({ r, rank: 2, since_ms: grades.since_ms ?? asked, why: grades.n === 1 ? "A practice draft waits for your grade" : `${grades.n} practice drafts wait for your grade` });
     }
   }
   return out;
@@ -74,7 +95,7 @@ function needsYouInbox(inbox) {
 /** Everything that waits on the owner, in the order the strip lists it: what it blocks first
  * (sign-offs and merges, then questions and replies, then grading), then oldest first. Each is
  * { key, rank, what, where, why, since_ms, go }: `go` names what the item's button goes to
- * ({ kind: "task" | "approval" | "inbox", id }). From `tasks` (state.tasks), `approvals`
+ * ({ kind: "task" | "plan" | "approval" | "inbox", id }). From `tasks` (state.tasks), `approvals`
  * (state.approvals) and `inbox` (ui/inbox.js's inboxState, or null). */
 function needsYouItems(tasks, approvals, inbox) {
   const items = [];
@@ -84,7 +105,16 @@ function needsYouItems(tasks, approvals, inbox) {
       why: needsYouApprovalWhy(a), since_ms: a.asked_ms || null, go: { kind: "approval", id: a.id },
     });
   }
+  const plans = new Set();
   for (const t of tasks ?? []) {
+    const start = needsYouPlanWhy(t);
+    if (start && !plans.has(t.plan)) {
+      plans.add(t.plan);
+      items.push({
+        key: `plan:${t.plan}`, rank: 1, what: `Plan ${t.plan}`, where: "Waiting to start", why: start,
+        since_ms: t.started_ms ?? null, go: { kind: "plan", id: t.plan },
+      });
+    }
     const wait = needsYouTaskWhy(t);
     if (!wait) continue;
     items.push({
@@ -94,12 +124,12 @@ function needsYouItems(tasks, approvals, inbox) {
       go: { kind: "task", id: t.id },
     });
   }
-  for (const { r, rank, why } of needsYouInbox(inbox)) {
+  for (const { r, rank, why, since_ms } of needsYouInbox(inbox)) {
     const place = typeof inboxNewestPlace === "function" ? inboxNewestPlace(r) : null;
     items.push({
       key: `inbox:${r.id}`, rank, what: r.headline || "No subject",
       where: place ? `${place.source_name || place.source} in ${place.where}` : "In the Inbox",
-      why, since_ms: r.asked_ms ?? null, go: { kind: "inbox", id: r.id },
+      why, since_ms, go: { kind: "inbox", id: r.id },
     });
   }
   const at = (item) => (Number.isFinite(item.since_ms) ? item.since_ms : Infinity);
@@ -112,11 +142,13 @@ function needsYouOpenCard(card) {
   if (paneLayout.cards.includes(card)) setLayout(layoutToggleCard(paneLayout, card));
 }
 
-/** Goes to what item `go` names ({ kind, id }): its step or task in Tasks, its approval's card,
- * or its request in the Inbox, open, in view and focused. */
+/** Goes to what item `go` names ({ kind, id }): its step, task or plan in Tasks, its approval's
+ * card, or its request in the Inbox, open, in view and focused. */
 function needsYouGo(go) {
-  if (go.kind === "task") {
-    showStep(go.id);
+  if (go.kind === "task" || go.kind === "plan") {
+    needsYouOpenCard("tasks");
+    if (go.kind === "task") showStep(go.id);
+    else taskGroupsReveal(`plan:${go.id}`);
     return;
   }
   if (go.kind === "approval") {
@@ -127,7 +159,8 @@ function needsYouGo(go) {
     return;
   }
   needsYouOpenCard("inbox");
-  if (typeof inboxSelect === "function") inboxSelect(go.id);
+  if (typeof inboxReveal === "function") inboxReveal(go.id);
+  else if (typeof inboxSelect === "function") inboxSelect(go.id);
   const row = $(`#inbox-panel [data-row="${go.id}"]`);
   row?.scrollIntoView?.({ block: "nearest" });
   (row ?? $("#inbox-h"))?.focus();

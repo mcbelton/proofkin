@@ -743,6 +743,8 @@ async function planCases() {
   // What it made: the plan, with its status in Tasks, showing its card there.
   const chip = $("#develop-made-list").children.at(-1);
   assert.equal(chip.querySelector(".status").textContent, "Running");
+  assert.equal(chip.querySelector(".status").getAttribute("title"), null, "its steps aren't only on hover");
+  assert.equal(chip.children.at(-1).textContent, "1 running · 1 done", "its steps, rolled up in words beside it");
   const planCard = new Element("li");
   planCard.id = "plan-9";
   document.body.append(planCard);

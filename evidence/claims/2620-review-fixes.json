@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "STATUS-TEAM-STEP-LOST-CONTACT",
+      "area": "status",
+      "claim": "A team step whose peer went away is reported up to its lead with the state Lost contact, never Failed (#2620), its status saying failed for older bosses as before, while a step that failed on its own still has the state Failed.",
+      "tests": [
+        "lib::team::a_team_step_whose_peer_went_away_is_reported_as_lost_contact_not_failed"
+      ]
+    },
+    {
+      "id": "INBOX-RUNS-WAITING-ON-OWNER-LISTED",
+      "area": "inbox",
+      "claim": "The inbox's evidence runs list the newest 100 runs and, beyond them, every older run that still waits on its owner: a proposal asking for their sign-off, or a practice run not yet graded, so a request that needs you never drops off the list as newer runs come in.",
+      "tests": [
+        "lib::ui::inbox::older_runs_that_wait_on_the_owner_are_still_listed"
+      ]
+    }
+  ]
+}

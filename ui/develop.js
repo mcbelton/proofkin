@@ -1380,8 +1380,9 @@ function renderDevelopMade() {
         type: "button", class: "btn link", "aria-label": `Show plan ${plan} in Tasks`,
         onclick: () => developShowPlan(plan),
       }, `Plan ${plan}`),
-      gone ? el("span", { class: "muted small", text: "cleared from Tasks" })
-        : statusNode(status, statusRollUp(steps.map(statusOfTask)).text));
+      gone ? el("span", { class: "muted small", text: "cleared from Tasks" }) : statusNode(status),
+      // Its steps rolled up in words, shown, not only on hover: "1 running · 1 done".
+      gone ? null : el("span", { class: "muted small", text: statusRollUp(steps.map(statusOfTask))?.text ?? "" }));
   });
   $("#develop-made-list").replaceChildren(...issues, ...plans);
 }

@@ -70,22 +70,23 @@ const planGraph = (() => {
   const ZOOMS = [1, 1.25, 1.5, 2, 3];
   /// The width a graph is laid out for while its view can't be measured (it isn't shown yet).
   const WIDTH = 760;
-  /// A status's icon beside its word, in 12 × 12: a check, a cross, a play mark, a clock, a
-  /// pause mark, a skip mark, a struck circle, a turning arrow, an hourglass, a broken line, an
-  /// exclamation mark, a circle with a bar, and a dot for any other.
+  /// A status's icon beside its word, in 12 × 12, the shape of its chip's glyph (ui/app/12-status.js):
+  /// a check, a cross, a play mark, three dots, a pause mark, a skip mark, a struck circle, a
+  /// turning arrow, a clock run a quarter, a broken line, an exclamation mark, a dashed circle,
+  /// and a dot for any other.
   const ICONS = {
     done: "M2.5 6.5 L5 9 L9.5 3.5",
     failed: "M3 3 L9 9 M9 3 L3 9",
     running: "M3.5 2.5 L9.5 6 L3.5 9.5 Z",
-    waiting: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M6 3.5 V6 L8 7.5",
+    waiting: "M2.5 6 h0.01 M6 6 h0.01 M9.5 6 h0.01",
     paused: "M4.5 2.5 V9.5 M7.5 2.5 V9.5",
     skipped: "M2.5 3 L5.5 6 L2.5 9 M6.5 3 L9.5 6 L6.5 9",
     cancelled: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M2.8 9.2 L9.2 2.8",
     resumed: "M10 6 A4 4 0 1 1 8.8 3.2 M9.2 1 V3.6 H6.6",
-    timed_out: "M3 1.5 H9 M3 10.5 H9 M3.5 1.5 L8.5 10.5 M8.5 1.5 L3.5 10.5",
+    timed_out: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M6 1.5 V6 H10.5",
     lost_contact: "M7 1.5 L4 6 H8 L5 10.5",
     needs_you: "M6 2 V7.5 M6 9.5 V10",
-    cancelling: "M6 1.5 A4.5 4.5 0 1 1 5.99 1.5 Z M4 6 H8",
+    cancelling: "M6 1.5 A4.5 4.5 0 0 1 9.2 2.8 M10.5 6 A4.5 4.5 0 0 1 9.2 9.2 M6 10.5 A4.5 4.5 0 0 1 2.8 9.2 M1.5 6 A4.5 4.5 0 0 1 2.8 2.8",
     other: "M5 6 H7",
   };
   /// How CI stands on a pull request's head (a step's card.pull.ci), in words.

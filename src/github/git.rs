@@ -25,6 +25,23 @@ impl std::fmt::Display for PushRefused {
 
 impl std::error::Error for PushRefused {}
 
+/// How the stop a task reports when GitHub kept refusing its push begins (see
+/// [`PushRefused::stop`]).
+const PUSH_REFUSED_STOP: &str = "GitHub refused the push";
+
+impl PushRefused {
+    /// The stop a task that ended on it reports to its requester (its result's `stopped`).
+    pub(crate) fn stop(&self) -> String {
+        format!("{PUSH_REFUSED_STOP} ({}) after retries", self.reason)
+    }
+
+    /// Whether `stop`, a task's reported stop, is one: GitHub, not the task's peer going
+    /// away, stopped it.
+    pub(crate) fn is_stop(stop: &str) -> bool {
+        stop.starts_with(PUSH_REFUSED_STOP)
+    }
+}
+
 tokio::task_local! {
     /// Retry notices belong to the current pull request step, not to concurrent pushes: a
     /// push's, and those of its rounds' calls to GitHub ([`super::retry_transient`]).

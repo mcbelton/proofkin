@@ -136,7 +136,11 @@ impl Status {
             } => {
                 if TimedOut::of_error(error).is_some() {
                     Status::TimedOut
-                } else if machine_stop.is_some() {
+                } else if machine_stop
+                    .as_deref()
+                    .is_some_and(|stop| !crate::github::PushRefused::is_stop(stop))
+                {
+                    // GitHub refusing its push stops it too, but its peer is there still.
                     Status::LostContact
                 } else {
                     Status::Failed
@@ -170,7 +174,7 @@ impl Status {
             Some(Waiting::Signoff) => !sent,
             _ => false,
         };
-        if owner || progress.merge_left || progress.retry {
+        if owner || progress.merge_left || progress.merge_owner || progress.retry {
             return Some(Status::NeedsYou);
         }
         match progress.phase {
@@ -269,6 +273,17 @@ mod tests {
             ..waiting(Waiting::Merge)
         };
         assert_eq!(Status::of_step(&running(left)), Status::NeedsYou);
+        // A ready pull request whose merge is its owner's to make waits for them; one the
+        // boss merges only waits.
+        let owner = Progress {
+            merge_owner: true,
+            ..waiting(Waiting::Merge)
+        };
+        assert_eq!(Status::of_step(&running(owner)), Status::NeedsYou);
+        assert_eq!(
+            Status::of_step(&running(waiting(Waiting::Merge))),
+            Status::Waiting
+        );
         let retry = Progress {
             retry: true,
             ..Progress::new(Phase::PullRequest, "the CI-fix round failed")
@@ -332,6 +347,12 @@ mod tests {
         assert_eq!(Status::of_step(&gone), Status::LostContact);
         assert_ne!(Status::of_step(&gone), Status::Failed);
         assert_eq!(Status::LostContact.word(), "Lost contact");
+        // GitHub refusing its push stopped it, not its peer going away: it failed.
+        let refused = failed(
+            "git push failed: rate limited",
+            Some("GitHub refused the push (rate limited) after retries"),
+        );
+        assert_eq!(Status::of_step(&refused), Status::Failed);
         // A task on its own whose peer went away, too.
         let gone = anyhow::Error::new(crate::agent::PeerGone("w1 is not connected".into()))
             .context("sending the task");

@@ -1760,6 +1760,26 @@ function inboxSelect(id) {
   renderInbox();
 }
 
+/** Selects request `id` and shows its row, whatever hid it (#2619): one waiting for "N new –
+ * show" is drawn, the toolbar's filters and the find are cleared when they hide it, and its
+ * folded group shows its rows. */
+function inboxReveal(id) {
+  inboxState.seen?.add(id);
+  inboxSelect(id);
+  const row = () => $(`#inbox-list [data-request="${id}"]`);
+  const hides = inboxFindTest();
+  if (inboxState.selected !== id || (row() && hides?.(row()))) {
+    if (typeof paneSectionsBars !== "undefined") paneSectionsBars.get("inbox")?.clear();
+    if (typeof paneFindClear === "function") paneFindClear();
+    inboxSelect(id);
+  }
+  const rows = row()?.closest(".inbox-group-rows");
+  if (rows?.hidden) {
+    rows.closest("li[data-group]")?.querySelector(".inbox-group-toggle")?.click();
+    inboxSelect(id);
+  }
+}
+
 /** A click on a row: selects it, or unselects it when it was selected. */
 function inboxToggleRow(id) {
   inboxSelect(inboxState.selected === id ? null : id);

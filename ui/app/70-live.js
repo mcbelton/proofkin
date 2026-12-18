@@ -79,12 +79,19 @@ function liveWaitingText(part = null) {
 }
 
 /** Holds the stream's change `op` ({ part, count, ... }) while live updates are paused: true if
- * held. A part's new state stands for its changes held before it; the runs are read once. */
+ * held. A part's new state stands for its changes held before it; the runs are read once; a
+ * task's change takes the place of its change held before, counted once. */
 function liveHold(op) {
   if (!live().paused) return false;
   const runs = op.part === "runs" && live().held.find((h) => h.part === "runs");
   if (runs) {
     runs.count = Math.max(runs.count, op.count);
+    renderLive();
+    return true;
+  }
+  const same = op.task && live().held.find((h) => h.task?.id === op.task.id);
+  if (same) {
+    same.task = op.task;
     renderLive();
     return true;
   }
@@ -148,9 +155,10 @@ function liveRelease(part = null) {
   if (parts.has("runs")) liveRuns().catch((err) => toast(err.message, "error"));
 }
 
-/** The evidence runs read again, and their stamp says so. */
+/** The evidence runs read again, and their stamp says so. A read that answers once live
+ * updates are paused draws nothing: the runs are read again on Resume. */
 async function liveRuns() {
-  await loadRuns();
+  await loadRuns({ hold: () => liveHold({ part: "runs", count: 0 }) });
   liveHeard("runs");
 }
 
@@ -223,13 +231,15 @@ async function loadState() {
     throw err;
   });
   if (authLost || request !== stateRequest || checkUiUpdate(s.me?.version)) return;
-  // Paused, the feed's, the tasks' and the runs' new state waits for Resume, if it changed.
+  // Paused, the feed's, the tasks' and the runs' new state waits for Resume, if it changed or
+  // changes wait already: it is newer than those.
   const paused = live().paused;
   if (paused) {
+    const waits = (part) => live().held.some((h) => h.part === part);
     const feed = liveChanges(state.feed, s.feed, false);
-    if (feed) liveHold({ part: "feed", snapshot: true, feed: s.feed, count: feed });
+    if (feed || waits("feed")) liveHold({ part: "feed", snapshot: true, feed: s.feed, count: feed });
     const tasks = liveChanges(state.tasks, s.tasks);
-    if (tasks) liveHold({ part: "tasks", snapshot: true, tasks: s.tasks, count: tasks });
+    if (tasks || waits("tasks")) liveHold({ part: "tasks", snapshot: true, tasks: s.tasks, count: tasks });
   }
   Object.assign(state, {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads,

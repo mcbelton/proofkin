@@ -14,8 +14,8 @@ editor's graph, a playbook's and an evidence run's have none.
 
 - **A segment per step**, in plan order. Each is a button in its step's status's color, the
   same as its card's stripe: green when done, red when failed or timed out, the accent while
-  running, amber when paused, out of contact, waiting for you or cancelling, teal when another
-  run resumed it, gray when skipped or cancelled (the
+  running, amber when paused, out of contact, waiting for you, cancelling or cancelled, teal
+  when another run resumed it, gray when skipped (the
   [closed set](ux-guidelines.md#components)). A step that
   hasn't started is only outlined. Each also has its status's icon, as its card does, so a
   status never shows by color alone. Its name, which is also its tooltip, says the step and its

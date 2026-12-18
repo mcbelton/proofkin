@@ -45,6 +45,9 @@ const planTimeline = (() => {
   };
   /// The statuses of a step that hasn't ended: its bar goes on to now.
   const GOING = new Set(["waiting", "running", "paused", "needs_you", "lost_contact", "cancelling"]);
+  /// Whether step `s` goes on: its status hasn't ended, and, for Lost contact, which a step that
+  /// ended as its peer went away keeps too (#2620), it has no end time.
+  const goes = (s) => GOING.has(s.status) && !(s.status === "lost_contact" && timeOf(s.endedMs) != null);
   /// The least time a plan that goes is drawn over (ms), so that one that just started doesn't
   /// stretch its first seconds over the whole width.
   const LEAST = 60_000;
@@ -95,7 +98,7 @@ const planTimeline = (() => {
       const text = status === "waiting" && (!said || said === STATUSES.waiting) ? "Waiting to start" : said || word || "Not started";
       return { id, status, bar: null, waits: [], label: "", title: "", text };
     }
-    const going = GOING.has(status);
+    const going = goes(s);
     const ended = going ? null : timeOf(s.endedMs);
     const to = Math.max(from, going ? end : ended ?? from);
     const waits = [];
@@ -148,7 +151,7 @@ const planTimeline = (() => {
   /// - `timed`: whether it changes as time passes, and `waited`: whether a bar has a wait.
   function of(steps, { parts = [], run = null, now = Date.now() } = {}) {
     const list = Array.from(steps ?? []);
-    const going = timeOf(run?.endedMs) == null && list.some((s) => GOING.has(s.status));
+    const going = timeOf(run?.endedMs) == null && list.some(goes);
     const times = [run?.startedMs, run?.endedMs, ...list.flatMap((s) => [
       s.startedMs, s.endedMs, ...Array.from(s.waits ?? [], (w) => [w?.since_ms, w?.until_ms]).flat(),
     ])].filter(Number.isFinite);

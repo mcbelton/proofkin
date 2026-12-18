@@ -4,7 +4,9 @@
 // a fake stream and a fake agent. Each prints "ok: <section>".
 // - `pause`: Pause live updates (aria-pressed) holds the feed's, the tasks' and the runs' changes
 //   and says how many wait, on itself and on each part; the Ask conversation and the owner's own
-//   message still show; Resume applies what was held in order, once, with no toasts;
+//   message still show; Resume applies what was held in order, once, with no toasts; a task
+//   changed twice waits as one update, a new state replaces the changes that wait, and a read of
+//   the runs that answers once paused draws nothing;
 // - `stale`: each part says how fresh it is ("Live · updated just now", then the time); a lost
 //   stream keeps the cards, marks them "Last seen", and shows one banner with the Lost contact
 //   chip (never Failed) and "Reconnecting…", which clears itself once the state loads again; a
@@ -31,7 +33,9 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 const bindPause = app.split(eol).find((line) => line.includes('$("#live-pause").addEventListener('));
 assert.ok(bindPause, "init wires the Pause live updates button");
 
-const seen = { feedRenders: 0, taskRenders: 0, runs: 0, toasts: [], askTurn: [], askTurns: [] };
+const seen = { feedRenders: 0, taskRenders: 0, runs: 0, runsDrawn: 0, toasts: [], askTurn: [], askTurns: [] };
+// While set, a read of the runs answers once it resolves.
+let runsGate = null;
 const agent = {
   seq: 1,
   feed: [{ id: 1, kind: "chat", from: "builder-one", text: "Starting." }],
@@ -65,7 +69,11 @@ const sandbox = Object.assign(loadApp({ document, Node }), {
   toast: (text) => seen.toasts.push(text),
   renderFeed: () => seen.feedRenders++,
   renderTasks: () => seen.taskRenders++,
-  loadRuns: async () => { seen.runs++; },
+  loadRuns: async ({ hold = null } = {}) => {
+    seen.runs++;
+    if (runsGate) await runsGate;
+    if (!hold?.()) seen.runsDrawn++;
+  },
   appendFeed: (item) => sandbox.state.feed.push(item),
   upsertTask: (task) => {
     const i = sandbox.state.tasks.findIndex((t) => t.id === task.id);
@@ -171,6 +179,31 @@ const sections = {
     send({ type: "task", task: { id: 9, status: "running" } });
     assert.equal(sandbox.state.tasks.length, 3);
     assert.equal(seen.taskRenders, before.taskRenders + 2);
+
+    // A read of the runs that answers once paused draws nothing: the runs are read on Resume.
+    let answerRuns;
+    runsGate = new Promise((resolve) => { answerRuns = resolve; });
+    send({ type: "runs" });
+    await fire(button(), "click");
+    const drawn = seen.runsDrawn;
+    answerRuns();
+    runsGate = null;
+    await settle();
+    assert.equal(seen.runsDrawn, drawn, "the runs read before the pause don't move while paused");
+    // A task changed twice is one update waiting.
+    send({ type: "task", task: { id: 9, status: "done" } });
+    send({ type: "task", task: { id: 9, status: "failed" } });
+    assert.equal(text("#tasks-live"), "Paused · 1 update waiting");
+    // A new state is newer than the changes that wait, even one the same as what shows.
+    agent.tasks = plain(sandbox.state.tasks);
+    await open();
+    assert.equal(text("#tasks-live"), "Paused · no updates waiting");
+    const reads = seen.runs;
+    await fire(button(), "click");
+    await settle();
+    assert.equal(sandbox.state.tasks.find((t) => t.id === 9).status, "running");
+    assert.equal(seen.runs, reads + 1, "the runs are read on Resume");
+    assert.equal(seen.runsDrawn, drawn + 1);
   },
 
   async stale() {

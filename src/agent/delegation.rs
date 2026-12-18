@@ -159,11 +159,9 @@ impl Drop for CancelOnDrop {
         if kept && *self.inner.shutdown.borrow() {
             return;
         }
-        let run = self
-            .inner
-            .pending
-            .lock()
-            .unwrap()
+        let remote = self.peer != self.inner.endpoint.id();
+        let mut pending = self.inner.pending.lock().unwrap();
+        let run = pending
             .remove(&self.task_id)
             .and_then(|task| match task.request {
                 Some(Message::TaskRequest {
@@ -171,8 +169,16 @@ impl Drop for CancelOnDrop {
                     ..
                 }) => origin.run,
                 _ => None,
-            });
-        if self.peer == self.inner.endpoint.id() {
+            })
+            .filter(|_| remote);
+        // A run's step says Cancelling… until its peer answers that it stopped (#2620). The
+        // stop is kept before the pending task goes, so an answer that comes meanwhile finds
+        // one or the other.
+        if let Some(run) = &run {
+            self.inner.stop_told(self.task_id, self.peer, run.clone());
+        }
+        drop(pending);
+        if !remote {
             self.inner.withdraw_approval(&self.peer, self.task_id);
             return;
         }
@@ -190,9 +196,9 @@ impl Drop for CancelOnDrop {
                     })
                     .is_ok()
             });
-        // A run's step says Cancelling… until its peer answers that it stopped (#2620).
-        if told && let Some(run) = run {
-            self.inner.stop_told(self.task_id, self.peer, run);
+        // A peer not told can't answer: its stop isn't waited for.
+        if !told && run.is_some() {
+            self.inner.stop_forgotten(self.task_id);
         }
     }
 }
@@ -221,6 +227,13 @@ impl Inner {
                 told: std::time::Instant::now(),
             },
         );
+    }
+
+    /// Task `task_id`'s stop could not be told to its peer: nobody waits for its answer.
+    fn stop_forgotten(&self, task_id: u64) {
+        if self.stopping.lock().unwrap().remove(&task_id).is_some() {
+            self.stops.send_replace(());
+        }
     }
 
     /// `peer` answered task `task_id` after it was told to stop: it has stopped.

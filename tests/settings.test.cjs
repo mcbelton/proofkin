@@ -1545,6 +1545,20 @@ async function mergingCases() {
   assert.equal(freeze.getAttribute("aria-checked"), "false");
   assert.equal(state(freeze), "Off");
 
+  // With live updates paused (#2619), reading the setting draws Tasks on Resume, not now.
+  const drawTasks = sandbox.renderTasks;
+  let drawn = 0;
+  let waits = null;
+  sandbox.renderTasks = () => { drawn++; };
+  sandbox.liveHold = (op) => { waits = op; return true; };
+  await S.loadMergeFreezeSetting();
+  assert.equal(drawn, 0);
+  assert.deepEqual(plain(waits), { part: "tasks", count: 0 });
+  delete sandbox.liveHold;
+  await S.loadMergeFreezeSetting();
+  assert.equal(drawn, 1, "live, it draws Tasks at once");
+  sandbox.renderTasks = drawTasks;
+
   // A refusal shows inline in the server's words; the switch stays as it was.
   answer("PUT /api/plans/merge", () => {
     throw new Error("profile 'boss' is busy");
@@ -1591,6 +1605,8 @@ async function cancelPlanCases() {
   const why = "replaced by plan 1942";
   $("#cancel-plan-why").value = why;
   const path = "/api/tasks/8";
+  // It answers once its peers confirm the stop, up to 20 s: past the 15 s of a change (#2620).
+  assert.equal(sandbox.requestLimit(path), 10 * 60 * 1000);
   answer(`DELETE ${path}`, () => { throw new Error("could not save the run"); });
   await fire($("#cancel-plan-form"), "submit");
   assert.ok(dialog.open);

@@ -2,15 +2,17 @@
 // at a time in node: the strip, the approvals panel and the Inbox panel load from ui/index.html
 // on the small fake page of tests/fake-page.cjs, with app.js's own functions
 // (tests/app-loader.cjs), ui/layout.js and ui/inbox.js. Each prints "ok: <section>".
-// - `items`: what the strip lists: approvals waiting for you, merge holds, merges left to you,
-//   pull request steps that need a person, and Inbox requests waiting for an answer, a sign-off
+// - `items`: what the strip lists: approvals waiting for you, merge holds, merges left to you or
+//   yours to make, pull request steps that need a person, plans whose start waits on you (once
+//   each), and Inbox requests waiting for an answer, a sign-off
 //   or a draft's grade; a step's own sign-off isn't listed twice, and what failed, timed out,
 //   lost contact, ended, or was done elsewhere, ignored or snoozed isn't listed; sign-offs and
 //   merges first, then questions, then grading, each oldest first;
 // - `strip`: it is headed "N need you" and each row says what, where, why and since when, with
 //   the Needs you chip only and no dismiss; past five the rest fold under "N more"; its status
 //   line says what entered and left it; a row stays until it is resolved, and the strip hides
-//   with the last; each row's button goes to its step, approval or request.
+//   with the last; each row's button goes to its step, approval or request, a request shown and
+//   selected though it waited for "N new – show" or the filters hid it.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -32,13 +34,14 @@ const sandbox = Object.assign(loadApp({}, statement("const state"), statement("c
   document, Node, HTMLElement: Element, console,
 });
 vm.runInContext(read("layout.js"), sandbox, { filename: "layout.js" });
+vm.runInContext(read("markdown.js"), sandbox, { filename: "markdown.js" });
 vm.runInContext(read("inbox.js"), sandbox, { filename: "inbox.js" });
 const run = (code) => vm.runInContext(code, sandbox);
 const shown = [];
 Object.assign(sandbox, {
   stamp: (ms) => `at ${ms}`,
   showStep: (id) => shown.push(["step", id]),
-  inboxSelect: (id) => shown.push(["inbox", id]),
+  taskGroupsReveal: (key) => shown.push(["reveal", key]),
 });
 
 const words = (node) => node.textContent.replace(/\s+/g, " ").trim();
@@ -52,7 +55,7 @@ const tasks = [
   { id: 2, status: "running", state: "needs_you", plan: 7, step: "ship", target: "ada:app", started_ms: 10,
     progress: { merge_left: true }, waiting_since_ms: 500 },
   // Its merge is held.
-  { id: 3, status: "running", state: "waiting", plan: 8, step: "land", target: "bob:web", started_ms: 10,
+  { id: 3, status: "running", state: "needs_you", plan: 8, step: "land", target: "bob:web", started_ms: 10,
     progress: { waiting: "merge" }, paused: { merge: { by: "you", at_ms: 300 } } },
   // A maintenance round didn't succeed.
   { id: 4, status: "running", state: "needs_you", target: "bob:web", started_ms: 700, progress: { retry: true } },
@@ -84,7 +87,7 @@ const inbox = {
       { id: "r3", state: "done_elsewhere", headline: "Merged", asked_ms: 30 },
       { id: "r4", state: "ignored", headline: "Newsletter", asked_ms: 20 },
       { id: "r5", state: "triaged", headline: "Approve the release", asked_ms: 600, places: [place("acme/app", 600)] },
-      { id: "r6", state: "triaged", headline: "Draft a reply", asked_ms: 60 },
+      { id: "r6", state: "triaged", headline: "Draft a reply", asked_ms: 60, places: [place("acme/web", 60)] },
       { id: "r7", state: "triaged", headline: "Graded already", asked_ms: 70 },
     ],
   },
@@ -126,8 +129,44 @@ const sections = {
       ["Passkey review", "GitHub in acme/app", "Review requested: it waits for your answer", 50]);
     assert.equal(by["inbox:r5"].why, "An Inbox action's change waits for your sign-off");
     assert.equal(by["inbox:r6"].why, "A practice draft waits for your grade");
+    // A sign-off or a grade waits since its first change was proposed, not since the request
+    // was asked.
+    sandbox.later = {
+      info: { requests: [{ id: "q1", state: "triaged", headline: "Old request", asked_ms: 1000 }, { id: "q2", state: "triaged", headline: "Graded", asked_ms: 1000 }] },
+      runs: [
+        { request: "q1", proposals: [{ acted: { status: "asking", at: 9 } }, { acted: { status: "asking", at: 5 } }] },
+        { request: "q2", proposals: [{ acted: { status: "practice", at: 7 } }] },
+      ],
+    };
+    assert.deepEqual(JSON.parse(run("JSON.stringify(needsYouItems([], [], later))")).map((i) => [i.key, i.since_ms, i.why]), [
+      ["inbox:q1", 5000, "2 Inbox action changes wait for your sign-off"],
+      ["inbox:q2", 7000, "A practice draft waits for your grade"],
+    ]);
     // No Inbox when this profile has none (a digital worker's).
     assert.deepEqual(run("needsYouItems([], [], null)").length, 0);
+    // A ready pull request whose merge is the owner's waits on them; one the boss merges (task
+    // 11) doesn't. Each says Needs you, even from a boss that sends no state (#2620).
+    sandbox.ownerMerge = { id: 12, status: "running", target: "ada:app", started_ms: 10,
+      progress: { waiting: "merge", merge_owner: true }, waiting_since_ms: 20 };
+    assert.deepEqual({ ...run("needsYouTaskWhy(ownerMerge)") },
+      { rank: 0, why: "Its pull request is ready for you to merge", since_ms: 20 });
+    assert.equal(run("statusOfTask(ownerMerge)"), "needs_you");
+    sandbox.held = { ...tasks[2], state: undefined };
+    assert.equal(run("statusOfTask(held)"), "needs_you", "a held merge waits on whoever holds it");
+    sandbox.boss = { ...tasks[10], state: undefined };
+    assert.equal(run("statusOfTask(boss)"), "waiting");
+    // A plan whose start waits on the owner is listed once, not for each of its steps.
+    const waits = (w) => ({ paused: { waits: [w] } });
+    sandbox.planWaits = [
+      { id: 20, status: "waiting", plan: 12, step: "a", target: "ada", started_ms: 30, ...waits({ wait: "plan 3", text: "Waiting for plan 3", blocked: true }) },
+      { id: 21, status: "waiting", plan: 12, step: "b", target: "bob", started_ms: 30, ...waits({ wait: "plan 3", text: "Waiting for plan 3", blocked: true }) },
+      { id: 22, status: "waiting", plan: 13, step: "a", target: "ada", started_ms: 40, ...waits({ wait: "plan 4", text: "Waiting for plan 4, which changes app.rs", files: ["app.rs"] }) },
+      { id: 23, status: "waiting", plan: 14, step: "a", target: "ada", started_ms: 50, ...waits({ wait: "plan 5", text: "Waiting for plan 5" }) },
+    ];
+    assert.deepEqual(JSON.parse(run("JSON.stringify(needsYouItems(planWaits, [], null))")).map((i) => [i.key, i.where, i.why, i.go.kind, i.go.id]), [
+      ["plan:12", "Waiting to start", "Its start waits for you: Waiting for plan 3", "plan", 12],
+      ["plan:13", "Waiting to start", "Its start waits on an overlap with other work: Waiting for plan 4, which changes app.rs", "plan", 13],
+    ]);
   },
 
   strip() {
@@ -157,8 +196,12 @@ const sections = {
     assert.equal(strip.querySelector(".card-head"), null, "no card head: layout.js gives it no collapse button");
 
     // Its button goes to the step in Tasks, the approval's card, or the request in the Inbox.
+    run(`paneLayout = layoutToggleCard(paneLayout, "tasks")`);
     step.querySelector("button").click();
     assert.deepEqual(shown.pop(), ["step", 1]);
+    assert.ok(!run("paneLayout").cards.includes("tasks"), "a collapsed Tasks card is opened");
+    run("needsYouGo({ kind: 'plan', id: 12 })");
+    assert.deepEqual(shown.pop(), ["reveal", "plan:12"]);
     draw(tasks, approvals);
     assert.equal(words($("#needs-you-h")), "6 need you");
     assert.equal(status.textContent, "Needs you now: Approve acme/app#7 for bob?; Sign off plan 9.");
@@ -180,8 +223,22 @@ const sections = {
     assert.equal(words(more.querySelector("summary")), "4 more");
     assert.equal(more.querySelectorAll("li.needs-you-item").length, 4);
     assert.equal(status.textContent, "Needs you now: Approve the release; Passkey review; Draft a reply.");
+    // Its request is selected and shown, though it waited for "N new – show" or the toolbar's
+    // filters hid it.
+    run(`inboxState.seen = new Set(["r1", "r5"])`);
+    let filtered = true;
+    Object.assign(sandbox, {
+      paneSectionShow: (name, requests) => run("inboxSorted")(filtered ? requests.filter((r) => r.id !== "r6") : requests),
+      paneSectionsBars: new Map([["inbox", { clear: () => { filtered = false; } }]]),
+    });
     more.querySelector('[data-needs-you="inbox:r6"] button').click();
-    assert.deepEqual(shown.pop(), ["inbox", "r6"]);
+    assert.equal(run("inboxState.selected"), "r6");
+    assert.ok(!filtered, "the filters that hid it are cleared");
+    assert.ok($('#inbox-list [data-request="r6"]'), "its row is drawn");
+    assert.equal(sandbox.document.activeElement, $('#inbox-panel [data-row="r6"]'), "its row is focused");
+    delete sandbox.paneSectionShow;
+    delete sandbox.paneSectionsBars;
+    run("inboxSelect(null)");
 
     // A row stays until it is resolved: drawn again, nothing changes and nothing is said again.
     status.textContent = "";

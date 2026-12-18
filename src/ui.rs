@@ -699,6 +699,13 @@ impl TaskView {
             return Status::Paused;
         }
         let progress = self.progress.as_ref();
+        // A merge held while it is ready waits for whoever holds it to release it.
+        if self.paused.merge.is_some()
+            && progress
+                .is_some_and(|progress| progress.waiting == Some(crate::protocol::Waiting::Merge))
+        {
+            return Status::NeedsYou;
+        }
         match progress.and_then(|progress| Status::of_progress(progress, sent)) {
             Some(status) => status,
             None if sent => Status::Running,

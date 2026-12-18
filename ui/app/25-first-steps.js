@@ -563,12 +563,13 @@ function reviewText(t) {
 
 /** A team run's steps as its lead reports them: each one's status, who runs it and
  * what it is doing, as text from outside (#2624); a team step's own team run nested a level
- * further down. */
+ * further down. Its status is the closed set's (`state`, #2620), or from an older lead its
+ * `status`. */
 function teamStepsNode(steps, label) {
   return el("ol", { class: "team-steps", "aria-label": label },
     ...steps.map((s) => el("li", { class: `team-step ${s.status}` },
       el("div", { class: "team-step-top" },
-        statusNode(s.status),
+        statusNode(statusEntry(s.state) ? s.state : s.status),
         el("span", { class: "mono", text: s.id }),
         el("span", { class: "muted small", text: `on ${s.target}${s.signed ? " · signed ✓" : ""}` })),
       s.text ? el("div", { class: "team-step-text" }, renderMarkdown(s.text, { untrusted: true })) : null,

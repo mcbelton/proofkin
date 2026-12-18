@@ -119,11 +119,11 @@ async function segmentsCases() {
   for (const id of ["design", "impl", "ship-1"]) assert.equal(icon(seg(id), ".psum-icon"), icon(card(id), ".pg-icon"), id);
   assert.equal(new Set(["design", "impl", "ship-1"].map((id) => icon(seg(id), ".psum-icon"))).size, 3);
   // Colored by its status as the cards' stripes are: done green, failed red, running in the
-  // accent, paused amber, resumed teal, skipped and cancelled gray; one that hasn't started
+  // accent, paused and cancelled amber, resumed teal, skipped gray; one that hasn't started
   // is only outlined.
   for (const [status, token] of [
     ["done", "--success"], ["failed", "--danger"], ["running", "--accent"], ["paused", "--warn"], ["resumed", "--info"],
-    ["skipped", "--muted"], ["cancelled", "--muted"],
+    ["skipped", "--muted"], ["cancelled", "--warn"],
   ]) {
     assert.ok(rulesFor(`.psum-seg[data-status="${status}"]`).includes(`background: var(${token})`), `a ${status} segment is ${token}`);
     assert.ok(rulesFor(`.pg-node[data-status="${status}"] .pg-bar`).includes(`fill: var(${token})`), `as a ${status} card's stripe is`);
