@@ -2395,7 +2395,7 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
 .plan-explain summary { cursor: pointer; color: var(--accent); font-weight: 600; font-size: 12.5px; }
 .plan-explain .md { font-size: 12.5px; }
 .skills-box { margin-top: 8px; }
-.skills-box summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.skills-box summary { cursor: pointer; min-height: 24px; font-weight: 600; font-size: 13px; }
 .skills-box li .muted { margin-top: 2px; }
 .repo { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; margin-top: 8px; background: var(--surface); }
 .repo-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }

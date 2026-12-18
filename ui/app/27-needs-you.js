@@ -144,7 +144,7 @@ function needsYouRow(item) {
     }, item.what),
     el("span", { class: "needs-you-where", text: item.where }),
     Number.isFinite(item.since_ms) ? el("span", { class: "needs-you-since", text: `Since ${stamp(item.since_ms)}` }) : null,
-    el("span", { class: "needs-you-why", text: item.why }));
+    el("span", { class: "needs-you-why" }, ...wholeWords(item.why)));
 }
 
 /** What entered and left the strip, from the keys and words it listed (`before`) to those it

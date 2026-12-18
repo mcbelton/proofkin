@@ -358,8 +358,9 @@ export async function checkPause(page, agent) {
   // are sure to be counted.
   const held = await view(page);
   const runsReadPaused = runs.n - readBefore;
-  await pause.click();
+  // Resume reads the runs as its click is handled, before the click returns: count from before.
   const readAtResume = runs.n;
+  await pause.click();
   await page.locator("#feed").getByText(feedText).waitFor({ timeout: 10000 }).catch(() => {});
   const end = Date.now() + 10000;
   while (runs.n === readAtResume && Date.now() < end) await page.waitForTimeout(250);
