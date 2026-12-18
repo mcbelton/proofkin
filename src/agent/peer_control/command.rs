@@ -392,7 +392,12 @@ async fn apply(
             .iter()
             .any(|p| p.name == name && p.can_control)
     {
-        agent.set_peer_paused(profile, &peer, true)?;
+        agent.set_peer_paused_from(
+            profile,
+            &peer,
+            true,
+            &crate::settings_history::Origin::cli(),
+        )?;
         return Ok(ControlStatus::Applied);
     }
     agent.request_peer_control(&peer, state, now).await

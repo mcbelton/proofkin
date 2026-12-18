@@ -14,6 +14,7 @@ section is the source.
 - [Privacy](#privacy)
 - [Compliance](#compliance)
 - [Showing and posting](#showing-and-posting)
+- [Settings history and remote access](#settings-history-and-remote-access)
 - [Known limits](#known-limits)
 
 ## Untrusted text
@@ -494,6 +495,27 @@ section is the source.
   logged with the message like other decisions
   ([the kind of response, and the model's questions](stand-in.md#the-kind-of-response-and-the-models-questions),
   [reactions](stand-in.md#reactions)).
+
+## Settings history and remote access
+
+- **A change to a setting is recorded, and can be taken back**
+  ([#2622](https://github.com/mcbelton/proofkin/issues/2622)). For handler policies, stand-in
+  settings and instructions, and allowlists, the change history records who made each change
+  (you, a peer by its name, or Proofkin), when, where from (web UI, CLI, peer or automatic) and
+  the value before and after, and shows it as *Changed by you yesterday, 09:00 · web UI*. It is
+  kept in the profile's owner-only `settings-history.json`, never sent to peers or a model. It
+  keeps the last 20 changes per setting, with no time limit, and drops older ones, so it is not
+  a complete audit: the older changes of a setting that is changed often are gone. **Restore
+  previous value** is offered and works only while that value still applies: on the setting's
+  last change, while the setting still holds the value it set, checked again under the
+  setting's lock. Otherwise it is refused and changes nothing
+  ([the change history](settings.md#the-change-history)).
+- **Revoke ends a device's web UI session on the server at once.** **Settings** › **Remote
+  access** lists the devices signed in to the web UI. **Revoke** ends one device's session:
+  its next request is refused and its open live connection closes, without waiting for a
+  keepalive. **Revoke all others** ends every session but this device's, which stays signed in
+  ([remote access devices](settings.md#remote-access-devices),
+  [Reach the web UI through a Dev Tunnel](../README.md#reach-the-web-ui-through-a-dev-tunnel)).
 
 ## Known limits
 

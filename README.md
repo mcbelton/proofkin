@@ -2073,7 +2073,16 @@ they always had, but for a higher [hourly limit](#hourly-limit):
 | Availability and limits (`peers control`) | off | off |
 | This machine's readings (`peers machine-readings`) | sent | not sent: only free task slots and whether there's room |
 
-Change any of them as for other peers. `full` access lets a peer's tasks run shell commands
+Change any of them as for other peers. Each Allowlist entry's `origins` in `/api/state` says,
+for its tasks an hour, access, folders, upgrades and control, whether it is the default for
+its kind of peer (this table's, with `data` as its folder; `read-only` access for a peer that
+may not delegate) or set for that peer and modified, with the default (`fallback`) its Reset
+gives it: `POST /api/trust/{id}/reset` with `{"setting": "tasks_per_hour"}` (or `access`,
+`shares`, `can_upgrade`, `can_control`) gives that one grant its default and leaves the others
+(#2622). The web UI's Allowlist lists each grant on the peer's entry with where it comes from
+(**Default:** or **Set for this peer**, then **Modified** with its own **Reset**); a Reset that
+gives the peer more than you set, such as more tasks an hour, asks first.
+`full` access lets a peer's tasks run shell commands
 on your machine (in [the shell sandbox](#the-shell-sandbox-full), with no network), so for
 another person's peer it needs an explicit choice: `--access full --allow-shell`, or ticking
 **Let another person's tasks run shell commands on this machine** in the dialog. Without it,
@@ -6344,7 +6353,14 @@ ship after ok pr @alice:shop
   Set it per profile with `proofkin plan checks local|ci|auto` or **Where CI's checks run**
   in the web UI's Settings, under **Shared folders and checks** (`#settings/folders`;
   `GET`/`PUT /api/plans/checks` with `{"mode": "auto"}`),
-  and per plan with a `checks: local|ci|auto` line, which overrides the profile. The step's
+  per folder with `PUT /api/plans/checks` and `{"mode": "ci", "folder": "app"}`, which the
+  folder's steps take over the profile's,
+  and per plan with a `checks: local|ci|auto` line, which overrides both. `GET` answers each
+  folder with the `mode` its steps take and its `origin`: set for that folder, or inherited
+  from Where CI's checks run (#2622). `POST /api/plans/checks/reset` with `{"folder": "app"}`
+  removes the folder's own setting; without a folder it puts Where CI's checks run back to
+  `local`. In Settings, the card says where its value and each folder's come from, with a
+  menu that sets a folder's own and a **Reset** for each one set. The step's
   task note says which checks were left, for example `claims left to the pull request's
   CI`, and its evidence and card list each one as **left to the pull request's CI**, not
   as passed. The pull request step's CI is then the gate: its result says the checks were
@@ -11557,7 +11573,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   dialogs, which save through the same API as before. Each setting shows its name, its
   current value and a line on what it does. **Search settings** filters them by name or by
   word (*budget*, *retention*, *pull request checks*) and says how many match. Escape clears
-  the search, and so does choosing a section. Where the main page needs a setting, it links
+  the search, and so does choosing a section. A value you can override (Where CI's checks run
+  and each folder's, an allowlist entry's grants, an Inbox handler's policies) says where it
+  comes from: **Default:** and its value, **Set for this** repository, peer, folder, handler
+  or agent, with what its **Reset** gives it and a **Modified** badge when it differs, or
+  **Inherited from** the setting above it. **Modified only**, under the search, shows just the
+  settings with a modified value (#2622; test
+  `settings_say_where_each_value_comes_from_reset_each_one_and_filter_the_modified`). Where the main page needs a setting, it links
   to that setting: **Set up GitHub** in Lead when no folder has a repository yet, **Add a
   peer** and **Peers and allowlist settings** under Connected peers, **Plugins & tools**
   under Skills, and **plan settings** under Schedules. The page follows
@@ -11589,6 +11611,46 @@ with `403 forbidden host` (DNS-rebinding defense). At an allowed host a tab sign
 GitHub instead of the link (see below). Pages use a strict
 Content-Security-Policy and render peer text as text, never HTML.
 Press Ctrl+C in the terminal to stop the agent.
+
+### Settings history
+
+Proofkin keeps a history of each change to an [Inbox](#inbox) handler's policies (its actions
+with their policies, and when `auto` acts), a [stand-in](#stand-in) setting or its
+instructions (including each place's brief), and what an allowlisted peer may do
+([#2622](https://github.com/mcbelton/proofkin/issues/2622)). Each change says who made it
+(you, a peer by its name, or Proofkin itself), when, from where (the web UI, the CLI, a peer
+or automatic), and the value before and after. Each setting keeps its last 20 changes, with no
+time limit: the 21st drops the oldest, and none is dropped for its age. A save that changes
+none of these values, such as the agent noting a
+peer's operating system or holding a peer until it proves its GitHub account again, isn't a
+change. The history is in the profile's `settings-history.json`, an owner-only file that
+isn't sent to peers or a model.
+
+**Restore previous value** sets a setting back to the value it had before a change, only
+while the setting still holds the value that change set, so only its last change can be
+restored. Otherwise it is refused, saying who changed it since and from where, and changes
+nothing. A restore is checked as the same change made by hand is: an Inbox handler's
+policies as Change… checks them, and a peer's grants as the allowlist's Change… does,
+asking again to confirm what another person's peer gets as you. It is kept as a change of
+its own, which names the change it restored, so it can be restored in turn. Restoring the
+change that added a peer removes it from the allowlist. The change that added an Inbox
+handler isn't restored (remove the handler instead), nor one that removed a peer (add it again
+with an invite or ticket), nor a place's brief once the stand-in no longer listens there.
+
+The web UI's API: `GET /api/settings/history` lists each setting's changes, newest first,
+each with whether it can be restored now and why not (`?setting=KEY` lists one setting's);
+`POST /api/settings/history/restore` with `{"setting": KEY, "change": ID}` restores one and
+answers that setting's history, or `409` with why it was refused (`404` for a change the
+history no longer keeps). Both answer only the owner's web UI session.
+
+In **Settings**, each Inbox handler's card, the stand-in's card and each allowlisted peer
+say who changed them last, when and from where, such as "Changed by you yesterday, 09:00 ·
+web UI". **History…** next to it lists that setting's kept changes, newest first, each with
+the value before and after (for a group of values, one line per value that changed). A
+change that still holds offers **Restore previous value**; any other says why it can't be
+restored. Restoring asks first before it gives another person's peer a shell on this
+machine, confirms as you when the agent asks, and shows a refusal in the dialog in the
+agent's words, with the history read again.
 
 ### Chat conversations
 
@@ -12602,6 +12664,16 @@ Use it safely:
   already signed in stay signed in.
 - **Sign out every tab** with `proofkin open --sign-out --profile boss`, for example after
   using a device you don't own. GitHub sign-ins end too.
+- **Sign out one device** from any device still signed in: **Settings** › **Remote access**
+  › **Signed-in devices** lists each one (a name from its browser, such as *Edge on
+  Windows*, how it signed in, when it was first and last seen, and *This device* on the one
+  you use). Each browser tab signs in on its own, so it is its own row. **Revoke** on a row
+  signs that device out, and **Revoke all others** signs out every device but this one, this
+  browser's other tabs included; each asks first, as it can't be undone, and the list then shows
+  what the agent says is left. The API is the same: `GET /api/devices` lists them,
+  `DELETE /api/devices/<id>` signs one out and `POST /api/devices/revoke-others` signs out
+  all but the one asking. Either takes effect at once: the device's next request is refused
+  and its open live stream closes.
 - **Remove the host when you're done**: **Remove** on the Remote access card or
   `proofkin ui tunnel remove --yes --profile boss` for a tunnel the agent set up; otherwise
   `proofkin ui hosts remove abc123-7420.usw2.devtunnels.ms
@@ -14850,11 +14922,16 @@ and its data table.
 ## Security model
 
 - The web UI link token expires when the agent stops. A tab exchanges it for its own
-  32-byte random session token. The profile keeps only the SHA-256 hash and timestamps in
+  32-byte random session token. The profile keeps only the SHA-256 hash, timestamps and the
+  device's name in
   its private `ui-sessions.json` file (0600 on Unix), never in state, activity or audit
   data. A session expires after 7 days unused; its last use is saved at most hourly. At
   most 20 sessions are kept: a new one drops the least recently used if full.
   `proofkin open --sign-out --profile <NAME>` forgets them without changing the current link.
+  Each session is a device the API lists (`GET /api/devices`) and revokes one by one or all
+  but the caller's; a revoked session's next request is refused and its live streams close
+  at once. A device's name is Proofkin's own words for its browser and system, never the
+  `User-Agent` text it sent.
 - The web UI answers only requests whose `Host` is `127.0.0.1`/`localhost` with its port, or
   an exact host the owner allowed with `proofkin ui hosts add` (for a private Dev Tunnel);
   everything else gets `403`. MCP, A2A and the agent card answer only at loopback (see
@@ -16392,6 +16469,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/mcp.rs](src/mcp.rs): owner-defined MCP servers (validation, access rule, secrets hidden from listings, provider config), MCP configuration files and server templates with placeholders
 - [src/plugins.rs](src/plugins.rs): plugins (sources, fetching for review, the Copilot CLI, Claude Code and Agent Plugins layouts, marketplaces, the profile's plugin store, offers made from templates)
 - [src/store.rs](src/store.rs): atomic writes and file locks for the profile's JSON files
+- [src/settings_history.rs](src/settings_history.rs): the [settings history](#settings-history) (`settings-history.json`, owner-only): each change to an Inbox handler's policies, the stand-in's settings and the allowlist with who, when, where, and the values before and after, the last 20 of each setting, and whether a change can be restored; [src/standin/history.rs](src/standin/history.rs): the stand-in's values it records and their restore; [src/ui/settings_history.rs](src/ui/settings_history.rs): its web UI API (`/api/settings/history`)
 - [src/standin.rs](src/standin.rs) and its modules [src/standin/settings.rs](src/standin/settings.rs), [src/standin/topics.rs](src/standin/topics.rs), [src/standin/judging.rs](src/standin/judging.rs), [src/standin/responding.rs](src/standin/responding.rs) and [src/standin/text.rs](src/standin/text.rs): the stand-in's settings (`standin.json`: on or off, away, label, audience, escalation contact, limits, model, stand-in agent, sensitivity labels, retention, topics, never-answer subjects), its topics checked against the profile's knowledge base (and the sensitivity labels of the Microsoft 365 content in it), skills and MCP servers, whether it would be active now, and what `proofkin standin show` prints; the fixed answer rules, the model's topic routing and answer from one topic with its sources (or the reason it takes a message) by the built-in instructions or the stand-in agent's active release (checked to carry the stand-in template's eval cases and fixture), the take-a-message and answer replies in plain text, the one function every reply goes through to carry the label, and what `proofkin standin ask` prints; see [docs/stand-in.md](docs/stand-in.md)
 - [src/standin/log.rs](src/standin/log.rs): the stand-in's log of the questions from Teams and peers (`standin/log.jsonl`, owner-only, with secrets redacted), the audit note that keeps only the kind of decision, the queue of taken messages until they are marked done, and retention, which the agent applies when it starts and once a day
 - [src/standin/polls.rs](src/standin/polls.rs): the stand-in's poll times (`standin-polls.json`, owner-only, times only): the Teams chat watcher's last poll, whether the agent ran as the sign-in service, the poll due next, and when the agent wasn't running when one was due, as `proofkin standin show` and the web UI say them
@@ -16443,7 +16521,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [scripts/image-smoke.sh](scripts/image-smoke.sh): the container image's smoke test, which CI and releases run
 - [src/main.rs](src/main.rs): interactive CLI
 - [src/ui.rs](src/ui.rs): web UI server (`--ui`): loopback-only, token-guarded JSON API and Server-Sent Events; [src/ui/tools.rs](src/ui/tools.rs): its plugins, MCP servers and skills API; [src/ui/workers.rs](src/ui/workers.rs): its digital workers API; [src/ui/models.rs](src/ui/models.rs): its Models dialog API; [src/ui/standin.rs](src/ui/standin.rs): its stand-in API; [src/ui/repo_skill.rs](src/ui/repo_skill.rs): its API for a linked repository's skill (`GET`, `PUT` and `DELETE /api/repos/{name}/skill`, `POST` and `DELETE /api/repos/{name}/skill/draft`, `POST /api/repos/{name}/skill/pull-request`); [src/ui/connect.rs](src/ui/connect.rs): the MCP server and A2A agent other agents connect to
-- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/standin-setup.js](ui/standin-setup.js) Set up answering here, the Stand-in's guided flow for a place it listens in, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/task-ask-again.js](ui/task-ask-again.js) **Ask again** on a chat question's card in Tasks, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
+- [ui/](ui/): the web app (HTML/CSS/JS, embedded in the binary), light and dark themes; [ui/tools.js](ui/tools.js) is the Plugins & tools dialog, [ui/workers.js](ui/workers.js) the Digital workers card, [ui/models.js](ui/models.js) the model lists and the Models dialog, [ui/connect.js](ui/connect.js) the Connect other agents card, [ui/standin.js](ui/standin.js) the Stand-in card (with its queue and log) and its dialog, [ui/standin-setup.js](ui/standin-setup.js) Set up answering here, the Stand-in's guided flow for a place it listens in, [ui/layout.js](ui/layout.js) the page's layout (collapsible, resizable and maximizable panes, collapsible cards and message box, tabs on phones, kept per browser), [ui/settings.js](ui/settings.js) the Settings page (its sections, `#settings/<section>` addresses, search and each setting's value and what it does), [ui/settings-history.js](ui/settings-history.js) each setting's last change on its card and its History… dialog with Restore previous value ([Settings history](#settings-history)), [ui/devices.js](ui/devices.js) the Signed-in devices card of Settings › Remote access, with Revoke and Revoke all others, [ui/task-clear.js](ui/task-clear.js) picking finished plans and tasks in Tasks and clearing only those, [ui/task-ask-again.js](ui/task-ask-again.js) **Ask again** on a chat question's card in Tasks, [ui/plan-family.js](ui/plan-family.js) a plan's card with the runs that resume it inside (its summary, Resume… where it can do something, a pending automatic resume with Resume now), [ui/plan-graph.js](ui/plan-graph.js) [the plan graph](#the-plan-graph) (its drawing from the plan view's layout, its keys and table), [ui/plans-graph.js](ui/plans-graph.js) the graph of [the Plans view](#the-plans-view) worked out from the page's state (its plans, the arrows their waits make, the waits no plan will meet and the peers), [ui/plans-view.js](ui/plans-view.js) the Plans view's drawing (its cards, arrows and buttons, with the plan view's layout), [ui/plan-layout.js](ui/plan-layout.js) the layout of the plan view, with no drawing ([docs/plan-layout.md](docs/plan-layout.md)), [ui/plan-summary.js](ui/plan-summary.js) the summary strip over a running plan's graph ([docs/plan-summary.md](docs/plan-summary.md)), [ui/plan-timeline.js](ui/plan-timeline.js) the Timeline of a running plan's graph ([docs/plan-timeline.md](docs/plan-timeline.md)), [ui/plan-designer.js](ui/plan-designer.js) [editing a plan on its graph](#editing-a-plan-on-its-graph) (its text edits, side panel, undo and redo), [ui/m365.js](ui/m365.js) how the page words Microsoft 365 content (labels, counts, who answers a `@workiq` step), [ui/link.js](ui/link.js) how a tab reads a pasted link and exchanges it for a sign-in, [ui/repo-skill.js](ui/repo-skill.js) the Learn this repository dialog (drafting, the diff from the saved skill or the repository's, saving, the repository skill's pull request) and its offer after linking, and a linked repository's Development lessons dialog (its lessons by state, with their evidence, and their switch), [ui/repo-connect.js](ui/repo-connect.js) the [Connect a repository](#connect-a-repository) flow (its host's accounts, then each stage and its OK)
 - [docs/ux-guidelines.md](docs/ux-guidelines.md): the UI's design guidelines and definition of done
 - [e2e/](e2e) and [src/test_peers.rs](src/test_peers.rs): [the UX check](#the-ux-check): Playwright opens every screen of a test agent built from the tree (`e2e/agent/`: its stand-in peers, fake GitHub CLI and content) and measures overflow, rows, text size and word breaks (`e2e/ux/checks.mjs`) with axe; `src/test_peers.rs` is the test-only hook (`PROOFKIN_TEST_PEERS`, in a build with the `test-peers` feature) for its stand-in peers
 - [docs/plan-layout.md](docs/plan-layout.md): the plan view's layout ([#1399](https://github.com/mcbelton/proofkin/issues/1399)): its parts, arrows, wrapped rows, folds and keys, and what it gives the drawing

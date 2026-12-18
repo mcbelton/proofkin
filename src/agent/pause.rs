@@ -8,6 +8,7 @@ use anyhow::Result;
 use super::{Agent, Event, PeerHandle, PeerLoad};
 use crate::profile::Profile;
 use crate::protocol::{ControlState, PeerAvailability, PeerPauseReport};
+use crate::settings_history::Origin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseSource {
@@ -181,7 +182,19 @@ impl Agent {
     }
 
     pub fn set_peer_paused(&self, profile: &Profile, peer: &str, paused: bool) -> Result<()> {
-        profile.set_peer_paused(peer, paused)?;
+        self.set_peer_paused_from(profile, peer, paused, &Origin::automatic())
+    }
+
+    /// [`Agent::set_peer_paused`], recording the change in the settings history as made by
+    /// `origin`.
+    pub fn set_peer_paused_from(
+        &self,
+        profile: &Profile,
+        peer: &str,
+        paused: bool,
+        origin: &Origin,
+    ) -> Result<()> {
+        profile.set_peer_paused_from(peer, paused, origin)?;
         self.refresh_peer_pauses(profile)
     }
 

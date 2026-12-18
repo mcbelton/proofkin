@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use super::{ApiError, AppState, bad_request, internal};
 use crate::plan::timeout_text;
 use crate::profile::Profile;
+use crate::settings_history::Origin;
 use crate::standin::answers::{self, Answer, Refused};
 use crate::standin::away::{self, Absence, Replies};
 use crate::standin::listening::{Listed, Place};
@@ -414,7 +415,7 @@ fn save(
     change: impl FnOnce(&mut StandIn, &mut String) -> anyhow::Result<()>,
 ) -> Result<Json<Value>, ApiError> {
     let mut field = String::new();
-    let saved = StandIn::update(&profile.standin_path(), |standin| {
+    let saved = StandIn::update_from(&profile.standin_path(), &Origin::web_ui(), |standin| {
         change(standin, &mut field)?;
         field.clear();
         Ok(())

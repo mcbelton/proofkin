@@ -89,7 +89,22 @@ impl fmt::Display for WakeState {
 /// Turns waking the Dev Box of `profile`'s member `peer` (its name or endpoint ID) on or off, as
 /// `proofkin peers devbox-wake` does: what it did, in a sentence.
 pub fn set_waking(profile: &Profile, peer: &str, on: bool) -> Result<String> {
-    let ((name, devbox), _) = profile.update_trust(|trust| {
+    set_waking_from(
+        profile,
+        peer,
+        on,
+        &crate::settings_history::Origin::automatic(),
+    )
+}
+
+/// [`set_waking`], recording the change in the settings history as made by `origin`.
+pub fn set_waking_from(
+    profile: &Profile,
+    peer: &str,
+    on: bool,
+    origin: &crate::settings_history::Origin,
+) -> Result<String> {
+    let ((name, devbox), _) = profile.update_trust_from(origin, |trust| {
         let Some(entry) = trust
             .peers
             .iter()
@@ -958,9 +973,30 @@ mod tests {
                 .starts_with("waking belton-devbox2's Dev Box is off")
         );
 
-        // Off again, the waker refuses again, and calls nothing.
-        let said = set_waking(&boss, "belton-devbox", false).unwrap();
+        // Off again, the waker refuses again, and calls nothing. The settings history says the
+        // owner turned it off with the CLI (#2622).
+        let said = set_waking_from(
+            &boss,
+            "belton-devbox",
+            false,
+            &crate::settings_history::Origin::cli(),
+        )
+        .unwrap();
         assert_eq!(said, "this agent doesn't start belton-devbox's Dev Box");
+        let history = crate::settings_history::History::load(
+            &crate::settings_history::History::path(&boss.dir),
+        )
+        .unwrap();
+        let setting = format!("{}{}", crate::trust::PEER_SETTING, first.public());
+        let last = history.changes(&setting).last().unwrap();
+        assert_eq!(
+            (&last.by, last.via, &last.after["devbox_wake"]),
+            (
+                &crate::settings_history::By::Owner,
+                crate::settings_history::Via::Cli,
+                &serde_json::json!(false)
+            )
+        );
         let err = waker
             .wake_member(&boss, "belton-devbox", |_| {})
             .await

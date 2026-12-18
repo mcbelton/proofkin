@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use super::standin::{list, object, only, refused, score, text, tone_of};
 use super::{ApiError, AppState, bad_request, internal};
 use crate::profile::Profile;
+use crate::settings_history::Origin;
 use crate::standin::channels::{self, Channel};
 use crate::standin::going_live::{self, NotLive, Score};
 use crate::standin::listening::{
@@ -693,7 +694,8 @@ pub(super) async fn put(
     let mut keys = KEYS.to_vec();
     keys.push("reactions_refused");
     keys.push("sent_back");
-    let saved = StandIn::update_keys(&profile.standin_path(), &keys, |standin| {
+    let origin = Origin::web_ui();
+    let saved = StandIn::update_keys_from(&profile.standin_path(), &origin, &keys, |standin| {
         let before = standin.clone();
         if reacts_anew(standin, &changes) {
             standin.reactions_refused = None;

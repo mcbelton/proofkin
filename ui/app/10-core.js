@@ -581,6 +581,64 @@ function undoOffered(key) {
   return undoOffers.get(key)?.node ?? null;
 }
 
+// ---------- where a setting's value comes from (#2622) ----------
+// An overridable setting (an Inbox handler's policy in a repository, an allowlist entry's grant,
+// a folder's Where CI's checks run) comes with its origin, as the agent serves it
+// (src/overrides.rs): { value, source: default | set | inherited, level, from, fallback,
+// modified, shown }. Settings says it in words, marks it Modified, and gives it its own Reset.
+
+/** A setting's value in words, as the agent's own words do: a text as it is, a list joined by
+ * commas ("none" when empty), a switch on or off. */
+function originValueWords(value) {
+  if (value === null || value === undefined) return "none";
+  if (typeof value === "boolean") return value ? "on" : "off";
+  if (Array.isArray(value)) return value.length ? value.map(originValueWords).join(", ") : "none";
+  return String(value);
+}
+
+/** Where `origin`'s value comes from, in words: "Default: ask", "Set for this repository" or
+ * "Inherited from Where CI's checks run"; `say` puts a value in words. */
+function originWords(origin, say = originValueWords) {
+  if (!origin) return "";
+  if (origin.source === "default") return `Default: ${say(origin.fallback)}`;
+  if (origin.source === "set" && origin.level) return `Set for this ${origin.level}`;
+  if (origin.source === "inherited" && origin.from) return `Inherited from ${origin.from}`;
+  return origin.shown ?? "";
+}
+
+/** What `origin`, set at its own level, falls back to without it, which its Reset gives it, in
+ * words: "default: practice", or "inherits from Where CI's checks run: left to CI". */
+function originFallbackWords(origin, say = originValueWords) {
+  return origin.from ? `inherits from ${origin.from}: ${say(origin.fallback)}` : `default: ${say(origin.fallback)}`;
+}
+
+/** The line that says where a setting's value comes from (`origin`, see above): its words, and,
+ * when set at its own level, what Reset gives it, a "Modified" badge when that differs from its
+ * value (in words, never by its color alone), and its own Reset. `name` names the setting for
+ * Reset ("Reset tasks an hour for alice"); `reset(button)` runs on Reset; `id` is the line's,
+ * and Reset is `data-reset`. Nothing without an origin (an older agent serves none). */
+function originLine(origin, { id = null, name, say = originValueWords, reset = null } = {}) {
+  if (!origin) return null;
+  const set = origin.source === "set";
+  const words = set ? `${originWords(origin, say)} · ${originFallbackWords(origin, say)}` : originWords(origin, say);
+  return el("span", {
+    class: "setting-origin small", id, "data-origin": origin.source, "data-modified": String(Boolean(origin.modified)),
+  },
+  origin.modified ? el("span", { class: "badge warn", text: "Modified" }) : null,
+  el("span", { class: "setting-origin-words" }, ...wholeWords(words)),
+  set && reset ? el("button", {
+    type: "button", class: "btn small", "data-reset": "", "aria-label": `Reset ${name}`,
+    title: `Takes away this setting of its own: ${originFallbackWords(origin, say)}`,
+    onclick: (e) => reset(e.currentTarget),
+  }, "Reset") : null);
+}
+
+/** How many of `origins` (a list, nulls skipped) are modified: they differ from what they
+ * inherit, or from their default. */
+function originsModified(origins) {
+  return origins.filter((origin) => origin?.modified).length;
+}
+
 // ---------- sections drawn while they show (#2332) ----------
 // A section the page draws again as its state changes (Tasks, the connected peers, the lists of
 // Settings) isn't drawn while it is hidden: a collapsed pane or card, the other panes on a phone,

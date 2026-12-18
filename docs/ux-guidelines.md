@@ -873,10 +873,25 @@ acts in the owner's name, so each says what it changes and how to take it back.
   and offers **Undo**; making things safer applies at once. Shortening a retention period
   says what it deletes ("Deletes 214 entries on Save") and offers **Export** first. Why: more
   power is where a slip costs most, and less costs nothing to apply.
-- **Show where a value comes from.** *To follow:* wherever a value can be overridden, say
-  **Inherited** ("Default: ask") or **Modified** ("Set for this repo"), offer **Reset**,
-  and give settings search a Modified filter. Why: a value the owner didn't set and can't
-  trace is one they can't trust.
+- **Show where a value comes from.** Wherever a value can be overridden, say where it comes
+  from: its default ("Default: ask"), **Set for this repository** (or peer, folder, handler,
+  agent) with what Reset gives it and a **Modified** badge when it differs, or **Inherited
+  from** the setting named. Each set value has its own **Reset**, and Settings search has a
+  **Modified only** filter. They show on Where CI's checks run and each folder's (with a menu
+  that sets that folder's own), on each allowlist entry's grants, and under each Inbox
+  handler's facts, from the origins the API serves (#2622, `src/overrides.rs`): an Inbox
+  handler's `policy_origins`, an allowlist entry's `origins` and each folder's in
+  `GET /api/plans/checks`, each with its `source` (`default`, `set` or `inherited`),
+  `fallback`, `modified` and `shown` words; and their Reset endpoints
+  (`POST /api/inbox/actions/{kind}/reset`, `/api/trust/{id}/reset`,
+  `/api/plans/checks/reset`). A Reset that lowers what is allowed applies at once; one that
+  raises it (its default gives more than the value set) asks first, naming the effect. The
+  filter applies when it is ticked or the search changes, not after a Reset, so the setting
+  just reset keeps its place and the focus. Why: a value the owner didn't set and can't trace
+  is one they can't trust. *Followed* (5.3, [#2622](https://github.com/mcbelton/proofkin/issues/2622)):
+  each override says "Default: ask", "Set for this repository" or "Inherited from Merging",
+  has its own **Reset**, and the Settings search has a **Modified** filter
+  ([Settings](settings.md#inherited-modified-and-reset)).
 - **State the precedence.** For a preference the most specific scope wins (a repository's
   over the handler's); for a safety limit the most restrictive wins (a forbidden approval
   beats a repository's `auto`: [docs/inbox.md](inbox.md#approvals)). Say what limits a
@@ -890,12 +905,21 @@ acts in the owner's name, so each says what it changes and how to take it back.
   touches new items or existing ones too, and whether it can be undone: "Approves pull
   requests in contoso-labs/widgets while you are away. Applies to new requests only." Why: a
   name alone doesn't say what turning it on will do.
-- **A readable history of changes.** *To follow:* each change with who and where ("Changed by
-  you yesterday 09:00 · UI") and **Restore**. Why: "who turned this on?" is the first
-  question after a surprise.
-- **Remote access is visible and revocable.** *To follow:* a list of connected devices with
-  **Revoke**, a step-up re-authentication to turn it on, and a banner that stays while it
-  is exposed. Why: a forgotten device is an open door to everything that acts as the owner.
+- **A readable history of changes.** Each change with who and where ("Changed by
+  you yesterday, 09:00 · web UI") and **Restore previous value**, refused with why once the
+  setting changed again since: Settings shows the last change on each Inbox handler, the
+  stand-in and each allowlisted peer, with **History…** to list and restore
+  ([Settings history](../README.md#settings-history)).
+  Why: "who turned this on?" is the first question after a surprise. *Followed* (5.7,
+  #2622): the last 20 changes per setting are kept ([The change history](settings.md#the-change-history)).
+- **Remote access is visible and revocable.** Settings › Remote access › **Signed-in
+  devices** lists each device signed in, with how it signed in, when it was first and last
+  seen, and **This device** marked; **Revoke** on a row and **Revoke all others** sign out at
+  once on the agent, ask first as neither can be undone, and the list then shows what the
+  agent says is left (#2622). *Followed in part* (5.8): the device list is described in
+  [Remote access devices](settings.md#remote-access-devices); *to follow:* a step-up
+  re-authentication to turn remote access on, and a banner that stays while it is exposed.
+  Why: a forgotten device is an open door to everything that acts as the owner.
 
 ## Sections
 
@@ -1196,6 +1220,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Remove host | Unrecoverable | Tabs at that host stop working |
 | Make a new token; stop connections | Unrecoverable | The old token is dead |
 | Replace or remove the Dev Tunnel | Unrecoverable | The tunnel is deleted |
+| Revoke a signed-in device; revoke all others | Unrecoverable | The device's session ends on the agent; it must sign in again |
 | Remove plugin; stop offering a server; remove skill; remove agent | Unrecoverable | Files or config are deleted |
 | Draft again; discard a draft; stop using; learn (a repository's skill) | Unrecoverable | Edits are lost, or the repository is read by the model |
 | Remove peer from the allowlist | Unrecoverable | It disconnects, and needs a new ticket to come back |

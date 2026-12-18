@@ -99,6 +99,7 @@ mod schedules;
 mod scopes;
 mod sessions;
 mod settings;
+mod settings_history;
 mod sharing;
 mod standin;
 mod standin_choices;
@@ -184,7 +185,8 @@ use settings::{
     checks_setting, delegate_setting, dismiss_limit_proposal, fix_main_first_setting,
     get_own_limits, github_events_setting, install_releases_setting, keep_awake_setting,
     merge_queue_setting, merge_setting, request_peer_control, request_peer_limits,
-    request_peer_upgrade, reset_boss_limits, upgrade_peers_setting, work_off_setting,
+    request_peer_upgrade, reset_boss_limits, reset_checks_setting, upgrade_peers_setting,
+    work_off_setting,
 };
 use tasks::{
     Settled, TaskBody, cancel_running, cancel_task, cancelled_by, clear_tasks, create_task,
@@ -269,11 +271,13 @@ const STANDIN_SETUP_JS: &str = include_str!("../ui/standin-setup.js");
 /// The Inbox's panel and each connected repository's Inbox settings (#2192).
 const INBOX_JS: &str = include_str!("../ui/inbox.js");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
+const SETTINGS_HISTORY_JS: &str = include_str!("../ui/settings-history.js");
 const START_JS: &str = include_str!("../ui/start.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
+const DEVICES_JS: &str = include_str!("../ui/devices.js");
 const DOCS_JS: &str = include_str!("../ui/docs.js");
 const IDEA_JS: &str = include_str!("../ui/idea.js");
 const REPO_SKILL_JS: &str = include_str!("../ui/repo-skill.js");
@@ -1284,6 +1288,14 @@ impl Shared {
                     "connected": peers.iter().any(|p| p.id == t.id),
                     // Another person's machine, which gets least privilege by default.
                     "other_person": allowlist.is_other_person(&t.id),
+                    // Where each of its grants comes from: its default for its kind of peer,
+                    // or set for it, with the default its Reset gives it (#2622).
+                    "origins": crate::overrides::peer_origins(
+                        &t,
+                        allowlist.is_other_person(&t.id),
+                        listing.upgrade_grants.contains(&t.id),
+                        listing.control_grants.contains(&t.id),
+                    ),
                     // Another person's peer the owner shares this machine's readings with.
                     "machine_readings": allowlist.machine_readings.contains(&t.id),
                     // Whether the owner's chat follow-ups to it carry the turns of their
@@ -1654,14 +1666,16 @@ impl Shared {
         self.runs_changed();
     }
 
-    /// Saves only this edit, then applies it live in the same order as other UI edits.
+    /// Saves only this edit, then applies it live in the same order as other UI edits. The
+    /// settings history records it as the owner's, made in the web UI.
     fn edit_trust<T>(
         &self,
         change: impl FnOnce(&mut TrustStore) -> Result<T>,
         apply: impl FnOnce(&Agent, &T),
     ) -> Result<T> {
         let _edit = self.trust_edits.lock().unwrap();
-        let (changed, _) = self.info.profile.update_trust(change)?;
+        let origin = crate::settings_history::Origin::web_ui();
+        let (changed, _) = self.info.profile.update_trust_from(&origin, change)?;
         apply(&self.agent, &changed);
         Ok(changed)
     }
@@ -2380,6 +2394,7 @@ async fn start_inner(
             "/api/plans/checks",
             get(checks_setting).put(change_checks_setting),
         )
+        .route("/api/plans/checks/reset", post(reset_checks_setting))
         .route("/api/plans/github-events", get(github_events_setting))
         .route(
             "/api/plans/raise-after",
@@ -2818,6 +2833,15 @@ async fn start_inner(
             "/api/inbox/actions/{kind}/restore",
             post(inbox::restore_handler),
         )
+        .route(
+            "/api/inbox/actions/{kind}/reset",
+            post(inbox::reset_handler_policy),
+        )
+        .route("/api/settings/history", get(settings_history::list))
+        .route(
+            "/api/settings/history/restore",
+            post(settings_history::restore),
+        )
         .route("/api/inbox/runs", get(inbox::list_runs))
         .route(
             "/api/inbox/runs/{run}/proposals/{n}/grade",
@@ -2856,6 +2880,7 @@ async fn start_inner(
         .route("/api/trust", post(allow_peer))
         .route("/api/trust/{id}", delete(remove_peer).put(change_peer))
         .route("/api/trust/{id}/ignore", post(ignore_peer))
+        .route("/api/trust/{id}/reset", post(peers::reset_peer_grant))
         .route("/api/trust/{id}/pause", put(change_peer_pause))
         .route("/api/trust/{id}/caps", put(change_peer_caps))
         .route("/api/invites", get(invites::list).post(invites::create))
@@ -2966,6 +2991,11 @@ async fn start_inner(
         )
         // Remote access: for this computer alone, never through an allowed host.
         .merge(tunnel::routes(&shared))
+        // The devices signed in, from any of them: one away from this computer can sign out
+        // a lost one.
+        .route("/api/devices", get(sessions::devices))
+        .route("/api/devices/{id}", delete(sessions::revoke))
+        .route("/api/devices/revoke-others", post(sessions::revoke_others))
         // Approve, Merge and Send act once for their Idempotency-Key (#2670), once signed in.
         .route_layer(middleware::from_fn_with_state(
             idempotency::Replies::default(),
@@ -3114,6 +3144,10 @@ async fn start_inner(
             get(|| async { asset("text/javascript; charset=utf-8", SETTINGS_JS) }),
         )
         .route(
+            "/settings-history.js",
+            get(|| async { asset("text/javascript; charset=utf-8", SETTINGS_HISTORY_JS) }),
+        )
+        .route(
             "/start.js",
             get(|| async { asset("text/javascript; charset=utf-8", START_JS) }),
         )
@@ -3188,6 +3222,10 @@ async fn start_inner(
         .route(
             "/tunnel.js",
             get(|| async { asset("text/javascript; charset=utf-8", TUNNEL_JS) }),
+        )
+        .route(
+            "/devices.js",
+            get(|| async { asset("text/javascript; charset=utf-8", DEVICES_JS) }),
         )
         .route(
             "/docs.js",

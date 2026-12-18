@@ -2148,6 +2148,38 @@ async fn the_inbox_handlers_api_answers_only_the_owners_session_and_keeps_them_a
     let human = "Your organization may require a human reviewer";
     assert!(notice.contains(human), "{}", opted.body);
 
+    // #2622: widgets' own approving is set for it; Reset removes it, and refuses it once gone.
+    let origins = opted.body["handler"]["policy_origins"].as_array().unwrap();
+    let approve = origins.iter().find(|o| o["action"] == "approve").unwrap();
+    assert_eq!(
+        approve["repos"][0]["origin"]["shown"],
+        "Set for this repository"
+    );
+    let reset = "/api/inbox/actions/review/reset";
+    let widgets = json!({ "action": "approve", "repo": WIDGETS });
+    let back = call(port, owner, "POST", reset, widgets.clone()).await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(
+        back.body["handler"]["actions"]["approve"],
+        json!({ "policy": "ask" })
+    );
+    let again = call(port, owner, "POST", reset, widgets).await;
+    assert_eq!((again.status, &again.body["field"]), (400, &json!("repo")));
+    let unknown = json!({ "action": "merge" });
+    let wrong = call(port, owner, "POST", reset, unknown).await;
+    assert_eq!(
+        (wrong.status, &wrong.body["field"]),
+        (400, &json!("action"))
+    );
+    let opt_in = json!({
+        "actions": {
+            "review": "practice",
+            "approve": { "policy": "ask", "repos": { WIDGETS: "auto" } },
+        },
+    });
+    let opted = call(port, owner, "PUT", "/api/inbox/actions/review", opt_in).await;
+    assert_eq!(opted.status, 200, "{}", opted.body);
+
     let kept = std::fs::read(Handlers::path(&profile)).unwrap();
     let deploy = |more: Value| {
         let mut body = json!({
@@ -2961,5 +2993,115 @@ async fn the_owner_grades_practice_drafts_and_answers_sign_offs_through_the_inbo
         (unnumbered.status, &unnumbered.body["field"]),
         (400, &json!("n"))
     );
+    agent.shutdown().await;
+}
+
+/// #2622: the settings history answers only the owner's session. A handler's policies changed
+/// in the web UI are listed newest first, by "you" from "web UI", with the policies before and
+/// after; only the last change can be restored, and the others say why not. Restoring one
+/// whose policies were changed again since is refused (409) and changes nothing; restoring the
+/// last sets the earlier policies back and is listed as a change of its own; a change the
+/// history doesn't have is 404.
+#[tokio::test]
+async fn the_settings_history_lists_a_handlers_changes_and_restores_only_the_last() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "alice").unwrap();
+    let _seeded = seed(&profile);
+    let (agent, port, token) = web_ui(home.path(), &profile).await;
+    let owner = Some(token.as_str());
+    let history = "/api/settings/history?setting=handler.review.policies";
+    let restore = "/api/settings/history/restore";
+    for (method, path) in [("GET", history), ("POST", restore)] {
+        let body = json!({ "setting": "handler.review.policies", "change": 1 });
+        let denied = call(port, None, method, path, body).await;
+        assert_eq!(denied.status, 401, "{method} {path}: {}", denied.body);
+    }
+    let review = json!({
+        "kind": "review",
+        "about": "Someone asks Alice to review a pull request",
+        "actions": { "review": "practice" },
+    });
+    let added = call(port, owner, "POST", "/api/inbox/actions", review).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let practice = added.body["handler"]["actions"].clone();
+    let asking = json!({ "actions": { "review": "ask" } });
+    let set = call(port, owner, "PUT", "/api/inbox/actions/review", asking).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let asks = set.body["handler"]["actions"].clone();
+
+    let listed = call(port, owner, "GET", history, Value::Null).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.body["keep"], 20);
+    let setting = &listed.body["settings"][0];
+    assert_eq!(setting["setting"], "handler.review.policies");
+    let changes = setting["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{}", listed.body);
+    let (last, first) = (&changes[0], &changes[1]);
+    assert_eq!(
+        (&last["by_shown"], &last["via_shown"]),
+        (&json!("you"), &json!("web UI"))
+    );
+    assert_eq!(
+        (&last["before"]["actions"], &last["after"]["actions"]),
+        (&practice, &asks)
+    );
+    assert_eq!(first["before"], Value::Null);
+    assert_eq!(
+        (&last["restorable"], &first["restorable"]),
+        (&json!(true), &json!(false))
+    );
+    assert!(
+        first["why_not"]
+            .as_str()
+            .unwrap()
+            .contains("changed again since")
+    );
+
+    let kept = std::fs::read(Handlers::path(&profile)).unwrap();
+    let older = json!({ "setting": "handler.review.policies", "change": first["id"] });
+    let refused = call(port, owner, "POST", restore, older).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.body["error"],
+        "it was changed again since, by you (web UI): restore that change first"
+    );
+    assert_eq!(std::fs::read(Handlers::path(&profile)).unwrap(), kept);
+    let gone = json!({ "setting": "handler.review.policies", "change": 99 });
+    let missing = call(port, owner, "POST", restore, gone).await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+
+    let back = json!({ "setting": "handler.review.policies", "change": last["id"] });
+    let restored = call(port, owner, "POST", restore, back).await;
+    assert_eq!(restored.status, 200, "{}", restored.body);
+    let changes = restored.body["settings"][0]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0]["restores"], last["id"]);
+    assert_eq!(changes[0]["after"]["actions"], practice);
+    let handlers = call(port, owner, "GET", "/api/inbox/actions", Value::Null).await;
+    assert_eq!(handlers.body["handlers"][0]["actions"], practice);
+
+    // A change that removed the handler still holds, but is listed as not restorable, saying
+    // why, and its restore is refused: the handler is added again instead.
+    let removed = call(
+        port,
+        owner,
+        "DELETE",
+        "/api/inbox/actions/review",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    let listed = call(port, owner, "GET", history, Value::Null).await;
+    let removal = &listed.body["settings"][0]["changes"][0];
+    assert_eq!(removal["after"], Value::Null, "{}", listed.body);
+    assert_eq!(removal["restorable"], false);
+    assert_eq!(
+        removal["why_not"],
+        "that change removed the handler \"review\": add it again instead"
+    );
+    let again = json!({ "setting": "handler.review.policies", "change": removal["id"] });
+    let refused = call(port, owner, "POST", restore, again).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.body["error"], removal["why_not"]);
     agent.shutdown().await;
 }

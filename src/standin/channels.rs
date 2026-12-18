@@ -716,7 +716,17 @@ impl StandIn {
         path: &Path,
         change: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        Self::update_keys(path, &["channels"], change).map(|(_, result)| result)
+        Self::update_channels_from(path, &crate::settings_history::Origin::automatic(), change)
+    }
+
+    /// [`StandIn::update_channels`], recording a change of a channel's brief in the settings
+    /// history as made by `origin`.
+    pub fn update_channels_from<T>(
+        path: &Path,
+        origin: &crate::settings_history::Origin,
+        change: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        Self::update_keys_from(path, origin, &["channels"], change).map(|(_, result)| result)
     }
 
     /// Watches `channel`, or replaces the channel with its IDs or its names (whatever their

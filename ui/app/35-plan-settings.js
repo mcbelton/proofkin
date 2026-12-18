@@ -1086,9 +1086,104 @@ const CHECKS_PLACES = [
     hint: "By the recorded times of the worker's check and the CI job; CI while either is unknown." },
 ];
 let checksMode;
+/** Where Where CI's checks run comes from, and each folder's own (#2622): `origin` and `folders`
+ * ({ folder, mode, origin }) as /api/plans/checks answers them; null from an agent that serves
+ * none. */
+let checksOrigins = null;
 let savingChecks = false;
 
+/** A place of CI's checks in words: "on the worker". */
+function checksPlaceWords(mode) {
+  return CHECKS_PLACES.find((p) => p.mode === mode)?.short ?? originValueWords(mode);
+}
+
+/** Keeps what /api/plans/checks answered: the mode, and where it and each folder's come from. */
+function checksApply(answer) {
+  checksMode = answer.mode;
+  if (answer.origin || Array.isArray(answer.folders)) {
+    checksOrigins = { origin: answer.origin ?? null, folders: answer.folders ?? [] };
+  }
+}
+
+/** Draws where Where CI's checks run comes from, with its Reset, and each folder's (#2622): its
+ * place, which a menu sets for that folder alone, where it comes from and its Reset. A busy
+ * button keeps its focus: they are drawn again once its save has ended. */
+function renderChecksOrigins() {
+  const own = $("#plan-checks-origin");
+  const list = $("#plan-checks-folder-list");
+  if (!own || !list || own.querySelector("[data-busy]") || list.querySelector("[data-busy]")) return;
+  const line = originLine(checksOrigins?.origin, {
+    name: "Where CI's checks run", say: checksPlaceWords, reset: (button) => resetChecksSetting(null, button),
+  });
+  own.replaceChildren(...(line ? [line] : []));
+  const folders = checksOrigins?.folders ?? [];
+  $("#plan-checks-folders").hidden = !folders.length;
+  list.replaceChildren(...folders.map(checksFolderItem));
+}
+
+/** Folder `f`'s row in Where CI's checks run: a menu of the places, its own checked, which sets
+ * that folder's alone, and where its place comes from, with its Reset. */
+function checksFolderItem(f) {
+  const label = `${f.folder}: ${checksPlaceWords(f.mode)}`;
+  const what = `Where steps in ${f.folder} run the checks its pull request CI also runs`;
+  const own = f.origin?.source === "set";
+  return el("li", { class: "checks-folder", "data-folder": f.folder },
+    menuButton({
+      id: `plan-checks-folder-${f.folder}`, label, ariaLabel: `${label}. ${what}`, title: what,
+      items: CHECKS_PLACES.map((p) => ({
+        text: p.text, hint: p.hint, checked: p.mode === f.mode,
+        onclick: () => (own && p.mode === f.mode ? undefined : changeFolderChecks(f.folder, p.mode)),
+      })),
+    }),
+    originLine(f.origin, {
+      name: `Where CI's checks run for ${f.folder}`, say: checksPlaceWords, reset: (button) => resetChecksSetting(f.folder, button),
+    }));
+}
+
+/** Sets `folder`'s own Where CI's checks run to `mode`, over the profile's: its button says
+ * "Saving…" meanwhile, keeping its focus, and a refusal shows under the card. */
+async function changeFolderChecks(folder, mode) {
+  const button = document.getElementById(`plan-checks-folder-${folder}`);
+  if (!button || buttonBusy(button)) return;
+  savingChecks = true;
+  $("#plan-checks-error").textContent = "";
+  button.setAttribute("aria-label", `Saving…. Where steps in ${folder} run the checks its pull request CI also runs`);
+  try {
+    await busyButton(button, "Saving…", async () => {
+      checksApply(await api("/api/plans/checks", { method: "PUT", body: JSON.stringify({ mode, folder }) }));
+    });
+  } catch (err) {
+    $("#plan-checks-error").textContent = err.message;
+  } finally {
+    savingChecks = false;
+    renderChecksSetting();
+    document.getElementById(`plan-checks-folder-${folder}`)?.focus();
+  }
+}
+
+/** Reset (#2622): takes away `folder`'s own Where CI's checks run, so that it inherits the
+ * profile's again; without a folder, gives the profile's its default. Applies at once: where the
+ * checks run gives no one more power. Focus goes to the menu of what was reset. */
+async function resetChecksSetting(folder, button) {
+  if (buttonBusy(button)) return;
+  savingChecks = true;
+  $("#plan-checks-error").textContent = "";
+  try {
+    await busyButton(button, "Resetting…", async () => {
+      checksApply(await api("/api/plans/checks/reset", { method: "POST", body: JSON.stringify(folder ? { folder } : {}) }));
+    });
+    toast(folder ? `Reset Where CI's checks run for ${folder}` : "Reset Where CI's checks run to its default");
+  } catch (err) {
+    $("#plan-checks-error").textContent = err.message;
+  } finally {
+    savingChecks = false;
+    renderChecksSetting();
+    (folder ? document.getElementById(`plan-checks-folder-${folder}`) : $("#plan-checks"))?.focus();
+  }
+}
+
 function renderChecksSetting() {
+  renderChecksOrigins();
   // A busy button (busyButton) keeps its focus: it is drawn again once its save has ended.
   if (buttonBusy($("#plan-checks"))) return;
   const place = CHECKS_PLACES.find((p) => p.mode === checksMode);
@@ -1107,8 +1202,8 @@ function renderChecksSetting() {
 
 async function loadChecksSetting() {
   try {
-    const { mode } = await api("/api/plans/checks");
-    if (!savingChecks) checksMode = mode;
+    const answer = await api("/api/plans/checks");
+    if (!savingChecks) checksApply(answer);
     $("#plan-checks-error").textContent = "";
   } catch (err) {
     $("#plan-checks-error").textContent = err.message;
@@ -1125,7 +1220,7 @@ async function changeChecksSetting(mode) {
   button.setAttribute("aria-label", "Saving…. Where steps run the checks a folder's pull request CI also runs");
   try {
     await busyButton(button, "Saving…", async () => {
-      ({ mode: checksMode } = await api("/api/plans/checks", {
+      checksApply(await api("/api/plans/checks", {
         method: "PUT", body: JSON.stringify({ mode }),
       }));
     });

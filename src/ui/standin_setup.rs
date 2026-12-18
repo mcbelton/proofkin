@@ -30,6 +30,7 @@ use super::standin::{
 use super::standin_listening::choice;
 use super::{ApiError, AppState, internal};
 use crate::profile::Profile;
+use crate::settings_history::Origin;
 use crate::standin::going_live;
 use crate::standin::listening::{Listed, MAX_BRIEF_CHARS, Mode, OffSubject, PlaceStatus, When};
 use crate::standin::setup::suggestions::{self, Recent};
@@ -191,7 +192,7 @@ fn update(
     change: impl FnOnce(&mut StandIn, &mut String) -> anyhow::Result<()>,
 ) -> Result<StandIn, ApiError> {
     let mut field = String::new();
-    let saved = StandIn::update(&profile.standin_path(), |standin| {
+    let saved = StandIn::update_from(&profile.standin_path(), &Origin::web_ui(), |standin| {
         change(standin, &mut field)?;
         field.clear();
         Ok(())

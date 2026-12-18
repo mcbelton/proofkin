@@ -995,6 +995,226 @@ fn a_removed_handler_comes_back_within_its_window_and_is_gone_after_it() {
     );
 }
 
+/// #2622: each policy of a handler's actions says where it comes from: the policy for other
+/// repositories is its default until the owner changes it, and a repository's own is set for
+/// that repository over it, modified unless it is the same. Reset removes a repository's own,
+/// so it takes the policy for other repositories again, or gives that policy its default,
+/// keeping the repositories' own; one with nothing to reset is refused and changes nothing.
+#[test]
+fn a_handlers_policies_say_where_they_come_from_and_reset_takes_away_the_owners_own() {
+    let alice = Alice::new(600);
+    alice.connect(WIDGETS, octo());
+    alice.connect(GADGETS, octo());
+    let mut review = review_handler();
+    review
+        .actions
+        .get_mut(&ActionKind::Review)
+        .unwrap()
+        .repos
+        .insert(GADGETS.to_owned(), Policy::Practice);
+    handlers::add(&alice.profile, review.clone(), &[]).unwrap();
+    let origins = |handler: &Handler| -> BTreeMap<String, Value> {
+        let all = handler.policy_origins(&[]);
+        let all = all.as_array().unwrap();
+        all.iter()
+            .map(|o| (o["action"].as_str().unwrap().to_owned(), o.clone()))
+            .collect()
+    };
+    let now = origins(&review);
+    let approve = &now["approve"];
+    assert_eq!(approve["policy"]["source"], "default", "{approve}");
+    assert_eq!(approve["policy"]["shown"], "Default: ask");
+    let widgets = &approve["repos"][0];
+    assert_eq!(widgets["repo"], WIDGETS);
+    let origin = &widgets["origin"];
+    assert_eq!(
+        (&origin["source"], &origin["level"], &origin["shown"]),
+        (
+            &json!("set"),
+            &json!("repository"),
+            &json!("Set for this repository")
+        ),
+    );
+    assert_eq!(origin["from"], handlers::OTHER_REPOSITORIES);
+    assert_eq!(
+        (&origin["value"], &origin["fallback"]),
+        (&json!("auto"), &json!("ask"))
+    );
+    assert_eq!(origin["modified"], true);
+    let gadgets = &now["review"]["repos"][0]["origin"];
+    assert_eq!(gadgets["source"], "set");
+    assert_eq!(
+        gadgets["modified"], false,
+        "the same as for other repositories"
+    );
+    assert!(
+        !now.contains_key("plan"),
+        "an action it doesn't take has none"
+    );
+    assert_eq!(
+        review.to_json(&[])["policy_origins"],
+        review.policy_origins(&[])
+    );
+
+    // Changed for other repositories, it is set for the handler.
+    let mut more = review.actions.clone();
+    more.get_mut(&ActionKind::Approve).unwrap().policy = Policy::Off;
+    let change = HandlerChange {
+        actions: Some(more),
+        ..HandlerChange::default()
+    };
+    let set = handlers::set(&alice.profile, "review", change, &[])
+        .unwrap()
+        .handler;
+    let policy = &origins(&set)["approve"]["policy"];
+    assert_eq!(
+        (&policy["source"], &policy["level"], &policy["modified"]),
+        (&json!("set"), &json!("handler"), &json!(true)),
+    );
+    assert_eq!(policy["fallback"], "ask");
+
+    // Reset gives the policy for other repositories its default and keeps widgets' own.
+    let reset = |action, repo| handlers::reset_policy(&alice.profile, "Review", action, repo, &[]);
+    let back = reset(ActionKind::Approve, None).unwrap().handler;
+    let approve = &back.actions[&ActionKind::Approve];
+    assert_eq!(approve.policy, Policy::Ask);
+    assert_eq!(approve.repos.get(WIDGETS), Some(&Policy::Auto));
+    assert_eq!(origins(&back)["approve"]["policy"]["source"], "default");
+
+    // A repository's own goes, named in any case: it takes the handler's policy again.
+    let back = reset(ActionKind::Approve, Some("GitHub.com/Contoso-Labs/Widgets"))
+        .unwrap()
+        .handler;
+    assert!(back.actions[&ActionKind::Approve].repos.is_empty());
+    assert_eq!(back.policy(ActionKind::Approve, Some(WIDGETS)), Policy::Ask);
+    let kept = || Handlers::load(&alice.profile).unwrap().handlers;
+    assert_eq!(kept(), std::slice::from_ref(&back));
+
+    // Nothing to reset: refused, naming the field, and nothing changes.
+    let (field, e) = reset(ActionKind::Approve, Some(WIDGETS)).unwrap_err();
+    assert_eq!(field, "repo");
+    assert_eq!(
+        e.to_string(),
+        format!("{WIDGETS} has no policy of its own for the action approve")
+    );
+    let (field, e) = reset(ActionKind::Plan, None).unwrap_err();
+    assert_eq!(field, "actions");
+    assert!(
+        e.to_string().contains("doesn't take the action plan"),
+        "{e}"
+    );
+    let missing = handlers::reset_policy(&alice.profile, "deploy", ActionKind::Reply, None, &[]);
+    assert_eq!(missing.unwrap_err().0, "kind");
+    assert_eq!(kept(), std::slice::from_ref(&back));
+}
+
+/// #2622: each change of a handler's policies is kept in the settings history, with who made
+/// it, from where, and the policies before and after; one that leaves them as they were isn't.
+/// Restore sets the policies that change replaced back, checked as a change is, and is kept
+/// as a change of its own. It is refused, changing nothing, once the policies were changed
+/// again since, and for the change that added the handler, which is removed instead.
+#[test]
+fn a_handlers_policies_change_is_kept_and_restored_unless_changed_since() {
+    use crate::settings_history::{By, History, Origin, Via};
+    let alice = Alice::new(600);
+    alice.connect(WIDGETS, octo());
+    let review = review_handler();
+    handlers::add_by(&alice.profile, review.clone(), &[], &Origin::web_ui()).unwrap();
+    let renamed = HandlerChange {
+        about: Some("A review request".into()),
+        ..HandlerChange::default()
+    };
+    handlers::set_by(&alice.profile, "review", renamed, &[], &Origin::cli()).unwrap();
+    let mut asking = review.actions.clone();
+    asking.insert(ActionKind::Review, ActionPolicy::of(Policy::Ask));
+    let change = |actions: &BTreeMap<ActionKind, ActionPolicy>| HandlerChange {
+        actions: Some(actions.clone()),
+        ..HandlerChange::default()
+    };
+    handlers::set_by(
+        &alice.profile,
+        "Review",
+        change(&asking),
+        &[],
+        &Origin::cli(),
+    )
+    .unwrap();
+    let setting = handlers::policies_setting("review");
+    assert_eq!(setting, "handler.review.policies");
+    let changes = || {
+        let history = History::load(&History::path(&alice.profile.dir)).unwrap();
+        history.changes(&setting).to_vec()
+    };
+    let kept = changes();
+    assert_eq!(kept.len(), 2, "renaming it changes no policy");
+    assert_eq!((&kept[0].by, kept[0].via), (&By::Owner, Via::WebUi));
+    assert_eq!(kept[0].before, Value::Null);
+    assert_eq!((&kept[1].by, kept[1].via), (&By::Owner, Via::Cli));
+    assert_eq!(kept[1].before["actions"], json!(review.actions));
+    assert_eq!(kept[1].after["actions"], json!(asking));
+    let actions = || {
+        Handlers::load(&alice.profile).unwrap().handlers[0]
+            .actions
+            .clone()
+    };
+
+    // The add can't be restored: it was changed since, and it added the handler.
+    let (field, e) =
+        handlers::restore_policies(&alice.profile, "review", kept[0].id, &[], Origin::web_ui())
+            .unwrap_err();
+    assert_eq!(
+        (field, e.to_string()),
+        (
+            "change",
+            "it was changed again since, by you (CLI): restore that change first".to_owned()
+        )
+    );
+    assert_eq!(actions(), asking);
+
+    let restored =
+        handlers::restore_policies(&alice.profile, "REVIEW", kept[1].id, &[], Origin::web_ui())
+            .unwrap();
+    assert_eq!(restored.handler.actions, review.actions);
+    assert_eq!(actions(), review.actions);
+    let kept = changes();
+    assert_eq!(kept.len(), 3);
+    assert_eq!(
+        (kept[2].via, kept[2].restores),
+        (Via::WebUi, Some(kept[1].id))
+    );
+    assert_eq!(kept[2].after["actions"], json!(review.actions));
+
+    // Changed again since, the restore it replaced is refused.
+    handlers::set_by(
+        &alice.profile,
+        "review",
+        change(&asking),
+        &[],
+        &Origin::cli(),
+    )
+    .unwrap();
+    let (field, _) =
+        handlers::restore_policies(&alice.profile, "review", kept[2].id, &[], Origin::web_ui())
+            .unwrap_err();
+    assert_eq!(field, "change");
+    assert_eq!(actions(), asking);
+
+    // The change that added a handler is removed instead.
+    let deploy = Handler {
+        actions: BTreeMap::from([(ActionKind::Reply, ActionPolicy::of(Policy::Practice))]),
+        ..Handler::new("deploy", "Someone asks Alice to deploy a release")
+    };
+    handlers::add_by(&alice.profile, deploy, &[], &Origin::web_ui()).unwrap();
+    let history = History::load(&History::path(&alice.profile.dir)).unwrap();
+    let added = history.changes("handler.deploy.policies")[0].id;
+    let (_, e) = handlers::restore_policies(&alice.profile, "deploy", added, &[], Origin::web_ui())
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "that change added the handler \"deploy\": remove it instead"
+    );
+}
+
 /// The engine runs a handler that is on on each request waiting for the owner whose current
 /// triage names its kind, in any case, whatever source it came from: a Teams message, a mail,
 /// an Azure Repos pull request read with Azure Boards and a GitHub notification; never on a

@@ -14,6 +14,7 @@ use super::standin::{object, only, refused, text};
 use super::{ApiError, AppState, internal};
 use crate::attachments::NewDocument;
 use crate::profile::Profile;
+use crate::settings_history::Origin;
 use crate::standin::StandIn;
 use crate::standin::sources::{self, MAX_SOURCE_CHARS, MAX_SOURCES, NewSource, Source, Web};
 use crate::workiq::audit::{CallContext, Purpose};
@@ -216,7 +217,7 @@ pub(super) async fn change(
     let weekly = weekly_of(Some(weekly))?;
     let profile = s.profile_now();
     let mut field = "source";
-    let standin = StandIn::update(&profile.standin_path(), |standin| {
+    let standin = StandIn::update_from(&profile.standin_path(), &Origin::web_ui(), |standin| {
         standin.source(&topic, id)?;
         field = "weekly";
         standin.set_source_weekly(&topic, id, weekly)?;
@@ -232,7 +233,7 @@ pub(super) async fn remove(
     Path((topic, id)): Path<(String, u32)>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
-    let standin = StandIn::update(&profile.standin_path(), |standin| {
+    let standin = StandIn::update_from(&profile.standin_path(), &Origin::web_ui(), |standin| {
         standin.remove_source(&profile, &topic, id)?;
         Ok(())
     })

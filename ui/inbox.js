@@ -3453,6 +3453,8 @@ function renderInboxHandlers() {
     caret: typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null,
   } : null;
   const handlers = answer.handlers ?? [];
+  // Policies changed since they were drawn: their history is read again (#2622).
+  if (typeof settingsHistoryWatch === "function") settingsHistoryWatch("handler.", handlers.map((h) => [h.kind, h.actions, h.auto]));
   // A handler listed again, such as restored in another tab, no longer offers its Undo.
   for (const [kind, removed] of [...inboxState.removedHandlers]) {
     if (!handlers.some((h) => h.kind === kind)) continue;
@@ -3590,6 +3592,11 @@ function inboxHandlerItem(h) {
     h.about_shown ? el("p", { class: "inbox-handler-about" }, ...wholeWords(h.about_shown)) : null,
     inboxHandlerLegs(h, id),
     inboxHandlerFacts(h),
+    inboxHandlerOrigins(h, id),
+    // Its policies' last change, with History… (#2622).
+    typeof settingsHistoryHolder === "function"
+      ? settingsHistoryHolder(`handler.${h.kind.trim().toLowerCase()}.policies`, `the handler ${h.kind}'s policies`)
+      : null,
     el("div", { class: "inbox-handler-buttons" },
       button({ "data-icon": "edit", "data-handler-change": "", "data-inbox-focus": "change", onclick: (e) => openInboxHandler(h.kind, e.currentTarget) }, "Change…"),
       button({
@@ -3599,6 +3606,74 @@ function inboxHandlerItem(h) {
       }, h.on ? "Turn off" : "Turn on"),
       button({ class: "btn small danger", "data-icon": "trash", "data-handler-remove": "", "data-inbox-focus": "remove", onclick: (e) => removeInboxHandler(h, e.currentTarget) }, "Remove")),
     inboxHandlerFollows(h));
+}
+
+/** Inbox policies from the least an action does to the most. */
+function inboxPolicyRank(policy) {
+  return ["off", "practice", "ask", "auto"].indexOf(policy);
+}
+
+/** Where each of handler `h`'s action policies comes from (#2622), under its facts (`id`, the
+ * card's id): each action's policy for other repositories, its default or set for this handler,
+ * and each repository's own, set for that repository over that policy; each set one with its own
+ * Reset. Nothing from an agent that serves no origins. */
+function inboxHandlerOrigins(h, id) {
+  const origins = h.policy_origins ?? [];
+  if (!origins.length) return null;
+  const items = origins.flatMap((o) => {
+    const action = inboxAction(o.action)?.name ?? o.action;
+    const row = (key, words, origin, name, repo) => el("li", { "data-origin-key": key, tabindex: "-1" },
+      el("span", { class: "inbox-origin-name", text: words }),
+      originLine(origin, { name, reset: (button) => resetInboxPolicy(h, o.action, repo, button) }));
+    return [
+      row(o.action, `${action}: ${originValueWords(o.policy?.value)}`, o.policy, `${action}'s policy for ${h.kind}`, null),
+      ...(o.repos ?? []).map((r) => row(`${o.action} ${r.repo}`, `${action} in ${r.repo}: ${originValueWords(r.origin?.value)}`,
+        r.origin, `${action}'s policy in ${r.repo} for ${h.kind}`, r.repo)),
+    ];
+  });
+  return el("div", { class: "inbox-handler-origins" },
+    el("span", { class: "muted small", id: `${id}-origins-h`, text: "Where its policies come from" }),
+    el("ul", { class: "setting-origins", role: "list", "aria-labelledby": `${id}-origins-h` }, ...items));
+}
+
+/** Reset (#2622): takes away `repo`'s own policy for handler `h`'s `action`, so that it takes the
+ * policy for other repositories again; without a repo, gives that policy its default. One that
+ * lowers what the action does applies at once; one that raises it asks first, naming what it then
+ * does. Focus goes to the policy's line, or the action's when the repository's goes. */
+async function resetInboxPolicy(h, action, repo, button) {
+  if (buttonBusy(button)) return;
+  const o = (h.policy_origins ?? []).find((x) => x.action === action);
+  const origin = repo ? o?.repos?.find((r) => r.repo === repo)?.origin : o?.policy;
+  if (!origin) return;
+  const name = inboxAction(action)?.name ?? action;
+  const where = repo ? ` in ${repo}` : "";
+  if (inboxPolicyRank(origin.fallback) > inboxPolicyRank(origin.value)) {
+    const ok = await confirmDialog({
+      title: `Reset ${name}${where} to ${origin.fallback}?`,
+      body: `The handler ${h.kind} then takes ${name}${where} at ${origin.fallback}, which does more than the ${origin.value} you set.`,
+      confirm: `Reset to ${origin.fallback}`,
+      irreversible: true,
+    });
+    if (!ok) return;
+  }
+  try {
+    const answer = await busyButton(button, "Resetting…", () =>
+      api(`/api/inbox/actions/${encodeURIComponent(h.kind)}/reset`, {
+        method: "POST", body: JSON.stringify(repo ? { action, repo } : { action }),
+      }));
+    inboxState.handlers = answer.handlers;
+    inboxState.handlersError = "";
+    inboxState.handlerNotice = answer.notice ?? "";
+    renderInboxHandlers();
+    toast(`Reset ${name}${where} for ${h.kind} to ${origin.fallback}`);
+  } catch (err) {
+    inboxState.handlersError = err.message;
+    renderInboxHandlers();
+  }
+  const card = document.querySelector(`#inbox-handlers [data-handler="${h.kind}"]`);
+  const rows = [...(card?.querySelectorAll("[data-origin-key]") ?? [])];
+  const key = repo ? `${action} ${repo}` : action;
+  (rows.find((r) => r.dataset.originKey === key) ?? rows.find((r) => r.dataset.originKey === action) ?? card?.querySelector("h4"))?.focus();
 }
 
 /** Turns handler `h` off, or on: its button says so meanwhile, keeping its focus (busyButton),

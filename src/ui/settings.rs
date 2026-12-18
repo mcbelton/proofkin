@@ -345,7 +345,12 @@ pub(super) async fn change_peer_pause(
     }
     shared
         .agent
-        .set_peer_paused(&shared.info.profile, &id, body.paused)
+        .set_peer_paused_from(
+            &shared.info.profile,
+            &id,
+            body.paused,
+            &crate::settings_history::Origin::web_ui(),
+        )
         .map_err(internal)?;
     Ok(Json(json!({ "paused": body.paused })))
 }
@@ -676,12 +681,68 @@ pub(super) async fn change_cancel_ci_setting(
 #[serde(deny_unknown_fields)]
 pub(super) struct PlanChecksSetting {
     mode: crate::profile::PlanChecks,
+    /// The folder whose own setting this is; absent: Where CI's checks run's, for every folder
+    /// without its own.
+    #[serde(default)]
+    folder: Option<String>,
 }
 
-/// Where the checks a folder's pull request CI also runs go (`proofkin plan checks`).
-pub(super) async fn checks_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlanChecksReset {
+    /// The folder whose own setting goes, so that it inherits Where CI's checks run's again;
+    /// absent: Where CI's checks run goes back to its default (on the worker).
+    #[serde(default)]
+    folder: Option<String>,
+}
+
+/// Where the checks a folder's pull request CI also runs go, and where that comes from
+/// (#2622): `mode` and `origin`, Where CI's checks run's own (see
+/// [`crate::profile::ProfileConfig::plan_checks_origin`]); and `folders`, each of `known` and
+/// each folder with a setting of its own, by name, with the `mode` its steps take and its
+/// `origin`.
+fn plan_checks_json(
+    config: &crate::profile::ProfileConfig,
+    known: impl IntoIterator<Item = String>,
+) -> Value {
+    let mut names: std::collections::BTreeSet<String> = known
+        .into_iter()
+        .filter(|name| name != crate::shares::DATA_SHARE)
+        .collect();
+    names.extend(config.plan_checks_folders.keys().cloned());
+    let folders: Vec<Value> = names
+        .iter()
+        .map(|folder| {
+            json!({
+                "folder": folder,
+                "mode": config.plan_checks_in(Some(folder)),
+                "origin": config.plan_checks_origin(Some(folder)),
+            })
+        })
+        .collect();
+    json!({
+        "mode": config.plan_checks,
+        "origin": config.plan_checks_origin(None),
+        "folders": folders,
+    })
+}
+
+/// [`plan_checks_json`] of this profile now, with this agent's folders and its peers'.
+fn plan_checks_now(s: &AppState) -> Result<Value, ApiError> {
     let profile = s.info.profile.reload().map_err(bad_request)?;
-    Ok(Json(json!({ "mode": profile.config.plan_checks })))
+    let own = s.agent.shares().shares.into_iter().map(|share| share.name);
+    let peers = s
+        .agent
+        .peers()
+        .into_iter()
+        .flat_map(|peer| peer.shares.into_iter().map(|share| share.name));
+    Ok(plan_checks_json(&profile.config, own.chain(peers)))
+}
+
+/// Where the checks a folder's pull request CI also runs go (`proofkin plan checks`), and each
+/// folder's own (see [`plan_checks_json`]).
+pub(super) async fn checks_setting(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    plan_checks_now(&s).map(Json)
 }
 
 pub(super) async fn change_checks_setting(
@@ -689,12 +750,35 @@ pub(super) async fn change_checks_setting(
     body: Result<Json<PlanChecksSetting>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(setting) = body.map_err(|error| bad_request(error.body_text()))?;
-    s.info
-        .profile
-        .set_plan_checks(setting.mode)
-        .map_err(bad_request)?;
+    match setting.folder.as_deref() {
+        Some(folder) => s
+            .info
+            .profile
+            .set_folder_plan_checks(folder, Some(setting.mode)),
+        None => s.info.profile.set_plan_checks(setting.mode),
+    }
+    .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
-    Ok(Json(json!({ "mode": setting.mode })))
+    plan_checks_now(&s).map(Json)
+}
+
+/// Reset (#2622): a folder's own setting goes, so that its steps take Where CI's checks run's
+/// again; without a folder, Where CI's checks run goes back to its default.
+pub(super) async fn reset_checks_setting(
+    State(s): State<AppState>,
+    body: Result<Json<PlanChecksReset>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(reset) = body.map_err(|error| bad_request(error.body_text()))?;
+    match reset.folder.as_deref() {
+        Some(folder) => s.info.profile.set_folder_plan_checks(folder, None),
+        None => s
+            .info
+            .profile
+            .set_plan_checks(crate::profile::PlanChecks::default()),
+    }
+    .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    plan_checks_now(&s).map(Json)
 }
 
 /// Each repository's GitHub event subscription (#2522), as Settings shows it: each linked
@@ -759,6 +843,42 @@ pub(super) fn automatic_resumes(shared: &AppState) -> crate::resume::automatic::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2622: Settings gets each folder this agent or its peers share, but its data folder, and
+    /// each folder with a setting of its own, once and by name, with the mode its steps take and
+    /// where that comes from.
+    #[test]
+    fn the_checks_setting_lists_each_folder_with_its_mode_and_where_it_comes_from() {
+        let mut config = crate::profile::ProfileConfig {
+            plan_checks: crate::profile::PlanChecks::Ci,
+            ..Default::default()
+        };
+        config
+            .plan_checks_folders
+            .insert("old".into(), crate::profile::PlanChecks::Local);
+        let known = ["app", "data", "app", "docs"].map(String::from);
+        let shown = plan_checks_json(&config, known);
+        assert_eq!(shown["mode"], "ci");
+        assert_eq!(shown["origin"]["source"], "set");
+        let folders: Vec<(&str, &str, &str)> = shown["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let name = f["folder"].as_str().unwrap();
+                let source = f["origin"]["source"].as_str().unwrap();
+                (name, f["mode"].as_str().unwrap(), source)
+            })
+            .collect();
+        assert_eq!(
+            folders,
+            [
+                ("app", "ci", "inherited"),
+                ("docs", "ci", "inherited"),
+                ("old", "local", "set"),
+            ]
+        );
+    }
 
     /// Issue #2347: `GET /api/plans/fix-main-first`, which Settings shows, says whether Fix main
     /// first is on for the agent: off by default for a worker, on by default once the agent runs

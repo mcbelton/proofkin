@@ -3011,11 +3011,21 @@ impl Inner {
         request: crate::keys::Request,
     ) -> Result<String> {
         let now = crate::runs::unix_now();
+        // The settings history says which peer's request changed the allowlist.
+        let sender = self
+            .trust
+            .lock()
+            .unwrap()
+            .get(&from)
+            .map(|p| p.name.clone());
+        let origin = crate::settings_history::Origin::peer(
+            &sender.unwrap_or_else(|| from.fmt_short().to_string()),
+        );
         match request {
             crate::keys::Request::Successors { chain } => {
                 // Keys this takes off the allowlist close their connections when their grace
                 // periods end; keys that already worked as another have their timers.
-                let (moved, retired) = self.change_trust(|trust| {
+                let (moved, retired) = self.change_trust(&origin, |trust| {
                     let trusted: Vec<EndpointId> = chain
                         .iter()
                         .map(|s| s.old)
@@ -3052,7 +3062,7 @@ impl Inner {
             }
             crate::keys::Request::Revoke { revocation } => {
                 let dropped =
-                    self.change_trust(|trust| trust.apply_revocation(&revocation, now))?;
+                    self.change_trust(&origin, |trust| trust.apply_revocation(&revocation, now))?;
                 {
                     let peers = self.peers.lock().unwrap();
                     for id in &dropped.ids {
@@ -3103,11 +3113,16 @@ impl Inner {
     /// Makes `change` to the saved allowlist, if this agent has one, and to the live one.
     /// Gives what the live change gave, or the saved one's when only that succeeded (the
     /// live allowlist lacks entries saved while it runs).
-    fn change_trust<T>(&self, change: impl Fn(&mut TrustStore) -> Result<T>) -> Result<T> {
-        let saved = self
-            .key_profile
-            .as_ref()
-            .map(|profile| profile.update_trust(&change).map(|(out, _)| out));
+    fn change_trust<T>(
+        &self,
+        origin: &crate::settings_history::Origin,
+        change: impl Fn(&mut TrustStore) -> Result<T>,
+    ) -> Result<T> {
+        let saved = self.key_profile.as_ref().map(|profile| {
+            profile
+                .update_trust_from(origin, &change)
+                .map(|(out, _)| out)
+        });
         let live = {
             let mut trust = self.trust.lock().unwrap();
             let mut changed = trust.clone();
