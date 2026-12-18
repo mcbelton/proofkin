@@ -227,6 +227,10 @@ pub struct Repair {
     /// worker (#2848); 0 if it hasn't.
     #[serde(default)]
     pub rejoined_unix: u64,
+    /// Why its worker refused to push a round's change, as it said (#3032), until a round
+    /// pushes: the next round is told it ([`request`]), and its row says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refusal: Option<String>,
     /// When its state last changed (Unix seconds).
     pub at_unix: u64,
 }
@@ -630,8 +634,11 @@ fn decide(
                 let rejoined = if r.rejoined_unix == 0 { "" } else { REJOINED };
                 return Next::Wait(
                     format!(
-                        "{}: {} repairs it (round {} of {MAX_ROUNDS}){rejoined}: {doing}",
-                        needs.why, r.worker, r.round
+                        "{}: {} repairs it (round {} of {MAX_ROUNDS}){rejoined}: {doing}{}",
+                        needs.why,
+                        r.worker,
+                        r.round,
+                        refusal_note(r)
                     ),
                     None,
                 );
@@ -675,8 +682,10 @@ fn decide(
                 r.tries += 1;
                 r.retry_unix = r.at_unix + BACKOFF * u64::from(r.tries);
             } else {
+                // Its round pushed: the refusal before it is answered.
                 r.tries = 0;
                 r.retry_unix = 0;
+                r.last_refusal = None;
             }
             r.state = RepairState::Waiting;
             r.head = needs.head.clone();
@@ -803,6 +812,7 @@ fn start(
     confirmed: bool,
 ) -> Next {
     let (round, tries) = repair.as_ref().map_or((0, 0), |r| (r.round, r.tries));
+    let last_refusal = repair.as_ref().and_then(|r| r.last_refusal.clone());
     *repair = Some(Repair {
         worker: worker.name.clone(),
         worker_id: worker.id.clone(),
@@ -817,6 +827,7 @@ fn start(
         away_unix: 0,
         confirmed,
         rejoined_unix: 0,
+        last_refusal,
         at_unix: now,
     });
     Next::Send {
@@ -933,10 +944,11 @@ pub(super) fn needed(
                 head,
                 task,
             } => {
+                let told_why = open.repair.as_ref().map(refusal_note).unwrap_or_default();
                 wait(
                     open,
                     format!(
-                        "{}: {} repairs it (round {round} of {MAX_ROUNDS}){}",
+                        "{}: {} repairs it (round {round} of {MAX_ROUNDS}){}{told_why}",
                         needs.why,
                         worker.name,
                         if task.is_some() { REJOINED } else { "" }
@@ -955,7 +967,7 @@ pub(super) fn needed(
                 let told = task.is_none().then(|| {
                     format!(
                         "Lessons pull request {} of {}: {}: the boss asked {} to repair it{} \
-                         (round {round} of {MAX_ROUNDS})",
+                         (round {round} of {MAX_ROUNDS}){told_why}",
                         open.url,
                         repo.slug,
                         needs.why,
@@ -1079,6 +1091,73 @@ fn wait(pull: &mut LessonsPull, why: String) {
     following.asking = None;
 }
 
+/// What a round's row says of the refusal its round was told (#3032): which lesson line broke
+/// which rule, as its worker said; nothing without one.
+fn refusal_note(r: &Repair) -> String {
+    r.last_refusal
+        .as_deref()
+        .map(|why| format!("; the last round's change wasn't pushed: {why}"))
+        .unwrap_or_default()
+}
+
+/// What round `round` of lessons pull request `pull`'s repair asks its worker, from `head`:
+/// its pull request step's ask, and its prompt. Only what the boss saved with the round goes
+/// into it, so that a restart rejoins the round with the same request (#2848); that includes
+/// why its worker refused an earlier round's change, which the round is told (#3032).
+pub(crate) fn request(
+    pull: &LessonsPull,
+    head: &str,
+    round: u32,
+) -> (crate::pulls::PullRequestAsk, String) {
+    let last_refusal = pull.repair.as_ref().and_then(|r| r.last_refusal.clone());
+    let mut prompt = format!(
+        "Repair lessons pull request {} on its branch {}: fix its failed checks and answer its \
+         review threads, changing only the Lessons section of {}, and adding no lesson",
+        pull.url, pull.branch, pull.file
+    );
+    if let Some(why) = &last_refusal {
+        prompt.push_str(&format!(
+            ". The last round's change wasn't pushed: {why}. Make a change that passes that check"
+        ));
+    }
+    let ask = crate::pulls::PullRequestAsk {
+        branch: pull.branch.clone(),
+        commit: head.to_owned(),
+        title: format!("Repair lessons pull request #{}", pull.number),
+        signoffs: Vec::new(),
+        reviewers: Vec::new(),
+        // The boss updates it with its base itself, keeping its lines.
+        update_off: true,
+        comments_off: false,
+        ci_off: false,
+        ci_cancel_off: false,
+        draft: false,
+        labels: Vec::new(),
+        retry_profile: None,
+        takeover: None,
+        // The boss merges it as the repository's merge setting says, never the step.
+        boss_merges: false,
+        people: crate::pulls::approvals::PeopleAsk::Now,
+        requester_github: None,
+        copilot_review: false,
+        work_item: None,
+        supersedes: Vec::new(),
+        lessons: Some(Box::new(crate::pulls::LessonsRepair {
+            pull: crate::pulls::retry::PullRef {
+                number: pull.number,
+                url: pull.url.clone(),
+            },
+            file: pull.file.clone(),
+            head: head.to_owned(),
+            round,
+            // Those it rejected left the pull request's lessons as it removed their lines.
+            lessons: pull.lessons.clone(),
+            last_refusal,
+        })),
+    };
+    (ask, prompt)
+}
+
 /// Saves what round `round` of lessons pull request `number`'s repair reports: `text`.
 pub fn progress(profile: &Profile, repo: &Repo, number: u64, round: u32, text: &str) -> Result<()> {
     on_round(profile, repo, number, round, |r| {
@@ -1111,6 +1190,10 @@ pub fn ended(
                     // the blocker, until someone pushes to it.
                     if let Some((head, waits)) = crate::pulls::lessons_waited(&said) {
                         let waits = super::line(waits);
+                        if r.head != head {
+                            // Its round pushed before it waited.
+                            r.last_refusal = None;
+                        }
                         r.state = RepairState::Blocked;
                         r.head = head.to_owned();
                         r.progress = Some(format!("its round waits for a person: {waits}"));
@@ -1130,6 +1213,13 @@ pub fn ended(
             // else pushes to the pull request.
             if let Some(at) = why.find(crate::pulls::LESSONS_BLOCKED) {
                 let blocker = super::line(&why[at + crate::pulls::LESSONS_BLOCKED.len()..]);
+                // It refused the round's change (#3032): the next round is told why.
+                if let Some(refusal) = blocker
+                    .strip_prefix(crate::pulls::LESSONS_REFUSED)
+                    .filter(|refusal| !refusal.trim().is_empty())
+                {
+                    r.last_refusal = Some(refusal.to_owned());
+                }
                 r.state = RepairState::Blocked;
                 r.progress = Some(format!("its worker stopped: {blocker}"));
                 r.blocker = Some(format!("{} stopped repairing it: {blocker}", r.worker));
@@ -1271,6 +1361,8 @@ mod tests {
         saved: Mutex<Vec<Option<u64>>>,
         reserved: std::sync::atomic::AtomicU64,
         released: Mutex<Vec<u64>>,
+        /// The request each assignment sent, as its worker gets it ([`request`]).
+        requests: Mutex<Vec<(crate::pulls::PullRequestAsk, String)>>,
     }
 
     impl FakeWorkers {
@@ -1320,13 +1412,17 @@ mod tests {
             &self,
             profile: &Profile,
             repo: &Repo,
-            _pull: &LessonsPull,
+            pull: &LessonsPull,
             worker: &Worker,
             head: &str,
             round: u32,
             task: u64,
             rejoin: bool,
         ) -> Result<()> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(request(pull, head, round));
             let saved = Store::read(&profile.dir, repo)?
                 .pull
                 .and_then(|pull| pull.repair)
@@ -1685,6 +1781,91 @@ mod tests {
         let pushed = push_empty(&g, &github, &branch).await;
         tend(&g, &github, &workers, MergeMode::Ask, now + 100 * BACKOFF).await;
         assert_eq!(workers.sent()[1], ("laptop".into(), 2, None, pushed));
+    }
+
+    /// A round whose change its worker refused (#3032) blocks the repair with the refusal,
+    /// which names the lesson and by how much it broke the rule; the next round, here asked for
+    /// with Address now, is told it in its request and prompt, its row says it, and a restart
+    /// rejoins it with the same request. Once a round pushes, the next one isn't told it.
+    #[tokio::test]
+    async fn lessons_next_round_told_last_refusal() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let told = |workers: &FakeWorkers, n: usize| {
+            let (ask, prompt) = workers.requests.lock().unwrap()[n].clone();
+            (ask.lessons.unwrap().last_refusal, prompt)
+        };
+        let (first, prompt) = told(&workers, 0);
+        assert_eq!(first, None);
+        assert!(!prompt.contains("wasn't pushed"), "{prompt}");
+
+        let refusal = "lesson 4's new line has 412 characters; the limit is 300";
+        let why = format!(
+            "pull request step failed: {}{}{refusal}",
+            crate::pulls::LESSONS_BLOCKED,
+            crate::pulls::LESSONS_REFUSED
+        );
+        ended(&g.profile, &g.repo, 31, 1, Err(why), now).unwrap();
+        let blocked = repair(&g);
+        assert_eq!(blocked.state, RepairState::Blocked);
+        assert_eq!(blocked.last_refusal.as_deref(), Some(refusal));
+        let blocker =
+            format!("laptop stopped repairing it: its round's change wasn't pushed: {refusal}");
+        assert_eq!(blocked.blocker.as_deref(), Some(blocker.as_str()));
+        tend(&g, &github, &workers, MergeMode::Ask, now + 60).await;
+        assert_eq!(
+            open_pull(&g).following.waiting,
+            Some(format!("left to you: {blocker}"))
+        );
+
+        let (_, answer) = address_now(&g, &github, &workers, RepairAsk::default(), now + 120).await;
+        assert_eq!(
+            answer,
+            Answer::Started {
+                worker: "laptop".into(),
+                round: 2
+            }
+        );
+        let (second, prompt) = told(&workers, 1);
+        assert_eq!(second.as_deref(), Some(refusal));
+        assert!(
+            prompt.ends_with(&format!(
+                ". The last round's change wasn't pushed: {refusal}. Make a change that passes \
+                 that check"
+            )),
+            "{prompt}"
+        );
+        assert_eq!(
+            open_pull(&g).following.waiting,
+            Some(format!(
+                "an open review thread needs to be resolved: laptop repairs it (round 2 of 5); \
+                 the last round's change wasn't pushed: {refusal}"
+            ))
+        );
+
+        // A restart rejoins round 2 with the very request it was sent.
+        let restarted = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 180).await;
+        assert_eq!(restarted.sent()[0].2, Some(101));
+        assert_eq!(
+            restarted.requests.lock().unwrap()[0],
+            workers.requests.lock().unwrap()[1]
+        );
+
+        // Round 2 pushes and ends: round 3 isn't told the refusal it answered.
+        let pushed = push_empty(&g, &github, &branch).await;
+        ended(&g.profile, &g.repo, 31, 2, Ok("Pushed".into()), now + 240).unwrap();
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 300).await;
+        assert_eq!(restarted.sent()[1], ("laptop".into(), 3, None, pushed));
+        assert_eq!(repair(&g).last_refusal, None);
+        let (third, prompt) = told(&restarted, 1);
+        assert_eq!(third, None);
+        assert!(!prompt.contains("wasn't pushed"), "{prompt}");
     }
 
     /// Its worker's round ends waiting for a person, on a review thread it declined with its
@@ -2412,6 +2593,7 @@ mod tests {
             away_unix: 0,
             confirmed: false,
             rejoined_unix: 0,
+            last_refusal: None,
             at_unix: 0,
         };
         let listed = candidates(peers.clone(), Some(&away));

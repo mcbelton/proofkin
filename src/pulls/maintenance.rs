@@ -116,6 +116,10 @@ pub(crate) struct RetryRound {
     /// of this CI fix: its later tries leave them to the pull request's CI, and run the failing
     /// tests CI named (#2246).
     pub(crate) timed_out: Vec<String>,
+    /// How many times a lessons repair round's model ran again, told why, after its change
+    /// broke a lesson line rule (#3032): a try put off for the machine or GitHub goes on with
+    /// the same count.
+    pub(crate) lessons_retried: u32,
 }
 
 /// A review round's or CI fix's work whose checks passed, kept when a failure after them

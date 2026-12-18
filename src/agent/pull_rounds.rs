@@ -1755,7 +1755,7 @@ impl Inner {
                 };
                 // It hands on its work if the step moves while it runs, and goes on with the
                 // work the peer it moved from handed on for it (#1600).
-                let handed = self
+                let mut handed = self
                     .carry_round(
                         id,
                         task_id,
@@ -1767,24 +1767,47 @@ impl Inner {
                         Vec::new(),
                     )
                     .await;
-                let fixed = self
-                    .run_pull_task(
-                        id,
-                        task_id,
-                        access,
-                        &active,
-                        &wt,
-                        PullTask::Ci(&failures, caused.as_deref(), &tip.commit),
-                        round,
-                        signed,
-                        retry,
-                        pulls.maintenance_check_timeout(),
-                        handed,
-                    )
-                    .await
-                    .map_err(WorkFailed::hold)?;
-                let message = authorship::with_trailers(&format!("Fix CI: {checks}"), &fixed.ai);
-                let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
+                // A lessons repair pushes only what its rules allow (#2816): its model runs
+                // again, told why, when its change breaks a lesson line rule (#3032), as often
+                // in all of the round's tries.
+                let (fixed, commit) = loop {
+                    let fixed = self
+                        .run_pull_task(
+                            id,
+                            task_id,
+                            access,
+                            &active,
+                            &wt,
+                            PullTask::Ci(&failures, caused.as_deref(), &tip.commit),
+                            round,
+                            signed,
+                            retry,
+                            pulls.maintenance_check_timeout(),
+                            handed.take(),
+                        )
+                        .await
+                        .map_err(WorkFailed::hold)?;
+                    let message =
+                        authorship::with_trailers(&format!("Fix CI: {checks}"), &fixed.ai);
+                    let commit = wt.commit_pull_changes(&fixed.tree, &message).await?;
+                    let from = merged.as_deref().unwrap_or(&tip.commit);
+                    if self
+                        .check_lessons_round(
+                            id,
+                            task_id,
+                            opened,
+                            &wt,
+                            from,
+                            &commit,
+                            &mut retry.lessons_retried,
+                        )
+                        .await?
+                    {
+                        retry.failures.clear();
+                        continue;
+                    }
+                    break (fixed, commit);
+                };
                 let paths = wt
                     .pull_changed_files(&commit)
                     .await
@@ -1835,10 +1858,6 @@ impl Inner {
             let kept = retry.kept.as_mut().expect("the fix's checked work is kept");
             let commit = kept.commit.clone().expect("a CI fix has a commit");
             if !kept.pushed {
-                // A lessons repair pushes only what its rules allow (#2816).
-                let from = kept.merged.as_deref().unwrap_or(&tip.commit);
-                self.check_lessons_round(id, task_id, &wt, from, &commit)
-                    .await?;
                 // The base's latest commit goes in right before the push (#2804): a later try,
                 // after a push that failed, merges it again if it moved on.
                 let late = Box::pin(self.merge_base_before_push(
