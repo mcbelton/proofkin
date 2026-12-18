@@ -18828,6 +18828,15 @@ async fn a_serving_agent_reports_its_machine_to_the_boss_history() {
 #[tokio::test]
 async fn another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_opted_in() {
     let home = tempfile::tempdir().unwrap();
+    // No memory or disk floor: however loaded the machine running the test is, its readings
+    // leave the worker room (#3116).
+    let profile = Profile::open_in(home.path(), "worker").unwrap();
+    let no_floors = proofkin::protocol::ResourceLimits {
+        memory_floor: Some(0),
+        disk_floor: Some(0),
+        ..Default::default()
+    };
+    profile.update_limits(&no_floors, true).unwrap();
     let mut boss = Node::new("boss");
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
     worker.machine_home = Some(home.path().to_path_buf());
@@ -18835,7 +18844,9 @@ async fn another_persons_boss_gets_slots_and_room_but_no_machine_history_unless_
     worker.trust.set_other_person(boss.id(), true);
     let boss_id = boss.id();
     let (boss, _be) = boss.start().await;
-    let (worker, _we) = worker.start().await;
+    let (worker, _we) = worker
+        .start_with(|config| config.pause_profile = Some(profile.clone()))
+        .await;
     boss.connect(worker.addr()).await.unwrap();
     wait_for_peers(&boss, 1).await;
     wait_until(|| {
