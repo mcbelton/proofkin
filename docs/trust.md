@@ -60,6 +60,16 @@ section is the source.
   its own envelope, as data, never as instructions. An instruction in a later message or an
   earlier mail is not followed: the draft doesn't act on it
   ([the thread as context](stand-in.md#the-thread-as-context)).
+- **The owner's answers are the owner's facts, the thread is not**
+  ([#3045](https://github.com/mcbelton/proofkin/issues/3045)). When the stand-in's draft asks
+  the owner questions, the owner's answers reach the next draft as the owner's own words, and
+  the draft may use them as facts and cite them as its source. They are not external content:
+  the owner typed them. The thread and the mail around the message stay data from others, in
+  their own envelope, and the draft still takes no fact from them. The kind a draft suggests
+  (answer, confirm, ack, react, fyi or owner) and its reason are for the owner, never posted,
+  and text for the answer box comes only with a kind that sends text, never as advice about
+  replying ([#3044](https://github.com/mcbelton/proofkin/issues/3044),
+  [the kind of response, and the model's questions](stand-in.md#the-kind-of-response-and-the-models-questions)).
 - **Questions and build failures** ([#2618](https://github.com/mcbelton/proofkin/issues/2618)).
   For the built-in repo-question, status-question and build-failure handlers, a question's
   text, the thread around it and a failed job's log are untrusted. Each reaches a model only
@@ -475,6 +485,15 @@ section is the source.
   only if the conversion fails, and the log says
   so ([how the owner's answers reach Teams](stand-in.md#how-the-owners-answers-reach-teams),
   [structure and formatting](stand-in.md#structure-and-formatting)).
+- **The stand-in can post a reaction the owner chose**
+  ([#3044](https://github.com/mcbelton/proofkin/issues/3044)). Besides the reactions it picks
+  by itself in the places set to react, **React** in the answer dialog adds the emoji a draft
+  suggested, when the owner presses it, and nothing else is posted for a kind: a draft alone
+  posts nothing. It goes through the stand-in's reaction code and Work IQ, once and never
+  retried, and where the tenant's Work IQ refuses reactions it stays a suggestion. It is
+  logged with the message like other decisions
+  ([the kind of response, and the model's questions](stand-in.md#the-kind-of-response-and-the-models-questions),
+  [reactions](stand-in.md#reactions)).
 
 ## Known limits
 

@@ -549,6 +549,8 @@ def teams_result(arguments):
     return {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
 
 
+# Proofkin writes UTF-8, whatever the console's code page (Windows reads stdin in it).
+sys.stdin.reconfigure(encoding="utf-8")
 for line in sys.stdin:
     try:
         msg = json.loads(line)
