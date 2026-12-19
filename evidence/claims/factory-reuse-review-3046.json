@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "FAC-REUSE-SENSE-LIMITS",
+      "area": "agent-factory",
+      "claim": "A requirement covers a need in words only when it says two thirds of its words in the same sense and every number the need gives: a requirement that says the opposite (Disclose secrets for Do not disclose secrets) or another limit (at most 200 words for at most 50) still ranks its agent, but leaves the need as a gap saying so, so that agent is never picked for it.",
+      "tests": [
+        "lib::factory::reuse::a_requirement_with_another_limit_or_the_opposite_sense_does_not_cover_a_need"
+      ]
+    },
+    {
+      "id": "FAC-REUSE-IMPORT-EVALUATED-HERE",
+      "area": "agent-factory",
+      "claim": "An import accepted on its publisher's report can be evaluated here afterwards: until an evaluation of its build passes here it is offered for evaluation, and once one passes, matching uses that report, signed by this owner's agent, and the import becomes usable and can be picked.",
+      "tests": [
+        "lib::factory::reuse::an_import_fits_but_needs_local_evaluation_or_approval_and_is_never_picked"
+      ]
+    },
+    {
+      "id": "FAC-REUSE-DRAFT-NEEDS",
+      "area": "agent-factory",
+      "claim": "What a new draft must have (access:full, mcp:SERVER[/TOOL], ...) is part of the goal its matches are found for, so an agent that lacks it isn't picked before the draft. The model that writes the draft is told what it must have, and a blueprint that doesn't ask for it goes back to the model with what it lacks. New agent from this goal carries the goal's needs into New agent, which sends them with the description and refuses them without one.",
+      "tests": [
+        "lib::factory::reuse::a_new_drafts_goal_keeps_what_it_must_have",
+        "lib::factory::draft::a_draft_that_lacks_what_the_owner_asked_for_goes_back_to_the_model",
+        "ui::factory_find_and_new_agent_offer_the_agents_that_fit_before_a_duplicate"
+      ]
+    }
+  ]
+}

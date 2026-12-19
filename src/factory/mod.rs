@@ -27,6 +27,7 @@
 //! back, deprecated and retired ([`lifecycle`]), and its [`metrics`] come from its
 //! workers' audits. [`manage`] is the command line for all of it. Its owner may have its
 //! real failures [`observe`]d, each with a drafted regression case to [`improve`] it from.
+//! Before a new draft, [`reuse`] finds the agents already here that fit the owner's goal.
 
 use std::fmt;
 
@@ -50,6 +51,7 @@ pub mod metrics;
 pub mod observe;
 pub mod release;
 pub mod report;
+pub mod reuse;
 pub mod routing;
 pub mod runner;
 pub mod signoff;

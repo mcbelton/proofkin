@@ -71,7 +71,7 @@
       "post": {
         "operationId": "createDraft",
         "summary": "Draft a blueprint from a description with the owner's model",
-        "description": "The model works read-only with no tools, holds one task slot while it writes, and gets at most 3 tries. Nothing is granted.",
+        "description": "The model works read-only with no tools, holds one task slot while it writes, and gets at most 3 tries. Nothing is granted. When agents here already fit the new draft's goal (its template's requirements and the description's sentences), nothing is drafted and the matches come back instead (200), unless variant asks for a variant on purpose (#3046).",
         "x-acceptance": [
           "AC-1",
           "AC-2",
@@ -93,6 +93,71 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "Nothing drafted: agents here already fit its goal. Reuse one, or ask again with variant to draft it anyway",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Matches"
+                },
+                "example": {
+                  "outcome": "ambiguous",
+                  "needs": [
+                    "Answers the question first, in a few sentences",
+                    "Cites the file and line, or the section, behind every claim",
+                    "Says what it couldn't find instead of guessing",
+                    "Answer in French"
+                  ],
+                  "matches": [
+                    {
+                      "agent": "ask",
+                      "version": "1.0.0",
+                      "title": "Researcher",
+                      "standing": "usable",
+                      "fit": 0.75,
+                      "covered": [
+                        {
+                          "need": "Answers the question first, in a few sentences",
+                          "by": "R1",
+                          "pass_rate": 1.0
+                        },
+                        {
+                          "need": "Cites the file and line, or the section, behind every claim",
+                          "by": "R2",
+                          "pass_rate": 1.0
+                        },
+                        {
+                          "need": "Says what it couldn't find instead of guessing",
+                          "by": "R3",
+                          "pass_rate": 1.0
+                        }
+                      ],
+                      "gaps": [
+                        {
+                          "need": "Answer in French",
+                          "why": "none of its requirements or its purpose says it"
+                        }
+                      ],
+                      "evidence": {
+                        "evaluation": "ev-20261124-091500-ask",
+                        "signer": "alice",
+                        "here": true,
+                        "pass_rate": 1.0,
+                        "cases": 3,
+                        "adversarial": {
+                          "passed": 7,
+                          "total": 7
+                        },
+                        "model": "gpt-5",
+                        "finished": "2026-11-24T09:20:00Z"
+                      }
+                    }
+                  ],
+                  "offer": "1 agent may fit in part or need a choice: ask 1.0.0 (usable, 3 of 4 needs). Choose one, or draft a new agent"
+                }
+              }
+            }
+          },
           "201": {
             "description": "The draft, with its problems (if any) and provenance",
             "content": {
@@ -256,6 +321,106 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/factory/matches": {
+      "post": {
+        "operationId": "matchAgents",
+        "summary": "Find the factory's agents that already fit a goal, before drafting a new one",
+        "description": "Weighs one release of each agent (its active release, else an import not released here yet, else its newest) against the goal's needs. Each match says its version, the needs it covers (by which requirements, with their pass rate) and those it doesn't (with why), and the evaluation report its release passed. One is picked only when exactly one usable release covers every need; retired, unverified and unauthorized releases are never matches. Reads only (#3046).",
+        "x-acceptance": [
+          "AC-1"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchRequest"
+              },
+              "example": {
+                "goal": "Extract revenue, operating margin and free cash flow with the page. Flag risks with the sentence that supports them",
+                "needs": [
+                  "mcp:pdf/read_pdf"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The matches, best first, the one picked if any, and the offer to make the owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Matches"
+                },
+                "example": {
+                  "outcome": "exact",
+                  "needs": [
+                    "Extract revenue, operating margin and free cash flow with the page",
+                    "tool read_pdf of MCP server pdf"
+                  ],
+                  "picked": {
+                    "agent": "fin-analyst",
+                    "version": "1.0.0"
+                  },
+                  "matches": [
+                    {
+                      "agent": "fin-analyst",
+                      "version": "1.0.0",
+                      "title": "Financial analyst",
+                      "standing": "usable",
+                      "fit": 1.0,
+                      "covered": [
+                        {
+                          "need": "Extract revenue, operating margin and free cash flow with the page",
+                          "by": "R1",
+                          "pass_rate": 1.0
+                        },
+                        {
+                          "need": "tool read_pdf of MCP server pdf",
+                          "by": "it asks for MCP server pdf (read_pdf)"
+                        }
+                      ],
+                      "gaps": [],
+                      "evidence": {
+                        "evaluation": "ev-20261124-091500-fin-analyst",
+                        "signer": "alice",
+                        "here": true,
+                        "pass_rate": 1.0,
+                        "cases": 4,
+                        "adversarial": {
+                          "passed": 7,
+                          "total": 7
+                        },
+                        "model": "gpt-5",
+                        "finished": "2026-11-24T09:20:00Z"
+                      }
+                    }
+                  ],
+                  "offer": "fin-analyst 1.0.0 already does this, evaluated and authorized here: use agent=fin-analyst@1.0.0, or draft a variant anyway"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The goal says nothing an agent should do, a need isn't one, or there are too many",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "say what the agent should do: a goal in words, or needs like mcp:pdf"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -2553,9 +2718,249 @@
               "codex"
             ],
             "description": "Whose model writes the draft (default: the first the profile is signed in to)"
+          },
+          "variant": {
+            "type": "boolean",
+            "description": "Draft it even when agents here already fit its goal: a variant made on purpose (default: false, the matches come first)"
           }
         },
         "description": "A description (the owner's model writes the draft), a template, or both. The name defaults to the template's."
+      },
+      "MatchRequest": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "goal": {
+            "type": "string",
+            "description": "What the agent should do, in words: each sentence is a need"
+          },
+          "needs": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "description": "Capabilities it must have: access:LEVEL, mcp:SERVER[/TOOL], check:NAME, workiq:SOURCE, skill:NAME or delegate"
+          }
+        },
+        "description": "A goal: what the agent should do in words, and the capabilities it must have. At least one need, at most 50."
+      },
+      "Matches": {
+        "type": "object",
+        "required": [
+          "outcome",
+          "needs",
+          "matches",
+          "offer"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "ambiguous",
+              "missing"
+            ],
+            "description": "exact: one usable release covers every need and is picked; ambiguous: agents fit but none is picked, the owner chooses; missing: no agent fits"
+          },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The goal's needs, as read"
+          },
+          "picked": {
+            "type": "object",
+            "required": [
+              "agent",
+              "version"
+            ],
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "description": "The release to reuse; absent unless the outcome is exact"
+          },
+          "matches": {
+            "type": "array",
+            "description": "The agents that fit, best first",
+            "items": {
+              "type": "object",
+              "required": [
+                "agent",
+                "version",
+                "title",
+                "standing",
+                "fit",
+                "covered",
+                "gaps",
+                "evidence"
+              ],
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "standing": {
+                  "type": "string",
+                  "enum": [
+                    "usable",
+                    "needs-approval",
+                    "needs-evaluation"
+                  ]
+                },
+                "publisher": {
+                  "type": "string",
+                  "description": "For an import: its publisher, as the allowlist names it"
+                },
+                "fit": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "covered": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "need",
+                      "by"
+                    ],
+                    "properties": {
+                      "need": {
+                        "type": "string"
+                      },
+                      "by": {
+                        "type": "string"
+                      },
+                      "pass_rate": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      }
+                    }
+                  }
+                },
+                "gaps": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "need",
+                      "why"
+                    ],
+                    "properties": {
+                      "need": {
+                        "type": "string"
+                      },
+                      "why": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "evidence": {
+                  "type": "object",
+                  "required": [
+                    "evaluation",
+                    "signer",
+                    "here",
+                    "pass_rate",
+                    "cases",
+                    "adversarial"
+                  ],
+                  "properties": {
+                    "evaluation": {
+                      "type": "string"
+                    },
+                    "signer": {
+                      "type": "string"
+                    },
+                    "here": {
+                      "type": "boolean"
+                    },
+                    "pass_rate": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "cases": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "adversarial": {
+                      "type": "object",
+                      "required": [
+                        "passed",
+                        "total"
+                      ],
+                      "properties": {
+                        "passed": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "finished": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "notes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "passed_over": {
+            "type": "array",
+            "description": "Releases that would have fit but are never matches (retired, unverified or unauthorized), with why",
+            "items": {
+              "type": "object",
+              "required": [
+                "agent",
+                "why"
+              ],
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "offer": {
+            "type": "string",
+            "description": "One line for the owner: what to reuse, what to choose from, or that nothing fits"
+          }
+        },
+        "description": "The factory's agents that fit a goal (#3046)."
       },
       "Blueprint": {
         "type": "object",

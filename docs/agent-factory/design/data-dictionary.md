@@ -32,6 +32,15 @@ Rules that apply to every field:
 | DraftRequest | template | string, a template name | No | Public | Start the draft from a template | Kept with the draft's provenance | The template to start from |
 | DraftRequest | name | string, a profile name | No | Internal | Name the agent | As long as the agent | The agent's name; the model proposes one when it is missing |
 | DraftRequest | provider | string: copilot, claude or codex | No | Internal | Choose whose model writes the draft | Kept with the draft's provenance | The first provider the profile is signed in to by default |
+| DraftRequest | variant | boolean | No | Internal | Draft a variant on purpose when agents here already fit its goal | Not stored | False by default: the matching agents are answered first and nothing is drafted |
+| MatchRequest | goal | string | No | Confidential | Find the agents that already fit what the owner wants | Not stored | What the agent should do, in the owner's words; each sentence is a need |
+| MatchRequest | needs | array of strings, at most 50 | No | Internal | Name the capabilities the agent must have | Not stored | access:LEVEL, mcp:SERVER[/TOOL], check:NAME, workiq:SOURCE, skill:NAME or delegate |
+| Matches | outcome | string: exact, ambiguous or missing | Yes | Internal | Say whether one agent fits, several need a choice, or none fits | Not stored | Exact only when exactly one usable release covers every need |
+| Matches | needs | array of strings | Yes | Confidential | Show the goal's needs as read | Not stored | The goal's sentences and capabilities, in the owner's words |
+| Matches | picked | {agent, version} | No | Internal | Name the release to reuse | Not stored | Absent unless the outcome is exact |
+| Matches | matches | array of {agent, version, title, standing, publisher, fit, covered, gaps, evidence, notes} | Yes | Internal | Show each fitting agent, best first, with what it covers and lacks and the report its release passed | Not stored | Covered and gaps name the goal's needs; evidence names the evaluation report, its signer and pass rate |
+| Matches | passed_over | array of {agent, version, why} | No | Internal | Say why a release that would fit is never a match | Not stored | Retired, unverified or unauthorized releases |
+| Matches | offer | string | Yes | Internal | Offer the owner a choice before a new draft | Not stored | What to reuse, what to choose from, or that nothing fits |
 | Blueprint | schema | string | Yes | Public | Version the format | As long as the blueprint | Always proofkin.agent-blueprint/v1 |
 | Blueprint | name | string, a profile name | Yes | Internal | Name the agent in plans, workers and the registry | As long as the agent | Unique among the profile's agents, plugin agents and factory agents |
 | Blueprint | title | string, at most 80 characters | Yes | Internal | Show the agent | As long as the agent | A short title, e.g. Financial analyst |

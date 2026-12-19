@@ -7967,6 +7967,7 @@ offers and your grants decide what its tasks get.
 proofkin factory templates                                              # code-reviewer, implementer, researcher...: purpose, most access, eval cases, what its evaluation needs
 proofkin factory new reviewer --template code-reviewer --profile alice  # a draft from a template, with no model
 proofkin factory new fin-analyst --describe "Analyze quarterly reports, extract key metrics, flag risks, write an executive summary" --profile alice
+proofkin factory match "Extract revenue with the page. Flag risks" --need mcp:pdf/read_pdf --profile alice   # the agents here that already fit a goal, with their evidence
 proofkin factory show fin-analyst --profile alice    # what it asks for, the models it is evaluated on, its builds, problems, who wrote it
 proofkin factory edit fin-analyst --profile alice    # in VISUAL or EDITOR; --from FILE (or -) replaces it
 proofkin factory check fin-analyst --profile alice   # fails while it has errors; --file checks a blueprint file
@@ -7984,6 +7985,14 @@ proofkin factory list --profile alice                # delete NAME removes a dra
   is checked and its problems go back to the model, at most 3 tries in all; then you get
   the last draft with its problems. It records the provider, model and effort that wrote it
   and the SHA-256 of your words, not the words.
+- Before a new draft, `new` (and **New agent**, and `POST /api/factory/drafts`) matches
+  what it is for (its template's requirements and your words) against the factory's released
+  and imported agents (#3046). When one fits, or several could, it drafts nothing and lists
+  them with the version, the needs each covers and lacks, and the evaluation report its
+  release passed: reuse one, or draft it anyway as a variant with `--variant`
+  (`"variant": true`; in **New agent**, press **Create as a variant**). `factory match`
+  lists the matches of any goal, as **Find an agent** does on the Agent factory card
+  (`POST /api/factory/matches` in the web UI's API).
 - Each problem has a code, says what is wrong and how to fix it, and points at its field
   (`/skills/0`). Errors (a skill, folder or model the profile doesn't have, a requirement
   no case proves) must be fixed; warnings flag asking for more than it needs (full access
@@ -10549,7 +10558,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume|stats`, `proofkin kb list|show|add|remove|search|learn`,
-`proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
+`proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|match|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
 `proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons|deps`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [work-drive]`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_WORK_DIR` moves the worktrees and
 clones of the profiles that set no [work folder](docs/work-folder.md) of their own.
