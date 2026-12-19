@@ -544,6 +544,7 @@ function factoryWatching(agent) {
 }
 
 function selectFactoryTab(name, focus = false) {
+  const entering = factoryState.tab !== name;
   factoryState.tab = name;
   for (const tab of document.querySelectorAll("#factory-agent-dialog [role=tab]")) {
     const on = tab.dataset.tab === name;
@@ -553,7 +554,8 @@ function selectFactoryTab(name, focus = false) {
     if (on && focus) tab.focus();
   }
   if (name === "metrics") return loadFactoryMetrics();
-  if (name === "releases") return loadFactoryWork(false);
+  // Coming back to Releases shows its work as it is now; drawing it again doesn't ask again.
+  if (name === "releases") return loadFactoryWork(entering);
 }
 
 function factoryProblems(problems) {

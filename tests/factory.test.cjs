@@ -1370,6 +1370,35 @@ async function workCases() {
   assert.strictEqual(saved[1], "1 task with no baseline: their time saved is unknown. Set the release's baseline, or their skill's, below.");
   assert.strictEqual($("#factory-work-saved-total").textContent, "In all: unknown, as a task above has no baseline or no recorded time.");
 
+  // Coming back to Releases asks for its work again; drawing Releases again doesn't. Tokens
+  // a task didn't report read unknown, never 0, and a long list of records shows a page at a time.
+  const runRefs = Array.from({ length: 120 }, (_, i) => ({ ref: "run", run: `r${i}` }));
+  routes[`GET ${W}/1.0.0/work?since=7d`] = workMetrics("1.0.0", { runs: count(120, runRefs),
+    usage: { recorded: { input_tokens: 900 }, reported: count(1, [taskRef("r1", "a")]), unreported: count(2) } });
+  const before = gets().length;
+  F.selectFactoryTab("overview");
+  F.selectFactoryTab("releases");
+  await settle();
+  assert.deepStrictEqual(gets().slice(before), [`${W}/1.0.0/work?since=7d`]);
+  F.selectFactoryTab("releases");
+  F.renderFactoryReleases();
+  await settle();
+  assert.strictEqual(gets().length, before + 1);
+  assert.strictEqual(Object.fromEntries(rowsOf("Production work"))["Usage its tasks reported"], "900 in, unknown out tokens");
+  const runsCount = $('[aria-label="Production work"]').querySelectorAll("button").find((b) => b.textContent === "120");
+  await fire(runsCount, "click");
+  const listed = () => $("#factory-work-evidence").querySelectorAll("li button").length;
+  assert.strictEqual(listed(), 50);
+  const more = $("#factory-work-evidence").querySelectorAll("button").find((b) => /more of/.test(b.textContent));
+  assert.strictEqual(more.textContent, "Show 50 more of 70");
+  await fire(more, "click");
+  assert.strictEqual(listed(), 100);
+  assert.strictEqual(document.activeElement.textContent, "Run r50");
+  assert.strictEqual(more.textContent, "Show 20 more of 20");
+  await fire(more, "click");
+  assert.strictEqual(listed(), 120);
+  assert.ok(more.hidden);
+
   // Another window, then another release: each asks for its own. With no passed task, time
   // saved is nothing only against a baseline; with none set it is unknown, never zero.
   const range = $("#factory-work-window");
@@ -1412,8 +1441,9 @@ async function workCases() {
   await fire(to, "change");
   assert.strictEqual($("#factory-work-range-error").textContent, "The first day comes after the last.");
   assert.strictEqual(calls.length, asked);
+  // The last day ends at the next local midnight, which a change of clocks moves off 24 hours.
   const start = Date.parse("2026-03-02T00:00:00");
-  const end = Date.parse("2026-03-05T00:00:00") + 86400000;
+  const end = new Date(2026, 2, 6).getTime();
   const query = `?from=${encodeURIComponent(new Date(start).toISOString())}&to=${encodeURIComponent(new Date(end).toISOString())}`;
   routes[`GET ${W}/1.0.0/work${query}`] = workMetrics("1.0.0");
   from.value = "2026-03-02";

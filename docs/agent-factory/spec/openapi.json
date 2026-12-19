@@ -5873,7 +5873,11 @@
                 "$ref": "#/components/schemas/ReleaseBaselines"
               },
               {
-                "type": "null"
+                "type": "object",
+                "nullable": true,
+                "enum": [
+                  null
+                ]
               }
             ]
           }
@@ -5962,7 +5966,11 @@
                 "$ref": "#/components/schemas/Baseline"
               },
               {
-                "type": "null"
+                "type": "object",
+                "nullable": true,
+                "enum": [
+                  null
+                ]
               }
             ]
           },
@@ -6016,16 +6024,12 @@
         ],
         "properties": {
           "skill": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string",
+            "nullable": true
           },
           "median_ms": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer",
+            "nullable": true
           },
           "tasks": {
             "type": "array",

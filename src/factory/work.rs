@@ -590,6 +590,10 @@ struct Known {
     durations: bool,
     kinds: bool,
     checks: bool,
+    plans: bool,
+    sign_offs: bool,
+    /// Its runs' ledgers, which record pauses, takeovers and changes asked, could be read.
+    events: bool,
 }
 
 /// Where a step of a run stands against the runs it resumes.
@@ -613,6 +617,9 @@ pub fn aggregate(release: &ReleaseRef, window: Window, records: &Records) -> Met
         durations: true,
         kinds: true,
         checks: true,
+        plans: true,
+        sign_offs: true,
+        events: true,
     };
     let mut gap = |kind: GapKind, id: &str, why: String| {
         if !gaps
@@ -634,6 +641,7 @@ pub fn aggregate(release: &ReleaseRef, window: Window, records: &Records) -> Met
     let mut pauses = Vec::new();
     let mut takeovers = Vec::new();
     let mut asked = BTreeSet::new();
+    let mut certain_plans = BTreeSet::new();
     for (id, run) in &records.runs {
         let record = &run.record;
         let ledger = run.ledger.as_ref();
@@ -750,67 +758,29 @@ pub fn aggregate(release: &ReleaseRef, window: Window, records: &Records) -> Met
                 }
                 None => Some(Vec::new()),
             };
-            // A person's hand in it.
+            // A person's hand in it: the cancellation that ended it.
             if let StepState::Cancelled { by, .. } = &step.state
                 && by != "boss"
             {
                 cancellations.push(task_ref.clone());
             }
-            if let Some(steps) = ledger.and_then(|l| l.steps.get(&step.step.id)) {
-                for event in steps.events.iter().filter(|e| &e.run == id) {
-                    let at = Ref::Event {
-                        run: id.clone(),
-                        step: step.step.id.clone(),
-                        at_unix_ms: event.at_unix_ms,
-                    };
-                    match (event.kind, event.reason) {
-                        (EventKind::Moved, Reason::Owner) => takeovers.push(at),
-                        (_, Reason::Paused) => pauses.push(at),
-                        _ => {}
-                    }
-                }
-            }
-            for sign_off in record
-                .steps
-                .iter()
-                .filter(|s| s.step.approve && s.step.after.contains(&step.step.id))
-            {
-                if !asked.insert((id.clone(), sign_off.step.id.clone()))
-                    || !Outcome::of_state(&sign_off.state).ran()
-                    || evidence_of(&sign_off.state).is_some_and(|e| e.delegated)
-                {
-                    continue;
-                }
-                let answers = executions(ledger, id, &sign_off.step.id);
-                if matches!(
-                    here(
-                        records,
-                        record,
-                        sign_off,
-                        ledger.map(|_| !answers.is_empty())
+            let (plan, plan_known) = plan_of(records, record);
+            if plan_known {
+                certain_plans.insert(plan.clone());
+            } else {
+                known.plans = false;
+                gap(
+                    GapKind::Resumed,
+                    id,
+                    format!(
+                        "a run that run {id} resumes can't be read: the plan it was part of \
+                         isn't known"
                     ),
-                    Here::Reused
-                ) {
-                    continue;
-                }
-                sign_offs.push(Ref::Task {
-                    run: id.clone(),
-                    step: sign_off.step.id.clone(),
-                    task: evidence_of(&sign_off.state).map(|e| e.task_id),
-                });
-                match ledger {
-                    // Each time it was asked again, after changes it asked for.
-                    Some(_) => changes.extend(answers.iter().skip(1).map(|e| Ref::Task {
-                        run: id.clone(),
-                        step: sign_off.step.id.clone(),
-                        task: e.task,
-                    })),
-                    None => known.ledgers = false,
-                }
+                );
             }
             tasks.push(Task {
                 task: task_ref,
-                plan: plan_of(records, record),
+                plan,
                 kind,
                 purpose,
                 outcome,
@@ -819,6 +789,112 @@ pub fn aggregate(release: &ReleaseRef, window: Window, records: &Records) -> Met
                 usage,
                 checks,
             });
+        }
+
+        // The people who stepped in on its steps, each counted when they did, whether or not
+        // the step ended in the window or is one this run reused.
+        let steps: Vec<&StepRecord> = record
+            .steps
+            .iter()
+            .filter(|s| acts_as(release, s))
+            .collect();
+        if steps.is_empty() {
+            continue;
+        }
+        match ledger {
+            Some(ledger) => {
+                for step in &steps {
+                    let Some(found) = ledger.steps.get(&step.step.id) else {
+                        continue;
+                    };
+                    for event in found
+                        .events
+                        .iter()
+                        .filter(|e| &e.run == id && window.contains(e.at_unix_ms))
+                    {
+                        let at = Ref::Event {
+                            run: id.clone(),
+                            step: step.step.id.clone(),
+                            at_unix_ms: event.at_unix_ms,
+                        };
+                        match (event.kind, event.reason) {
+                            (EventKind::Moved, Reason::Owner) => takeovers.push(at),
+                            (_, Reason::Paused) => pauses.push(at),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            None if touches(record, window) => {
+                known.events = false;
+                gap(
+                    GapKind::Ledger,
+                    id,
+                    format!("run {id} has no ledger that can be read"),
+                );
+            }
+            None => {}
+        }
+        for sign_off in record.steps.iter().filter(|s| {
+            s.step.approve
+                && steps
+                    .iter()
+                    .any(|step| s.step.after.contains(&step.step.id))
+        }) {
+            if !asked.insert((id.clone(), sign_off.step.id.clone())) {
+                continue;
+            }
+            let answer = evidence_of(&sign_off.state);
+            if answer.is_some_and(|e| e.delegated) {
+                continue;
+            }
+            let answers = executions(ledger, id, &sign_off.step.id);
+            // Each time it was asked again, after changes it asked for, when they were asked.
+            for pair in answers.windows(2) {
+                let at = pair[0].ended_unix_ms.unwrap_or(pair[1].placed_unix_ms);
+                if window.contains(at) {
+                    changes.push(Ref::Task {
+                        run: id.clone(),
+                        step: sign_off.step.id.clone(),
+                        task: pair[1].task,
+                    });
+                }
+            }
+            // Only an answer a person gave: one still asked, cancelled, or that never
+            // reached them isn't a sign-off.
+            let Some(answer) = answer.filter(|e| {
+                e.kind == crate::evidence::EvidenceKind::Approval && e.approved.is_some()
+            }) else {
+                continue;
+            };
+            if !window.contains(answer.finished_unix.saturating_mul(1000)) {
+                continue;
+            }
+            match here(
+                records,
+                record,
+                sign_off,
+                ledger.map(|_| !answers.is_empty()),
+            ) {
+                Here::Reused => {}
+                Here::Unknown => {
+                    known.sign_offs = false;
+                    gap(
+                        GapKind::Resumed,
+                        id,
+                        format!(
+                            "run {id} resumes {}, which can't be read, and has no ledger: its \
+                             sign-offs answered in it can't be told from those it reused",
+                            record.resumes.as_deref().unwrap_or_default()
+                        ),
+                    );
+                }
+                Here::Ran { .. } => sign_offs.push(Ref::Task {
+                    run: id.clone(),
+                    step: sign_off.step.id.clone(),
+                    task: Some(answer.task_id),
+                }),
+            }
         }
     }
 
@@ -867,10 +943,13 @@ pub fn aggregate(release: &ReleaseRef, window: Window, records: &Records) -> Met
             _ => None,
         })
         .collect();
-    let repeated_use = if plans.len() > 1 {
+    // A plan known only by a run whose earlier runs can't be read may be another's: it is
+    // used more than once only when the plans known for certain say so.
+    let plans_known = all_known && known.plans;
+    let repeated_use = if certain_plans.len() > 1 {
         Some(true)
     } else {
-        all_known.then_some(false)
+        plans_known.then_some(false)
     };
     let mut checks: BTreeMap<CheckOutcome, Vec<Ref>> = CheckOutcome::ALL
         .into_iter()
@@ -924,16 +1003,17 @@ pub fn aggregate(release: &ReleaseRef, window: Window, records: &Records) -> Met
             ledgers_known,
         ),
     };
+    let events_known = ledgers_known && known.events;
     let interventions = Interventions {
-        sign_offs: Count::of(sign_offs, all_known),
-        changes_asked: Count::of(changes, ledgers_known),
+        sign_offs: Count::of(sign_offs, all_known && known.sign_offs),
+        changes_asked: Count::of(changes, events_known),
         manual_retries: Count::of(
             refs(&|t| t.purpose == Some(Purpose::ManualRetry)),
             all_known && known.retries,
         ),
         cancellations: Count::of(cancellations, all_known),
-        pauses: Count::of(pauses, ledgers_known),
-        takeovers: Count::of(takeovers, ledgers_known),
+        pauses: Count::of(pauses, events_known),
+        takeovers: Count::of(takeovers, events_known),
     };
     let evaluations = evaluations(release, window, records, &had);
     let time_saved = time_saved(
@@ -959,7 +1039,7 @@ pub fn aggregate(release: &ReleaseRef, window: Window, records: &Records) -> Met
         purposes,
         outcomes,
         kinds,
-        plans: Count::of(plans.into_iter().collect(), all_known),
+        plans: Count::of(plans.into_iter().collect(), plans_known),
         runs: Count::of(
             runs.into_iter().map(|run| Ref::Run { run }).collect(),
             all_known,
@@ -1079,29 +1159,32 @@ fn ran_in<'a>(records: &'a Records, record: &'a RunRecord, step: &str) -> Option
 }
 
 /// The plan run `record` was part of: the first run of those it resumes, by its plan ID if it
-/// had one.
-fn plan_of<'a>(records: &'a Records, record: &'a RunRecord) -> Ref {
+/// had one, and whether that is known. When a run on the way can't be read, it is the plan
+/// of the earliest run read, or of the run it resumes, which may itself resume another.
+fn plan_of<'a>(records: &'a Records, record: &'a RunRecord) -> (Ref, bool) {
     let mut record = record;
     let mut seen = BTreeSet::new();
     while let Some(earlier) = &record.resumes {
         match records.runs.get(earlier) {
             Some(run) if seen.insert(earlier) => record = &run.record,
-            _ => {
-                return match record.resumes_plan {
+            found => {
+                let plan = match record.resumes_plan {
                     Some(plan) => Ref::Plan { plan },
                     None => Ref::Run {
                         run: earlier.clone(),
                     },
                 };
+                return (plan, found.is_some());
             }
         }
     }
-    match record.plan {
+    let plan = match record.plan {
         Some(plan) => Ref::Plan { plan },
         None => Ref::Run {
             run: record.id.clone(),
         },
-    }
+    };
+    (plan, true)
 }
 
 /// Each step's own skills, as its plan's text names them (a release's skills are added to its
@@ -1266,6 +1349,14 @@ pub(crate) mod tests {
         let key = iroh::SecretKey::generate();
         let mut e = Evidence::new(EvidenceKind::Task, "w", key.public(), key.public(), task);
         e.finished_unix = ended_ms / 1000;
+        e
+    }
+
+    /// A person's answer to a sign-off.
+    fn answer(task: u64, ended_ms: u64, approved: bool) -> Evidence {
+        let mut e = evidence(task, ended_ms);
+        e.kind = EvidenceKind::Approval;
+        e.approved = Some(approved);
         e
     }
 
@@ -1439,7 +1530,7 @@ pub(crate) mod tests {
                 ("b", failed("it broke", None, None)),
                 ("c", failed(timed_out, Some(c_cut), None)),
                 ("d", failed(gone, None, Some(gone))),
-                ("ok", done(None)),
+                ("ok", done(Some(answer(16, T0 + 50 * MIN, true)))),
                 ("e", done(None)),
             ],
             T0 + MIN,
@@ -1656,12 +1747,7 @@ pub(crate) mod tests {
         assert_eq!(m.runs.value, Some(4));
 
         let i = &m.interventions;
-        let sign_off = Ref::Task {
-            run: "r1".into(),
-            step: "ok".into(),
-            task: None,
-        };
-        assert_eq!(i.sign_offs.refs, vec![sign_off]);
+        assert_eq!(i.sign_offs.refs, vec![task("r1", "ok", 16)]);
         assert_eq!(i.sign_offs.value, Some(1));
         assert_eq!(i.changes_asked.refs, vec![task("r1", "ok", 16)]);
         assert_eq!(i.manual_retries.value, Some(1));
@@ -1792,7 +1878,9 @@ pub(crate) mod tests {
         assert_eq!(m.activity, Activity::Unknown);
         assert_eq!(m.tasks.value, None);
         assert_eq!(m.outcomes[&Outcome::Passed].value, None);
-        assert_eq!(kinds(&m), vec![GapKind::Resumed]);
+        assert_eq!(m.interventions.sign_offs.value, None);
+        assert_eq!(m.interventions.pauses.value, None);
+        assert_eq!(kinds(&m), vec![GapKind::Resumed, GapKind::Ledger]);
 
         // A run without its ledger: its tasks are known; their times, usage, pauses,
         // takeovers and changes asked aren't.
@@ -1851,6 +1939,89 @@ pub(crate) mod tests {
         let m = aggregate(&release(), day(), &records);
         assert_eq!(m.time_saved.total_ms, None);
         assert!(m.time_saved.tasks.iter().all(|t| t.baseline.is_none()));
+    }
+
+    /// Issue #3049: the people who stepped in are counted when they did, not when the task
+    /// they stepped in on ended, and a run that reused that task still counts what was done in
+    /// it; a sign-off counts only once a person answered it, approving or rejecting, never
+    /// while it is still asked, cancelled or never reached them.
+    #[test]
+    fn people_are_counted_when_they_stepped_in_and_only_for_answers_a_person_gave() {
+        // b was taken over and paused at 15 minutes, and ended at 20.
+        let narrow = Window::new(T0 + 15 * MIN, T0 + 16 * MIN).unwrap();
+        let m = aggregate(&release(), narrow, &mixed());
+        assert_eq!(m.tasks.value, Some(0));
+        assert_eq!(m.interventions.pauses.value, Some(1));
+        assert_eq!(m.interventions.takeovers.value, Some(1));
+        // a ended at 10 minutes; its sign-off was answered at 50, after a round of changes.
+        let later = Window::new(T0 + 20 * MIN, T0 + DAY).unwrap();
+        let m = aggregate(&release(), later, &mixed());
+        assert!(!m.tasks.refs.contains(&task("r1", "a", 11)));
+        assert!(m.tasks.refs.contains(&task("r1", "b", 12)));
+        let i = &m.interventions;
+        assert_eq!((i.pauses.value, i.takeovers.value), (Some(0), Some(0)));
+        assert_eq!(i.sign_offs.refs, vec![task("r1", "ok", 16)]);
+        assert_eq!(i.changes_asked.refs, vec![task("r1", "ok", 16)]);
+
+        // r1's sign-off is still asked when r2 resumes it, which reuses a; r2's answer counts.
+        let sign_off = |records: &mut Records, run: &str, state: StepState| {
+            let record = &mut records.runs.get_mut(run).unwrap().record;
+            let step = record.steps.iter_mut().find(|s| s.step.id == "ok").unwrap();
+            step.state = state;
+        };
+        let asked = StepState::Running {
+            peer: "me".into(),
+            progress: None,
+        };
+        let mut records = mixed();
+        sign_off(&mut records, "r1", asked.clone());
+        sign_off(
+            &mut records,
+            "r2",
+            failed(
+                "Rejected by me",
+                Some(answer(26, T0 + 2 * HOUR, false)),
+                None,
+            ),
+        );
+        let l2 = records.runs.get_mut("r2").unwrap().ledger.as_mut().unwrap();
+        placed(l2, "r2", "ok", MIN, &[26], T0 + 2 * HOUR, None);
+        let m = aggregate(&release(), day(), &records);
+        assert!(!m.tasks.refs.contains(&task("r2", "a", 11)), "a is reused");
+        assert_eq!(m.interventions.sign_offs.refs, vec![task("r2", "ok", 26)]);
+        assert_eq!(m.interventions.sign_offs.value, Some(1));
+
+        // Still asked, cancelled, or failed before it reached a person: none is a sign-off.
+        let cancelled = StepState::Cancelled {
+            peer: None,
+            by: "you".into(),
+            why: None,
+        };
+        for state in [asked, cancelled, failed("me can't be reached", None, None)] {
+            let mut records = mixed();
+            sign_off(&mut records, "r1", state.clone());
+            sign_off(&mut records, "r2", state);
+            let m = aggregate(&release(), day(), &records);
+            assert_eq!(m.interventions.sign_offs.value, Some(0), "{m:?}");
+        }
+    }
+
+    /// Issue #3049: a run whose earlier runs can't be read may be part of another plan than
+    /// the one it names: the plans aren't known, nor whether more than one used the release.
+    #[test]
+    fn a_plan_known_only_past_a_run_that_cant_be_read_is_unknown() {
+        let mut records = mixed();
+        records.runs.remove("r1");
+        let m = aggregate(&release(), day(), &records);
+        assert_eq!(m.plans.value, None);
+        assert!(m.plans.refs.contains(&Ref::Plan { plan: 1 }), "{m:?}");
+        assert!(m.plans.refs.contains(&Ref::Plan { plan: 2 }), "{m:?}");
+        assert_eq!(m.repeated_use, None, "plan 1 may be plan 2's");
+        assert!(m.gaps.iter().any(|g| g.kind == GapKind::Resumed));
+
+        let m = aggregate(&release(), day(), &mixed());
+        assert_eq!(m.plans.value, Some(2));
+        assert_eq!(m.repeated_use, Some(true));
     }
 
     /// The known mixed workload of #3049 over three days from `T0`, as release `release`'s

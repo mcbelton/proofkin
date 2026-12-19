@@ -198,9 +198,15 @@ pub fn clear(
     })
 }
 
-/// A measured baseline for agent `agent` from `tasks` (run, step) in `runs_dir`: each a step
-/// that finished, done without the agent, whose run recorded how long it took.
-pub fn measure(runs_dir: &Path, agent: &str, tasks: &[(String, String)]) -> Result<Source> {
+/// A measured baseline for agent `agent`, or its skill `skill`, from `tasks` (run, step) in
+/// `runs_dir`: each a step that finished, done without the agent, whose run recorded how long
+/// it took, and for a skill one whose first own skill it is, as [`comparable`] lists them.
+pub fn measure(
+    runs_dir: &Path,
+    agent: &str,
+    skill: Option<&str>,
+    tasks: &[(String, String)],
+) -> Result<Source> {
     if tasks.is_empty() {
         return Err(invalid("a measured baseline needs at least one task"));
     }
@@ -222,6 +228,16 @@ pub fn measure(runs_dir: &Path, agent: &str, tasks: &[(String, String)]) -> Resu
                 "step '{step}' of run {run} was done with {agent}: a baseline is work done \
                  without it"
             )));
+        }
+        if let Some(skill) = skill {
+            let first = crate::factory::work::own_skills_of(&record)
+                .and_then(|all| all.get(step).and_then(|own| own.first().cloned()));
+            if first.as_deref() != Some(skill) {
+                return Err(invalid(format!(
+                    "step '{step}' of run {run} isn't a task of skill {skill}: a skill's \
+                     baseline is measured from that skill's work"
+                )));
+            }
         }
         let duration_ms = recorded_ms(RunLedger::load(runs_dir, run).as_ref(), run, step)
             .ok_or_else(|| {
@@ -333,27 +349,30 @@ pub fn comparable(
                 continue;
             }
         };
-        let run_ended = record.finished_unix.max(record.started_unix) * 1000;
-        let candidates: Vec<(&StepRecord, u64)> = record
+        let finished: Vec<&StepRecord> = record
             .steps
             .iter()
             .filter(|s| matches!(crate::runs::step_kind(&s.step), "model" | "squad"))
-            .filter_map(|s| match &s.state {
-                StepState::Done { evidence, .. } => Some((
-                    s,
-                    evidence
-                        .as_ref()
-                        .map_or(run_ended, |e| e.finished_unix.saturating_mul(1000)),
-                )),
-                _ => None,
+            .filter(|s| matches!(s.state, StepState::Done { .. }) && !done_with(agent, s))
+            .collect();
+        if finished.is_empty() {
+            continue;
+        }
+        // When each ended: as its evidence says, else as its ledger does, else with its run.
+        let ledger = RunLedger::load(runs_dir, &id);
+        let candidates: Vec<(&StepRecord, u64)> = finished
+            .into_iter()
+            .map(|s| {
+                let execs = crate::factory::work::executions(ledger.as_ref(), &id, &s.step.id);
+                (s, crate::factory::work::ended_ms(s, &execs, &record))
             })
-            .filter(|(s, ended)| window.contains(*ended) && !done_with(agent, s))
+            .filter(|(_, ended)| window.contains(*ended))
             .collect();
         if candidates.is_empty() {
             continue;
         }
         let own_skills = crate::factory::work::own_skills_of(&record);
-        let Some(ledger) = RunLedger::load(runs_dir, &id) else {
+        let Some(ledger) = ledger else {
             found.gaps.push(Gap {
                 kind: GapKind::Ledger,
                 id: Some(id),
@@ -655,6 +674,7 @@ mod tests {
         let source = measure(
             &runs,
             "fin",
+            None,
             &named(&[("r1", "a"), ("r2", "a"), ("r3", "a")]),
         )
         .unwrap();
@@ -666,7 +686,7 @@ mod tests {
         assert_eq!(tasks[0].duration_ms, 40_000);
 
         let refused = |list: &[(&str, &str)]| {
-            let e = measure(&runs, "fin", &named(list)).unwrap_err();
+            let e = measure(&runs, "fin", None, &named(list)).unwrap_err();
             (crate::factory::refusal_kind(&e).unwrap(), format!("{e:#}"))
         };
         let (kind, why) = refused(&[("r1", "b")]);
@@ -676,6 +696,90 @@ mod tests {
         assert_eq!(refused(&[("r1", "a"), ("r1", "a")]).0, RefusalKind::Invalid);
         assert_eq!(refused(&[("r9", "a")]).0, RefusalKind::NotFound);
         assert_eq!(refused(&[]).0, RefusalKind::Invalid);
+    }
+
+    /// #3049: a skill's measured baseline takes only that skill's work, as comparable work
+    /// lists it: a step of another skill, or of none, is refused.
+    #[test]
+    fn a_skills_measured_baseline_takes_only_that_skills_work() {
+        let (_dir, runs) = runs_with_work();
+        let one = |run: &str, step: &str| vec![(run.to_owned(), step.to_owned())];
+        let source = measure(&runs, "fin", Some("review"), &one("r3", "d")).unwrap();
+        let Source::Measured { median_ms, .. } = source else {
+            panic!("{source:?}");
+        };
+        assert_eq!(median_ms, 20_000);
+        for (skill, step) in [("review", "a"), ("triage", "d")] {
+            let e = measure(&runs, "fin", Some(skill), &one("r1", step)).unwrap_err();
+            assert_eq!(crate::factory::refusal_kind(&e), Some(RefusalKind::Invalid));
+            let why = format!("{e:#}");
+            assert!(
+                why.contains(&format!("isn't a task of skill {skill}")),
+                "{why}"
+            );
+        }
+    }
+
+    /// #3049: a finished step without evidence ended when its ledger says it did, not when its
+    /// run finished: one done before midnight in a run that finished the next day is that
+    /// day's comparable work, not the next's.
+    #[test]
+    fn comparable_work_ends_a_step_when_its_ledger_says_not_when_its_run_did() {
+        use crate::plan::Plan;
+        use crate::run_ledger::{Execution, Split, StepLedger};
+        const T: u64 = 1_800_000_000_000;
+        const HOUR: u64 = 3_600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let text = "a @x Write it by hand";
+        let plan = Plan::parse(text).unwrap();
+        let done = StepState::Done {
+            peer: "x".into(),
+            output: "ok".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let states = BTreeMap::from([("a".to_owned(), done)]);
+        let mut record = RunRecord::new("me", "id", text, &plan, &states, T / 1000);
+        record.id = "late".into();
+        record.finished_unix = (T + 25 * HOUR) / 1000;
+        record.save(&runs).unwrap();
+        let mut step = StepLedger::default();
+        step.time.insert(
+            "late".into(),
+            Split {
+                wall_ms: HOUR,
+                ..Split::default()
+            },
+        );
+        step.executions.push(Execution {
+            run: "late".into(),
+            task: Some(1),
+            member: "x".into(),
+            ended_unix_ms: Some(T + 23 * HOUR),
+            ..Execution::default()
+        });
+        let mut ledger = RunLedger {
+            run: "late".into(),
+            ..RunLedger::default()
+        };
+        ledger.steps.insert("a".into(), step);
+        std::fs::write(
+            RunLedger::path(&runs, "late"),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+
+        let first = comparable(&runs, "fin", None, Window::new(T, T + 24 * HOUR).unwrap());
+        assert_eq!(first.tasks.len(), 1, "{first:?}");
+        assert_eq!(first.tasks[0].ended_unix_ms, T + 23 * HOUR);
+        let next = Window::new(T + 24 * HOUR, T + 48 * HOUR).unwrap();
+        assert!(comparable(&runs, "fin", None, next).tasks.is_empty());
     }
 
     /// #3049: the work an owner may measure a baseline from is each model step that finished
@@ -796,11 +900,12 @@ mod tests {
 
         // What it lists, a measured baseline takes; a step with no recorded time it refuses.
         let picked = [("h2".to_owned(), "a".to_owned()), ("h1".into(), "a".into())];
-        let Source::Measured { median_ms, .. } = measure(&runs, "fin", &picked).unwrap() else {
+        let Source::Measured { median_ms, .. } = measure(&runs, "fin", None, &picked).unwrap()
+        else {
             panic!("measured");
         };
         assert_eq!(Some(median_ms), summaries.median_ms);
-        let e = measure(&runs, "fin", &[("h1".into(), "e".into())]).unwrap_err();
+        let e = measure(&runs, "fin", None, &[("h1".into(), "e".into())]).unwrap_err();
         assert_eq!(crate::factory::refusal_kind(&e), Some(RefusalKind::Invalid));
         assert!(format!("{e:#}").contains("didn't record how long"), "{e:#}");
     }

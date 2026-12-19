@@ -24,7 +24,16 @@ const FACTORY_WORK_GAPS = { runs_dir: "The runs folder", run: "Run", resumed: "T
   plan_text: "The plan text of run", evaluations: "The evaluations of", release: "Release", baselines: "The baselines of" };
 // How many of a count's records are listed at once.
 const FACTORY_WORK_REFS = 50;
-const FACTORY_DAY_MS = 86400000;
+
+/// What its tasks said they used, "unknown" for what none of them said.
+function factoryWorkUsage(u) {
+  const parts = [];
+  const tokens = (n) => (n == null ? "unknown" : n.toLocaleString());
+  if (u?.input_tokens != null || u?.output_tokens != null) parts.push(`${tokens(u.input_tokens)} in, ${tokens(u.output_tokens)} out tokens`);
+  if (u?.premium_requests != null) parts.push(`${u.premium_requests.toFixed(1)} premium requests`);
+  if (u?.cost_usd != null) parts.push(`$${u.cost_usd.toFixed(2)}`);
+  return parts.join("; ") || "unknown";
+}
 
 /// A duration in words: "45s", "12 min" or "2 h 5 min".
 function factoryDuration(ms) {
@@ -98,11 +107,13 @@ function factoryWorkNode(w) {
 }
 
 /// The window chosen, as the API's query: `{ query }`, or `{ error }` when its dates can't be one.
+/// The last day ends at the next local midnight, which isn't always 24 hours on.
 function factoryWorkWindow(w) {
   if (w.window !== "custom") return { query: `?since=${w.window}d` };
   if (!w.from || !w.to) return { error: "Choose the first and the last day." };
   const start = Date.parse(`${w.from}T00:00:00`);
-  const end = Date.parse(`${w.to}T00:00:00`) + FACTORY_DAY_MS;
+  const [y, m, d] = w.to.split("-").map(Number);
+  const end = Number.isNaN(Date.parse(`${w.to}T00:00:00`)) ? NaN : new Date(y, m - 1, d + 1).getTime();
   if (Number.isNaN(start) || Number.isNaN(end)) return { error: "A day is a date, like 2026-03-02." };
   if (start >= end) return { error: "The first day comes after the last." };
   return { query: `?from=${encodeURIComponent(new Date(start).toISOString())}&to=${encodeURIComponent(new Date(end).toISOString())}` };
@@ -161,7 +172,7 @@ function factoryWorkView(w, m) {
     ["Used by more than one plan", m.repeated_use == null ? "unknown" : m.repeated_use ? "Yes" : "No"],
     ["Time, in all", timesShown(unknownTime(durations.total_ms))],
     ["Time, the median task", timesShown(unknownTime(durations.median_ms))],
-    ["Usage its tasks reported", factoryUsage(m.usage?.recorded) === "–" ? "unknown" : factoryUsage(m.usage?.recorded)],
+    ["Usage its tasks reported", factoryWorkUsage(m.usage?.recorded)],
     ["Tasks that reported usage", count("Tasks that reported usage", m.usage?.reported)],
     ["Tasks that didn't", count("Tasks that didn't report usage", m.usage?.unreported)],
   ];
@@ -234,15 +245,24 @@ function factoryWorkRefsButton(text, label, refs, evidence) {
   }, text);
 }
 
-/// Shows the records `refs` behind count `label`, each opening what it names.
+/// Shows the records `refs` behind count `label`, each opening what it names, a page at a time.
 function factoryShowRefs(label, refs, evidence) {
   const [heading, list] = evidence.children;
   heading.textContent = `${label}: ${factoryPlural(refs.length, "record", "records")}`;
-  const shown = refs.slice(0, FACTORY_WORK_REFS);
-  const more = refs.length > shown.length ? [el("p", { class: "muted small", text: `And ${refs.length - shown.length} more.` })] : [];
-  list.replaceChildren(
-    el("ul", { class: "factory-work-refs", role: "list" }, ...shown.map((r) => el("li", {}, factoryRefButton(r)))),
-    ...more);
+  const items = el("ul", { class: "factory-work-refs", role: "list" });
+  const more = el("button", { type: "button", class: "btn link small" });
+  const page = () => {
+    const shown = items.children.length;
+    const next = refs.slice(shown, shown + FACTORY_WORK_REFS).map((r) => el("li", {}, factoryRefButton(r)));
+    items.append(...next);
+    const left = refs.length - items.children.length;
+    more.hidden = left <= 0;
+    more.textContent = `Show ${Math.min(left, FACTORY_WORK_REFS)} more of ${left}`;
+    return next[0];
+  };
+  more.addEventListener("click", () => page()?.querySelector("button")?.focus());
+  page();
+  list.replaceChildren(items, more);
   evidence.hidden = false;
   heading.focus();
 }

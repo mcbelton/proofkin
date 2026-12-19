@@ -111,7 +111,9 @@ pub fn set_baseline(
     let store = FactoryStore::of(profile);
     let source = match ask {
         Ask::Entered { duration_ms } => Source::Entered { duration_ms },
-        Ask::Measured { tasks } => baselines::measure(&profile.runs_dir(), &release.agent, &tasks)?,
+        Ask::Measured { tasks } => {
+            baselines::measure(&profile.runs_dir(), &release.agent, skill, &tasks)?
+        }
     };
     baselines::set(&store, &release.agent, &release.version, skill, source, by)?;
     baselines_of(&store, release)
@@ -396,15 +398,15 @@ pub fn work_text(m: &Metrics) -> String {
     }
     let _ = writeln!(
         out,
-        "  usage: {} (reported by {} task(s); {} said nothing)",
+        "  usage: {}",
         if used.is_empty() {
             "none recorded".to_owned()
         } else {
             used.join(", ")
         },
-        value(&u.reported),
-        value(&u.unreported),
     );
+    count_line(&mut out, "  tasks that reported it", &u.reported);
+    count_line(&mut out, "  tasks that said nothing", &u.unreported);
     out.push_str("  people stepped in:\n");
     let i = &m.interventions;
     count_line(&mut out, "  sign-offs", &i.sign_offs);
@@ -415,15 +417,11 @@ pub fn work_text(m: &Metrics) -> String {
     count_line(&mut out, "  takeovers", &i.takeovers);
     out.push_str("  apart from production work:\n");
     for (purpose, counts) in &m.evaluations {
-        let _ = writeln!(
-            out,
-            "    {}: {} runs, {} passed, {} failed, {} not finished",
-            purpose_name(*purpose),
-            value(&counts.runs),
-            value(&counts.passed),
-            value(&counts.failed),
-            value(&counts.unfinished),
-        );
+        let _ = writeln!(out, "    {}:", purpose_name(*purpose));
+        count_line(&mut out, "    runs", &counts.runs);
+        count_line(&mut out, "    passed", &counts.passed);
+        count_line(&mut out, "    failed", &counts.failed);
+        count_line(&mut out, "    not finished", &counts.unfinished);
     }
     let t = &m.time_saved;
     let baselines_unread = m.gaps.iter().any(|g| g.kind == GapKind::Baselines);
@@ -802,6 +800,10 @@ mod tests {
             "    r4:x (task 41): 2m saved, against the release's baseline (skill triage has \
              none): 3m\n",
             "    r2:b (task 22): 2m saved, against the release's baseline: 3m\n",
+            "    tasks that reported it: 2 (r1:a (task 11), r4:x (task 41))\n",
+            "    tasks that said nothing: 8 (",
+            "    evaluations:\n      runs: 3 (ev-own ",
+            "    canaries:\n      runs: 1 (ev-canary ",
         ] {
             assert!(text.contains(line), "{line:?} in:\n{text}");
         }
