@@ -886,7 +886,8 @@ each job does to stay short (issue #1120):
   swapping doesn't hold up the build and the runner's log on `/`; on `/` where `/mnt` isn't a
   disk of its own), and removes the runner's toolchains it doesn't use (Android, .NET, GHC,
   CodeQL: about 25 GB), in the background. The evidence step runs in a cgroup of its own
-  capped at 13 GB of memory: past that it swaps, and when memory and swap are both used up the
+  (`scripts/ci_capped.sh`, its shell) capped at 13 GB of memory: past that it swaps, and when
+  memory and swap are both used up the
   kernel ends one of its processes, the test or compiler its log then names, while the runner
   keeps the memory it needs to answer GitHub. When the machine as a whole still runs short,
   [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or test process and
