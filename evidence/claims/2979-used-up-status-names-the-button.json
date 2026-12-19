@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PR-USED-UP-NAMES-THE-BUTTON-2979",
+      "area": "plans",
+      "claim": "A pull request step whose rounds are used up names the button its card shows: its status says Try another round starts one more CI fix, not Retry, and once that CI fix failed, that a person pushes a fix after the CI fix Try another round started. A cancelled check that waits for a person says to re-run it or press Try another round. The statuses take the button's words from one shared constant, and the card's round button reads the same words.",
+      "tests": [
+        "lib::pulls::reviews::the_used_up_status_names_the_cards_try_another_round_button",
+        "lib::pulls::reruns::a_cancelled_checks_job_is_re_run_once_then_waits_for_a_person_whose_retry_re_runs_it",
+        "lib::pulls::reruns::a_cancelled_check_github_refused_to_re_run_or_of_another_app_waits_for_a_person",
+        "lib::pulls::the_cards_round_button_reads_the_words_the_statuses_name"
+      ]
+    }
+  ]
+}

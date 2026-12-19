@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "STAND-WATCHER-READ-BEFORE-QUESTION",
+      "area": "stand-in",
+      "claim": "Stand-in watcher (#3178): for a question short of earlier messages that is older than its chat's newest page, with Work IQ giving no next link, the poll reads the messages sent before the question directly (createdDateTime lt its time, newest first, $top=50) and doesn't follow that read's @odata.nextLink; it drops any message the read gives that isn't older, so the question gets the messages just before it and none newer.",
+      "tests": [
+        "lib::standin::chats::watcher::a_question_older_than_its_chats_newest_page_without_a_next_link_gets_the_messages_just_before_it"
+      ]
+    },
+    {
+      "id": "STAND-WATCHER-READ-BEFORE-HONEST",
+      "area": "stand-in",
+      "claim": "Stand-in watcher (#3178): only an empty read before a question is the start of its chat; when the read gives only messages that aren't older, as if Work IQ ignored the filter, the poll reads no further there and its log line says Work IQ couldn't page further back, so the questions there go on without the earlier messages.",
+      "tests": [
+        "lib::standin::chats::watcher::a_read_before_a_question_that_gives_nothing_older_says_work_iq_couldnt_page_back"
+      ]
+    },
+    {
+      "id": "STAND-WATCHER-NEW-MESSAGES-NEWEST-PAGE",
+      "area": "stand-in",
+      "claim": "Stand-in watcher (#3178): a poll reads a chat's new messages since its checkpoint from the newest page, as before, with no filtered read when its questions have 10 messages before them.",
+      "tests": [
+        "lib::standin::chats::watcher::new_messages_since_the_checkpoint_are_read_from_the_newest_page_only"
+      ]
+    }
+  ]
+}

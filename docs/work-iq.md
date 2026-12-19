@@ -440,6 +440,15 @@ token:
   characters after redaction, the model gets a note inside the external-content envelope.
   It gives the full character count and any HTTP status codes Work IQ reported, in order.
   It suggests `$select` for fewer fields or `$top` for fewer items and doesn't count toward the cap.
+- **Chat messages: no next link, a page of at most 20** ([#3178](https://github.com/mcbelton/proofkin/issues/3178)).
+  On 12-18, `fetch` on `/chats/{chatId}/messages` returned no `@odata.nextLink`, and at most 20
+  messages for `$top=50`. Proofkin doesn't depend on a link to page back through a chat. To read
+  the messages before a given message, it reads them directly, with
+  `$orderby=createdDateTime desc` and `$filter=createdDateTime lt` that message's time (see
+  [The thread as context](stand-in.md#the-thread-as-context)); a draft follows such a read's
+  link only when it has one. The stand-in's chat watcher reads the newest page for new messages
+  since its checkpoint, and follows a next link only when Work IQ gives one, so a chat that gets
+  more new messages between two polls than that page holds may lose some of them.
 - `fetch_blob` is owner-only, like `fetch`. It returns text from Word, PDF, Markdown and
   plain-text files, capped at 100,000 characters with a truncation note. PDF text needs
   `pdftotext` on the agent's `PATH`. Other file types return just the name, type and size,
@@ -673,7 +682,9 @@ change, once.
   before the model drafts, through Work IQ's MCP tools, by the same context gatherer as the
   stand-in's drafts (see [The thread as context](stand-in.md#the-thread-as-context)): for a
   Teams reply, the chat or thread before *and after* the message, each marked: a chat read
-  around the message, paging back through it for at most 5 pages, up to 15 messages before it
+  around the message, reading the messages just before it directly (`$orderby=createdDateTime
+  desc` and `$filter=createdDateTime lt` the message's time, not a next link, which Work IQ
+  didn't give on 12-18; at most 5 reads), up to 15 messages before it
   and 5 after it, the nearest kept, and a channel thread the newest kept up to 20 messages,
   each within 8,000 characters (if someone already answered, or the asker withdrew or
   changed the question, the draft says so); for a mail reply, the mail's conversation
@@ -1265,7 +1276,11 @@ digital worker's task or an MCP tool
   answers the latest of those. **Context…** on the card lists each
   source with a checkbox and a count ("This thread: 14 messages before the question, 3 after
   it", with why its read stopped early when it did, like "(stopped at 5 pages)", "The
-  mail's conversation: 5 mails"); untick one and **Redraft** reads again without it. A line
+  mail's conversation: 5 mails"); a chat says "no earlier messages in the chat" only when the
+  read reached the question, or a message older than it, and found nothing before it; when it
+  couldn't, it says "Work IQ couldn't page further back" and the draft says it was written
+  without the earlier messages ([#3178](https://github.com/mcbelton/proofkin/issues/3178)).
+  Untick one and **Redraft** reads again without it. A line
   under the
   draft says what it read and went without, and why, and how much the conversation changed
   since the message. What it reads is data in envelopes, nothing of it is kept beyond the
