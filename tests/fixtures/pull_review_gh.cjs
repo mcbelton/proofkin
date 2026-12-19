@@ -780,7 +780,11 @@ switch (op) {
     // Which job each check run runs (#1717).
     assert.ok(query.includes("conclusion completedAt detailsUrl"));
     assert.ok(query.includes("checkSuite { status app { slug } }"));
-    const current = head();
+    // With `state.updateLag`, GitHub took the boss's Update branch but still shows the boss the
+    // head from before it, with that head's checks (#3115).
+    const lagged = boss && state.updateLag
+      && prior.findLast((c) => c.op === "BossUpdateBranch" && c.variables.updated)?.variables.head;
+    const current = lagged || head();
     const isDraft = prior.some((c) => c.op === "OpenPullRequest" && c.variables.draft)
       && !prior.some((c) => c.op === "MarkPullRequestReady");
     const updateConflict = prior.findLast((c) => c.op === "BossUpdateBranch" && c.variables.conflict
@@ -800,10 +804,20 @@ switch (op) {
     const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"
       ? "UNSTABLE" : state.mergeStateStatus;
     const oid = (boss && state.bossHead) || current;
+    // With `state.requireUpToDate`, branch protection requires branches to be up to date: GitHub
+    // reports a head that lacks main's head `BEHIND` (#3115).
+    const behindMain = state.requireUpToDate && Number(execFileSync("git", ["--git-dir",
+      state.origin, "rev-list", "--count", `${oid}..main`], { encoding: "utf8" }).trim()) > 0;
+    // With `state.mergeableUnknown` (a count), GitHub computes the pull request's mergeability
+    // again for the boss's next that many reads, as once main moved (#3115).
+    const unknown = boss && prior.filter((c) => c.op === "MergeableUnknown").length
+      < (state.mergeableUnknown ?? 0);
+    if (unknown) record({ op: "MergeableUnknown", variables: { head: oid } });
     data({ repository: { pullRequest: { id: "PR_7", state: pullState(prior),
       mergedBy: pullState(prior) === "MERGED" ? user("boss") : null,
-      mergeable: conflict ? "CONFLICTING" : "MERGEABLE",
-      mergeStateStatus: isDraft ? "DRAFT" : conflict ? "DIRTY" : mergeState,
+      mergeable: unknown ? "UNKNOWN" : conflict ? "CONFLICTING" : "MERGEABLE",
+      mergeStateStatus: unknown ? "UNKNOWN" : isDraft ? "DRAFT" : conflict ? "DIRTY"
+        : behindMain && mergeState === "CLEAN" ? "BEHIND" : mergeState,
       isDraft, baseRefName: "main", baseRefOid: state.conflict?.base ?? updateConflict?.variables.base,
       commits: { nodes: [{ commit: { oid,
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },

@@ -1347,7 +1347,12 @@ its turn the boss reads main again right before the merge; if main moved, it mer
 through GitHub's **Update branch** itself (**waiting for CI on the merge: the boss merged
 main in through GitHub (worker is gone); it keeps its place**) and merges once CI passes on
 that head. It never merges ahead of a pull request that keeps its place, nor on CI from
-before main moved. With the queue off it merges as soon as its CI passed, as before.
+before main moved. A head GitHub reports behind main (`BEHIND`, under **Require branches to
+be up to date before merging**) takes its turn the same way, to be brought up to date. While
+GitHub makes it wait, for example while it computes mergeability again after the one before
+it merged, it keeps its place for up to 2 minutes; paused, or with its merge held, it leaves
+the queue so those after it go on. With the queue off it merges as soon as its CI passed, as
+before.
 
 A batch reads the base again before each member's merge and before each retry, and compares
 it with the commit the batch's own last merge made (as GitHub or Azure DevOps reports it). If
@@ -1360,7 +1365,10 @@ GitHub's merge API pins only the head (`sha`), not the base. So only branch prot
 makes the base check atomic on GitHub's side: GitHub then refuses a merge whose head doesn't
 hold the base, even when someone merges in the moment between the boss's check and its merge.
 Turn it on for the base branch of every repository the strict queue merges into. The boss's
-checks narrow the window; this setting closes it.
+checks narrow the window; this setting closes it. It costs the batches' savings: a batch
+merges each pull request at its own head, which doesn't hold the batch's earlier merges, so
+GitHub refuses every member after the first, and the boss brings each pull request up to date
+and runs CI on it alone, one at a time. Choose between the safety and the shared CI runs.
 
 The queue is in `merge-queue.json` in the boss's profile folder, shared by its running
 plans. A plan that stops takes its pull requests out; if a boss stopped without doing so,

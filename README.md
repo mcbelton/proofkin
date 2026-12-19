@@ -4091,7 +4091,11 @@ requests that pass at the same time can conflict or break main. The boss reads m
 right before each merge, but GitHub's merge API pins only the pull request's head, not main,
 so a merge made by hand in that moment can still slip in. Turn on **Require branches to be up
 to date before merging** in the base branch's protection rules: GitHub then refuses a merge
-whose head doesn't hold the latest main, which makes the check atomic (#3115).
+whose head doesn't hold the latest main, which makes the check atomic (#3115). It costs the
+batches' savings: a batch merges each pull request at its own head, which doesn't hold the
+batch's earlier merges, so GitHub refuses every member after the first, and the boss brings
+each pull request up to date and runs CI on it alone, one at a time. Choose between the safety
+and the shared CI runs.
 
 - A ready pull request (the sign-offs that hold it approved, its CI passed, and none of the
   files it changes in `.proofkin/`: [those wait for you](#what-the-boss-does-by-itself))

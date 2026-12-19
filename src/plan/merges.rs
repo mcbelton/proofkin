@@ -42,6 +42,10 @@ const PULL_UPDATE_SINCE: &str = "0.53.0";
 const AGENT_UPDATE_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long a pull request whose branch was updated keeps its place while CI runs on it.
 const UPDATE_CI_WAIT: Duration = Duration::from_secs(60 * 60);
+/// How long a pull request the boss merges without its peer keeps its place in its merge queue
+/// while its host makes it wait, as when it computes its mergeability again once the base moved
+/// (#3115).
+const HOST_WAIT_GRACE: Duration = Duration::from_secs(2 * 60);
 /// How often a plan marks its queued pull requests seen (see [`merge_queue::STALE`]).
 const SEEN_EVERY: Duration = Duration::from_secs(30);
 /// The note a ready head keeps while the boss works on its merge: a restart finds it.
@@ -2840,7 +2844,10 @@ impl MergeFor<'_> {
                     strict,
                 } => {
                     let since = Instant::now();
-                    let mut seen = UnattendedSeen::default();
+                    let mut seen = UnattendedSeen {
+                        behind_ok: strict,
+                        ..UnattendedSeen::default()
+                    };
                     loop {
                         match creds
                             .check_unattended(host, slug, pull, branch, signed, &mut seen)
@@ -3532,6 +3539,9 @@ struct UnattendedQueue {
     /// Its update: the boss found it behind its base branch and merged that in, and it keeps
     /// its place while CI runs on the merge.
     updating: Option<Updating>,
+    /// Since when its host has made it wait, as when it computes its mergeability again once
+    /// the base moved: it keeps its place for up to [`HOST_WAIT_GRACE`].
+    waiting_since: Option<Instant>,
 }
 
 impl UnattendedQueue {
@@ -3559,6 +3569,7 @@ impl UnattendedQueue {
             url: pr.url.clone(),
             joined: false,
             updating: None,
+            waiting_since: None,
         }
     }
 
@@ -3608,8 +3619,17 @@ impl UnattendedQueue {
         merge_queue::read_all(&self.path).shown(&self.run, &self.step, merge_queue::now_ms())
     }
 
+    /// Whether its host has made it wait for less than [`HOST_WAIT_GRACE`] in a row.
+    fn brief_wait(&mut self) -> bool {
+        self.waiting_since
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            < HOST_WAIT_GRACE
+    }
+
     fn leave(&mut self) {
         self.updating = None;
+        self.waiting_since = None;
         if std::mem::take(&mut self.joined)
             && let Err(error) = merge_queue::leave(&self.path, &self.run, &[&self.step])
         {
@@ -3685,7 +3705,7 @@ impl Drop for UnattendedQueue {
 /// Under the strict merge queue it merges only in its turn in its repository's queue, and only
 /// while its head contains the base branch's current commit, read again right before each try:
 /// when it doesn't, the boss merges the base in through the repository's host, and it keeps its
-/// place while CI runs on the merge (#3115).
+/// place while CI runs on the merge, and for a while when its host makes it wait (#3115).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn watch_without_peer(
     agent: &Agent,
@@ -3744,8 +3764,8 @@ pub(super) async fn watch_without_peer(
             }
         }
     });
-    // What it last said, and how CI stood on the head then.
-    let mut last = (String::new(), None);
+    // What it last said, how CI stood on the head then, and its place in the merge queue.
+    let mut last = (String::new(), None, None);
     let mut pause_changes = ctx.pauses.subscribe();
     // Only a sign-off approved from now on wakes it: it reads which are once it is ready.
     approved.mark_unchanged();
@@ -3777,6 +3797,11 @@ pub(super) async fn watch_without_peer(
             let current = profile.reload()?;
             // On the repository's host, with the account the boss merges with there (#1894).
             let creds = crate::pulls::merge_host(&current, host, slug).await?;
+            // Under the strict merge queue, a head behind its base takes its turn to be
+            // brought up to date (#3115).
+            head_seen.behind_ok = !step.merge_owner
+                && current.config.plan_merge == PlanMerge::Auto
+                && current.config.plan_merge_queue == PlanMergeQueue::Strict;
             let state = creds
                 .check_unattended(host, slug, pr, &git.branch, commit, &mut head_seen)
                 .await?;
@@ -3812,30 +3837,48 @@ pub(super) async fn watch_without_peer(
                            owner: bool,
                            held: Option<u64>,
                            place: Option<String>| {
-            if last.0 != text || last.1 != ci {
+            let queue_words = place.or_else(|| held.map(crate::fix_main::hold::held_words));
+            if last.0 != text || last.1 != ci || last.2 != queue_words {
                 let mut progress = watch_progress(pull, &text, kind);
                 progress.merge_left = left;
                 progress.merge_owner = owner;
                 progress.ci = ci;
                 progress.main_failing = held.map(Box::new);
-                progress.merge_queue =
-                    place.or_else(|| held.map(crate::fix_main::hold::held_words));
+                progress.merge_queue = queue_words.clone();
                 report(progress);
-                last = (text, ci);
+                last = (text, ci, queue_words);
             }
         };
+        // A wait of its host's: one in a row keeps its place only for a while.
+        let host_wait = matches!(checked, Ok((_, UnattendedPull::Waiting(_), ..)));
         match checked {
             Ok((creds, UnattendedPull::Merged, ..)) => break (true, false, creds, None),
             Ok((creds, UnattendedPull::Closed, ..)) => break (false, false, creds, None),
-            Ok((_, UnattendedPull::Waiting(why), ..)) => {
+            Ok((_, UnattendedPull::Waiting(why), _, freeze, failing, _)) => {
+                // Paused, or its merge held: it leaves the queue so those after it go on.
+                let held = ctx.pauses.holds(&step.id)
+                    || ctx.pauses.merge_hold(&step.id).or(freeze).is_some();
+                let queued = strict && !held;
                 // CI runs on the boss's update: it keeps its place meanwhile, up to a limit.
                 let updating = queue
                     .updating
                     .as_ref()
-                    .filter(|updating| strict && !updating.waited_too_long());
-                let place = updating
-                    .and_then(|updating| Some(format!("{}{}", queue.place()?, updating.words())));
-                keep_place = updating.is_some();
+                    .filter(|updating| queued && !updating.waited_too_long())
+                    .map(Updating::words);
+                // Else its host computes its mergeability again once the base moved, say: it
+                // keeps its place for a while (#3115).
+                let brief = queued && queue.joined && updating.is_none() && queue.brief_wait();
+                let place = match &updating {
+                    Some(words) => queue.place().map(|place| format!("{place}{words}")),
+                    None if brief => queue.place(),
+                    None => None,
+                };
+                keep_place = updating.is_some() || brief;
+                if keep_place && queue.joined {
+                    // Held while its repository's main is failing, so those after it, such as
+                    // the fix, go on (#1879).
+                    queue.join(failing.is_some());
+                }
                 waiting(why, Waiting::Github, false, false, None, place)
             }
             Ok((creds, UnattendedPull::Ready { id, ready }, mode, freeze, failing, _)) => {
@@ -3910,6 +3953,42 @@ pub(super) async fn watch_without_peer(
                         // Its owner merged or closed it meanwhile (#2805).
                         Err(PullEnd::Merged) => break (true, false, creds, None),
                         Err(PullEnd::Closed) => break (false, false, creds, None),
+                    }
+                } else if let Some(updating) = queue
+                    .updating
+                    .as_ref()
+                    .filter(|updating| strict && updating.head == ready.head)
+                {
+                    // Its host took the boss's update, but doesn't show the new head yet: it
+                    // waits for it, and the boss doesn't ask again (#3115).
+                    let host_name = creds.host_name();
+                    if updating.waited_too_long() {
+                        let note = format!(
+                            "the boss left the merge to you: {} moved since its CI ran, and \
+                             {host_name} didn't show the merge the boss asked for in {}",
+                            updating.base,
+                            crate::pulls::duration_words(UPDATE_CI_WAIT)
+                        );
+                        sent.merge_attempts.insert(ready.head, note.clone());
+                        keep(ctx, &step.id, &sent);
+                        waiting(note, Waiting::Person, true, false, None, None);
+                    } else {
+                        keep_place = true;
+                        let place = queue
+                            .place()
+                            .map(|place| format!("{place}{}", updating.words()));
+                        waiting(
+                            format!(
+                                "{} moved since its CI ran: the boss merged it in through \
+                                 {host_name}; waiting for CI on the merge",
+                                updating.base
+                            ),
+                            Waiting::Github,
+                            false,
+                            false,
+                            None,
+                            place,
+                        );
                     }
                 } else if strict && !queue.take_turn() {
                     // Not its turn: those before it in its repository's queue merge first.
@@ -4108,6 +4187,9 @@ pub(super) async fn watch_without_peer(
         }
         // It keeps its place while it waits there, marked seen; else the next one goes on, and
         // it joins again at the end once it is ready.
+        if !host_wait {
+            queue.waiting_since = None;
+        }
         if keep_place {
             queue.seen();
         } else {
@@ -4122,8 +4204,9 @@ pub(super) async fn watch_without_peer(
             }
             None => Duration::from_secs(30),
         };
-        // While CI runs on its update, it looks as often as a merge check does.
-        if queue.updating.is_some() {
+        // While CI runs on its update, or a wait of its host's keeps its place, it looks as
+        // often as a merge check does.
+        if queue.updating.is_some() || (queue.joined && queue.waiting_since.is_some()) {
             every = merge_retry_wait(every);
         }
         tokio::select! {
