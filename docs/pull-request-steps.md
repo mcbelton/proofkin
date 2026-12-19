@@ -727,15 +727,17 @@ ship after ok pr @alice:shop
   failed head. Once the three rounds are used up (#1680), failed checks on the head wait for a
   person, whatever made the head, a review round's commit included: no CI fix starts by
   itself. The card says why, with how the rounds were used, which check failed on which
-  commit, and what Retry does, e.g. "waiting for a person: its 3 rounds are used up (review
-  rounds 2, CI fixes 1) and `test` failed on `abc1234`; Retry starts one more CI fix".
+  commit, and what its **Try another round** button does, e.g. "waiting for a person: its 3
+  rounds are used up (review rounds 2, CI fixes 1) and `test` failed on `abc1234`; Try
+  another round starts one more CI fix".
   **Try another round** (`POST /api/pr/retry`) then starts one CI fix on that head (here
   `CI fix 2, asked for`), and the step records it for that head. If that fix fails, the
   card says "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2,
-  CI fixes 2), and `test` still fails on `abc1234` after the CI fix Retry started", no
-  longer offers **Try another round**, and another Retry on the same head starts no CI fix.
+  CI fixes 2), and `test` still fails on `abc1234` after the CI fix Try another round
+  started", no longer offers **Try another round**, and another Retry on the same head starts
+  no CI fix.
   A fix whose every try stopped for the machine or GitHub's connection doesn't count: the
-  card offers Retry again.
+  card offers **Try another round** again.
   A new head, such as one a person pushes, gets its own Retry. The folder's agent keeps
   that record only while it runs: after a restart, Retry can start one more CI fix on the
   head. Use `ci=off` (the builder's **Leave
