@@ -180,34 +180,85 @@ function needsYouRow(item) {
     el("span", { class: "needs-you-why" }, ...wholeWords(item.why)));
 }
 
+/** How many items one announcement of the status line names before it counts the rest (#3142). */
+function needsYouSaidAtMost() {
+  return 3;
+}
+
+/** `whats` as one announcement names them: the first few, then how many more (#3142). */
+function needsYouNamed(whats) {
+  const most = needsYouSaidAtMost();
+  const rest = whats.length - most;
+  return rest > 0 ? `${whats.slice(0, most).join("; ")}; and ${rest} more` : whats.join("; ");
+}
+
 /** What entered and left the strip, from the keys and words it listed (`before`) to those it
  * lists now (`now`), each a Map of key to what: the line its status says, or "". */
 function needsYouChanges(before, now) {
   const came = [...now].filter(([key]) => !before.has(key)).map(([, what]) => what);
   const went = [...before].filter(([key]) => !now.has(key)).map(([, what]) => what);
   return [
-    came.length ? `Needs you now: ${came.join("; ")}.` : "",
-    went.length ? `No longer needs you: ${went.join("; ")}.` : "",
+    came.length ? `Needs you now: ${needsYouNamed(came)}.` : "",
+    went.length ? `No longer needs you: ${needsYouNamed(went)}.` : "",
   ].filter(Boolean).join(" ");
 }
 
+/** What the page has read of what the strip lists (#3142): `state`, the tasks and approvals
+ * (GET /api/state brings both); `inbox`, the Inbox, or that this profile has none; `settled`,
+ * the Inbox read or failed to be. */
+function needsYouRead() {
+  const tasks = Array.isArray(state.approvals);
+  if (typeof inboxState !== "object" || !inboxState) return { state: tasks, inbox: true, settled: true };
+  const inbox = inboxState.available === false || inboxState.info != null;
+  return { state: tasks, inbox, settled: inbox || Boolean(inboxState.error) };
+}
+
+/** The collapsed tasks pane head's count (#tasks-pane-needs-you, wired by init()): expands the
+ * pane and puts the focus on the strip's heading. */
+function needsYouShowPane() {
+  if (typeof setLayout === "function" && typeof paneLayout !== "undefined" && paneLayout.right.collapsed) {
+    setLayout(layoutToggle(paneLayout, "right"));
+  }
+  $("#needs-you")?.scrollIntoView?.({ block: "nearest" });
+  $("#needs-you-h")?.focus();
+}
+
 /** Draws the strip from what the page knows (state.tasks, state.approvals, the Inbox), hidden
- * while nothing waits on the owner. Once it has been drawn, its status line says what entered
- * or left it. A button that had focus keeps it when the strip is drawn again. */
+ * while nothing waits on the owner, and the tasks pane head's count of it (shown while the pane
+ * is collapsed). Its status line, outside the panes, says what entered or left it once the first
+ * draw with tasks, approvals and the Inbox read has set what it had (#3142): that draw says
+ * nothing. An Inbox that couldn't be read then joins it unsaid once it is. A button that had
+ * focus keeps it when the strip is drawn again. */
 function renderNeedsYou() {
   const strip = $("#needs-you");
   if (!strip || typeof state === "undefined") return;
   const inbox = typeof inboxState === "object" && inboxState?.available !== false ? inboxState : null;
   const items = needsYouItems(state.tasks, state.approvals, inbox);
-  const seen = renderNeedsYou.seen;
   const now = new Map(items.map((i) => [i.key, i.what]));
   const said = JSON.stringify(items.map(({ go, ...shown }) => shown));
-  if (said === renderNeedsYou.said) return;
+  const changed = said !== renderNeedsYou.said;
+  const read = needsYouRead();
+  let seen = renderNeedsYou.seen ?? null;
+  if (seen && read.inbox && !renderNeedsYou.inboxRead) {
+    seen = new Map([...seen, ...[...now].filter(([key]) => key.startsWith("inbox:") && !seen.has(key))]);
+  }
+  if (seen) {
+    if (changed) $("#needs-you-status").textContent = needsYouChanges(seen, now);
+    renderNeedsYou.seen = now;
+    renderNeedsYou.inboxRead = read.inbox;
+  } else if (read.state && read.settled) {
+    renderNeedsYou.seen = now;
+    renderNeedsYou.inboxRead = read.inbox;
+  }
+  if (!changed) return;
   renderNeedsYou.said = said;
-  renderNeedsYou.seen = now;
-  if (seen) $("#needs-you-status").textContent = needsYouChanges(seen, now);
   strip.hidden = !items.length;
   $("#needs-you-h").textContent = statusCounted("needs_you", items.length);
+  const count = $("#tasks-pane-needs-you");
+  if (count) {
+    count.hidden = !items.length;
+    $("#tasks-pane-needs-you-count").textContent = statusCounted("needs_you", items.length);
+  }
   const focused = strip.contains(document.activeElement) ? document.activeElement.dataset?.needsYouGo : null;
   const first = needsYouShownAtFirst();
   const more = items.slice(first);
