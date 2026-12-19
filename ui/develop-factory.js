@@ -104,7 +104,9 @@ function developFactoryFeed(feed, session, keys) {
   const suggestion = session.factory.suggestion;
   const id = suggestion.id;
   const busy = developFactoryState.busy?.id === id ? developFactoryState.busy : null;
-  const drawnFrom = JSON.stringify([suggestion, busy, developFactoryState.errors.get(id) ?? "",
+  // Any suggestion's answer on its way holds this card's buttons too.
+  const going = Boolean(developFactoryState.busy);
+  const drawnFrom = JSON.stringify([suggestion, busy, going, developFactoryState.errors.get(id) ?? "",
     developFactoryState.results.get(id) ?? null]);
   const node = [...feed.children].find((c) => c.getAttribute("data-key") === key);
   if (node && developState.drawn.get(key) === drawnFrom) return false;
@@ -327,13 +329,15 @@ async function developFactoryAnswer(suggestion, action, fit = null) {
     developFactoryState.busy = null;
     if (action === "use") developFactoryState.results.set(suggestion.id, { step: answer.step });
     developFactoryShow(action === "use" ? answer.session : answer);
+    // Another session open meanwhile drew its card's buttons held: let them go.
+    if (developState.open?.id !== session.id) renderDevelopFeed();
     const head = developFactoryHead(suggestion.id);
     if (developState.open?.id === session.id) $(action === "use" ? `#${head}-open` : `#${head}-h`)?.focus();
   } catch (err) {
     developFactoryState.busy = null;
     const doing = action === "use" ? `Using ${fit.agent} ${fit.version}` : "Dismissing it";
     developFactoryState.errors.set(suggestion.id, `${doing} failed: ${err.message}`);
-    if (developState.open?.id === session.id) renderDevelopFeed();
+    renderDevelopFeed();
   }
 }
 

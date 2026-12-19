@@ -361,12 +361,32 @@ async function dismissCases() {
   assert.ok(!$("#develop-factory").hidden);
 }
 
+async function otherSessionCases() {
+  // Another session opened while one's answer is on its way: its card is held meanwhile, and
+  // let go once the answer comes.
+  D.developShow(view({ suggestion: suggestion("f5", AGENT) }));
+  routes = { "POST /api/develop/sessions/s1/factory/dismiss": () => ({ body: view({ suggestion: suggestion("f5", AGENT, { state: "dismissed", at_ms: 995 }) }) }) };
+  let release;
+  held = { promise: new Promise((resolve) => (release = resolve)) };
+  const going = fire(button(card(), "Dismiss"), "click");
+  await tick();
+  D.developShow(view({ suggestion: suggestion("f6", AGENT) }, { id: "s2" }));
+  assert.equal(button(card(), "Dismiss").getAttribute("aria-disabled"), "true", "held while the other answer is on its way");
+  held = null;
+  release();
+  await going;
+  assert.equal(D.developState.open.id, "s2");
+  assert.equal(button(card(), "Dismiss").getAttribute("aria-disabled"), null, "let go once it came");
+  assert.equal(button(card(), "Dismiss").getAttribute("data-busy"), null);
+}
+
 (async () => {
   await suggestCases();
   await reuseCases();
   await choiceCases();
   await draftCases();
   await dismissCases();
+  await otherSessionCases();
   await tick();
   console.log("ok: develop factory suggestions");
 })().catch((err) => {

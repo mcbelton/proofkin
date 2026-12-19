@@ -268,7 +268,7 @@ pub fn draft_suggestion(goal: &str, catalog: &Catalog) -> DraftSuggestion {
     let purpose = clauses.first().cloned().unwrap_or_else(|| one_line(goal));
     let mut requirements: Vec<Requirement> = clauses
         .iter()
-        .filter(|c| words(c).len() >= 2)
+        .filter(|c| c.chars().any(char::is_alphanumeric))
         .take(MAX_DRAFT_REQUIREMENTS)
         .enumerate()
         .map(|(i, c)| Requirement {
@@ -358,31 +358,45 @@ fn stem(word: &str) -> String {
 /// sentence ends followed by a space, without list bullets or numbers.
 fn clauses(text: &str) -> Vec<String> {
     let mut found = Vec::new();
-    let mut current = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let ends = match c {
-            '\n' | ';' => true,
-            '.' | '!' | '?' => chars.peek().is_none_or(|n| n.is_whitespace()),
-            _ => false,
-        };
-        if ends {
-            push_clause(&mut found, &current);
-            current.clear();
-        } else {
-            current.push(c);
+    for line in text.lines() {
+        let mut current = String::new();
+        let mut chars = without_number(line).chars().peekable();
+        while let Some(c) = chars.next() {
+            let ends = match c {
+                ';' => true,
+                '.' | '!' | '?' => chars.peek().is_none_or(|n| n.is_whitespace()),
+                _ => false,
+            };
+            if ends {
+                push_clause(&mut found, &current);
+                current.clear();
+            } else {
+                current.push(c);
+            }
         }
+        push_clause(&mut found, &current);
     }
-    push_clause(&mut found, &current);
     found
 }
 
+/// `line` without the number that marks it an item of a numbered list (`1.`, `12)`), keeping
+/// the numbers it says (`2026 reports`, `100% coverage`, `1.5 hours`).
+fn without_number(line: &str) -> &str {
+    let line = line.trim_start();
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = line.len() - rest.len();
+    match rest.strip_prefix(['.', ')']) {
+        Some(item)
+            if (1..=3).contains(&digits) && item.chars().next().is_none_or(char::is_whitespace) =>
+        {
+            item
+        }
+        _ => line,
+    }
+}
+
 fn push_clause(found: &mut Vec<String>, clause: &str) {
-    let trimmed = clause
-        .trim()
-        .trim_start_matches(|c: char| c == '-' || c == '*' || c == '•' || c.is_ascii_digit())
-        .trim_start_matches([')', '.'])
-        .trim();
+    let trimmed = clause.trim().trim_start_matches(['-', '*', '•']).trim();
     let line = one_line(trimmed);
     if !line.is_empty() {
         found.push(line);
@@ -558,6 +572,28 @@ mod tests {
         assert_eq!(bp.name, draft.name);
         assert_eq!(bp.capabilities.access, crate::llm::Access::ReadOnly);
         assert!(!bp.capabilities.delegate);
+    }
+
+    #[test]
+    fn a_draft_keeps_every_clause_of_the_goal_and_the_numbers_it_says() {
+        let goal_text = "Analyze 2026 quarterly reports. Use SQL. Write CSV.\n\
+                         1. Report 100% coverage\n\
+                         12) Keep 1.5 decimals\n\
+                         2026 budgets come first";
+        let draft = draft_suggestion(goal_text, &Catalog::default());
+        assert_eq!(draft.purpose, "Analyze 2026 quarterly reports");
+        let texts: Vec<&str> = draft.requirements.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Analyze 2026 quarterly reports",
+                "Use SQL",
+                "Write CSV",
+                "Report 100% coverage",
+                "Keep 1.5 decimals",
+                "2026 budgets come first",
+            ]
+        );
     }
 
     #[test]
