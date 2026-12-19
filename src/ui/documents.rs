@@ -116,7 +116,7 @@ pub(super) async fn docs_sandbox_file(Path(file): Path<String>) -> Response {
         "mermaid.min.js" => ("text/javascript; charset=utf-8", MERMAID_JS),
         _ => return (StatusCode::NOT_FOUND, "There is no such file.").into_response(),
     };
-    (
+    let mut res = (
         [
             (header::CONTENT_TYPE, kind),
             (header::CACHE_CONTROL, "no-store"),
@@ -126,7 +126,9 @@ pub(super) async fn docs_sandbox_file(Path(file): Path<String>) -> Response {
         ],
         body,
     )
-        .into_response()
+        .into_response();
+    res.extensions_mut().insert(super::compress::BuiltIn(body));
+    res
 }
 
 #[derive(Deserialize)]

@@ -1770,25 +1770,16 @@ pub(super) async fn agent_card(State(s): State<AppState>, headers: HeaderMap) ->
             },
         ],
     });
-    let body = card.to_string();
-    let digest = <sha2::Sha256 as sha2::Digest>::digest(body.as_bytes());
-    let etag = format!("\"{}\"", &data_encoding::HEXLOWER.encode(&digest)[..16]);
-    let fresh = headers
-        .get(header::IF_NONE_MATCH)
-        .is_some_and(|v| v.as_bytes() == etag.as_bytes());
-    let mut res = if fresh {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
-    };
-    let headers = res.headers_mut();
-    headers.insert(
+    // Its weak ETag, the same in every encoding, and its 304 come from super::caching.
+    let mut res = (
+        [(header::CONTENT_TYPE, "application/json")],
+        card.to_string(),
+    )
+        .into_response();
+    res.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=300"),
     );
-    if let Ok(etag) = HeaderValue::from_str(&etag) {
-        headers.insert(header::ETAG, etag);
-    }
     res
 }
 

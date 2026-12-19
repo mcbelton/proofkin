@@ -39,6 +39,18 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # The web UI's scripts, bundled and minified with their source maps, which the Build steps
+      # embed through PROOFKIN_UI_BUNDLE (docs/develop.md). Keep ESBUILD_VERSION as ci.yml and
+      # ux.yml have it.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Bundle the web UI
+        env:
+          ESBUILD_VERSION: "0.25.5"
+        run: node scripts/bundle-ui.mjs target/ui-bundle
+
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -89,6 +101,7 @@ jobs:
         if: runner.os == 'Windows'
         env:
           PROOFKIN_RELEASE_REPO: ${{ github.repository }}
+          PROOFKIN_UI_BUNDLE: target/ui-bundle
           CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
           CARGO_PROFILE_RELEASE_STRIP: none
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -97,6 +110,7 @@ jobs:
         if: runner.os != 'Windows'
         env:
           PROOFKIN_RELEASE_REPO: ${{ github.repository }}
+          PROOFKIN_UI_BUNDLE: target/ui-bundle
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package (Windows)
@@ -181,12 +195,23 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+      # The web UI's scripts bundled, as the build job's binaries serve them (docs/develop.md),
+      # into a folder of the build context: .dockerignore leaves out target/. Keep
+      # ESBUILD_VERSION as the build job has it.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Bundle the web UI
+        env:
+          ESBUILD_VERSION: "0.25.5"
+        run: node scripts/bundle-ui.mjs ui-bundle
       - name: Build the image
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker build \
             --build-arg PROOFKIN_RELEASE_REPO="$GITHUB_REPOSITORY" \
             --build-arg PROOFKIN_IMAGE="$image" \
+            --build-arg PROOFKIN_UI_BUNDLE=ui-bundle \
             -t "$image:${GITHUB_REF_NAME#v}-${{ matrix.arch }}" .
       - name: Smoke test
         run: bash scripts/image-smoke.sh "ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"

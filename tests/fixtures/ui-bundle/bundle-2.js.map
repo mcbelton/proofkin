@@ -1,0 +1,1 @@
+{"version":3,"sources":["ui/start.js"],"sourcesContent":["\"use strict\";\n\nfunction start() {\n  return \"fixture two\";\n}\n"],"names":[],"mappings":"AAAA,aAEA,SAAS,QACP,MAAO"}

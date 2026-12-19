@@ -1,4 +1,5 @@
 /target
+/ui-bundle
 /bridge/node_modules
 __pycache__/
 deploy/.env

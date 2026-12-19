@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-AGENT-CARD-WEAK-ETAG",
+      "area": "web ui",
+      "claim": "The A2A agent card (/.well-known/agent-card.json) is compressed like any JSON (issue #3183) and carries a weak ETag of its uncompressed body, the same in every encoding, never a strong one. A request whose If-None-Match names it gets 304 with no body, the same ETag and Vary: Accept-Encoding.",
+      "tests": [
+        "ui::the_agent_card_is_compressed_with_a_weak_etag_and_its_304_varies_by_encoding"
+      ]
+    }
+  ]
+}

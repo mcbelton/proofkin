@@ -7,7 +7,7 @@ name: ux
 # It runs on every push to main (no paths: a change outside ui/ can change what the screens
 # show, and a release waits for this check on its commit), on every push to the merge queue's
 # batch branches (proofkin/queue/**, no paths either), nightly, by hand, and for pull requests
-# that change the UI or the check. A failure on main opens or updates the issue "UX check is
+# that change the UI, how its scripts are bundled (scripts/bundle-ui.mjs, build.rs) or the check. A failure on main opens or updates the issue "UX check is
 # failing on main", labeled P0; the next pass on main closes it, as windows.yml does.
 #
 # The tests run in shards at once (ux-shard, as many as its matrix's shard list), each on a
@@ -28,6 +28,8 @@ on:
       - 'src/ui*/**'
       - 'src/test_peers.rs'
       - 'e2e/**'
+      - scripts/bundle-ui.mjs
+      - build.rs
       - .github/workflows/ux.yml
   workflow_dispatch:
 
@@ -57,6 +59,13 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The test agent serves the page's scripts as a release does (#3183): bundled and minified
+    # by scripts/bundle-ui.mjs into this folder, which its build embeds as release.yml's do. The
+    # browser tests read it too, to check that the page loads that bundle and not the separate
+    # scripts (e2e/tests/page-scripts.spec.mjs); every test fails on an uncaught error in the
+    # page or a script that fails to load (e2e/ux/page-errors.mjs).
+    env:
+      PROOFKIN_UI_BUNDLE: target/ui-bundle
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -68,6 +77,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # Keep ESBUILD_VERSION as release.yml and ci.yml have it.
+      - name: Bundle the web UI
+        env:
+          ESBUILD_VERSION: "0.25.5"
+        run: node scripts/bundle-ui.mjs "$PROOFKIN_UI_BUNDLE"
       - name: Install Linux build dependencies
         run: |
           # Proofkin's builds need only Ubuntu's own packages. Drop only the runner's entries for
@@ -110,6 +124,7 @@ jobs:
           show_sources
           exit 1
       - name: Build the test agent
+        # With the bundle above: PROOFKIN_UI_BUNDLE, the job's.
         run: cargo build --locked --features test-peers
       - name: Install Playwright and Chromium
         working-directory: e2e
