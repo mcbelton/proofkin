@@ -293,7 +293,7 @@ performance**. It asks `GET /api/runs/stats` and infers none of it.
 - With the keyboard, Enter on **Performance** opens it with focus in **Since**. Tab goes on
   through **Plan** and **Show runs** to the open tab and into its panel, the arrow keys, Home
   and End move along the tabs, and Escape closes it, focus back on **Performance**. Its tables
-  have captions and headed rows and columns, and [the UX check](../README.md#the-ux-check) opens
+  have captions and headed rows and columns, and [the UX check](web-ui.md#the-ux-check) opens
   it at three widths in both themes.
 
 ## Bottleneck flags
@@ -304,7 +304,7 @@ step, round, member, model, check or wait, its numbers and the threshold they pa
 also says what it found in words (`says`) and gives the plan change that would have helped
 (`fix`), in the plan's own terms. `proofkin runs stats` prints them under each run that has
 any. `--json` and `GET /api/runs/stats` give them in `runs[].bottlenecks`. The run's
-[retrospective](../README.md#plans-learn-from-their-runs) gets them as facts.
+[retrospective](plans.md#plans-learn-from-their-runs) gets them as facts.
 [Plan conventions](plan-conventions.md#what-a-runs-bottleneck-flags-suggest) says what each
 suggests for a repository's conventions: step size, attempts, the model of each kind of step,
 where checks run and capacity.

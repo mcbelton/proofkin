@@ -35,8 +35,6 @@ pub const FIT_FILE: &str = "repo-fit.json";
 
 /// Where the app links its docs.
 const DOCS: &str = "https://github.com/mcbelton/proofkin/blob/main/";
-/// The README, for its sections' anchors.
-const README: &str = "https://github.com/mcbelton/proofkin#";
 
 /// How well a part of the repository works with Proofkin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -761,7 +759,7 @@ fn tracker_row(seen: &Seen, on: &Host) -> Row {
                      --profile {}",
                     seen.owner
                 ),
-                format!("{README}tracked-work"),
+                format!("{DOCS}docs/lifecycle.md#tracked-work"),
             ),
         ),
         (Host::Azure(azure), None) => {
@@ -904,7 +902,7 @@ fn github_ci_row(seen: &Seen, ci: &CiSeen) -> Row {
             None,
         );
     }
-    let link = format!("{README}repositories-without-ci");
+    let link = format!("{DOCS}docs/lifecycle.md#repositories-without-ci");
     if ci.workflows.is_empty() {
         return no_ci_row(
             seen,
@@ -1401,7 +1399,10 @@ mod tests {
         seen.tracker = None;
         let row = row_of(&seen, Area::Tracker);
         assert_eq!(row.status, Status::Missing);
-        assert_eq!(link(&row), format!("{GITHUB}#tracked-work"));
+        assert_eq!(
+            link(&row),
+            format!("{GITHUB}/blob/main/docs/lifecycle.md#tracked-work")
+        );
 
         let row = row_of(&azure(), Area::Tracker);
         assert_eq!(row.status, Status::WorksFully);
@@ -1484,7 +1485,7 @@ mod tests {
         assert!(fix.text.contains("--merge-without-ci"), "{fix:?}");
         assert_eq!(
             fix.link.unwrap(),
-            format!("{GITHUB}#repositories-without-ci")
+            format!("{GITHUB}/blob/main/docs/lifecycle.md#repositories-without-ci")
         );
         seen.merge_without_ci = true;
         let row = row_of(&seen, Area::Ci);

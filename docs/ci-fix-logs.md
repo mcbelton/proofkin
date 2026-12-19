@@ -6,7 +6,7 @@ the kind of check:
 - **A GitHub Actions job** of the pull request's repository: the log of its failed steps
   (`gh run view --log-failed`), and its run's small artifacts. While the job's run goes on, it
   reads the job's own log instead, which GitHub gives as soon as the job ended
-  ([a run that goes on](#a-run-that-goes-on)).
+  ([a run that goes on](#when-the-failed-jobs-run-is-still-going)).
 - **An Azure Pipelines build on Azure Repos**: the logs of its failed tasks
   ([Azure Repos](azure-repos.md#azure-pipelines)).
 - **A check run of any other app on GitHub**, such as Jenkins, CircleCI, Buildkite, or Azure
@@ -54,7 +54,7 @@ time and ask a person (issues #1096, #1267 and #2968):
   A test failure goes to the model at once, with the log as the rest of this page describes.
 - **A failure for GitHub's reasons waits for the run to complete.** That is a server error, a
   runner that lost contact with GitHub or shut down, or an action or tool download that failed
-  (the first `##[error]` of the log decides, as in [the README](../README.md)). GitHub can't
+  (the first `##[error]` of the log decides, as in [Pull request steps](pull-request-steps.md)). GitHub can't
   re-run failed jobs while their run goes on, so once it completes, the step re-runs the failed
   jobs once. It uses no model round,
   counts no CI round and asks no person. When the re-run passes, the step goes on to be merged;
@@ -315,7 +315,7 @@ Nothing Proofkin read names a failing test or an error: reproduce the failure fi
 The model has no `gh` and no GitHub credentials (on Azure Repos, no `az` and no Azure DevOps
 credentials), so it can't read more from CI: no provider process inherits credential
 variables such as `GH_TOKEN`, and the model's shell, when it has one, has no network
-([the shell sandbox](../README.md#the-shell-sandbox-full)). Its prompt tells it so, and that
+([the shell sandbox](security-model.md#the-shell-sandbox-full)). Its prompt tells it so, and that
 the log it shows (or what GitHub keeps of another app's check run or a status) and the files
 saved under `.proofkin-tmp/ci/` are everything Proofkin read from CI.
 

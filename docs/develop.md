@@ -1,0 +1,369 @@
+# Develop Proofkin
+
+How to build, test and release Proofkin from its source. The
+[Quick start](../README.md#quick-start-windows-after-setup) is on the front page.
+
+## Requirements
+
+| Tool | Version | Needed for |
+| --- | --- | --- |
+| Rust toolchain (`rustc`, `cargo`) via rustup | **1.94+** (Copilot SDK minimum); tested on 1.100 | Build, run, test |
+| `clippy`, `rustfmt` rustup components | matches toolchain | Lint and format |
+| Linker toolchain: MinGW-w64 **or** MSVC Build Tools (Windows only) | any recent | Linking; the GNU target also needs `dlltool` |
+| Node.js + npm | 18+; tested on 24 | `claude` and `codex` providers (bridge), bridge tests |
+| GitHub Copilot CLI + a Copilot plan | recent: one that speaks protocol v4 (`proofkin doctor` checks) | `copilot` provider (each agent runs its own instance) |
+| GitHub CLI (`gh`) | 2.40+ | Recommended: easiest way to give agents different GitHub accounts |
+| `curl` | any (built into Windows 10+) | Shows which GitHub login a Copilot token belongs to |
+| A Claude account or Anthropic API key per profile | | `claude` provider |
+| A ChatGPT account or OpenAI API key per profile | | `codex` provider |
+| Git | any | Source control |
+| Python 3 | any | Only for `.\scripts\p2p.ps1 live-test` |
+| Internet access: outbound UDP, or at least HTTPS (443) | | Internet mode: direct QUIC when UDP works, otherwise via the iroh relays over HTTPS |
+
+You only need the tools and credentials for the providers you enable. Rust crates
+(`tokio`, `serde`, `clap`, `copilot-sdk`, ...) are downloaded by Cargo, and the
+Claude and Codex CLIs are bundled inside their npm packages.
+
+## Setup on Windows
+
+### 1. Rust toolchain
+
+Pick **one** option. Option A is lighter (no Visual Studio) and is what this project was
+developed with.
+
+#### Option A: GNU toolchain + MinGW-w64 (recommended, no Visual Studio)
+
+1. Install Rust with the GNU host as default (PowerShell):
+
+   ```powershell
+   Invoke-WebRequest https://win.rustup.rs/x86_64 -OutFile "$env:TEMP\rustup-init.exe"
+   & "$env:TEMP\rustup-init.exe" -y --default-host x86_64-pc-windows-gnu --default-toolchain stable --profile minimal
+   Remove-Item "$env:TEMP\rustup-init.exe"
+   ```
+
+   This installs to `%USERPROFILE%\.cargo\bin` and adds it to your user `PATH`.
+
+2. Add lint/format components:
+
+   ```powershell
+   rustup component add clippy rustfmt
+   ```
+
+3. Install MinGW-w64 (provides `dlltool`, `gcc`, `ld`):
+
+   ```powershell
+   winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e
+   ```
+
+   winget adds `...\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_*\mingw64\bin` to your
+   user `PATH`.
+
+#### Option B: MSVC toolchain
+
+1. Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+   with the **Desktop development with C++** workload (MSVC + Windows SDK):
+
+   ```powershell
+   winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+   ```
+
+2. Install Rust with the default (MSVC) host, then add components:
+
+   ```powershell
+   winget install --id Rustlang.Rustup -e
+   rustup default stable-x86_64-pc-windows-msvc
+   rustup component add clippy rustfmt
+   ```
+
+### 2. Node.js (for `claude` / `codex`)
+
+```powershell
+winget install --id OpenJS.NodeJS.LTS -e
+```
+
+### 3. GitHub Copilot CLI and GitHub CLI (for `copilot`)
+
+```powershell
+winget install --id GitHub.Copilot -e
+winget install --id GitHub.cli -e
+gh auth login                       # once per GitHub account you want agents to use
+gh auth login --hostname mycorp.ghe.com   # e.g. a GitHub Enterprise Cloud account
+```
+
+You don't need to sign in to the `copilot` CLI itself; each agent signs in its own instance
+(see [Accounts and profiles](accounts-and-profiles.md)). Proofkin finds `copilot` on `PATH`;
+set `COPILOT_CLI_PATH` to use a different binary.
+
+Proofkin's Copilot SDK speaks protocol v4 of the Copilot CLI, and only v4, so the CLI must
+be one that speaks it; `proofkin doctor` shows the protocol of the CLI agents would use and
+whether it matches. The CLI updates itself, and keeps earlier versions a while:
+
+- **An older CLI** (protocol v3, e.g. 1.0.112), such as one that `COPILOT_CLI_PATH` was set
+  to when the CLI got ahead of an earlier proofkin: Proofkin tries the `copilot` on `PATH`,
+  then the versions the CLI keeps, newest first, uses the first that speaks v4 and says
+  which. Once the `copilot` on `PATH` speaks v4, the pin is no longer needed (Proofkin says
+  so): remove `COPILOT_CLI_PATH`. If no CLI here speaks v4, Proofkin says so and what to do:
+  update the Copilot CLI (`winget upgrade GitHub.Copilot` or
+  `npm install -g @github/copilot@latest`) or remove `COPILOT_CLI_PATH`.
+- **A newer CLI** (protocol v5): unless `COPILOT_CLI_PATH` is set, Proofkin uses the newest
+  version it keeps that speaks v4, and says which.
+
+### 4. Open a new terminal
+
+Open a new terminal (or restart VS Code) so the updated `PATH` is picked up.
+
+## Setup on Linux / macOS
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+rustup component add clippy rustfmt
+```
+
+You also need a C linker (`build-essential` on Debian/Ubuntu, `xcode-select --install` on
+macOS), Node.js 18+, and the Copilot CLI (`npm install -g @github/copilot` or your package
+manager). On Linux the Copilot SDK also needs OpenSSL 3 development files (`libssl-dev`).
+
+## Install the bridge (Claude and Codex SDKs)
+
+```powershell
+cd bridge
+npm install
+```
+
+(From a source checkout the bridge is used in place. Installed binaries use
+`proofkin setup` instead, which writes the same bridge to `~/.proofkin/bridge`.)
+
+## Releasing
+
+Proofkin releases itself with its own commands (see **Release notes** and **Publishing a
+release** below).
+`proofkin release notes --repo mcbelton/proofkin` lists what was merged since the last
+release; saved as knowledge, it feeds the built-in `release` playbook, where a peer drafts
+the notes and the version, you sign off on them, and the version bump (`Cargo.toml` and
+`Cargo.lock`'s lines for Proofkin) merges once its CI passes. Then `proofkin release
+publish` tags the bump's merge commit, but only once CI, the Windows tests and the
+[UX check](web-ui.md#the-ux-check) passed on that commit (its `ux` aggregate, which passes only when
+every shard did): a failed or unfinished ux run holds the
+release as a failed CI check does, and when it finds no ux run on that commit it says so
+("ux has no run on commit …") and tags nothing, so nothing is published. The tag starts
+GitHub Actions
+([.github/workflows/release.yml](../.github/workflows/release.yml)), which builds Windows,
+Linux and macOS binaries and publishes their archives, each Windows build's
+`proofkin.pdb` in an archive of its own (`proofkin-<target>-symbols.zip`, for
+[stacks from a hung agent](troubleshooting.md#getting-a-stack-from-a-hung-agent); the install scripts and
+`--upgrade` never take it), the install scripts, and a `SHA256SUMS` file covering them all.
+The workflow also attests every archive's build provenance with GitHub artifact
+attestations (`actions/attest-build-provenance`, signed with the workflow's identity
+through Sigstore) and publishes the bundle as `ATTESTATIONS.jsonl`, which `SHA256SUMS`
+covers too. Upgrades refuse an archive that this repository's `release.yml` didn't attest
+for its tag (see [Install](install.md)), so the attest step
+must stay in the publish job, and a mirror must copy `ATTESTATIONS.jsonl` with the
+archives.
+The same tag builds the [container image](web-ui.md#host-on-a-vps-container-image) for amd64 and
+arm64, smoke-tests it and pushes it as `ghcr.io/mcbelton/proofkin:<version>` (and `latest`
+unless it's a pre-release).
+`release publish` waits for that build, checks every asset against `SHA256SUMS`, and sets
+the release's title (`Proofkin v0.52.0`), the accepted notes and **Latest**:
+
+```powershell
+proofkin release notes --repo mcbelton/proofkin --profile boss | proofkin kb add release-changes - --profile boss
+proofkin playbook show release --set peer=alice --set folder=proofkin > release.plan  # then /plan release.plan in the boss
+# once the bump merged and CI, the Windows tests and ux passed on its merge commit, with the accepted notes in notes.md:
+proofkin release publish v0.52.0 --notes notes.md --repo mcbelton/proofkin --profile boss
+```
+
+Pushing a version tag yourself starts the same build, without the checks or the notes:
+
+```powershell
+# bump version in Cargo.toml first
+git tag v0.1.1; git push origin v0.1.1
+```
+
+A lead can run these steps for a batch, each with your approval, and then upgrade
+the peers and run the batch's live checks on them (see
+[Releasing a batch](lead-sessions.md#releasing-a-batch)).
+
+On pushes to `main` and on pull requests, [.github/workflows/ci.yml](../.github/workflows/ci.yml)
+runs fmt, clippy and the tests on Linux, and builds and smoke-tests the container image (on
+pull requests only when what it is built from changed). On pull requests labeled `windows`,
+the same `ci` run also runs the checks on Windows, so a push makes one run. A pull request
+opened with the label gets them from windows.yml's own run for the label alone: `ci` skips
+them as it opens, so the two runs don't cancel each other and leave a cancelled check.
+[.github/workflows/windows.yml](../.github/workflows/windows.yml) runs them on its own on pushes
+to `main`, nightly at 03:00 UTC, on manual dispatch, and when the `windows` label is added to
+a pull request (runs named **Windows tests: …**). Wherever the Windows tests run, `ci`'s call
+too, they run in three parts at once (#2059, #2883): `test-windows (part 1)` to
+`test-windows (part 3)` each run a third of the tests, split by the time each test took in
+`main`'s latest Windows run, so the parts take about as long as each other (`--partition
+time:K/3`; a test without a recorded time counts the median), and fmt and clippy run once, in
+`fmt-clippy`. `test-windows-times` hands every part the same recorded times, which
+`test-windows` saves from every part's JUnit results and `save-test-times` keeps in the
+Actions cache from `main` only; until a run on `main` has recorded them, the parts split the
+tests by name (nextest's `--partition count:K/3`). On a pull request or batch branch, a newer
+run cancels an older run's `test-windows-times`, and the older run's parts then don't start,
+so they can't cancel the newer run's. Then
+the `test-windows` job checks the claims on every part's JUnit results, with the same report,
+step summary and `evidence-report-windows` artifact as the one job that ran them all before,
+so a check named `test-windows` still stands for all of them. It runs whatever the parts
+ended with and fails unless every part and `fmt-clippy` passed: a failed, cancelled or
+skipped part fails it. GitHub adds its check run only
+once every part finished, so on a pull request and on a merge-queue batch branch
+`wait-for-test-windows` keeps a check of the
+run in progress until `test-windows` is on it: a boss on an earlier release, or a merge that
+reads only the head's checks, never finds them all passed in between. The boss waits for every
+part and then for `test-windows` before it merges a pull request its step labeled `windows`
+([the checks a label starts](pull-request-steps.md#labeled-checks)). windows.yml's `report-failure` and
+`close-failure-issue` jobs follow `test-windows`: a failure on `main` or in the nightly run
+opens or updates the issue **Windows CI is failing on main**, and the next pass on `main`
+closes it with a comment linking that run and its commit. Only a pass on `main`'s current head
+closes it: a pass on an older commit, whose run started earlier and ended later, only comments
+that main has moved on (#2779). In the same way, a failure of
+`ci`'s tests or image on `main` opens or updates **CI is failing on main**, with the failing
+tests, and the next pass closes it. Each of these issues, and the UX check's ([The UX
+check](web-ui.md#the-ux-check)), opens labeled `P0`, the first of the repository's priority labels
+(`P0` to `P4`; severity is `Sev1` to `Sev4`): take it before other work. CI caches the
+compiled dependencies and runs the tests with cargo-nextest; see
+[How long CI takes](troubleshooting.md#how-long-ci-takes).
+
+## Verify the setup
+
+```powershell
+rustc --version          # 1.94 or newer
+rustup show              # active toolchain, e.g. stable-x86_64-pc-windows-gnu
+cargo clippy --version
+dlltool --version        # Windows Option A only
+node --version           # v18 or newer
+copilot --version
+cargo build              # first build downloads crates (several minutes)
+cargo test
+```
+
+## Test
+
+```powershell
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+The tests use a fake executor and a fake bridge ([tests/fixtures/fake_bridge.mjs](../tests/fixtures/fake_bridge.mjs)),
+so they need Node.js but no LLM credentials. The multi-agent tests run real iroh QUIC
+endpoints on localhost in local mode, so they need no internet.
+`.\scripts\p2p.ps1 live-test` runs the end-to-end test over the internet.
+
+Use the shared `wait()` helper only for integration test timeouts that bound waiting for
+an expected result. The limit defaults to 300 seconds; set `PROOFKIN_TEST_WAIT_SECS` to
+override it in nonnegative whole seconds. A passing test continues as soon as the result
+arrives. Keep timeouts that check absence or timing fixed, with a comment explaining why.
+
+## Evidence-driven development
+
+This section is about how Proofkin itself is built. To run EDD on your own projects with
+a team of agents, see [Evidence-driven development with agents](evidence-driven-development.md).
+
+Debug builds and tests keep only line tables for Proofkin's own code, so backtraces still name
+the file and line, and omit dependency debug information, to use less disk space and link
+faster. To step through code with its variables in a debugger, restore full debug information
+for one build with `cargo build --config 'profile.dev.debug=true' --config 'profile.dev.package."*".debug=true'`
+(`profile.test` for `cargo test`). To set up a Windows worker so this repository's checks run
+faster (a Defender exclusion or a Dev Drive, sccache, rust-lld), see
+[Faster builds on a Windows worker](troubleshooting.md#faster-builds-on-a-windows-worker).
+
+Every behavior Proofkin promises is written down as a **claim**, with the evidence that
+proves it: unit and integration tests, and checks from the live internet test. Claims live
+in [evidence/claims.json](../evidence/claims.json) and in files of their own in
+[evidence/claims/](../evidence/claims/), one per change, named `<issue>-<name>.json` (such as
+`evidence/claims/1051-claims-per-change.json`) with the same `claims` list. For example:
+
+```json
+{ "id": "AUD-1", "claim": "Every task a peer asks an agent to run is recorded ... without the prompt text.",
+  "tests": ["lib::audit::records_outcomes_without_the_prompt", "agents::delegation_needs_permission_and_respects_the_hourly_limit"],
+  "live":  ["worker2 audited the refused request from worker1", "audit logs hold no prompt text"] }
+```
+
+[scripts/evidence.py](../scripts/evidence.py) runs the gates and the tests, matches each result
+to the claims of every claims file and writes a report. It gives the tests a temporary
+Proofkin home so they can
+run their own checks even when the harness holds a check slot, and sets
+`PROOFKIN_RESOURCE_FLOORS=off` so they don't wait on the machine's resources (see
+**Resource floors**). If you run `cargo test`
+directly as a share check for this repository, give the tests a separate `PROOFKIN_HOME`.
+
+Run the harness with:
+
+```powershell
+.\scripts\p2p.ps1 evidence         # fmt, clippy, tests -> claims (no credentials; what CI runs)
+.\scripts\p2p.ps1 evidence -Live   # also the live internet test with real Copilot (needs gh sign-in)
+# report: target\evidence\report.md (+ report.json, raw logs in target\evidence\logs)
+```
+
+It fails when a gate fails, any claim has missing or failing evidence, or a test or live
+check proves no claim. Every claim needs evidence, and every test must prove a claim. Before
+it runs anything, it checks that every claim has an `id` of its own across all the claims
+files: two claims with the same id (as two pull requests can each add with the next free id,
+and git merges without a conflict) fail it with a `DUPLICATE CLAIM ID` line for each, naming
+the id, its file and the start of the claim, and a claim with a missing or empty id fails it
+with `CLAIM WITHOUT ID`; renumber one and run it again. `python scripts/evidence.py --ids-only`
+runs only that check, and `--test-output FILE` matches the claims against a saved
+`cargo test` output, or a JUnit file of cargo-nextest, instead of running the tests. Given
+once for each part of the tests' results, it matches the claims on all of them: a test that
+failed in any part failed, and a file it can't read (missing, or a JUnit file cut short) fails
+the tests with a `NO TEST RESULTS` line naming it (`unread_test_outputs` in `report.json`).
+`--partition count:1/2` runs only that part of the tests, with nextest's `--partition`, and
+matches no claims, as no part's results prove them all; `--gate NAME=RESULT` reports a gate
+that ran elsewhere, which passed only if `RESULT` is `success` (#2059). `--partition time:1/3
+--times FILE` splits the tests by the times in `FILE` instead, the longest first, each to the
+part with the least time so far, a test without a time counting the median, and runs only
+the first part's (#2883); without `FILE`, or without a time for any test, it splits them by
+name, as `count:1/3`. `--save-times FILE`, with `--test-output`, writes each test's time from
+nextest's JUnit files to `FILE` for `--times`, and nothing when one of them can't be read. Where
+[cargo-nextest](https://nexte.st/) is installed, as in CI, the harness runs the tests with it
+(each test in a process of its own, the test files in parallel; a test still running after 5
+minutes is ended and fails) and reads its results under
+the same test ids; elsewhere, or with `--cargo-test`, it runs `cargo test`. The report lists
+the 10 slowest tests (**Slowest tests**; `slowest_tests` in `report.json`) when nextest
+timed them. When
+a test fails, the output also lists each failed test as `TEST FAILED` with its id and
+the first 30 lines of its output (if the tests didn't build, the last 40 lines of the test
+log), and `report.json` (`failed_tests`) and `report.md` list them too. CI keeps the whole
+report as an artifact and puts `summary.md` on the run's summary page: ci.yml's `test` job as
+`evidence-report`, and windows.yml's `test-windows` job as `evidence-report-windows`, made
+from every part of the Windows tests' JUnit files (`--test-output` once for each) with
+`fmt-clippy`'s results as its fmt and clippy gates (`--gate`). The summary has the gates, the
+claims counted by status with only the unproven ones in full, the failed and 10 slowest tests
+and how many tests prove no claim. The whole report no longer fits GitHub's 1024 KB limit for
+a step summary, so the workflows cut `summary.md` at 1000 KB too, with a note saying so.
+
+Workflow for a change:
+
+1. Write the claim first (what will be true), in a new claims file of the change's own,
+   `evidence/claims/<issue>-<name>.json`, with an id no other claim uses. Leave
+   `evidence/claims.json` as it is: claims there stay where they are, but a change that adds
+   to its end conflicts with every other pull request that does. To change what an existing
+   claim says, edit it where it is.
+2. Add the tests (and a live check in `scripts/live_test.py` if it involves real peers or
+   providers) and list them under the claim. Test ids are `<target>::<path>` as printed by
+   `cargo test`, without `::tests` (`lib::...`, `bin::...`, or the file name in `tests/`).
+   A live check that needs something not everyone has is listed as
+   `{"check": "<name>", "needs": "<VARIABLE>"}`: it counts only while that variable is set,
+   as `PROOFKIN_LIVE_WORKIQ` is for the Work IQ checks of `scripts/live_workiq.py`.
+3. Implement until `.\scripts\p2p.ps1 evidence` passes. Run with `-Live` before a release.
+4. Document it. A feature's long description goes in a page of its own in `docs/` (like
+   [docs/stand-in.md](stand-in.md)), linked from the README with a sentence or two,
+   rather than growing the README's shared sections, which every pull request would then
+   change.
+5. Keep the report (`target\evidence\report.md`) with the PR or release as its evidence.
+
+The web UI's node tests (`tests/*.test.cjs`, each run by a test in `tests/ui.rs`) load
+the page's script through one loader, [tests/app-loader.cjs](../tests/app-loader.cjs), never by
+reading it or picking out its functions themselves. The script is in parts, `ui/app/*.js`, one
+per panel or section, which the page gets as one classic script, `/app.js`: `src/ui.rs` joins
+them with `concat!` in their names' order (a new part goes in that list too), and the first
+part's `"use strict"` covers them all. `loadApp(sandbox, ...code)` gives the sandbox every
+top-level `function` of every part (declared in strict mode, none of the page's own code run;
+a stack names the part's file and line), then runs `code`, the pieces the test needs: a
+section (`slice(start, end)`) or a statement (`statement("let draftTree")`), found in
+whichever part holds it. A function the test runs can then call any helper app.js declares,
+so a new helper needs no change in the tests. Define fakes after it
+(`Object.assign(loadApp({}), { api })`), and write app.js's top-level helpers as `function`
+declarations, not `const` arrows, which the loader doesn't see.

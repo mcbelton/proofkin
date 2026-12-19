@@ -52,7 +52,7 @@ more:
 - **Every cell stays a table cell.** A row is as tall as its tallest cell, and nothing spills
   past the row's lines, whatever the width (900 to 1920 px, at 80 to 125% zoom).
 
-The [UX check](../README.md#the-ux-check) measures this in a browser, at 390, 1024, 1440 and
+The [UX check](web-ui.md#the-ux-check) measures this in a browser, at 390, 1024, 1440 and
 1920 px wide in both themes ([e2e/ux/plan-table.mjs](../e2e/ux/plan-table.mjs)). Every step's name in the
 table must be on one line, wherever the table names it, and each row's Links cell and its button
 and links must stay inside the row, on one line.

@@ -7,7 +7,7 @@ fmt and clippy 3 more. On 2026-12-10 a review with `timeout=60m` whose model fin
 first attempt in about 45 minutes was cancelled at the hour while the runtime ran its checks:
 its finished work was thrown away, its plan failed, and a plan waiting for it waited for a
 person. So the time the runtime's checks take counts apart from a step's `timeout=`, as the
-time it waits in a queue does ([#1629](../README.md#squads-and-plans)) and the time it merges
+time it waits in a queue does ([#1629](plans.md#squads-and-plans)) and the time it merges
 its base branch in does ([merge time and timeouts](merge-time.md)).
 
 ## What counts apart
@@ -85,7 +85,7 @@ cancelled it while it ran its checks*.
 
 A step runs again so once in all, whether its timeout cancelled it while it merged or while
 it ran its checks. Its timeout cancelling it a second time fails it, as any timeout does;
-[Resume…](../README.md#run-resume) can then give it a new timeout. A step its timeout cancels
+[Resume…](plans.md#run-resume) can then give it a new timeout. A step its timeout cancels
 while its model works fails as before.
 
 A restart of the boss while the step runs again starts its clock over, as for any step, with

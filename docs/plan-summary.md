@@ -2,7 +2,7 @@
 
 Over a running plan's graph (issue [#1399](https://github.com/mcbelton/proofkin/issues/1399)),
 a summary strip says at a glance how the plan stands, and takes you to any of its steps. It is
-in [ui/plan-summary.js](../ui/plan-summary.js). The [plan graph](../README.md#the-plan-graph)
+in [ui/plan-summary.js](../ui/plan-summary.js). The [plan graph](plans.md#the-plan-graph)
 ([ui/plan-graph.js](../ui/plan-graph.js)) draws it above its steps, from what their tasks say
 ([plan-view-data.md](plan-view-data.md)). The node tests in
 [tests/plan_summary.test.cjs](../tests/plan_summary.test.cjs), run by `tests/ui.rs`, cover it.

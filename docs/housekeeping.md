@@ -23,7 +23,7 @@ In the examples, `worker` is the agent's profile and `app` a folder it shares wi
 
 | What | Where | Why it is there |
 | --- | --- | --- |
-| Worktrees | `~/.proofkin-worktrees/<profile>/<folder>/<peer>/<n>`, numbered `1`, `2`, … for each folder and peer that asks | Each editing task in a folder shared with worktrees runs in one, which is removed when the task ends ([Worktrees](../README.md#worktrees)). |
+| Worktrees | `~/.proofkin-worktrees/<profile>/<folder>/<peer>/<n>`, numbered `1`, `2`, … for each folder and peer that asks | Each editing task in a folder shared with worktrees runs in one, which is removed when the task ends ([Worktrees](evidence-driven-development.md#worktrees)). |
 | Build caches | `~/.proofkin-worktrees/<profile>/<folder>/<peer>/.cache/<n>` | A removed worktree's untracked top-level cache folders, its build trees (`target/`, `node_modules/`, `.venv/` and the like), wait there for the next task at that number, so its builds start warm. |
 | Task branches | `p2p/<peer>/<task>-<time>` in the folder's repository | Each editing task commits its work on a branch of its own, which stays when its worktree goes. |
 | Model session logs | `~/.proofkin/profiles/<profile>/copilot/session-state/<id>/` | Each run of the Copilot CLI for the profile keeps its session's log in the profile's Copilot home. |
@@ -69,7 +69,7 @@ without a restart.
 
 Housekeeping keeps the disk from filling up. Under the disk floor, the agent still removes
 idle worktrees' build caches at once, the least recently used first, until it has the floor
-plus 5 GiB free ([Disk hygiene](../README.md#disk-hygiene)): that stays the last resort.
+plus 5 GiB free ([Disk hygiene](accounts-and-profiles.md#disk-hygiene)): that stays the last resort.
 
 ## What it removes
 
@@ -160,7 +160,7 @@ Whatever their age or size, a pass keeps:
 | How much a worktree's build caches may take before its largest build tree is cleared | `--cache-cap SIZE` | 40 GiB | 1 GiB or more |
 
 Only the agent's owner sets them, on its machine, with `proofkin agent limits` beside its other
-limits ([Limits per agent](../README.md#limits-per-agent)):
+limits ([Limits per agent](accounts-and-profiles.md#limits-per-agent)):
 
 ```sh
 proofkin agent limits --profile worker   # shows them, on its housekeeping: line
@@ -177,7 +177,7 @@ proofkin agent limits --reset --profile worker   # back to the defaults, with it
 - The running agent uses a change from its next pass; `proofkin worktrees --clean` uses it at
   once.
 - **No peer changes them**, not even a boss the agent lets control its limits
-  ([What a controlling boss may change](../README.md#limit-ranges)): `proofkin peers limits`
+  ([What a controlling boss may change](accounts-and-profiles.md#limit-ranges)): `proofkin peers limits`
   and **Machine limits…** carry the machine limits only. A request that names these, or resets
   the limits, leaves them as the owner set them.
 - The web UI doesn't show or set them: **This agent › Limits** in Settings has the machine
@@ -250,7 +250,7 @@ may be listed too. `--dry-run` goes only with `--clean`.
 Each agent tells its peers its footprint and its last pass, as numbers only: never paths,
 branch names or session ids. They go with its machine's readings, so your own peers get them,
 and another person's peer only once you share this machine's readings with it
-([Another person's peers](../README.md#another-persons-peers)). An agent measures its
+([Another person's peers](internet-p2p.md#another-persons-peers)). An agent measures its
 footprint after each pass and every 10 minutes between them, and tells its peers when it
 changed.
 

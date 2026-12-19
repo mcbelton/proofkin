@@ -1,6 +1,6 @@
 # Your decisions
 
-When you decide something in a [lead session](../README.md#lead-sessions), such as
+When you decide something in a [lead session](lead-sessions.md), such as
 "release on Tuesdays only" or "always run heavy steps on #devboxes", its lead can propose to
 keep it, in your own words. Once you approve, the decision is a line of your knowledge topic
 `owner-decisions`, which the leads, the plan drafter and the boss's delegated judgment
@@ -45,13 +45,13 @@ it, and its API refuses to delete it whole. No peer can change it.
 
 These models of this agent's own read your decisions pinned first, where the table says, under
 *The owner's decisions*: what the model is to do with them, then their lines inside the
-external-content envelope ([security model](../README.md#security-model)).
+external-content envelope ([security model](security-model.md)).
 
 | Who | Where | What it is told to do with them |
 | --- | --- | --- |
 | A lead | The prompt of each of its turns that runs on this agent, right after the lead's instructions and before the session and its conversation; and the answer of its `lessons` tool, before the planning lessons | Keep to them in what it plans, files, runs and reviews, the newer where two disagree; what you say in the session holds over them. Don't copy them into issues, plans or reviews. |
-| The plan drafter | Its prompt, ahead of the [lessons from earlier runs](../README.md#plans-learn-from-their-runs), for every plan it drafts: from the web UI, `proofkin plan draft`, the `draft_plan` MCP tool or a lead's `draft_plan`, but for a lead's turn that runs on a peer (section 3) | They outrank any lesson from earlier runs. Keep the plan to them, the newer where two disagree, unless your goal or note says otherwise. Don't copy them into the plan: its steps go to peers. |
-| The boss's delegated judgment | Its review of a [delegated sign-off](../README.md#evidence-driven-development-with-agents), before the review files and the excerpts of the work; and its review of the pull request comments a worker [declined](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan), before the plan task, the threads and the diff | Judge the work by them too, the newer where two disagree: don't ask for a change that goes against one, and a declined comment that asks for what one rules out doesn't hold. Don't quote them: a list of changes goes to the peers that redo the work, and the reasons are posted on GitHub. |
+| The plan drafter | Its prompt, ahead of the [lessons from earlier runs](plans.md#plans-learn-from-their-runs), for every plan it drafts: from the web UI, `proofkin plan draft`, the `draft_plan` MCP tool or a lead's `draft_plan`, but for a lead's turn that runs on a peer (section 3) | They outrank any lesson from earlier runs. Keep the plan to them, the newer where two disagree, unless your goal or note says otherwise. Don't copy them into the plan: its steps go to peers. |
+| The boss's delegated judgment | Its review of a [delegated sign-off](evidence-driven-development.md), before the review files and the excerpts of the work; and its review of the pull request comments a worker [declined](pull-request-steps.md), before the plan task, the threads and the diff | Judge the work by them too, the newer where two disagree: don't ask for a change that goes against one, and a declined comment that asks for what one rules out doesn't hold. Don't quote them: a list of changes goes to the peers that redo the work, and the reasons are posted on GitHub. |
 
 A prompt carries the last decisions of the topic that fit in 6,000 characters, in the topic's
 order, each one's words cut to 300 characters and where it was said to 120, with secrets
@@ -207,7 +207,7 @@ Knowledge page.
 
 ## 7. The audit log and the activity feed
 
-Each answer to a lead's proposal is a line in the profile's [audit log](../README.md#audit-log).
+Each answer to a lead's proposal is a line in the profile's [audit log](commands.md#audit-log).
 It names the proposal by its size and SHA-256, never its words, and the session by its id, never
 its title, which may be your first message:
 
@@ -238,7 +238,7 @@ These routes of the web UI's API answer only with the page's access token:
 
 | Route | What it does |
 | --- | --- |
-| `POST /api/develop/approvals/{id}` | Answers a lead's request: `{"approve": true}` makes the change as the lead proposed it; `{"approve": true, "decision": "…"}` approves a `remember` or `update` as you word it, one line of at most 300 characters; `{"approve": false, "note"?}` rejects it. A `decision` that rejects, or that answers a `forget` or another tool's request, is refused with 400. An approval answers at once with `approving`; the change is made in the background (see [Lead sessions](../README.md#lead-sessions)). |
+| `POST /api/develop/approvals/{id}` | Answers a lead's request: `{"approve": true}` makes the change as the lead proposed it; `{"approve": true, "decision": "…"}` approves a `remember` or `update` as you word it, one line of at most 300 characters; `{"approve": false, "note"?}` rejects it. A `decision` that rejects, or that answers a `forget` or another tool's request, is refused with 400. An approval answers at once with `approving`; the change is made in the background (see [Lead sessions](lead-sessions.md)). |
 | `GET /api/kb/owner-decisions` | The topic, as `GET /api/kb/{topic}` answers any topic, with `decisions`: each one's `id` (the first 16 hexadecimal digits of its line's SHA-256), `text`, `date` (`YYYY-MM-DD HH:MM:SS`, UTC) and `said`. |
 | `PUT /api/kb/owner-decisions/{id}` | `{"text": "…"}`: your own wording of decision `id`, in its place, dated now and said on the Knowledge page. Answers `decisions`, as they are now, and `changed`, its new id. |
 | `DELETE /api/kb/owner-decisions/{id}` | Deletes decision `id`. Answers `decisions`, as they are now, and `removed`. |

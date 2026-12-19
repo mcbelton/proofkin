@@ -21260,6 +21260,30 @@ fn a_relative_link_opens_the_other_document_in_the_reader_at_its_heading() {
     run_docs_markdown_case("links");
 }
 
+/// README.md stays a short front page, at most 50 KiB, so GitHub's repository page shows all
+/// of it (#3205); every relative link and #anchor in README.md and docs/**/*.md, and the app's
+/// links into the docs (src/repo_fit.rs, src/ui/connect.rs), resolve to a file git tracks with
+/// its exact case and to a heading's GitHub anchor or an <a id>/<a name>. The cases
+/// (tests/docs_links.test.cjs) run with `node --test`.
+#[test]
+fn docs_links_resolve_and_the_readme_stays_small() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/docs_links.test.cjs");
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the docs links' tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 8"),
+        "all eight cases must run and pass: {stdout}"
+    );
+}
+
 /// Task and step text shows as Markdown: backticks become code, lists and blank-line
 /// paragraphs become list items and paragraphs, and markup in the text stays text. The
 /// cases (tests/markdown.test.cjs) run in node, which loads ui/markdown.js as the page does.

@@ -92,7 +92,7 @@ the repository's merge settings and leaves them as they were. With it on, the bo
 bot pull request whose CI passes once its diff passes a review, by the same rules as a plan's
 pull request: it never bypasses them, it uses the merge queue when they require one, and it
 waits while merges are frozen or main is failing. See
-[Dependency bots' pull requests](../README.md#dependency-bots-pull-requests).
+[Dependency bots' pull requests](pull-request-steps.md#dependency-bots-pull-requests).
 
 ## Conversations
 

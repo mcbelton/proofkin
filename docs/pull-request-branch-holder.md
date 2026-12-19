@@ -28,13 +28,13 @@ member isn't back in time, the step fails:
   another member**. The boss doesn't resume this by itself: resume the run as it says, and the
   step [ships from the kept work](#shipping-from-the-kept-work) on another member;
 - pinned to the member: **belton-devbox-ai2 is not connected**, a machine stop that the boss
-  [resumes by itself](../README.md#what-the-boss-does-by-itself). Resumed, it waits for that
+  [resumes by itself](plans.md#what-the-boss-does-by-itself). Resumed, it waits for that
   member again: only a step on a squad ships from the kept work.
 
 A member that comes back ends the wait; if it goes away again before it has the step, the
 step gets 15 minutes anew. Once the member has the step, the step waits for it as any step a
 member runs does: up to 15 minutes in all over its later drops, whole again once it stays back
-that long, a clock of its own ([more](../README.md#plan-step-reconnect)). A step that follows
+that long, a clock of its own ([more](internet-p2p.md#plan-step-reconnect)). A step that follows
 an open pull request again isn't one of these: another member can take its pull request over.
 
 A member removed from the allowlist doesn't come back, so the step doesn't wait for it: it
@@ -133,7 +133,7 @@ it, and the step waits for it to come back as a step refused that way does (its 
 for it to come back**), then as above once the member has gone to restart. If the member
 isn't back within 15 minutes of the refusal, the step fails as a machine stop
 (**belton-devbox-ai2 was installing a Proofkin upgrade and didn't come back within 900 s**),
-which the boss [resumes by itself](../README.md#what-the-boss-does-by-itself).
+which the boss [resumes by itself](plans.md#what-the-boss-does-by-itself).
 
 The peer's `upgrade_status` in `GET /api/state` is `restarting` from the moment it says it
 restarts until its connection ends. Once it connects again, its restart is over: if it goes

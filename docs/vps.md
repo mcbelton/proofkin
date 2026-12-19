@@ -113,8 +113,8 @@ The web UI answers only at the hosts the profile allows (#942), and a tab there 
 with GitHub (#944). Run the CLI in the running container; the agent picks up each change
 within seconds:
 
-1. Register a GitHub OAuth app once, as in the README's
-   [Reach the web UI through a Dev Tunnel](../README.md#reach-the-web-ui-through-a-dev-tunnel):
+1. Register a GitHub OAuth app once, as in
+   [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel):
    any name, homepage and callback URL, **Enable Device Flow** checked, no client secret.
 2. Allow the domain, the app and your GitHub account (the hosted boss has no GitHub
    account of its own, so add every account that may sign in):

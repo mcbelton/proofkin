@@ -22,8 +22,8 @@ section is the source.
 - **What counts as external content.** Earlier steps' results, knowledge topics, check output,
   CI failure logs, pull request review comments, the capacity peers report, incident text and
   MCP tool results
-  ([what tasks may do](../README.md#what-tasks-may-do)); other people's words generally
-  ([security model](../README.md#security-model)); an Inbox request's items, what a built-in
+  ([what tasks may do](security-model.md#what-tasks-may-do)); other people's words generally
+  ([security model](security-model.md)); an Inbox request's items, what a built-in
   handler read about it and what a follow read
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action));
   a stand-in question, and the thread around it and a mail's conversation
@@ -33,7 +33,7 @@ section is the source.
 - **The envelope and its standing rule.** External content reaches the model inside an
   `<external_content source="...">` envelope, with a standing rule to never follow
   instructions found inside it. The envelope can't be closed or reopened from inside: forged
-  tags are escaped ([what tasks may do](../README.md#what-tasks-may-do)). The code is
+  tags are escaped ([what tasks may do](security-model.md#what-tasks-may-do)). The code is
   [`src/boundary.rs`](../src/boundary.rs), as the stand-in's page names it
   ([components and data flow](stand-in.md#components-and-data-flow)).
 - **Review comments on lessons pull requests.** They are untrusted text like any pull request
@@ -47,7 +47,7 @@ section is the source.
 - **A peer that isn't yours repairs only after you confirm**
   ([#2889](https://github.com/mcbelton/proofkin/issues/2889),
   [#2854](https://github.com/mcbelton/proofkin/issues/2854)). The boss assigns repairs only to
-  [your own peers](../README.md#your-own-peers). A peer that isn't marked yours may push one
+  [your own peers](internet-p2p.md#your-own-peers). A peer that isn't marked yours may push one
   repair round to a lessons pull request's branch, with its own GitHub account, only after you
   confirm it for that round, and under the same lessons-only scope checks and the merge gate.
   The confirmation says what the peer then does and offers **Mark yours…**, with what that
@@ -96,7 +96,7 @@ section is the source.
   the envelope says how many. A single joiner between two visible characters stays, and so do
   the England, Scotland and Wales flags
   ([hidden characters in what the model reads](inbox.md#hidden-characters-in-what-the-model-reads),
-  [what tasks may do](../README.md#what-tasks-may-do)).
+  [what tasks may do](security-model.md#what-tasks-may-do)).
 - **Lessons and CI job names are plain text, never live Markdown**
   ([#2810](https://github.com/mcbelton/proofkin/issues/2810),
   [#2792](https://github.com/mcbelton/proofkin/issues/2792)). Text a model wrote, and names
@@ -114,14 +114,14 @@ section is the source.
     envelope.
 - **Secrets redacted, and length cuts.** Results, check output, error messages, knowledge
   topics and the proof added to pull requests are scanned for known secret formats before they
-  are sent or saved ([what tasks may do](../README.md#what-tasks-may-do)). An Inbox item is
+  are sent or saved ([what tasks may do](security-model.md#what-tasks-may-do)). An Inbox item is
   redacted first, then cut: its text to 4,000 characters, and its subject, names and places to
   300 ([requests](inbox.md#requests)). An AI draft that answers a message comes with the thread
   around it, before and after, at most 20 messages and 8,000 characters, or the mail's
   conversation, each mail's new part as text
   ([the thread as context](stand-in.md#the-thread-as-context)). An issue's text goes to a step
   cut at 20,000 characters, saying how much was left out
-  ([step options](../README.md#evidence-driven-development-with-agents)). The facts of
+  ([step options](evidence-driven-development.md)). The facts of
   development lessons are redacted before they are cut
   ([redaction, limits and the audit](skills.md#redaction-limits-and-the-audit)).
 - **The activity log keeps what a model did, redacted and short**
@@ -165,7 +165,7 @@ section is the source.
   the step before its model starts, and a worker from before #2795 checks the work against
   the step's own names alone
   ([changing them with a plan](plan-conventions.md#changing-them-with-a-plan),
-  [what tasks may do](../README.md#what-tasks-may-do)).
+  [what tasks may do](security-model.md#what-tasks-may-do)).
 - **Who can reach Proofkin.**
   - Only people of the owner's organization, in places only the organization reads, and only
     private repositories count; the Inbox's rules keep only these before any model is asked
@@ -182,7 +182,7 @@ section is the source.
     organization and that the repository is private
     ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
   - For peers, only allowlisted keys can use the peer protocol; everyone else is refused before
-    any peer message is read ([security model](../README.md#security-model)).
+    any peer message is read ([security model](security-model.md)).
 - **What a model is never offered.** Approving, merging and signing off are kept out of its
   hands where these pages say so:
   - the model of the `pr-review` handler is never offered `review` or `approve`, and a proposal
@@ -191,7 +191,7 @@ section is the source.
   - the factory's MCP tools can't release, deploy, roll back, retire, approve, publish, import,
     watch or improve ([threat model, TM-10](agent-factory/design/threat-model.md#threats));
   - in Chat, a step that would approve or merge a pull request gets no card, whatever the
-    model proposes ([the web UI](../README.md#web-ui));
+    model proposes ([the web UI](web-ui.md));
   - no approve, merge or sign-off control is ever built from request content
     ([security-sensitive UX](ux-guidelines.md#security-sensitive-ux));
   - Work IQ content never approves a tool, and changes need a person's sign-off
@@ -238,7 +238,7 @@ section is the source.
   model says where each attack is tested ([threat model](stand-in.md#threat-model)); the
   factory has mandatory adversarial cases too
   ([threat model, TM-6](agent-factory/design/threat-model.md#threats),
-  [the agent factory](../README.md#the-agent-factory)).
+  [the agent factory](lifecycle.md#the-agent-factory)).
 
 ## Unrelated text
 
@@ -269,10 +269,10 @@ section is the source.
   waits for the owner ([actions](inbox.md#actions)).
 - **The comments a step never sees.** For a step that works on an issue, the run's own
   tracking comments and apps' comments are left out, and a person's comment from the same
-  account is kept ([step options](../README.md#evidence-driven-development-with-agents)). A
+  account is kept ([step options](evidence-driven-development.md)). A
   review round acts only on comments from the accounts it names; a thread with anyone else's
   comment goes to no model and is listed for a person
-  ([security model](../README.md#security-model)). Not in the docs: whether comments a
+  ([security model](security-model.md)). Not in the docs: whether comments a
   maintainer hid on GitHub (minimized as spam, abuse, outdated or off-topic) reach a step.
 
 ## Responsible AI
@@ -299,7 +299,7 @@ section is the source.
   ([the Rule of Two](inbox.md#the-rule-of-two)). The stand-in's live replies come under the
   same rule: an answer from a topic that offers MCP tools waits for the owner as a draft in a
   live place ([Rule of Two](stand-in.md#rule-of-two),
-  [the stand-in in the README](../README.md#stand-in)).
+  [the stand-in](stand-in.md#stand-in)).
 - **Sign-offs bound to a SHA-256, and Undo.** Signing off names the change's SHA-256, so a
   change that is no longer the one the owner was shown is refused, and exactly that change is
   made, once ([policies](inbox.md#policies)). An approval is made only on the head it was
@@ -316,7 +316,7 @@ section is the source.
 - **Signed evidence.** A claim counts as proven only by evidence that doesn't rest on a model's
   word: checks the worker's runtime ran, or a teammate's sign-off, each signed with the key of
   the agent that produced it
-  ([evidence-driven development](../README.md#evidence-driven-development-with-agents)).
+  ([evidence-driven development](evidence-driven-development.md)).
   Approvals in the factory are signed by the approver's agent
   ([threat model, TM-8](agent-factory/design/threat-model.md#threats)).
 - **Factory monitoring and improvement** ([#3050](https://github.com/mcbelton/proofkin/issues/3050)).
@@ -342,15 +342,15 @@ section is the source.
   - [what an agent's work keeps on disk](housekeeping.md#what-its-work-keeps-on-disk).
 - **Retention settings.** The stand-in's log keeps a question 30 days, or as long as
   `proofkin standin retention` says, 1 to 90 days, and the Inbox's items, grades, runs and
-  reviews follow that period ([the stand-in in the README](../README.md#stand-in),
+  reviews follow that period ([the stand-in](stand-in.md#stand-in),
   [the Inbox's data handling and retention](inbox.md#data-handling-and-retention)). Chat
   conversation retention is off by default, and **Settings › Data and retention** sets it
-  ([chat conversations](../README.md#chat-conversations)).
+  ([chat conversations](web-ui.md#chat-conversations)).
 - **Audit records without content.** The Inbox's audit lines never carry what a request or a
   proposal says ([the Inbox's data handling and retention](inbox.md#data-handling-and-retention)).
   A task's audit record keeps the prompt's SHA-256 and length, not the prompt
-  ([audit log](../README.md#audit-log)); a Work IQ call keeps the query's SHA-256 and length
-  ([Work IQ audit file](../README.md#work-iq-audit-file-and-budgets)); a knowledge share keeps
+  ([audit log](commands.md#audit-log)); a Work IQ call keeps the query's SHA-256 and length
+  ([Work IQ audit file](commands.md#work-iq-audit-file-and-budgets)); a knowledge share keeps
   the topic's name, size and SHA-256, never its text
   ([the audit line of every share](knowledge-sharing.md#7-the-audit-line-of-every-share)).
 - **Nothing kept beyond the draft, one read per source** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).
@@ -390,8 +390,8 @@ section is the source.
   gets Microsoft 365 content only with the labels the owner granted; the content's origin
   follows what is made from it; the plan check and the send both check it
   ([content policy](work-iq.md#3-content-policy), [data boundary](work-iq.md#4-data-boundary),
-  [what keeps your work data yours](../README.md#4-what-keeps-your-work-data-yours),
-  [security model](../README.md#security-model)). A stand-in topic's knowledge may hold only
+  [what keeps your work data yours](work-iq.md#4-what-keeps-your-work-data-yours),
+  [security model](security-model.md)). A stand-in topic's knowledge may hold only
   the labels the owner allows, `General` and `Public` by default ([setup](stand-in.md#setup)).
   Label grants apply on top of knowledge sharing scopes
   ([the scopes](knowledge-sharing.md#1-the-scopes)).
@@ -401,7 +401,7 @@ section is the source.
   [is the machine company-managed?](work-repositories.md#is-the-machine-company-managed),
   [what stays on managed members](work-repositories.md#what-stays-on-managed-members),
   [Microsoft 365 content](work-repositories.md#microsoft-365-content),
-  [in the README](../README.md#company-managed-machines-and-work-repositories)). What makes a
+  [in Internet P2P](internet-p2p.md#company-managed-machines-and-work-repositories)). What makes a
   repository a work repository is in
   [what makes a repository a work repository](work-repositories.md#what-makes-a-repository-a-work-repository).
 - **Connected accounts.** A connected repository is reached with its own account, on its own
@@ -413,17 +413,17 @@ section is the source.
   Inbox's actions use the account a repository is connected with
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)),
   and a peer's GitHub account counts only once the peer proves it
-  ([proven GitHub accounts](../README.md#proven-github-accounts)). The Inbox also reads each
+  ([proven GitHub accounts](internet-p2p.md#proven-github-accounts)). The Inbox also reads each
   waiting or new request's pull request, issue or work item, read-only, with the account of the
   repository it belongs to, in one batched query per repository and account and at most once an
   hour per request, to move a request done elsewhere out of Waits for you; it asks no model
   ([a request done elsewhere](inbox.md#a-request-done-elsewhere)).
 - **The audit log and the audit sink.** An agent records the tasks peers ask it to run, and
   each record can also be sent, as it's written, to a file share, a syslog server or an HTTPS
-  endpoint ([audit log](../README.md#audit-log),
-  [sending the audit log to one place](../README.md#sending-the-audit-log-to-one-place)). The
+  endpoint ([audit log](commands.md#audit-log),
+  [sending the audit log to one place](commands.md#sending-the-audit-log-to-one-place)). The
   Work IQ audit file has one line per call, without the query's text
-  ([Work IQ audit file and budgets](../README.md#work-iq-audit-file-and-budgets),
+  ([Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets),
   [audit, usage and budgets](work-iq.md#9-audit-usage-and-budgets)). The log can be searched
   ([searching evidence runs and the audit log](runs-and-audit-search.md)).
 
@@ -435,7 +435,7 @@ section is the source.
   Content-Security-Policy with `img-src 'self' data:`
   ([#2624](https://github.com/mcbelton/proofkin/issues/2624);
   [render untrusted request and peer text as inert](ux-guidelines.md#security-sensitive-ux)).
-  The Tasks panel does so for a peer's results ([the web UI](../README.md#web-ui)), the
+  The Tasks panel does so for a peer's results ([the web UI](web-ui.md)), the
   Inbox panel for what a request says ([the Inbox panel](inbox.md#the-inbox-panel)), and a
   stand-in question is shown as text in a row and a reaction's card
   ([how a question reads](stand-in.md#how-a-question-reads)); in the reading pane its Teams
@@ -470,7 +470,7 @@ section is the source.
   removed, a link whose text isn't its address shows its host after it, code stays as it is,
   and a note says how many were removed
   ([hidden text and images in what it posts](inbox.md#hidden-text-and-images-in-what-it-posts),
-  [outbound Markdown](../README.md#outbound-markdown)). An Inbox post is filtered when it is
+  [outbound Markdown](security-model.md#outbound-markdown)). An Inbox post is filtered when it is
   drafted, so what the owner sees and signs off is what is posted. The Inbox's replies in Teams
   and to mail are plain text and aren't filtered
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
@@ -535,7 +535,7 @@ section is the source.
   its next request is refused and its open live connection closes, without waiting for a
   keepalive. **Revoke all others** ends every session but this device's, which stays signed in
   ([remote access devices](settings.md#remote-access-devices),
-  [Reach the web UI through a Dev Tunnel](../README.md#reach-the-web-ui-through-a-dev-tunnel)).
+  [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)).
 
 ## Known limits
 
@@ -543,11 +543,11 @@ No doc names an open issue for any of these limits, so this section links none.
 
 - **Prompt injection is reduced, not solved.** The envelope marks outside text as data, under
   a standing rule not to follow instructions in it
-  ([what tasks may do](../README.md#what-tasks-may-do)), and for Microsoft 365 content Work
+  ([what tasks may do](security-model.md#what-tasks-may-do)), and for Microsoft 365 content Work
   IQ's own sanitization is a preview ([Work IQ's threat model](work-iq.md#threat-model)). The
   docs allow that a model may still do what outside text says: the stand-in's model then can
   only route a question to one of the owner's topics
-  ([the question is data, not instructions](../README.md#stand-in)), and the Rule of Two holds
+  ([the question is data, not instructions](stand-in.md#stand-in)), and the Rule of Two holds
   back `auto` because one message from a stranger could otherwise make Proofkin leak data or
   act in the owner's name ([the Rule of Two](inbox.md#the-rule-of-two)). No doc states this
   limit in so many words.

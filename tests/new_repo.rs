@@ -1285,24 +1285,25 @@ fn repo_commands() -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// The README's list of the CLI's commands names every `proofkin repo` command, and the README
-/// and the docs (the get-started guide among them) name only commands the CLI has.
+/// The command reference's list of the CLI's commands (docs/commands.md) names every
+/// `proofkin repo` command, and the README and the docs (the get-started guide among them) name
+/// only commands the CLI has.
 #[test]
 fn the_docs_name_each_repo_command_the_cli_has() {
     let commands = repo_commands();
     assert!(commands.contains("connect"), "{commands:?}");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let list = &readme[readme
+    let reference = fs::read_to_string(root.join("docs/commands.md")).unwrap();
+    let list = &reference[reference
         .find("\nSubcommands: ")
-        .expect("the README lists subcommands")..];
+        .expect("the command reference lists subcommands")..];
     let listed = list
         .split("`proofkin repo ")
         .nth(1)
         .and_then(|rest| rest.split('`').next())
         .expect("the subcommands name proofkin repo's");
     let listed: std::collections::BTreeSet<String> = listed.split('|').map(str::to_owned).collect();
-    assert_eq!(listed, commands, "the README's subcommands");
+    assert_eq!(listed, commands, "the command reference's subcommands");
 
     let mut docs = vec![root.join("README.md")];
     for entry in fs::read_dir(root.join("docs")).unwrap() {
@@ -1329,13 +1330,15 @@ fn the_docs_name_each_repo_command_the_cli_has() {
     assert!(guide.contains("proofkin repo connect"));
 }
 
-/// The anchors a Markdown file's headings get on GitHub: lowercase, spaces as hyphens, and
-/// punctuation dropped.
+/// The anchors a Markdown file's headings get on GitHub: lowercase, spaces as hyphens,
+/// punctuation dropped, and -1, -2 for a heading that repeats an earlier one.
 fn heading_anchors(text: &str) -> std::collections::BTreeSet<String> {
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
     text.lines()
         .filter(|line| line.starts_with('#'))
         .map(|line| {
-            line.trim_start_matches('#')
+            let anchor: String = line
+                .trim_start_matches('#')
                 .trim()
                 .to_lowercase()
                 .chars()
@@ -1344,7 +1347,14 @@ fn heading_anchors(text: &str) -> std::collections::BTreeSet<String> {
                     c if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
                     _ => None,
                 })
-                .collect()
+                .collect();
+            let count = seen.entry(anchor.clone()).or_default();
+            *count += 1;
+            if *count == 1 {
+                anchor
+            } else {
+                format!("{anchor}-{}", *count - 1)
+            }
         })
         .collect()
 }

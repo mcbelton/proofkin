@@ -38,7 +38,7 @@ The kind comes only from what this agent knows, never from a name a peer gives i
   profile), or a peer its allowlist lets control it or upgrade it (`proofkin peers control boss
   on`, `proofkin peers upgrades boss on`, or the same switches in its **Change…**).
 - **Another person's peer.** One the allowlist marks as another person's, or that isn't your own
-  by [the one rule](../README.md#your-own-peers) (`own_peer` in each `trusted` entry of
+  by [the one rule](internet-p2p.md#your-own-peers) (`own_peer` in each `trusted` entry of
   `/api/state`). It is named by the GitHub account it proved to this agent, else by the one typed
   for it; another person's digital worker shows this mark too.
 - **A digital worker.** This agent, when its profile says so; a connected peer whose hello names

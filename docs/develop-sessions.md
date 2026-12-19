@@ -1,6 +1,6 @@
 # Keeping lead sessions
 
-How an agent keeps the [lead sessions](../README.md#the-lead-tab) of its **Lead** tab,
+How an agent keeps the [lead sessions](lead-sessions.md#the-lead-tab) of its **Lead** tab,
 the list that shows them, and the API the list reads them through. It also says what each
 turn cost and called, how the changes you approve are made, how a lead drafts plans in the
 background, and how it holds a pull request's merge while it reviews it.
@@ -84,7 +84,7 @@ list what the profile's account offers. **Reasoning**'s first choice says where 
 reasoning comes from when you pick none (issue
 [#2332](https://github.com/mcbelton/proofkin/issues/2332)): "high (this agent's default)", or
 on a peer "high (worker's default)", as **Models…** sets it, "The model's own default" when it
-sets none, and so on (see [Models](../README.md#models)). When the profile isn't signed in,
+sets none, and so on (see [Models](accounts-and-profiles.md#models)). When the profile isn't signed in,
 **This agent (not signed in)** is listed but can't be chosen, and below **Runs on** it says
 why, with the command that signs it in.
 
@@ -108,7 +108,7 @@ isn't known).
 
 ## What keeping watch costs
 
-A session that [keeps watch](../README.md#keeping-watch) wakes its lead up to its turns a day,
+A session that [keeps watch](lead-sessions.md#keeping-watch) wakes its lead up to its turns a day,
 and each turn is a turn of the session's model (issue
 [#2332](https://github.com/mcbelton/proofkin/issues/2332)). On Copilot, **Wakes on** under
 **Change** says what that costs below **Turns a day**, for the turns typed there, within the
@@ -142,7 +142,7 @@ that ran off the list. Those that didn't answer are marked **failed**, with why:
 - **Its tool failed**, or refused what it was asked: its error, as the lead was told.
 - **It was refused before it ran**: a tool the lead tools don't have, or a call past the
   tool calls a turn may make (30 by default, up to 40: see
-  [its budgets](../README.md#how-a-lead-works)).
+  [its budgets](lead-sessions.md#how-a-lead-works)).
 - **The model stopped waiting for it**, as its MCP client does once its time for one call
   runs out: "read_pull_request timed out after 120 s: the model stopped waiting for its
   answer". The turn's status goes back to Thinking. The client may cancel the call instead
@@ -466,7 +466,7 @@ read at once, it reads on a page at a time, or a file at a time.
   are: again once a push moves its head, or its base moves.
 
 Each page is one of the turn's tool calls (30 by default, up to 40: see
-[its budgets](../README.md#how-a-lead-works)): a lead reads the rest of the diff a page at a
+[its budgets](lead-sessions.md#how-a-lead-works)): a lead reads the rest of the diff a page at a
 time when the review needs most of the files, reads the source and its tests before
 generated files, and its review says which files it didn't read.
 
@@ -475,7 +475,7 @@ generated files, and its review says which files it didn't read.
 An agent keeps at most 20 sessions at hand: those it lists, and whose lead takes turns.
 Starting one past that archives the session least recently active, so none is dropped. A
 session isn't archived to make room while it is pinned, while it keeps watch (see
-[Keeping watch](../README.md#keeping-watch)), while its lead is answering or drafting a plan
+[Keeping watch](lead-sessions.md#keeping-watch)), while its lead is answering or drafting a plan
 (see [Plans a lead drafts](#plans-a-lead-drafts)), or while it waits for your approval; if
 every session at hand is one of those, a new one is refused until you unpin, archive or
 delete one.
@@ -512,7 +512,7 @@ Deleting a session, at hand or archived, keeps it for ten minutes in case you un
 `POST /api/develop/sessions/{id}/undelete` brings it back where it was. After that it is
 gone from the disk, whether you open Lead again or not: the agent removes it when its ten
 minutes end, or as soon as it starts if they ended while it was stopped. The
-[images](../README.md#attachments-in-a-message) sent with its messages, kept owner-only in the
+[images](web-ui.md#attachments-in-a-message) sent with its messages, kept owner-only in the
 profile's `develop/images/<session>`, go with it.
 
 ## A session's conversation stays its own

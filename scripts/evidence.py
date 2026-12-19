@@ -640,7 +640,8 @@ def main():
         })
     # When `claims` is itself a check, tests of workers must not wait on its slot.
     # Nor on the machine's resources: the run was admitted already, the build just used the
-    # processors, and a CI runner's disk is small (see "Resource floors" in README.md).
+    # processors, and a CI runner's disk is small (see "Resource floors" in
+    # docs/accounts-and-profiles.md).
     test_env["PROOFKIN_RESOURCE_FLOORS"] = "off"
     seconds, runner, unread, test_out = {}, "cargo test", [], ""
     if args.test_output:
