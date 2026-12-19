@@ -300,6 +300,10 @@ pub struct LessonsRepair {
     pub asked: bool,
 }
 
+/// The words of the button a pull request step's card shows to ask the step for another round
+/// (`ui/app/25-first-steps.js`): the step's statuses name it with these words (#2979).
+pub const TRY_ANOTHER_ROUND: &str = "Try another round";
+
 /// How a worker's lessons repair that refused its round's change says why, after
 /// [`LESSONS_BLOCKED`] (#3032): the boss tells the next round the rest.
 pub const LESSONS_REFUSED: &str = "its round's change wasn't pushed: ";
@@ -1067,14 +1071,17 @@ impl CancelledCheck {
 
     /// What its step's card says when it waits for a person (`why`): "`windows /
     /// test-windows` was cancelled on `d38eed2` and no other run replaced it: re-run it, or
-    /// press Retry".
+    /// press Try another round", naming the card's button by its words (#2979).
     pub(crate) fn needs_person(&self, why: &reruns::NeedsPerson) -> String {
         use reruns::NeedsPerson;
         let cancelled = self.cancelled();
         match why {
-            NeedsPerson::CancelledAgain => format!("{cancelled}: re-run it, or press Retry"),
+            NeedsPerson::CancelledAgain => {
+                format!("{cancelled}: re-run it, or press {TRY_ANOTHER_ROUND}")
+            }
             NeedsPerson::Refused(said) => format!(
-                "{cancelled}: GitHub refused to re-run it ({said}); re-run it, or press Retry"
+                "{cancelled}: GitHub refused to re-run it ({said}); re-run it, or press \
+                 {TRY_ANOTHER_ROUND}"
             ),
             NeedsPerson::NotActions => {
                 format!("{cancelled}: re-run it; the step re-runs only GitHub Actions jobs")
@@ -3507,6 +3514,18 @@ async fn opened_from(api: &dyn Api, repo: &Repo, ask: &PullRequestAsk) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2979: the step card's button for another round reads the words the step's
+    /// statuses name it by.
+    #[test]
+    fn the_cards_round_button_reads_the_words_the_statuses_name() {
+        let card = include_str!("../ui/app/25-first-steps.js");
+        let label = format!("round ? (busy ? \"Asking…\" : \"{TRY_ANOTHER_ROUND}\")");
+        assert!(
+            card.contains(&label),
+            "the card's round button isn't {TRY_ANOTHER_ROUND}"
+        );
+    }
 
     #[test]
     fn only_task_branches_are_asked_for() {

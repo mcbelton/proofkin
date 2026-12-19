@@ -7160,7 +7160,7 @@ fn a_cancelled_run_alone_is_re_run_once_then_waits_for_a_person_and_merges_once_
             // The re-run was cancelled too.
             checks[1] = windows_check(903, Some("CANCELLED"));
             ci_on_head(&mut f, &checks, "FAILURE", "UNSTABLE");
-            let person = format!("{cancelled}: re-run it, or press Retry");
+            let person = format!("{cancelled}: re-run it, or press Try another round");
             run.says(&person).await;
             f.wait_polls(3).await;
             assert_eq!(f.calls("RerunJob"), [rerun], "re-run once");
@@ -7218,7 +7218,7 @@ fn github_refusing_a_cancelled_jobs_re_run_waits_for_a_person_whose_retry_re_run
             f.save();
             let refused = format!(
                 "{}: GitHub refused to re-run it (Resource not accessible by integration (HTTP \
-                 403)); re-run it, or press Retry",
+                 403)); re-run it, or press Try another round",
                 cancelled_windows(&f.signed)
             );
             run.says(&refused).await;
@@ -7308,7 +7308,7 @@ fn a_re_run_saved_on_the_pull_request_isnt_re_run_again_after_a_restart() {
             checks[1] = windows_check(903, Some("CANCELLED"));
             ci_on_head(&mut f, &checks, "FAILURE", "UNSTABLE");
             let person = format!(
-                "{}: re-run it, or press Retry",
+                "{}: re-run it, or press Try another round",
                 cancelled_windows(&f.signed)
             );
             let (_, card) = f.says_after(seen, &person).await;
@@ -10932,7 +10932,8 @@ fn an_asked_ci_fix_that_did_not_run_runs_once_its_check_fails_again_and_is_the_h
             };
             let pushes = format!(
                 "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, \
-                 CI fixes 2), and `{JOB}` still fails on `{short}` after the CI fix Retry started"
+                 CI fixes 2), and `{JOB}` still fails on `{short}` after the CI fix Try another \
+                 round started"
             );
             assert!(card.text.contains(&pushes), "{}", card.text);
             assert_eq!(card.waiting, Some(Waiting::Person));
@@ -11490,19 +11491,20 @@ async fn used_up_rounds_with_failed_checks(gh: &Path, mode: Mode) -> (Fixture, M
     (f, run, api)
 }
 
-/// What the card of [`used_up_rounds_with_failed_checks`]'s step says before its Retry.
+/// What the card of [`used_up_rounds_with_failed_checks`]'s step says before its Retry: it names
+/// the card's Try another round button (#2979).
 fn used_up_wait(f: &Fixture) -> String {
     format!(
         "waiting for a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and \
-         `{JOB}` failed on `{}`; Retry starts one more CI fix",
+         `{JOB}` failed on `{}`; Try another round starts one more CI fix",
         &f.signed[..7]
     )
 }
 
 /// Issue #1680: without Retry, a step whose rounds are used up starts no CI fix on a head a
 /// review round made, and its card says it waits for a person, how its rounds were used, which
-/// check failed on which head, and that Retry starts one more CI fix. It doesn't only say it
-/// waits for the failed checks to be fixed.
+/// check failed on which head, and that Try another round starts one more CI fix. It doesn't
+/// only say it waits for the failed checks to be fixed.
 #[test]
 fn without_retry_a_step_whose_rounds_are_used_up_waits_for_a_person_and_says_why() {
     with_fake_gh(
@@ -11595,7 +11597,8 @@ fn a_second_retry_on_a_head_whose_asked_ci_fix_failed_starts_no_other() {
             );
             let used = format!(
                 "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, \
-                 CI fixes 2), and `{JOB}` still fails on `{}` after the CI fix Retry started",
+                 CI fixes 2), and `{JOB}` still fails on `{}` after the CI fix Try another round \
+                 started",
                 &f.signed[..7]
             );
             run.says(&used).await;

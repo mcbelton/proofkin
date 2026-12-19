@@ -1473,7 +1473,7 @@ pub(crate) mod tests {
             message("one-1", adele(), "2026-12-15 09:00:20", &read, &[]),
             message("one-0", adele(), "2026-12-15 08:59", &private, &[]),
         ];
-        // It reached the checkpoint, and the chat starts there: no page before it.
+        // It reached the checkpoint, and the chat starts there: a read before it is empty.
         alice.serve(&newest_sent(ONE), list(one, None));
         let owner = OWNER.to_uppercase();
         let build =
@@ -1501,6 +1501,16 @@ pub(crate) mod tests {
             message("meeting-1", adele(), "2026-12-15 09:01:15", &private, &[]),
         ];
         alice.serve(&newest_sent(MEETING), list(meeting, None));
+        // Each chat with a question starts with the messages read: a read of those sent before
+        // the oldest of them comes back empty.
+        for (chat, oldest) in [
+            (ONE, "2026-12-15 08:59"),
+            (GROUP, "2026-12-15 08:50"),
+            (MEETING, "2026-12-15 09:01:15"),
+        ] {
+            let before = crate::draft_context::before_url(chat, ms(oldest)).unwrap();
+            alice.serve(&before, list(Vec::new(), None));
+        }
     }
 
     /// Work IQ refusing the call by policy, quoting `text`.

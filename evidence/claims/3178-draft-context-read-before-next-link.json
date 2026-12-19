@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-CONTEXT-READ-BEFORE-NEXT-LINK-KEEPS-BOUND",
+      "area": "stand-in",
+      "claim": "Draft context (#3178): reading back through a chat before the question follows a read's @odata.nextLink with the same createdDateTime bound as the read it continues, so messages sent at the very millisecond of a page's oldest message still count before the question.",
+      "tests": [
+        "lib::draft_context::a_next_link_keeps_its_reads_bound_so_messages_sent_at_a_pages_oldest_are_kept"
+      ]
+    },
+    {
+      "id": "DRAFT-CONTEXT-EMPTY-PAGE-WITH-NEXT-LINK",
+      "area": "stand-in",
+      "claim": "Draft context (#3178): an empty read before the question that gives an @odata.nextLink isn't the start of the chat: the gatherer follows the link, and says \"no earlier messages in the chat\" only after an empty read without one.",
+      "tests": [
+        "lib::draft_context::an_empty_read_with_a_next_link_follows_it_rather_than_ending_the_chat"
+      ]
+    }
+  ]
+}
