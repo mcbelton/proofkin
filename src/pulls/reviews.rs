@@ -1499,6 +1499,7 @@ mod tests {
                 .map(|n| ReviewRound {
                     id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
                     tried: vec![format!("earlier-{n}")],
+                    refused: None,
                 })
                 .collect(),
             ci_heads: vec!["a".repeat(40)],
