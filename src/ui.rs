@@ -3010,6 +3010,7 @@ async fn start_inner(
         .route("/api/invites/{name}", delete(invites::revoke))
         .route("/api/factory/templates", get(factory::list_templates))
         .route("/api/factory/drafts", post(factory::create_draft))
+        .route("/api/factory/matches", post(factory::match_agents))
         .route(
             "/api/factory/drafts/{name}",
             get(factory::get_draft).put(factory::save_draft),

@@ -1,0 +1,57 @@
+{
+  "claims": [
+    {
+      "id": "FAC-REUSE-GOAL",
+      "area": "agent-factory",
+      "claim": "A reuse goal reads each sentence of the owner's words as a need, and the capabilities it names (access:LEVEL, mcp:SERVER[/TOOL], check:, workiq:, skill:, delegate), without duplicates. A sentence is never read as a capability, and a goal that says nothing, has an unknown access level, a malformed MCP server or name, a need over 500 characters or more than 50 needs is refused.",
+      "tests": [
+        "lib::factory::reuse::a_goal_reads_its_sentences_and_capabilities_and_refuses_what_says_nothing"
+      ]
+    },
+    {
+      "id": "FAC-REUSE-EXACT",
+      "area": "agent-factory",
+      "claim": "Agent Factory matching (#3046) picks a release only when exactly one usable release (evaluated by this owner's agent and authorized here) covers every need with no caveat. The match gives its version, the requirements that cover each need in words with their pass rate in its report, the capabilities that cover the others, and the evaluation report its release passed. An agent that covers the goal only in part is ranked after it, with the reason for each gap.",
+      "tests": [
+        "lib::factory::reuse::an_exact_match_picks_the_one_release_that_covers_every_need_with_its_evidence"
+      ]
+    },
+    {
+      "id": "FAC-REUSE-AMBIGUOUS-MISSING",
+      "area": "agent-factory",
+      "claim": "When more than one usable release covers a goal wholly, or none does but some cover part of it, matching picks none and ranks the candidates by how much of the goal they cover, each with its gaps (a requirement only partly said, less access than asked). A goal no agent's requirements or purpose says is missing: no match and no pick, and the offer is to draft a new agent.",
+      "tests": [
+        "lib::factory::reuse::an_ambiguous_goal_ranks_the_candidates_and_picks_none",
+        "lib::factory::reuse::a_missing_goal_finds_no_match_and_offers_a_new_draft"
+      ]
+    },
+    {
+      "id": "FAC-REUSE-NEVER",
+      "area": "agent-factory",
+      "claim": "Matching never selects a retired agent, a release whose files no longer verify, a release signed by another owner's key or one still waiting for a sign-off, even when each fits the goal: each is listed as passed over with its version and why. An import fits but is never picked: kept, it needs an evaluation here; accepted on its publisher's report, it first needs the owner's sign-off, then still needs an evaluation here, and its evidence says the report wasn't made here.",
+      "tests": [
+        "lib::factory::reuse::retired_unverified_and_unauthorized_releases_are_never_selected",
+        "lib::factory::reuse::an_import_fits_but_needs_local_evaluation_or_approval_and_is_never_picked"
+      ]
+    },
+    {
+      "id": "FAC-REUSE-BEFORE-DRAFT",
+      "area": "agent-factory",
+      "claim": "Before a new draft, the factory matches its goal (its template's requirements, or its purpose when it has none, and each sentence of its description) against the agents here. An exact or ambiguous match answers with the matches and offers reuse, and nothing is drafted; a goal no agent fits is drafted at once; an explicit variant is drafted even when an agent fits. POST /api/factory/matches answers the exact, ambiguous and missing outcomes with each match's evidence, and refuses a goal that says nothing.",
+      "tests": [
+        "lib::factory::reuse::a_new_drafts_goal_is_its_templates_requirements_and_its_descriptions_sentences",
+        "lib::factory::reuse::before_a_draft_matches_are_offered_unless_none_fit_or_a_variant_is_asked_for",
+        "ui::new_factory_drafts_offer_the_agents_that_already_fit_unless_a_variant_is_asked_for"
+      ]
+    },
+    {
+      "id": "FAC-REUSE-UI",
+      "area": "agent-factory",
+      "claim": "In the web UI, Find an agent and New agent show the agents that fit a goal, best first: each release's version, how it stands here (Usable here, Needs your sign-off or Needs an evaluation here, with its publisher), its fit and what covers each need, what it lacks and why, and the evaluation behind it (where it ran, pass rate, cases, built-in attacks, model). A button opens it where its next step is (Releases to sign it off, Evaluate to evaluate it). The exact, ambiguous and missing results each say so in a line, and the releases passed over are listed with why. New agent drafts nothing while agents fit: it offers reuse, and its Create draft becomes Create as a variant, which sends variant only for the goal offered; other words or another template ask again. Both dialogs keep the keyboard order, names, roles and AA contrast.",
+      "tests": [
+        "ui::factory_find_and_new_agent_offer_the_agents_that_fit_before_a_duplicate",
+        "ui::factory_views_have_accessible_names_roles_focus_and_text_contrast"
+      ]
+    }
+  ]
+}

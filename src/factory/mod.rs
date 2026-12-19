@@ -27,6 +27,7 @@
 //! back, deprecated and retired ([`lifecycle`]), and its [`metrics`] come from its
 //! workers' audits. [`manage`] is the command line for all of it. Lead sessions ask
 //! [`matching`] which proven agent fits work the owner describes, or what a new one would be.
+//! Before a new draft, [`reuse`] finds the agents already here that fit the owner's goal.
 
 use std::fmt;
 
@@ -50,6 +51,7 @@ pub mod memory;
 pub mod metrics;
 pub mod release;
 pub mod report;
+pub mod reuse;
 pub mod routing;
 pub mod runner;
 pub mod signoff;

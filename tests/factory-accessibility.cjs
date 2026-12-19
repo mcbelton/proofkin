@@ -121,6 +121,14 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
   sandbox.state.agents = [{ name: "replacement" }];
   const entries = [{ name: "catalog-agent", version: "1.0.0", publisher: "reviewer", publisher_id: "peer-reviewer", description: "Reads reports", access: "read-only" }];
   const listed = [agentWith({ name: "old-triage", state: "retired" }), agent];
+  const evidence = { evaluation: "ev-1", signer: "boss", here: true, pass_rate: 1, cases: 1, adversarial: { passed: 1, total: 1 }, model: "copilot", finished: at };
+  const found = { outcome: "ambiguous", needs: ["Cite the report", "access:full"], matches: [
+    { agent: NAME, version: "1.0.0", title: "Support triage", standing: "usable", fit: 0.5, evidence,
+      covered: [{ need: "Cite the report", by: "R1", pass_rate: 1 }], gaps: [{ need: "access:full", why: "it asks for read-only access" }] },
+    { agent: "catalog-agent", version: "1.0.0", standing: "needs-approval", publisher: "reviewer", fit: 0.5,
+      evidence: { ...evidence, signer: "reviewer", here: false }, covered: [{ need: "Cite the report", by: "R1" }], gaps: [],
+      notes: ["it waits for the owner's sign-off here"] },
+  ], passed_over: [{ agent: "old-triage", version: "0.9.0", why: "old-triage is retired" }] };
   const answers = {
     "GET /api/factory/agents": { agents: listed },
     "GET /api/factory/templates": { templates: [{ name: "researcher", title: "Researcher", purpose: "Finds sources", access: "read-only", eval_cases: 3 }] },
@@ -129,11 +137,13 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
     [`GET ${AGENT}/metrics?since=7d`]: { agent: NAME, versions: [{ version: "1.0.0", tasks: 1, done: 1, failed: 0, refused: 0, attempts: 1, p50_secs: 1, p95_secs: 1 }] },
     [`GET ${AGENT}/releases/1.0.0`]: { manifest_sha256: "abcd", signer: "boss", signer_id: "test-key", previous: "0.9.0", diff: ["Changed instructions"] },
     [`POST /api/factory/drafts/${NAME}/check`]: { passed: false, grants: [{ folder: "reports", access: "read-only" }], problems: [problem] },
+    "POST /api/factory/matches": found,
+    "POST /api/factory/drafts": found,
   };
   open(agent, draft, answers);
   await F.loadFactory();
   const card = $('[aria-labelledby="factory-h"]');
-  inOrder(card, "#factory-new-btn", "#factory-catalog-btn", "#factory-list button", ".factory-retired summary");
+  inOrder(card, "#factory-new-btn", "#factory-find-btn", "#factory-catalog-btn", "#factory-list button", ".factory-retired summary");
   audit(card);
   const retired = $(".factory-retired details");
   retired.open = true;
@@ -159,6 +169,48 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
   await fire($("#factory-new-cancel"), "click");
   assert.ok(!newDialog.open);
   focusIs(newAgent);
+
+  // An offer of the agents that fit: its line is a status, each match's button and the
+  // passed-over list come before Cancel and Create as a variant, the one primary button.
+  await fire(newAgent, "click");
+  $("#factory-name").value = "triage-variant";
+  await fire($("#factory-new-form"), "submit");
+  assert.equal($("#factory-new-offer").getAttribute("role"), "status");
+  assert.equal($("#factory-new-submit").textContent, "Create as a variant");
+  inOrder(newDialog, "#factory-name", "#factory-description", `#factory-new-matches [data-match="${NAME}@1.0.0"] button`,
+    '#factory-new-matches [data-match="catalog-agent@1.0.0"] button', "#factory-new-matches .factory-passed summary",
+    "#factory-new-cancel", "#factory-new-submit");
+  $("#factory-new-matches .factory-passed").open = true;
+  audit(newDialog);
+  await key("Escape");
+  assert.ok(!newDialog.open);
+  focusIs(newAgent);
+
+  const findBtn = $("#factory-find-btn");
+  const find = $("#factory-find-dialog");
+  await fire(findBtn, "click");
+  focusIs($("#factory-find-goal"));
+  await fire($("#factory-find-form"), "submit");
+  assert.equal($("#factory-find-error").getAttribute("role"), "alert");
+  focusIs($("#factory-find-goal"));
+  inOrder(find, "#factory-find-goal", "#factory-find-needs", "#factory-find-cancel", "#factory-find-submit");
+  audit(find);
+  $("#factory-find-goal").value = "Cite the report";
+  await fire($("#factory-find-form"), "submit");
+  assert.equal($("#factory-find-offer").getAttribute("role"), "status");
+  inOrder(find, "#factory-find-goal", "#factory-find-needs", `[data-match="${NAME}@1.0.0"] button`,
+    '[data-match="catalog-agent@1.0.0"] button', "#factory-find-matches .factory-passed summary", "#factory-find-new",
+    "#factory-find-cancel", "#factory-find-submit");
+  audit(find);
+  $("#factory-find-matches .factory-passed").open = true;
+  audit(find);
+  await key("Escape");
+  assert.ok(!find.open);
+  focusIs(findBtn);
+  await fire(findBtn, "click");
+  await fire($("#factory-find-cancel"), "click");
+  assert.ok(!find.open);
+  focusIs(findBtn);
 
   const catalogBtn = $("#factory-catalog-btn");
   const catalog = $("#factory-catalog-dialog");
