@@ -3026,7 +3026,7 @@ impl Inner {
             let late = Box::pin(self.merge_base_before_push(
                 id,
                 task_id,
-                Some(opened),
+                Some((opened, original)),
                 kept.access,
                 &active,
                 &mut wt,
