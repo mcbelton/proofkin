@@ -3312,16 +3312,18 @@ impl Inner {
     /// Sends `msg` to `peer` over its current connection, waiting out a brief
     /// reconnect (e.g. a duplicate connection being replaced).
     async fn deliver(&self, peer: EndpointId, msg: Message) {
-        let _ = self.deliver_written(peer, msg).await;
+        let _ = self.deliver_written(peer, msg, None).await;
     }
 
-    /// [`Self::deliver`], with a wait that ends once `msg` has been written and flushed to the
-    /// connection, or that connection has closed (#3219); none if it wasn't sent.
+    /// [`Self::deliver`], over a connection other than `closed`, with that connection's id and
+    /// a wait that ends once `msg` has been written and flushed to it, or it has closed
+    /// (#3219); none if it wasn't sent.
     async fn deliver_written(
         &self,
         peer: EndpointId,
         msg: Message,
-    ) -> Option<oneshot::Receiver<()>> {
+        closed: Option<u64>,
+    ) -> Option<(u64, oneshot::Receiver<()>)> {
         let deadline = Instant::now() + DISCONNECT_GRACE * 2;
         loop {
             let written = self
@@ -3329,7 +3331,8 @@ impl Inner {
                 .lock()
                 .unwrap()
                 .get(&peer)
-                .and_then(|handle| handle.send_written(msg.clone()));
+                .filter(|handle| Some(handle.conn_id) != closed)
+                .and_then(|handle| Some((handle.conn_id, handle.send_written(msg.clone())?)));
             if written.is_some() {
                 return written;
             }

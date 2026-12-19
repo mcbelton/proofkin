@@ -496,6 +496,23 @@ impl Upgrades {
         };
     }
 
+    /// [`Self::take_up`], at once if it can, or not at all: an upgrade or a restart that holds
+    /// this agent idle isn't waited for (#3219). A pull request step stopped between its looks
+    /// takes up its work this way while it answers its requester.
+    pub(super) fn try_take_up(&self, slot: &WorkSlot) {
+        if !slot.is_aside() || *self.restarting.borrow() {
+            return;
+        }
+        let Ok(work) = self.work.clone().try_read_owned() else {
+            return;
+        };
+        let work = self.hold(Some(WorkKind::PeerTask), work);
+        let mut slot = slot.0.lock().unwrap();
+        if matches!(*slot, Slot::Aside) {
+            *slot = Slot::Held { _work: work };
+        }
+    }
+
     /// A restart its owner asked for waits for this agent to be idle.
     pub(super) fn restart_waits(&self) -> bool {
         self.restart_wait.borrow().is_some()
@@ -2316,6 +2333,31 @@ mod tests {
         assert!(!slot.holds());
         assert!(upgrades.try_idle().is_some(), "the restart finds it idle");
         taken.abort();
+        worker.shutdown().await;
+    }
+
+    /// Issue #3219: a pull request step stopped between its looks takes up its work again, at
+    /// once, while it answers its requester, so an upgrade or a restart when idle waits for
+    /// its answer; but not while an upgrade already holds the agent idle, which it doesn't wait
+    /// for.
+    #[tokio::test]
+    async fn a_task_stopped_with_its_work_aside_holds_the_agent_busy_while_it_answers() {
+        let (worker, _events) = Agent::bind(crate::agent::tests::local_peer("worker"))
+            .await
+            .unwrap();
+        let upgrades = &worker.inner.upgrades;
+        let slot = WorkSlot::new(upgrades.try_work(Some(WorkKind::PeerTask)).unwrap());
+        slot.set_aside();
+        let exclusive = upgrades.try_idle().unwrap();
+        upgrades.try_take_up(&slot);
+        assert!(!slot.holds(), "it doesn't wait for the upgrade");
+        drop(exclusive);
+        upgrades.try_take_up(&slot);
+        assert!(slot.holds());
+        assert!(
+            upgrades.try_idle().is_none(),
+            "its answer holds the upgrade off"
+        );
         worker.shutdown().await;
     }
 }

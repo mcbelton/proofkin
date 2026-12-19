@@ -143,8 +143,10 @@ restart. Only allowlisted peers can get this right. It's off by default, includi
 accept the defaults in `proofkin join`; that review asks about upgrades separately.
 An allowed peer keeps taking tasks while it waits for an idle moment, for up to six hours.
 A task it served counts until its result has been written to its requester's connection, or
-that connection has closed (at most 10 minutes for a requester that stays connected but
-doesn't read), so a large result isn't lost to the restart.
+that connection has closed and the requester didn't connect again within a few seconds (at
+most 10 minutes for a requester that stays connected but doesn't read), so a large result
+isn't lost to the restart. A result it kept and sends again to a requester that asks again
+counts too, and so does a pull request step that stops between its looks, while it answers.
 It checks the release download for its platform, tries the new binary, and restarts with
 the same arguments. If a sign-in service runs the agent, the service starts the new binary.
 A terminal agent started by hand keeps serving after the shell takes back its input;
@@ -168,9 +170,10 @@ A task counts as running until its result has reached its requester, not just un
 model or its checks end. A peer asked to upgrade or restart when idle therefore waits while
 it writes a result, such as one with a large patch over a slow connection, and restarts only
 once the requester has it (#3219). The step ends done on that peer instead of starting over
-on another one, with its model work paid for twice. As it stops to restart, or to go offline
-when its owner asked, it says goodbye on each connection and waits, up to 30 seconds, until
-each peer has received all it sent before it closes the connection.
+on another one, with its model work paid for twice. As it stops to restart, or goes offline
+(whoever asked, including when it stays up in standby), it says goodbye on each connection it
+closes and waits, up to 30 seconds, until each peer has received all it sent before it closes
+the connection.
 
 When a peer comes back from its upgrade, a step the boss sends to it again stays there. The
 upgrade messages the peer reports when it connects ("is installing", "upgraded to",
@@ -318,7 +321,10 @@ result reached the requester, and the feed warns so too: `<worker> restarted to 
 v0.56.28 before step <step>'s result reached the boss`. The upgrade messages a worker reports
 again as it connects, from before its restart (*is installing*, *upgraded to*, *is restarting
 on*), don't count as another restart, so a step sent to a worker back from
-[an upgrade when idle](#upgrade-waits-for-results) stays there.
+[an upgrade when idle](#upgrade-waits-for-results) stays there. A worker back on a newer
+release counts as one that lost its connection even when its new connection replaces the old
+one before the requester saw that one drop. A worker that says, as it comes back, that it still
+has the step sent to it again shows that sending reached it.
 
 A step that fails this way moves as one whose worker stayed away does: on a squad, it goes
 to another member at once, its card saying **moved here** and why (*moved here: worker:
