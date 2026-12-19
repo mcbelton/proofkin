@@ -33,8 +33,9 @@ use proofkin::pulls::approvals::{
 use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
     Asked, COPILOT_ASK_SINCE, ChecksWait, CommitStatus, CopilotReview, FailedCheck,
-    LESSONS_BLOCKED, LessonsRepair, MergedPullRequest, Opened, ProfilePulls, PullRequestAsk,
-    PullRequests, Review, ReviewThreads, Status, lessons_waited,
+    LESSONS_BLOCKED, LESSONS_NOTHING, LessonsRepair, MergedPullRequest, Opened, ProfilePulls,
+    PullRequestAsk, PullRequests, Review, ReviewThreads, Status, lessons_idle, lessons_ready_idle,
+    lessons_waited,
 };
 use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
@@ -13223,6 +13224,7 @@ fn lessons_repair_task(head: &str) -> LlmTask {
             round: 1,
             lessons: proposed_lessons(),
             last_refusal: None,
+            asked: false,
         })),
     }));
     task
@@ -13688,6 +13690,10 @@ fn a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head
             let (head, why) = lessons_waited(&done.output).expect(&done.output);
             assert_eq!(head, verified);
             assert!(!why.is_empty(), "{}", done.output);
+            assert!(
+                !lessons_idle(why).0,
+                "its reply acted on the thread (#3188): {why}"
+            );
             assert_eq!(model.prompts().len(), 1);
             assert_eq!(f.lessons_head(), verified);
             let replied: Vec<String> = f
@@ -13697,6 +13703,117 @@ fn a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head
                 .collect();
             assert_eq!(replied, ["wrong"]);
             assert!(f.calls("ResolveReviewThread").is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A lessons repair round at `verified` that waits for a person on its fixture `f`'s
+/// conversations, which the base branch requires resolved, acting on nothing (#3188): it ends
+/// ok at `verified` with its model never run, nothing pushed, replied to, resolved or
+/// commented, and says it acted on nothing. Why it waits, without that.
+async fn idle_lessons_round(f: &mut Fixture, verified: &str, model: &LessonsModel) -> String {
+    f.state["rules"] = json!([{"type": "pull_request",
+        "parameters": {"required_review_thread_resolution": true}}]);
+    f.state["mergeStateStatus"] = json!("BLOCKED");
+    f.save();
+    let (done, _) = repaired(f.repair_lessons(verified)).await;
+    assert!(done.ok, "{}", done.output);
+    let (head, why) = lessons_waited(&done.output).expect(&done.output);
+    assert_eq!(head, verified);
+    let (idle, why) = lessons_idle(why);
+    assert!(idle, "{}", done.output);
+    assert!(model.prompts().is_empty());
+    assert_eq!(f.lessons_head(), verified);
+    assert!(f.calls("ReplyToReviewThread").is_empty());
+    assert!(f.calls("ResolveReviewThread").is_empty());
+    assert!(f.calls("PullRequestUpdateComment").is_empty());
+    why.to_owned()
+}
+
+/// #3188: a lessons repair round on a pull request whose one open conversation is another
+/// person's, which its rounds don't act on, with CI green and no conflict, acts on nothing:
+/// it ends saying so, for the boss to count it as none of the repair's rounds, and says why
+/// another round would act on nothing rather than that one can be asked for.
+#[test]
+fn a_lessons_round_with_nothing_to_act_on_says_so_and_offers_no_other() {
+    with_fake_gh(
+        "a_lessons_round_with_nothing_to_act_on_says_so_and_offers_no_other",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let threads = vec![
+                json!({"id": "other", "isResolved": false, "isOutdated": false,
+                "path": LESSONS_SKILL, "line": 9,
+                "comments": [comment("other-initial", "triager", "User", "Is this right?")]}),
+            ];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let why = idle_lessons_round(&mut f, &verified, &model).await;
+            assert!(why.ends_with(LESSONS_NOTHING), "{why}");
+            assert!(!why.contains("you can ask for another round"), "{why}");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3188: a lessons repair round whose two open threads an earlier round tried acts on
+/// nothing, and ends saying so; it says that a round tried them and that Address now tries
+/// them again, not that another round can be asked for.
+#[test]
+fn a_lessons_round_on_tried_threads_offers_address_now() {
+    with_fake_gh(
+        "a_lessons_round_on_tried_threads_offers_address_now",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let threads = vec![
+                lessons_thread("link", 8, "skills/release-gates.md doesn't exist here."),
+                lessons_thread("wrong", 9, "Reword this lesson."),
+            ];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["conversation"] = json!([
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d1", "link-initial"),
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d2", "wrong-initial"),
+            ]);
+            let why = idle_lessons_round(&mut f, &verified, &model).await;
+            assert!(
+                why.ends_with(
+                    "its 2 open review threads its rounds act on were each tried by a round \
+                     already: Address now… tries them again"
+                ),
+                "{why}"
+            );
+            assert!(!why.contains(LESSONS_NOTHING), "{why}");
+            assert!(!why.contains("you can ask for another round"), "{why}");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3188: a lessons repair round whose open thread no round tried, on a pull request whose
+/// maintenance rounds are used up, acts on nothing; it says another round can be asked for,
+/// not that a round already tried the thread.
+#[test]
+fn a_lessons_round_with_its_rounds_used_up_offers_another_for_untried_threads() {
+    with_fake_gh(
+        "a_lessons_round_with_its_rounds_used_up_offers_another_for_untried_threads",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let threads = vec![lessons_thread(
+                "link",
+                8,
+                "skills/release-gates.md doesn't exist here.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["conversation"] = json!([
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d1", "old-1"),
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d2", "old-2"),
+                recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d3", "old-3"),
+            ]);
+            let why = idle_lessons_round(&mut f, &verified, &model).await;
+            assert!(why.ends_with("; you can ask for another round"), "{why}");
+            assert!(!why.contains("tried by a round already"), "{why}");
             f.shutdown().await;
         },
     );
@@ -13881,9 +13998,9 @@ fn lessons_round_model_told_last_rounds_refusal() {
     });
 }
 
-/// #3032: a lessons repair's review round whose change is refused comments with its threads
-/// marked as tried, though it answered none; the round the boss sends next with that refusal
-/// addresses them again, told why, rather than skip them, and pushes and answers its thread.
+/// #3032: a lessons repair's review round whose change is refused comments with no thread
+/// marked as tried (#3188), as it answered none; the round the boss sends next with that
+/// refusal addresses them again, told why, and pushes and answers its thread.
 #[test]
 fn lessons_round_after_refused_review_round_addresses_its_threads() {
     with_fake_gh(
@@ -13915,10 +14032,20 @@ fn lessons_round_after_refused_review_round_addresses_its_threads() {
                 "{}",
                 refused.output
             );
-            assert_eq!(
-                f.summaries().len(),
-                1,
-                "its comment marks the threads as tried"
+            let comments = f.calls("PullRequestUpdateComment");
+            assert!(
+                comments
+                    .iter()
+                    .any(
+                        |comment| comment["body"].as_str().unwrap().contains(&format!(
+                            "{LESSONS_BLOCKED}its round's change wasn't pushed: "
+                        ))
+                    ),
+                "the refused round comments: {comments:?}"
+            );
+            assert!(
+                f.summaries().is_empty(),
+                "its comment marks no thread as tried"
             );
             assert!(f.calls("ReplyToReviewThread").is_empty());
 
@@ -13948,6 +14075,210 @@ fn lessons_round_after_refused_review_round_addresses_its_threads() {
             let replied: Vec<Value> = f.calls("ReplyToReviewThread");
             assert_eq!(replied.len(), 1, "{replied:?}");
             assert_eq!(replied[0]["id"], "link");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The comment of a lessons repair's review round from before #3188 whose change was refused
+/// for `refusal`: its marker lists review comment `tried` as tried, though it answered none.
+fn refused_round(tried: &str, refusal: &str) -> Value {
+    let mut round = recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d2", tried);
+    let marker = round["body"].as_str().unwrap().to_owned();
+    round["body"] = json!(format!(
+        "review comments need a person: {LESSONS_BLOCKED}its round's change wasn't pushed: \
+         {refusal}\n\nBased on the head the boss verified.\n\n{marker}"
+    ));
+    round
+}
+
+/// The task with which the boss sends round 2 of its lessons pull request's repair, which its
+/// owner asked for with Address now (#3188), at `head`, with the refusal it recorded, if any.
+fn address_now_task(head: &str, last_refusal: Option<&str>) -> LlmTask {
+    let mut task = lessons_repair_task(head);
+    let ask = task.pull_request.as_mut().unwrap();
+    let lessons = ask.lessons.as_mut().unwrap();
+    lessons.round = 2;
+    lessons.asked = true;
+    lessons.last_refusal = last_refusal.map(str::to_owned);
+    task
+}
+
+/// Address now on a lessons pull request whose two open threads earlier rounds marked as
+/// tried, `link` by one whose change was refused before the boss recorded refusals and
+/// `wrong` by another, with the boss's `recorded` refusal: the round addresses both in one
+/// round, pushing once and answering and resolving both, and its model is told `told`.
+async fn address_now_on_tried_threads(gh: &Path, recorded: Option<&str>, told: &str) {
+    let model = LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+    let threads = vec![
+        lessons_thread("link", 8, "skills/release-gates.md doesn't exist here."),
+        lessons_thread("wrong", 9, "Reword this lesson."),
+    ];
+    let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+    let verified = f.open_lessons_pull();
+    let refusal = too_long(412);
+    f.state["conversation"] = json!([
+        recorded_round("f40a476a9f6b41a19cf8a7b3a5f5c2d1", "wrong-initial"),
+        refused_round("link-initial", &refusal),
+    ]);
+    f.save();
+    let run = f.send(address_now_task(&verified, recorded));
+    let head = f.pass_ci_once_pushed(&verified).await;
+    let (done, _) = repaired(run).await;
+    assert!(done.ok, "{}", done.output);
+    let prompts = model.prompts();
+    assert_eq!(prompts.len(), 1, "one round, its model run once");
+    let told = format!("An earlier change of this repair was refused and not pushed: {told}.");
+    assert!(prompts[0].contains(&told), "{}", prompts[0]);
+    assert_eq!(f.lessons_head(), head);
+    assert_eq!(
+        bare_git(
+            &f.reviewer.origin,
+            &["rev-list", "--count", &format!("{verified}..{head}")]
+        ),
+        "1",
+        "one push of one commit"
+    );
+    assert!(f.skill_at(&head).contains(&reworded_line()));
+    let mut replied: Vec<String> = f
+        .calls("ReplyToReviewThread")
+        .iter()
+        .map(|reply| reply["id"].as_str().unwrap().to_owned())
+        .collect();
+    replied.sort();
+    assert_eq!(replied, ["link", "wrong"]);
+    let mut resolved: Vec<String> = f
+        .calls("ResolveReviewThread")
+        .iter()
+        .map(|thread| thread["id"].as_str().unwrap().to_owned())
+        .collect();
+    resolved.sort();
+    assert_eq!(resolved, ["link", "wrong"]);
+    assert_eq!(f.summaries().len(), 1, "its one round is recorded");
+    f.shutdown().await;
+}
+
+/// #3188: Address now on a lessons pull request whose open threads a refused round marked as
+/// tried, with no refusal the boss recorded, sends a round that addresses them, and the one
+/// another round tried, told the refusal that round's comment says.
+#[test]
+fn lessons_address_now_addresses_threads_a_refused_round_marked_tried() {
+    with_fake_gh(
+        "lessons_address_now_addresses_threads_a_refused_round_marked_tried",
+        async |gh| address_now_on_tried_threads(gh, None, &too_long(412)).await,
+    );
+}
+
+/// #3188: the same with the refusal the boss recorded: the round addresses them, told that
+/// refusal, as #3032 tells it.
+#[test]
+fn lessons_address_now_with_recorded_refusal_is_told_it() {
+    with_fake_gh(
+        "lessons_address_now_with_recorded_refusal_is_told_it",
+        async |gh| {
+            let recorded = too_long(420);
+            address_now_on_tried_threads(gh, Some(&recorded), &recorded).await;
+        },
+    );
+}
+
+/// #3188: on a lessons pull request whose failing check a CI fix already gave up on, at the
+/// same head and with rounds left, a round waits for a person, running no model, and offers
+/// another round; Address now then starts that CI fix again, as Retry does: its model runs
+/// once and the round pushes its fix and ends ready.
+#[test]
+fn lessons_address_now_retries_a_ci_fix_that_gave_up_on_its_head() {
+    with_fake_gh(
+        "lessons_address_now_retries_a_ci_fix_that_gave_up_on_its_head",
+        async |gh| {
+            let model =
+                LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+            let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["conversation"] = json!([{
+                "author": {"login": "Worker", "__typename": "User"},
+                "body": format!(
+                    "CI fix of `skill-links` needs a person.\n\n<!-- proofkin-ci-round: {verified} -->"
+                ),
+            }]);
+            f.fail_skill_links();
+            let (waited, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(waited.ok, "{}", waited.output);
+            let (head, why) = lessons_waited(&waited.output).expect(&waited.output);
+            assert_eq!(head, verified);
+            assert!(why.contains("you can ask for another round"), "{why}");
+            assert!(model.prompts().is_empty());
+
+            let run = f.send(address_now_task(&verified, None));
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            assert!(done.output.contains("is ready to merge"), "{}", done.output);
+            assert_eq!(f.lessons_head(), head);
+            let prompts = model.prompts();
+            assert_eq!(prompts.len(), 1, "the CI fix's model ran once");
+            assert!(prompts[0].contains(CI_CONTENT_SOURCE), "{}", prompts[0]);
+            assert!(f.skill_at(&head).contains(&reworded_line()));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3188: a lessons repair round sent to a pull request that is ready at the head the boss
+/// verified, its ready comment there already, runs no model and pushes and posts nothing: it
+/// ends ready, saying it acted on nothing at that head. Without that comment, it posts it and
+/// doesn't say so.
+#[test]
+fn a_lessons_round_that_finds_its_head_ready_says_whether_it_acted() {
+    with_fake_gh(
+        "a_lessons_round_that_finds_its_head_ready_says_whether_it_acted",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["checkHead"] = json!(verified);
+            f.state["checks"] = json!([{
+                "name": "skill-links", "status": "COMPLETED", "conclusion": "SUCCESS",
+                "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+            }]);
+            f.state["ciRollup"] = json!("SUCCESS");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["conversation"] = json!([{
+                "author": {"login": "Worker", "__typename": "User"},
+                "body": format!(
+                    "Ready to merge at `{verified}`.\n\n<!-- proofkin-ready-to-merge: {verified} -->"
+                ),
+            }]);
+            f.save();
+            let (idle, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(idle.ok, "{}", idle.output);
+            assert!(idle.output.contains("is ready to merge"), "{}", idle.output);
+            assert_eq!(
+                lessons_ready_idle(&idle.output),
+                Some(verified.as_str()),
+                "{}",
+                idle.output
+            );
+            assert!(f.ready_comments().is_empty());
+
+            f.state["conversation"] = json!([]);
+            f.save();
+            let (posted, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(posted.ok, "{}", posted.output);
+            assert!(
+                posted.output.contains("is ready to merge"),
+                "{}",
+                posted.output
+            );
+            assert_eq!(
+                lessons_ready_idle(&posted.output),
+                None,
+                "{}",
+                posted.output
+            );
+            assert_eq!(f.ready_comments().len(), 1, "it posted its ready comment");
+            assert!(model.prompts().is_empty());
+            assert_eq!(f.lessons_head(), verified);
             f.shutdown().await;
         },
     );
