@@ -1143,6 +1143,9 @@ struct PullAsks {
     address_reviews: AtomicBool,
     /// How CI stands on its head as of its last poll: each progress it reports says so (#1399).
     ci: Mutex<Option<crate::protocol::Ci>>,
+    /// Its pull request's head as of its last poll: each progress it reports says so, for the
+    /// boss that relays its events (#2803).
+    head: Mutex<Option<Box<str>>>,
     /// Wakes the step's poll for an ask that isn't one for another round of every kind, as
     /// the retry signal is.
     wake: Notify,

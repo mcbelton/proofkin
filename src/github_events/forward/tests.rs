@@ -575,6 +575,38 @@ async fn a_forward_that_says_it_is_ready_late_listens_from_then() {
     assert_eq!(fake.started().len(), 1);
 }
 
+/// A renewal stops listening as soon as it kills the old forward: its parts are woken and look
+/// every 60 s until the new forward says it is ready, not until its 30 s have gone by.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_looks_until_the_new_forward_says_it_is_ready() {
+    let hub = Hub::default();
+    let fake = Arc::new(Fake::default());
+    fake.plan([Then::Stay, Then::Silent]);
+    let hold = hub.hold_with("octo/repo", fake.clone());
+    let mut sub = hold.subscribe(&["push"], Subject::Repository);
+    hold.settled().await;
+    settle().await;
+    assert!(hold.listening());
+    assert!(sub.reconnected());
+    assert!(sub.woken().now_or_never().is_some());
+
+    after(DAY).await;
+    assert_eq!(fake.started().len(), 2);
+    let renewing =
+        "gh webhook forward is being renewed; it listens once the new one says it is ready";
+    let status = hold.status().unwrap().status;
+    assert_eq!(status, looking(Why::NotReady, Some(renewing)));
+    assert_eq!(hold.look_every("octo/repo#1"), LOOK_DOWN);
+    assert!(sub.woken().now_or_never().is_some());
+    assert!(!sub.reconnected());
+
+    fake.conn(1).ready();
+    settle().await;
+    assert!(hold.listening());
+    assert_eq!(hold.reconnects(), 2);
+    assert!(sub.reconnected());
+}
+
 /// A forward that ends because another agent holds the repository's forward (`Hook already
 /// exists`, #2803) says so, not that it can't connect, and tries again about every 10 minutes,
 /// with a little random jitter so agents don't try together; however many times it fails so,

@@ -587,7 +587,8 @@ same rows):
 "state": "looking", "why": "no_extension", "says": "gh has no webhook extension", "fix": "gh
 extension install cli/gh-webhook", "holders": 1, "reconnects": 0}]}`. `why` is one of
 `no_extension`, `no_right`, `ghe_com`, `azure_repos`, `disconnected`, `not_started`,
-`not_ready` (gh hasn't said it forwards within 30 s), `held_elsewhere` (another agent holds
+`not_ready` (gh hasn't said it forwards within 30 s, or its daily renewal's new forward
+hasn't yet), `held_elsewhere` (another agent holds
 the repository's forward) or `relayed` (the boss holds it and sends this worker's pull request
 steps their events: its hello says `"relays_events": true`, and it sends a step's events and
 whether its forward listens as `pull_events` messages,

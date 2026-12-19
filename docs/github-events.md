@@ -33,7 +33,9 @@ and the parts below share it:
 - It counts as listening only once gh says it forwards (`Forwarding Webhook events from
   GitHub...`), not when gh starts ([#2803](https://github.com/mcbelton/proofkin/issues/2803));
   see [When it counts as listening](#when-it-counts-as-listening).
-- It is renewed every 24 hours, once the forward it replaces has stopped. When it ends, it
+- It is renewed every 24 hours, once the forward it replaces has stopped. While it is renewed,
+  it doesn't count as listening: its parts look every 60 s until the new forward is ready.
+  When it ends, it
   connects again a minute later, and if it ends again soon, five minutes later. When it can't
   connect 3 times in a row, it tries again a day later, and says so. While gh has no webhook
   extension, it checks for it every five minutes instead, so it listens within five minutes
@@ -81,7 +83,9 @@ GitHub allows one forward per repository, so the boss and its workers share one
 - **The boss sends the step its events** over the peer channel: only those about the step's pull
   request, by its number, head commit or branch, and the repository's merge rule events; and of
   each only its kind, action, repository, pull request and issue numbers, branch, commit and
-  label, never its payload. The event wakes the step as one its own forward heard would.
+  label, never its payload. The event wakes the step as one its own forward heard would. The
+  step's progress says its pull request's head as it last read it, at once when it changes, so
+  the boss follows a head a round or a base merge pushed while CI still runs.
 - **The step looks as the boss listens.** While the boss says its forward listens (it says so
   at least every 30 s), the step looks every 5 to 10 minutes; once the boss says it doesn't, or
   hasn't said for 90 s, the step looks every 60 s. After the boss's forward reconnects, the step

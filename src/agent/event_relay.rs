@@ -61,10 +61,13 @@ impl EventRelay {
         Some(relay)
     }
 
-    /// Follows the head the step's `progress` says its pull request has.
+    /// Follows the head the step's `progress` says its pull request has: the one it last read,
+    /// else the one it found ready to merge.
     pub(super) fn saw(&self, progress: &Progress) {
-        if let Some(ready) = &progress.ready_pull_request {
-            self.events.set_head(Some(&ready.head));
+        let head = (progress.head.as_deref())
+            .or_else(|| (progress.ready_pull_request.as_ref()).map(|ready| ready.head.as_str()));
+        if let Some(head) = head {
+            self.events.set_head(Some(head));
         }
     }
 
@@ -89,5 +92,49 @@ impl EventRelay {
             events,
             reread,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github_events::GithubEvent;
+    use crate::protocol::Phase;
+
+    /// The events the relay's next message carries.
+    fn sent(relay: &mut EventRelay) -> Vec<GithubEvent> {
+        match relay.message(1) {
+            Message::PullEvents { events, .. } => events,
+            other => panic!("not pull events: {other:?}"),
+        }
+    }
+
+    /// A boss relays a check event that names only its head, no pull request or branch, for the
+    /// head the step's ordinary progress last read, as a round or a base merge pushed it before
+    /// CI passes: not only once the step says its pull request is ready.
+    #[test]
+    fn the_relay_follows_the_head_each_progress_says_before_ci_passes() {
+        let hub = Hub::default();
+        let mut progress = Progress::new(Phase::PullRequest, "waiting for CI");
+        progress.pull = Some(crate::pulls::retry::PullRef {
+            number: 7,
+            url: "https://github.com/octo/repo/pull/7".to_owned(),
+        });
+        let mut relay = EventRelay::start(&hub, &progress, Some("feature"), Some("old")).unwrap();
+        let checked = |head: &str| GithubEvent {
+            repo: "github.com/octo/repo".to_owned(),
+            event: "check_run".to_owned(),
+            action: Some("completed".to_owned()),
+            head: Some(head.to_owned()),
+            ..GithubEvent::default()
+        };
+        hub.publish(&checked("new"));
+        assert!(sent(&mut relay).is_empty());
+
+        progress.head = Some("new".into());
+        relay.saw(&progress);
+        hub.publish(&checked("new"));
+        hub.publish(&checked("old"));
+        assert_eq!(sent(&mut relay), [checked("new")]);
     }
 }

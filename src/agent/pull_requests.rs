@@ -1349,6 +1349,7 @@ impl Inner {
                 if let Some(events) = &events {
                     events.set_head(Some(&tip.commit));
                 }
+                self.report_head(id, task_id, &asks, &tip.commit);
             }
             let watch =
                 round_watch.get_or_insert_with(|| MaintenanceRounds::watch(&share.path, &tip.id));

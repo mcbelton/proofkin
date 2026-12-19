@@ -494,6 +494,13 @@ impl Run {
             () = startup => unreachable!("it waits for ever once it said"),
             () = tokio::time::sleep(self.timing.renew) => {
                 drop(process);
+                // Its parts look every 60 s until the new forward says it is ready, and look
+                // again now.
+                self.tell(|hub| {
+                    let detail = "gh webhook forward is being renewed; it listens once the new \
+                                  one says it is ready";
+                    hub.looking(&self.repo, Why::NotReady, Some(detail.to_owned()));
+                });
                 // The new forward starts once the old one ended, as GitHub lets a repository
                 // have only one.
                 let _ = tokio::time::timeout(self.timing.end_wait, heard).await;

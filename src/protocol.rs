@@ -1895,6 +1895,12 @@ pub struct Progress {
     /// For a pull request step: the head the folder's agent found ready to merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_pull_request: Option<ReadyPullRequest>,
+    /// For a pull request step: its pull request's head commit, as the folder's agent last
+    /// read it from GitHub, so a boss that relays its events follows a head a round or a base
+    /// merge pushed before CI passes (#2803). Older agents don't say. Boxed, as
+    /// `merge_method`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<Box<str>>,
     /// For a pull request step: how CI stands on its head, as the folder's agent last read
     /// it from GitHub (#1399). None before its first look, and from agents that don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
