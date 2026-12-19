@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use crate::factory::blueprint::{Catalog, Problem, SCHEMA, check_value, name_problem};
+use crate::factory::blueprint::{Catalog, Problem, SCHEMA, check_value, from_value, name_problem};
+use crate::factory::reuse::Need;
 use crate::factory::store::{Draft, Provenance, now};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext};
 
@@ -30,6 +31,9 @@ pub struct Request<'a> {
     pub description: &'a str,
     /// The template to start from, if any.
     pub template: Option<&'a str>,
+    /// What it must have (`access:full`, `mcp:pdf/read_pdf`, ...): its blueprint asks for
+    /// each, or the model is told what it lacks and tries again.
+    pub needs: &'a [Need],
     /// The provider whose model writes it, at the profile's default model and effort.
     pub provider: Provider,
 }
@@ -65,6 +69,7 @@ pub async fn write(
         .transpose()?;
     let base = prompt(request, catalog, template.as_ref());
     let name = request.name;
+    let needs = request.needs;
     let answered = ask(
         executor,
         request.provider,
@@ -75,7 +80,18 @@ pub async fn write(
             if let Some(object) = value.as_object_mut() {
                 object.insert("name".into(), Value::from(name));
             }
-            let problems = check_value(&value, catalog);
+            let mut problems = check_value(&value, catalog);
+            if let Ok(bp) = from_value(&value) {
+                for need in needs {
+                    if let Some(Err(why)) = need.had_by(&bp) {
+                        problems.push(Problem::error(
+                            "goal_need",
+                            "/capabilities",
+                            format!("the owner asked for {need}, but {why}"),
+                        ));
+                    }
+                }
+            }
             (value, problems)
         },
         progress,
@@ -425,6 +441,14 @@ fn prompt(request: &Request<'_>, catalog: &Catalog, template: Option<&Value>) ->
             serde_json::to_string_pretty(template).unwrap_or_default()
         );
     }
+    if !request.needs.is_empty() {
+        let list: Vec<String> = request.needs.iter().map(|n| format!("- {n}")).collect();
+        text += &format!(
+            "## What it must have\n\nThe owner asked for these: the blueprint must ask for \
+             each.\n\n{}\n\n",
+            list.join("\n")
+        );
+    }
     text += &format!(
         "Name the agent \"{}\". Answer with the blueprint alone, in one ```json block.",
         request.name
@@ -541,6 +565,7 @@ pub(crate) mod tests {
             name: "fin-analyst",
             description,
             template: None,
+            needs: &[],
             provider: Provider::Copilot,
         }
     }
@@ -670,6 +695,37 @@ pub(crate) mod tests {
         assert!(
             err.to_string().contains("didn't write a blueprint"),
             "{err}"
+        );
+    }
+
+    /// #3046: what the owner says the agent must have goes to the model, and a blueprint
+    /// that doesn't ask for it goes back with what it lacks.
+    #[tokio::test]
+    async fn a_draft_that_lacks_what_the_owner_asked_for_goes_back_to_the_model() {
+        let mut full = sample();
+        full["capabilities"]["access"] = json!("full");
+        let model = Scripted::new(&[fenced(&sample()), fenced(&full)]);
+        let needs = [Need::Access(Access::Full)];
+        let asking = Request {
+            needs: &needs,
+            ..request(WORDS)
+        };
+        let written = write(&model, &asking, &catalog(), &quiet()).await.unwrap();
+        assert_eq!(written.draft.tries, 2);
+        assert!(written.problems.iter().all(|p| p.code != "goal_need"));
+        assert_eq!(written.draft.blueprint["capabilities"]["access"], "full");
+        let asked = model.asked();
+        assert!(
+            asked[0].0.prompt.contains("## What it must have"),
+            "{}",
+            asked[0].0.prompt
+        );
+        assert!(asked[0].0.prompt.contains("- full access"));
+        assert!(
+            asked[1]
+                .0
+                .prompt
+                .contains("the owner asked for full access, but it asks for read-only access")
         );
     }
 

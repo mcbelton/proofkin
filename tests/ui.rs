@@ -21721,7 +21721,8 @@ fn the_deploy_form_says_why_it_cant_deploy_before_it_sends() {
 }
 
 /// Runs the factory's actual views in the Node page harness, including both Configure
-/// modes, the import and confirmation dialogs, and light and dark text colors.
+/// modes, the import and confirmation dialogs, Find an agent and New agent's offer of the
+/// agents that fit, and light and dark text colors.
 #[test]
 fn factory_views_have_accessible_names_roles_focus_and_text_contrast() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
@@ -21736,13 +21737,14 @@ fn factory_views_have_accessible_names_roles_focus_and_text_contrast() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// The Agent factory card keeps its title on one line, with New agent (primary) and From
-/// peers (with its count) on a row under it. Each agent is one button that opens it, named by
-/// its name and state, with no separate Open; its line says only what needs attention (a
-/// failed evaluation, blueprint errors) or, when all is well, its release and recommended
-/// model, never "No problems". Retired agents are collapsed under Retired (N), after the
-/// others, and a redraw or a closed dialog keeps focus on the agent it was on, opening Retired
-/// if it went there. The cases (tests/factory.test.cjs --list) run in node on a fake page.
+/// The Agent factory card keeps its title on one line, with New agent (primary), Find an
+/// agent and From peers (with its count) on a row under it. Each agent is one button that
+/// opens it, named by its name and state, with no separate Open; its line says only what
+/// needs attention (a failed evaluation, blueprint errors) or, when all is well, its release
+/// and recommended model, never "No problems". Retired agents are collapsed under Retired
+/// (N), after the others, and a redraw or a closed dialog keeps focus on the agent it was on,
+/// opening Retired if it went there. The cases (tests/factory.test.cjs --list) run in node on
+/// a fake page.
 #[test]
 fn the_factory_list_opens_each_agent_with_one_button_and_says_what_needs_attention() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
@@ -21770,6 +21772,27 @@ fn agents_from_peers_lists_what_peers_publish_and_what_you_share() {
     let out = std::process::Command::new("node")
         .arg(cases)
         .arg("--catalog")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Find an agent and New agent show the agents that already fit a goal, best first: each
+/// release with how it stands here (usable, or an import that needs the owner's sign-off or
+/// an evaluation here), how much of the goal it covers and by what, what it lacks and why, and
+/// the evaluation behind it; and the releases passed over, with why. An exact, ambiguous or
+/// missing result each says so in a line. New agent drafts nothing while agents fit: its
+/// Create draft becomes Create as a variant, which sends variant only for the goal offered.
+/// The cases (tests/factory.test.cjs --reuse) run in node on a fake page.
+#[test]
+fn factory_find_and_new_agent_offer_the_agents_that_fit_before_a_duplicate() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--reuse")
         .output()
         .expect("node must be installed to run the agent factory's page tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -29322,6 +29345,243 @@ async fn the_allowlist_dialog_offers_the_microsoft_365_grant_after_the_folders()
             "#{id} isn't in the grant's fields"
         );
     }
+    agent.shutdown().await;
+}
+
+/// #3046: before a new draft, the web UI's factory API offers the agents that already fit
+/// its goal (its template's requirements and its description's sentences): an exact match
+/// is offered for reuse and nothing is drafted, an ambiguous goal lists its candidates, a
+/// goal nothing fits is drafted at once, and a variant asked for on purpose is drafted even
+/// though a match exists. POST /api/factory/matches answers any goal alike, and every
+/// answer fits the factory's contract.
+#[tokio::test]
+async fn new_factory_drafts_offer_the_agents_that_already_fit_unless_a_variant_is_asked_for() {
+    use proofkin::factory::blueprint::{Catalog, from_value};
+    use proofkin::factory::release::{Asked, ReleaseState};
+    use proofkin::factory::store::{Draft, Provenance};
+    use proofkin::factory::{FactoryStore, build, release, templates};
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("boss");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("profile.json"), r#"{"codex":{"source":"login"}}"#).unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let store = FactoryStore::of(&profile);
+    // ask: a researcher this owner released, from a report its agent signed.
+    let key = SecretKey::generate();
+    let catalog = Catalog {
+        providers: [Provider::Codex].into(),
+        ..Catalog::default()
+    };
+    let mut blueprint = templates::instantiate("researcher", "ask", &catalog).unwrap();
+    blueprint["approvers"] = json!([]);
+    let draft = Draft {
+        blueprint: blueprint.clone(),
+        provenance: Provenance {
+            source: "template".into(),
+            template: Some("researcher".into()),
+            at: "2026-11-24T09:00:00Z".into(),
+            ..Provenance::default()
+        },
+        tries: 0,
+    };
+    store.save_draft("ask", &draft, "boss", "drafted").unwrap();
+    let bp = from_value(&blueprint).unwrap();
+    let built = build::build(&bp, &profile.skills()).unwrap();
+    store.save_build(&built).unwrap();
+    let evaluation = factory_fixture::passed(&store, &bp, &built.hash, &key, 1);
+    let asked = Asked {
+        evaluation: evaluation.id.clone(),
+        version: None,
+        note: None,
+        by: "boss".into(),
+        dir: None,
+        commit: None,
+    };
+    let made = release::request(&store, "boss", &key, "ask", &asked).unwrap();
+    assert_eq!(made.state, ReleaseState::Released);
+    let version = made.manifest.version.clone();
+
+    let mut config = AgentConfig::new("boss", key);
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let contract: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("docs/agent-factory/spec/openapi.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Posts `body` to `path` (the operation at `path` itself); asserts its status is `code`,
+    // one its contract lists, with a body that fits that response's schema.
+    let call = |path: &'static str, body: Value, code: u16| {
+        let (host, contract) = (host.clone(), contract.clone());
+        async move {
+            let sent = body.to_string();
+            let got = request(port, "POST", path, &host, Some(token), Some(&sent)).await;
+            assert_eq!(got.status, code, "POST {path} {sent}: {}", got.body);
+            let value = got.json();
+            let response = &contract["paths"][path]["post"]["responses"][code.to_string()];
+            assert!(!response.is_null(), "POST {path} lists no {code}");
+            let response = match response["$ref"].as_str() {
+                Some(r) => contract.pointer(r.strip_prefix('#').unwrap()).unwrap(),
+                None => response,
+            };
+            let schema = &response["content"]["application/json"]["schema"];
+            let wrong = proofkin::spec::contract_mismatches(&value, schema, &contract);
+            assert!(wrong.is_empty(), "POST {path} {code}: {wrong:?}\n{value:#}");
+            value
+        }
+    };
+    let names = |found: &Value| -> Vec<String> {
+        found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}@{}",
+                    m["agent"].as_str().unwrap(),
+                    m["version"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    let ask = format!("ask@{version}");
+    let drafted = |name: &str| store.draft(name).unwrap().is_some();
+
+    // The matches of a goal: exact, ambiguous or missing, with the evidence of each.
+    let matches = "/api/factory/matches";
+    let goal = "Answers the question first, in a few sentences. Cites the file and line, \
+                or the section, behind every claim";
+    let exact = call(matches, json!({ "goal": goal }), 200).await;
+    assert_eq!(exact["outcome"], "exact", "{exact:#}");
+    assert_eq!(
+        exact["picked"],
+        json!({ "agent": "ask", "version": &version })
+    );
+    assert_eq!(exact["matches"][0]["standing"], "usable");
+    assert_eq!(exact["matches"][0]["evidence"]["evaluation"], evaluation.id);
+    assert_eq!(exact["matches"][0]["evidence"]["here"], true);
+    assert!(
+        exact["offer"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("use agent=ask@{version}")),
+        "{exact:#}"
+    );
+    let partly = call(
+        matches,
+        json!({ "goal": goal, "needs": ["access:full"] }),
+        200,
+    )
+    .await;
+    assert_eq!(partly["outcome"], "ambiguous", "{partly:#}");
+    assert!(partly.get("picked").is_none(), "{partly:#}");
+    assert_eq!(names(&partly), [ask.as_str()]);
+    assert_eq!(
+        partly["matches"][0]["gaps"][0]["why"],
+        "it asks for read-only access, less than full access"
+    );
+    let none = call(
+        matches,
+        json!({ "goal": "Triage support tickets by urgency" }),
+        200,
+    )
+    .await;
+    assert_eq!(none["outcome"], "missing", "{none:#}");
+    assert_eq!(none["matches"], json!([]));
+    let refused = call(matches, json!({ "goal": "", "needs": [] }), 400).await;
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("say what the agent should do"),
+        "{refused}"
+    );
+    call(matches, json!({ "needs": ["access:root"] }), 400).await;
+
+    // A new researcher: ask already is one, so it is offered for reuse and nothing is drafted.
+    let drafts = "/api/factory/drafts";
+    let offered = call(
+        drafts,
+        json!({ "template": "researcher", "name": "ask2" }),
+        200,
+    )
+    .await;
+    assert_eq!(offered["outcome"], "exact", "{offered:#}");
+    assert_eq!(offered["picked"]["agent"], "ask");
+    assert!(
+        !drafted("ask2"),
+        "nothing is drafted while a match is offered"
+    );
+
+    // With words ask doesn't say, it is a candidate to choose from; the model isn't asked.
+    let candidates = call(
+        drafts,
+        json!({
+            "template": "researcher",
+            "description": "Answer in French",
+            "name": "ask-fr",
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(candidates["outcome"], "ambiguous", "{candidates:#}");
+    assert_eq!(names(&candidates), [ask.as_str()]);
+    assert!(
+        !candidates["matches"][0]["gaps"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!drafted("ask-fr"));
+
+    // Nothing here triages support requests: drafted at once.
+    let triage = call(
+        drafts,
+        json!({ "template": "support-triage", "name": "triage" }),
+        201,
+    )
+    .await;
+    assert_eq!(triage["blueprint"]["name"], "triage");
+    assert!(drafted("triage"));
+
+    // A variant on purpose is drafted even though ask fits.
+    let variant = call(
+        drafts,
+        json!({ "template": "researcher", "name": "ask2", "variant": true }),
+        201,
+    )
+    .await;
+    assert_eq!(variant["blueprint"]["name"], "ask2");
+    assert_eq!(variant["provenance"]["template"], "researcher");
+    assert!(drafted("ask2"));
     agent.shutdown().await;
 }
 
