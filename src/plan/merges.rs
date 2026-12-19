@@ -3287,8 +3287,9 @@ impl BatchLead {
         }
         let line = repo_line(host, slug);
         let (_turn, _) = self.unless_stopped(line.turn(0)).await?;
-        // Where the base branch should be: where the batch was built, then where each of its
-        // own merges left it (#3115).
+        // Where the base branch should be: where the batch was built, then the commit each of
+        // its own merges made there, never a read of the base someone else may have moved
+        // meanwhile (#3115).
         let mut expected = base_head;
         for (index, (member, id)) in batch.members.iter().zip(&ids).enumerate() {
             if self.keep(Stage::Merging)?.is_err() || !self.may_merge(creds) {
@@ -3298,9 +3299,19 @@ impl BatchLead {
                 MemberMerge::Done(Done::Merged) => {
                     line.merged();
                     merge_queue::batch_merged(&self.path, batch, member, id, Done::Merged)?;
-                    expected = self
-                        .unless_stopped(creds.branch_head(slug, &base))
-                        .await??;
+                    let ready = member_ready(member);
+                    let made = creds.pull_merge_commit(slug, &ready);
+                    let Some(made) = self.unless_stopped(made).await?? else {
+                        eprintln!(
+                            "{} didn't say which commit #{} of {slug} merged as; batch {} \
+                             stops and is made again",
+                            creds.host_name(),
+                            member.number,
+                            batch.n
+                        );
+                        return Ok(BatchEnd::default());
+                    };
+                    expected = made;
                 }
                 // Merged by someone else, maybe at another head: the others are tested again.
                 MemberMerge::Done(done) => {
@@ -3369,8 +3380,8 @@ impl BatchLead {
     /// Merges a member at the head CI tested on the batch, trying again when its host's
     /// refusal passes (as [`MergeFor::merge`] does): what happened. Before each try, the first
     /// and each after a retry's wait, it reads base branch `base` again: once it is no longer
-    /// at `expected`, where the batch's own merges left it, someone else moved it, and the
-    /// member isn't merged (#3115).
+    /// at `expected`, where the batch was built or the commit its own last merge made, someone
+    /// else moved it, and the member isn't merged (#3115).
     async fn merge(
         &self,
         creds: &dyn MergeHost,

@@ -1349,10 +1349,11 @@ main in through GitHub (worker is gone); it keeps its place**) and merges once C
 that head. It never merges ahead of a pull request that keeps its place, nor on CI from
 before main moved. With the queue off it merges as soon as its CI passed, as before.
 
-A batch reads the base again before each member's merge and before each retry. If someone
-else moved it, for example by merging a pull request by hand between two members, the batch
-stops without merging the next member and is made again on the new base, so it never merges
-a combination CI didn't test.
+A batch reads the base again before each member's merge and before each retry, and compares
+it with the commit the batch's own last merge made (as GitHub or Azure DevOps reports it). If
+someone else moved it, for example by merging a pull request by hand right after one member's
+merge, the batch stops without merging the next member and is made again on the new base, so
+it never merges a combination CI didn't test.
 
 GitHub's merge API pins only the head (`sha`), not the base. So only branch protection's
 **Require branches to be up to date before merging** (a branch protection rule or a ruleset)

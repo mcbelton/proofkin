@@ -4109,9 +4109,10 @@ whose head doesn't hold the latest main, which makes the check atomic (#3115).
   at a time. A pull request that conflicts with main or with those before it in the batch
   takes its turn alone (below), and so does one GitHub refuses to merge, with those after
   it; if a member's head changes or it leaves the queue, the batch stops and the others are
-  tested again. The boss reads main again before each member's merge and each retry: if
-  someone else moved it, for example a merge by hand between two members, the batch stops
-  without merging the next one and is made again on the new main (#3115).
+  tested again. The boss reads main again before each member's merge and each retry, and
+  compares it with the commit the batch's own last merge made: if someone else moved it, for
+  example a merge by hand right after one member's merge, the batch stops without merging
+  the next one and is made again on the new main (#3115).
 - **A failing batch is split.** If CI fails on a batch, the boss tests its first half, then
   single pull requests, to find the one that breaks it: the others merge, and the one left
   takes its turn alone, with main merged in and CI on the merge. When CI fails there, it

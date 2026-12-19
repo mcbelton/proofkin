@@ -1940,6 +1940,23 @@ impl MergeHost for AzureRepos {
         Ok(PullState::Merged { by_boss })
     }
 
+    /// Once the pull request completed, the commit its completion pushed to the target branch.
+    async fn pull_merge_commit(
+        &self,
+        _slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<String>> {
+        let pr = self.show(ready.number).await?;
+        if state_of(&pr) != Some("MERGED") {
+            return Ok(None);
+        }
+        let commit = pr["lastMergeCommit"]["commitId"]
+            .as_str()
+            .filter(|commit| !commit.is_empty())
+            .context("Azure DevOps didn't say which commit the pull request completed as")?;
+        Ok(Some(commit.to_owned()))
+    }
+
     /// Completes the pull request at its ready head, with the first merge type its target
     /// branch's merge strategy policy allows (#2496, see [`MergeRules::azure_merge`]), a
     /// merge commit without one, and never bypassing a policy: Azure DevOps refuses when its

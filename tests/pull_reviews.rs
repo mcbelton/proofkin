@@ -5016,10 +5016,12 @@ fn a_batch_of_three_ready_pull_requests_merges_all_in_order_after_one_ci_run() {
     );
 }
 
-/// Issue #3115: someone merges into main by hand after the batch merged its first member. The
-/// boss reads main again before the next member's merge, so it doesn't merge the second
-/// member on CI that never saw that commit: the batch stops, and the boss makes it again on
-/// the new main with the two left, and merges them once CI passed there.
+/// Issue #3115: someone merges into main by hand right after the batch merged its first member,
+/// before the boss reads main again. The boss compares main, before the next member's merge,
+/// with the commit its own merge made, not with a read of main that already has the hand
+/// merge, so it doesn't merge the second member on CI that never saw that commit: the batch
+/// stops, and the boss makes it again on the new main with the two left, and merges them once
+/// CI passed there.
 #[test]
 fn a_batch_whose_base_moves_by_hand_between_members_stops_and_is_made_again() {
     with_fake_gh(

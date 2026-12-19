@@ -106,6 +106,23 @@ const realMerge = (pinned, number) => {
   assert.equal(git("merge", "-q", "--no-ff", "--no-edit", "-m", `Merge pull request #${number}`, pinned).status, 0);
   assert.equal(git("push", "-q", "origin", "HEAD:refs/heads/main").status, 0);
 };
+const mainHead = () => execFileSync("git", ["--git-dir", state.origin, "rev-parse", "main"],
+  { encoding: "utf8" }).trim();
+// With `state.mainMovesAfterBatchMerge` (a pull request's number), someone merges a commit into
+// main by hand right after that pull request's merge, before the boss reads main again: between
+// two members of a batch (#3115).
+const moveMainByHand = () => {
+  const from = mainHead();
+  const work = fs.mkdtempSync(path.join(__dirname, "hand-"));
+  execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", "--branch", "main", state.origin, work]);
+  const git = (...more) => spawnSync("git", ["-C", work, "-c", "user.name=someone",
+    "-c", "user.email=someone@example.com", ...more], { encoding: "utf8" });
+  fs.writeFileSync(path.join(work, "by-hand.txt"), "Merged by hand");
+  assert.equal(git("add", "--", "by-hand.txt").status, 0);
+  assert.equal(git("commit", "-qm", "Merged by hand").status, 0);
+  assert.equal(git("push", "-q", "origin", "HEAD:refs/heads/main").status, 0);
+  record({ op: "MainMovedByHand", variables: { from, to: git("rev-parse", "HEAD").stdout.trim() } });
+};
 
 if (args[0] === "pr") {
   if (args[1] === "merge") {
@@ -134,6 +151,8 @@ if (args[0] === "pr") {
       }
       if (state.realMerges) realMerge(pinned, number);
       record({ op: "Merged", variables: { head: pinned, number } });
+      record({ op: "MergeCommit", variables: { number, commit: mainHead() } });
+      if (state.mainMovesAfterBatchMerge === number) moveMainByHand();
       process.exit(0);
     }
     assert.equal(pullState(prior), "OPEN");
@@ -149,6 +168,7 @@ if (args[0] === "pr") {
     }
     if (state.realMerges) realMerge(pinned, 7);
     record({ op: "Merged", variables: { head: pinned } });
+    record({ op: "MergeCommit", variables: { commit: mainHead() } });
     // With `bossMergeAnswerAfter`, GitHub answers the merge only once the test writes that file
     // beside the log, so the step's agent sees the merge first (#1878). A test that fails before
     // writing it leaves no call behind: it answers after 2 minutes.
@@ -599,23 +619,6 @@ if (repoEndpoint) {
     assert.equal(method, "GET");
     const sha = branchHead(match[1]);
     if (!sha) refuse(404, "Not Found");
-    // With `state.mainMovesAfterBatchMerge` (a pull request's number), someone merges a commit
-    // into main by hand right after the boss's first read of main once that pull request merged:
-    // between two members of a batch (#3115). The boss reads main as it was.
-    const moves = match[1] === "main" && state.mainMovesAfterBatchMerge !== undefined
-      && otherMerged(state.mainMovesAfterBatchMerge)
-      && !prior.some((call) => call.op === "MainMovedByHand");
-    if (moves) {
-      const work = fs.mkdtempSync(path.join(__dirname, "hand-"));
-      execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", "--branch", "main", state.origin, work]);
-      const git = (...more) => spawnSync("git", ["-C", work, "-c", "user.name=someone",
-        "-c", "user.email=someone@example.com", ...more], { encoding: "utf8" });
-      fs.writeFileSync(path.join(work, "by-hand.txt"), "Merged by hand");
-      assert.equal(git("add", "--", "by-hand.txt").status, 0);
-      assert.equal(git("commit", "-qm", "Merged by hand").status, 0);
-      assert.equal(git("push", "-q", "origin", "HEAD:refs/heads/main").status, 0);
-      record({ op: "MainMovedByHand", variables: { from: sha, to: git("rev-parse", "HEAD").stdout.trim() } });
-    }
     reply({ ref: `refs/heads/${match[1]}`, object: { sha, type: "commit" } });
   }
   if (repoEndpoint === "repos/acme/app/git/refs") {
@@ -806,6 +809,18 @@ switch (op) {
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
       headRefName: state.branch, headRefOid: oid,
       isCrossRepository: false } } });
+    break;
+  }
+  // The commit a pull request the boss merged left main at (#3115).
+  case "MergedPullRequest": {
+    assert.ok(boss);
+    const n = variables.number;
+    const number = n === 7 ? undefined : n;
+    assert.ok(n === 7 || other(n), `unexpected pull request #${n}`);
+    const merged = n === 7 ? pullState(prior) === "MERGED" : otherMerged(n);
+    const made = prior.findLast((c) => c.op === "MergeCommit" && c.variables.number === number);
+    data({ repository: { pullRequest: { state: merged ? "MERGED" : "OPEN",
+      mergeCommit: merged ? { oid: made?.variables.commit ?? mainHead() } : null } } });
     break;
   }
   case "PullRequestDeclineRevision": {

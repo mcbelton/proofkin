@@ -3064,6 +3064,16 @@ pub(crate) trait MergeHost: Send + Sync {
         ready: &ReadyPullRequest,
     ) -> Result<crate::github::PullState>;
 
+    /// The commit the merge of `ready` left its base branch at (its merge commit, the squash
+    /// commit or the last rebased commit), once it merged; `None` while it isn't merged. A
+    /// batch takes where the base should be from it, not from a read of the base that someone
+    /// else's merge may already have moved (#3115).
+    async fn pull_merge_commit(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<String>>;
+
     /// Merges `ready` (ID `id`) at its ready head, or adds it to its base branch's merge queue,
     /// as the base branch's rules allow (#2496). A refusal, or no answer, is a
     /// [`crate::github::MergeRefusal`].
@@ -3236,6 +3246,15 @@ impl MergeHost for GithubCredentials {
         ready: &ReadyPullRequest,
     ) -> Result<crate::github::PullState> {
         self.plan_pull_state(slug, ready).await
+    }
+
+    async fn pull_merge_commit(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<String>> {
+        let api = crate::tracker::GhApi::new(self.clone());
+        merge_commit(&api, slug, ready.number).await
     }
 
     async fn merge(
