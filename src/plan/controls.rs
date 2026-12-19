@@ -130,6 +130,11 @@ pub struct RunHolds {
     /// The whole plan's pause (see [`Paused::plan`]): a paused plan doesn't merge either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Pause>,
+    /// The `.proofkin/` changes its owner approved with Merge as owner (see
+    /// [`Paused::owner_merges`], #3040), kept as the run's evidence of who approved which
+    /// change. A run that resumes it doesn't take them over: its owner approves again there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owner_merges: BTreeMap<String, OwnerMergeApproval>,
 }
 
 impl RunHolds {
@@ -141,6 +146,7 @@ impl RunHolds {
             steps: paused.steps.clone(),
             planned: paused.planned_holds.clone(),
             plan: paused.plan.clone(),
+            owner_merges: paused.owner_merges.clone(),
         }
     }
 
@@ -256,6 +262,23 @@ pub struct Paused {
     /// is open; a new break holds them again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub merged_anyway: BTreeMap<String, u64>,
+    /// Pull request steps whose `.proofkin/` change its owner approved with Merge as owner
+    /// (#3040): the boss merges such a step's pull request in its turn while what it changes
+    /// in `.proofkin/` hashes the same, and drops the approval once it doesn't.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owner_merges: BTreeMap<String, OwnerMergeApproval>,
+}
+
+/// Its owner's approval of the `.proofkin/` change of a pull request step (see
+/// [`Paused::owner_merges`]): who, when, the head and files their card showed, and the hash of
+/// the change they approved, which alone the boss matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerMergeApproval {
+    pub by: String,
+    pub at: u64,
+    pub head: String,
+    pub files: Vec<String>,
+    pub diff_hash: String,
 }
 
 /// That pull request `pull` (its URL) was told its merge is held, or released.
@@ -292,6 +315,7 @@ impl Paused {
             && self.merge_told.is_empty()
             && self.merge_retries.is_empty()
             && self.merged_anyway.is_empty()
+            && self.owner_merges.is_empty()
             && self.met.is_empty()
             && self.not_overlaps.is_empty()
     }
@@ -479,6 +503,34 @@ impl RunPauses {
     /// The issue of a failing main whose merge hold step `id`'s owner released it from.
     pub fn merged_anyway(&self, id: &str) -> Option<u64> {
         self.tx.borrow().merged_anyway.get(id).copied()
+    }
+
+    /// Notes its owner's approval of step `id`'s `.proofkin/` change (#3040, Merge as owner);
+    /// false if they approved that change already.
+    pub fn approve_owner_merge(&self, id: &str, approval: OwnerMergeApproval) -> bool {
+        self.change(|p| {
+            let same = p
+                .owner_merges
+                .get(id)
+                .is_some_and(|kept| kept.diff_hash == approval.diff_hash);
+            if !same {
+                p.owner_merges.insert(id.to_owned(), approval);
+            }
+            !same
+        })
+    }
+
+    /// Its owner's approval of step `id`'s `.proofkin/` change, if any.
+    pub fn owner_merge(&self, id: &str) -> Option<OwnerMergeApproval> {
+        self.tx.borrow().owner_merges.get(id).cloned()
+    }
+
+    /// Drops its owner's approval of step `id`'s `.proofkin/` change, which no longer is what
+    /// the pull request changes there: what was dropped.
+    pub(crate) fn drop_owner_merge(&self, id: &str) -> Option<OwnerMergeApproval> {
+        let dropped = self.owner_merge(id)?;
+        self.change(|p| p.owner_merges.remove(id).is_some())
+            .then_some(dropped)
     }
 
     /// Holds step `id`'s merge for its plan's `merge=hold`, once per run: false if it was
@@ -1420,6 +1472,7 @@ mod tests {
                 steps: BTreeMap::new(),
                 planned: ["ship".to_owned()].into(),
                 plan: None,
+                owner_merges: BTreeMap::new(),
             })
         );
         assert_eq!(RunHolds::audited(&path, "run-2", &BTreeMap::new()), None);

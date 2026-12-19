@@ -842,12 +842,28 @@ impl GithubCredentials {
         slug: &str,
         ready: &ReadyPullRequest,
     ) -> Result<Vec<String>> {
+        let files = self.plan_pull_files(host, slug, ready).await?;
+        Ok(files
+            .into_iter()
+            .flat_map(|file| std::iter::once(file.filename).chain(file.previous_filename))
+            .collect())
+    }
+
+    /// The files pull request `ready` changes at its ready head, as [`Self::plan_pull_paths`]
+    /// reads them, with how each changed, its blob ID and its patch where GitHub gives them
+    /// (#3040).
+    pub(crate) async fn plan_pull_files(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<crate::pulls::ChangedFile>> {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
         }
         self.plan_pull_at_head(slug, ready).await?;
         let api = GhApi::new(self.clone());
-        let mut paths = Vec::new();
+        let mut changed = Vec::new();
         for page in 1..=30 {
             let endpoint = format!(
                 "repos/{slug}/pulls/{}/files?per_page=100&page={page}",
@@ -861,12 +877,18 @@ impl GithubCredentials {
                 let path = file["filename"]
                     .as_str()
                     .context("GitHub didn't name a file the pull request changes")?;
-                paths.push(path.to_owned());
-                paths.extend(file["previous_filename"].as_str().map(str::to_owned));
+                let text = |key: &str| file[key].as_str().map(str::to_owned);
+                changed.push(crate::pulls::ChangedFile {
+                    filename: path.to_owned(),
+                    previous_filename: text("previous_filename"),
+                    status: text("status"),
+                    sha: text("sha"),
+                    patch: text("patch"),
+                });
             }
             if files.len() < 100 {
                 self.plan_pull_at_head(slug, ready).await?;
-                return Ok(paths);
+                return Ok(changed);
             }
         }
         bail!("GitHub lists only the first 3,000 files a pull request changes")

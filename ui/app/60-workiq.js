@@ -1800,6 +1800,13 @@ function auditItem(e) {
       el("span", { class: "task-title", text: e.fix_main_text ?? `Fix main first: ${e.repo}#${e.issue} ${e.fix_main}` }),
       el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
   }
+  // Not a task: the owner approved a step's .proofkin/ change to merge as owner, or the boss
+  // dropped that approval when the change differed (#3040).
+  if (e.owner_merge) {
+    return el("li", { class: "audit-item" },
+      el("span", { class: "task-title", text: e.owner_merge_text ?? `Merge as owner: step ${e.step} ${e.owner_merge}` }),
+      el("div", { class: "task-meta", text: stamp(e.ts_ms) }));
+  }
   // Not a task: the Inbox looked at GitHub or Azure DevOps with the owner's account (#2192),
   // never saying what it read.
   if (e.inbox_call) {

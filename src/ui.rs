@@ -139,9 +139,9 @@ use ops::{
 use peers::{ConfirmAsYou, allow_peer, change_peer, ignore_peer, remove_peer, trust_edit_error};
 use plan_controls::{
     add_wait_route, change_merge_freeze_setting, hold_pull_request, hold_step_route,
-    merge_anyway_pull_request, merge_freeze_setting, merge_pull_request, move_peer_steps_route,
-    move_plan_steps_route, move_step_route, moved_target, not_overlap_route, pause_plan,
-    pause_plan_route, pause_step_route, pull_request_approvals, release_pull_request,
+    merge_anyway_pull_request, merge_as_owner_route, merge_freeze_setting, merge_pull_request,
+    move_peer_steps_route, move_plan_steps_route, move_step_route, moved_target, not_overlap_route,
+    pause_plan, pause_plan_route, pause_step_route, pull_request_approvals, release_pull_request,
     release_step_route, resume_plan_route, resume_step_route, show_moves, show_pauses,
     step_so_far_route, stop_waiting_route,
 };
@@ -2577,6 +2577,10 @@ async fn start_inner(
             post(resume_step_route),
         )
         .route("/api/plans/{id}/steps/{step}/hold", post(hold_step_route))
+        .route(
+            "/api/plans/{id}/steps/{step}/merge-as-owner",
+            post(merge_as_owner_route),
+        )
         .route(
             "/api/plans/{id}/steps/{step}/images",
             put(plan_images::put_step_images).layer(message_limit()),

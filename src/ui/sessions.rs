@@ -137,6 +137,16 @@ impl Auth {
         Ok(())
     }
 
+    /// The GitHub account the session whose hash is `hash` signed in with: none for the
+    /// link's, or a session that ended.
+    fn github_login(&self, hash: &str) -> Result<Option<String>> {
+        Ok(load(&self.path)?
+            .into_iter()
+            .find(|entry| same_secret(hash, &entry.sha256))
+            .and_then(|entry| entry.github)
+            .map(|github| github.login))
+    }
+
     /// Ends every session `ends` picks, at once: their next request is refused, and their
     /// open live streams close. The names of the devices ended that [`Self::devices`] listed:
     /// an expired session it picks goes too, but isn't named.
@@ -451,6 +461,23 @@ pub(super) struct TokenQuery {
 /// request with the agent's link has none.
 #[derive(Clone)]
 pub(super) struct Caller(String);
+
+/// The GitHub account a request signed in with, through a GitHub sign-in's session at an
+/// allowed host, by the `caller` it carries (see [`Caller`]): none for the agent's link, or a
+/// session the link made.
+pub(super) async fn github_login_of(
+    s: &Shared,
+    caller: Option<Caller>,
+) -> Result<Option<String>, ApiError> {
+    let Some(Caller(hash)) = caller else {
+        return Ok(None);
+    };
+    let auth = s.auth.clone();
+    tokio::task::spawn_blocking(move || auth.github_login(&hash))
+        .await
+        .map_err(internal)?
+        .map_err(internal)
+}
 
 /// The current link or a live session, as a bearer or in EventSource's query. At an allowed
 /// host that needs a GitHub sign-in, only a live session from one there by an account the

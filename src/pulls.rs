@@ -3070,6 +3070,19 @@ pub(crate) enum BatchCi {
     Missing(String),
 }
 
+/// A file a ready pull request changes, as its repository's host lists it (see
+/// [`MergeHost::changed_files`]): its path, a renamed file's old path, and where the host
+/// gives them, how it changed (`added`, `modified`, `removed`, `renamed`…), its new content's
+/// blob ID and its patch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ChangedFile {
+    pub(crate) filename: String,
+    pub(crate) previous_filename: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) sha: Option<String>,
+    pub(crate) patch: Option<String>,
+}
+
 /// Where the boss merges a pull request step's pull request for its owner (see
 /// [`merge_host`]): GitHub through gh with the account the owner connected the repository to,
 /// else their GitHub account, or Azure Repos through az with the account the owner connected
@@ -3169,6 +3182,26 @@ pub(crate) trait MergeHost: Send + Sync {
         slug: &str,
         ready: &ReadyPullRequest,
     ) -> Result<Vec<String>>;
+
+    /// The files the ready pull request `ready` of repository `slug` on `host` changes at its
+    /// ready head, with how each changed where the host says (#3040): its owner approves a
+    /// change to `.proofkin/` by what these show. By default [`Self::changed_paths`], each path
+    /// on its own, with no patch.
+    async fn changed_files(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<ChangedFile>> {
+        let paths = self.changed_paths(host, slug, ready).await?;
+        Ok(paths
+            .into_iter()
+            .map(|filename| ChangedFile {
+                filename,
+                ..ChangedFile::default()
+            })
+            .collect())
+    }
 
     /// Comments on the pull request with ID `id`.
     async fn comment(&self, id: &str, body: &str) -> Result<()>;
@@ -3348,6 +3381,15 @@ impl MergeHost for GithubCredentials {
         ready: &ReadyPullRequest,
     ) -> Result<Vec<String>> {
         self.plan_pull_paths(host, slug, ready).await
+    }
+
+    async fn changed_files(
+        &self,
+        host: &str,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Vec<ChangedFile>> {
+        self.plan_pull_files(host, slug, ready).await
     }
 
     async fn comment(&self, id: &str, body: &str) -> Result<()> {

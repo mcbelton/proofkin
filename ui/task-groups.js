@@ -49,13 +49,15 @@ const TASK_GROUP_PRIORITIES = ["urgent", "high", "normal", "low"];
 const taskGroupGoing = (s) => s.status === "running" || s.status === "waiting";
 
 /** Whether step or task `s`, still going, waits for its owner: paused (by its owner, or by its
- * peer), its merge held, a sign-off or question for the owner, or its plan's start held by a
- * wait that failed or an overlap. */
+ * peer), its merge held, a sign-off or question for the owner, a .proofkin/ change for the owner
+ * to approve, or its plan's start held by a wait that failed or an overlap. */
 function taskGroupWaitsForYou(s) {
   if (!taskGroupGoing(s)) return false;
   if (s.paused?.step || s.paused?.plan || s.paused?.merge) return true;
   if (s.status === "waiting" && s.progress?.phase === "peer_paused") return true;
   if (s.approval_wait?.kind === "answer" && s.approval_wait.owner) return true;
+  // A .proofkin/ change left to its owner to approve: Merge as owner… on its card (#3040).
+  if (s.status === "running" && s.progress?.owner_merge && !s.progress.owner_merge.approved) return true;
   return (s.paused?.waits ?? []).some((w) => w.blocked || w.files?.length);
 }
 

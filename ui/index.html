@@ -2051,6 +2051,19 @@
     </div>
   </dialog>
 
+  <dialog id="owner-merge-dialog" role="alertdialog" aria-labelledby="owner-merge-h" aria-describedby="owner-merge-body owner-merge-files owner-merge-then">
+    <div class="dialog-body">
+      <h2 id="owner-merge-h">Merge as its owner?</h2>
+      <p id="owner-merge-body">Confirming approves this .proofkin/ change, as its card shows it, to:</p>
+      <ul class="owner-merge-files" id="owner-merge-files"></ul>
+      <p id="owner-merge-then">The pull request then merges through the merge queue like any other. An update that leaves this .proofkin/ change as it is keeps your approval; if the change differs, the boss drops your approval, and its card shows the new change and asks you again.</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="owner-merge-cancel">Cancel</button>
+        <button type="button" class="btn primary" id="owner-merge-ok">Merge as owner</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="tools-dialog" class="wide tall" aria-labelledby="tools-dialog-h">
     <div class="dialog-body">
       <div class="card-head">

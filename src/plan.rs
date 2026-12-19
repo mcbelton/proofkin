@@ -97,6 +97,7 @@ pub mod merge_queue;
 mod merges;
 mod network;
 mod os_runs;
+mod owner_merge;
 mod parsing;
 mod peer_approvals;
 mod peer_reviews;
@@ -124,9 +125,9 @@ pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{admits_step, work_folders, work_repo, work_repos};
 pub(crate) use controls::cancellation_text;
 pub use controls::{
-    HoldTold, MoveAfter, MoveAsk, Moves, Pause, Paused, RunCancellation, RunHolds, RunMoves,
-    RunPauses, StepMoved, StepStopped, control_reason, freeze_merges, move_refusal,
-    parse_move_target,
+    HoldTold, MoveAfter, MoveAsk, Moves, OwnerMergeApproval, Pause, Paused, RunCancellation,
+    RunHolds, RunMoves, RunPauses, StepMoved, StepStopped, control_reason, freeze_merges,
+    move_refusal, parse_move_target,
 };
 pub use estimate::{Estimate, StepEstimate, estimate};
 pub(crate) use fan_in::applied;

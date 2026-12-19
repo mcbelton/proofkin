@@ -1968,6 +1968,11 @@ pub struct Progress {
     /// boss.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_owner: bool,
+    /// For a ready pull request step whose merge the boss left to its owner because it changes
+    /// `.proofkin/` (#3040): that change, which its owner may approve with Merge as owner, and
+    /// whether they did. Set by the boss. Boxed, as `usual`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_merge: Option<Box<OwnerMerge>>,
     /// When the boss received this text (Unix milliseconds, its clock): what the step does
     /// now has gone on since. Set by the boss (see [`crate::check_history::CheckHistory::time`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2000,6 +2005,28 @@ pub struct Progress {
     /// whose text a requester that doesn't keep logs shows or counts once more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_only: bool,
+}
+
+/// The `.proofkin/` change of a ready pull request whose merge the boss left to its owner
+/// (see [`Progress::owner_merge`]): the files, what changed in them and that change's hash.
+/// Its owner approves this hash, never a head: the approval holds while what the pull request
+/// changes in `.proofkin/` stays the same, as when main is merged in, and goes once it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerMerge {
+    /// The ready head the boss read it at.
+    pub head: String,
+    /// The paths in `.proofkin/` it changes, a renamed file's old path too.
+    pub files: Vec<String>,
+    /// What changed in them, as the repository's host gives it, cut to a size a card shows.
+    pub diff: String,
+    /// The SHA-256 of the whole change in `.proofkin/`, in hex.
+    pub diff_hash: String,
+    /// Its owner approved this change: the boss merges it in its turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approved: bool,
+    /// Who approved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// How much of its `timeout=` a step has used (see [`Progress::timeout`]).

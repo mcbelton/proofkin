@@ -597,6 +597,7 @@ pub enum AuditRecord {
     ChatToolAction(Box<ChatToolActionRecord>),
     PeerName(Box<PeerNameRecord>),
     FixMain(FixMainRecord),
+    OwnerMerge(Box<OwnerMergeRecord>),
     InboxCall(Box<InboxCallRecord>),
     ChatMemory(Box<ChatMemoryRecord>),
     InboxRun(Box<InboxRunRecord>),
@@ -750,6 +751,54 @@ impl FixMainRecord {
             FixMainEvent::Resolved => format!(
                 "{issue} is fixed by {plan} and main is green again: the boss closed the step \
                  issues earlier runs left open, and the issue"
+            ),
+        }
+    }
+}
+
+/// A pull request step's `.proofkin/` change whose merge the boss left to its owner (#3040):
+/// the owner approved it with Merge as owner, and the boss merges it through the merge queue;
+/// or the boss dropped that approval because the change in `.proofkin/` differed at a later
+/// head. With the files and the hash of the change approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerMergeRecord {
+    pub ts_ms: u64,
+    pub owner_merge: OwnerMergeEvent,
+    /// Who approved it: "you" on this computer, or the owner's GitHub account.
+    pub by: String,
+    pub run: String,
+    pub step: String,
+    /// The pull request's URL, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<String>,
+    /// The head approved, and the files in `.proofkin/` it changes.
+    pub head: String,
+    pub files: Vec<String>,
+    pub diff_hash: String,
+}
+
+/// What became of an owner's approval of a `.proofkin/` change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerMergeEvent {
+    Approved,
+    Dropped,
+}
+
+impl OwnerMergeRecord {
+    /// In words: "you approved the .proofkin/ change of step ship (.proofkin/x.md) to merge as
+    /// owner".
+    pub fn describe(&self) -> String {
+        let files = self.files.join(", ");
+        match self.owner_merge {
+            OwnerMergeEvent::Approved => format!(
+                "{} approved the .proofkin/ change of step {} ({files}) to merge as owner",
+                self.by, self.step
+            ),
+            OwnerMergeEvent::Dropped => format!(
+                "The boss dropped {}'s approval of the .proofkin/ change of step {} ({files}): \
+                 it changed since",
+                self.by, self.step
             ),
         }
     }
@@ -1554,6 +1603,15 @@ impl AuditLog {
 
     /// Notes what the boss did of its own with a `P0` issue (see [`FixMainRecord`]).
     pub fn record_fix_main(&self, mut record: FixMainRecord) {
+        record.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.append(&record);
+    }
+
+    /// Notes an owner's approval of a `.proofkin/` change, or its drop (see
+    /// [`OwnerMergeRecord`]).
+    pub fn record_owner_merge(&self, mut record: OwnerMergeRecord) {
         record.ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);

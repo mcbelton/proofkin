@@ -1333,8 +1333,36 @@ changes, on GitHub or
 Azure DevOps, again within a minute when the host fails for a moment. When one is in
 `.proofkin/`, or it can't read them all, it leaves the merge to you: the step's card says *the
 boss left the merge to you: it changes .proofkin/, a change the boss never merges on its own*,
-naming the file, and the step waits for you. Merge it, close it, or use **Try the merge again**
-to have the boss merge it anyway.
+naming the file, and the step waits for you. Merge it, close it, or approve its change with
+**Merge as owner…** (below) to have the boss merge it. **Try the merge again** has the boss read
+the files again: it helps when a read failed, but a `.proofkin/` change still waits for you.
+
+**Merge as owner** (#3040). The card of a step whose merge the boss left to you for a
+`.proofkin/` change also shows that change: the files in `.proofkin/` the pull request changes
+(added, changed, deleted, or moved in or out) and their diff, as the host gives it (a long one
+is cut on the card; the pull request has all of it). The run shows under **Needs you** until
+you approve it. **Merge as owner…** asks first, naming the files, then approves that change:
+the note goes, and the pull request joins its merge queue and merges in its turn, after the
+checks every other pull request gets. Each time the pull request's branch updates (a new head,
+or main merged in), the boss reads its `.proofkin/` change again. While it is the same change,
+your approval stands and the merge goes on without asking you again. When it differs, the boss
+drops your approval, records that, leaves the merge to you again, and the card shows the new
+change. A file the host shows no patch or blob ID for counts as changed at each new head.
+
+- Only you approve it: from this computer, or signed in at an allowed host with the profile's
+  own GitHub account. A request signed in with another GitHub account, with the link alone at
+  an allowed host, or from the stand-in gets `403`. The web UI asks
+  `POST /api/plans/{id}/steps/{step}/merge-as-owner` with the files and `diff_hash` its card
+  shows: `409` when the boss hasn't left such a change to you, or when it differs from the one
+  sent (look at it again). Approving the same change again changes nothing.
+- The approval is kept with the run (with who, when, the head, the files and the change's
+  hash), so a restart of the boss keeps it, and the audit log records it (kind
+  `owner_merge`) and any drop. A run resumed from this one asks again.
+- The boss never merges a `.proofkin/` change without a matching approval: **Try the merge
+  again** doesn't skip the `.proofkin/` check.
+
+**Merge as owner…** asks first and names the files: Cancel or Escape changes nothing. A
+confirmation drawn before the change differed is refused, and the card says why.
 
 **When GitHub refuses a merge** (#1132):
 

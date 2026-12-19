@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-OWNER-MERGE-CARD-3040",
+      "area": "ui",
+      "claim": "When the boss leaves a pull request step's .proofkin/ change to its owner, the step's card shows the files and the diff as plain text (never as HTML) and offers Merge as owner…, and the plan counts under Needs you. Merge as owner… names the files and asks first: Cancel and Escape send nothing, and OK posts the files and the diff's hash to /api/plans/{plan}/steps/{step}/merge-as-owner. A refusal shows on the card in the server's words until the diff changes; once approved, the card says the pull request waits its turn in the merge queue, and the plan no longer counts under Needs you for it.",
+      "tests": [
+        "ui::a_proofkin_change_left_to_its_owner_shows_its_diff_and_merges_as_owner_after_asking"
+      ]
+    }
+  ]
+}
