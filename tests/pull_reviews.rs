@@ -4349,6 +4349,215 @@ fn a_pull_request_checked_before_the_strict_queue_was_turned_on_joins_it_before_
     );
 }
 
+/// Issue #3115: under the strict merge queue, in a run resumed while the pull request's peer is
+/// gone, the boss watches it without its peer. Its CI passed, on a main that moved since, and
+/// another pull request is first in the queue. The boss doesn't merge it before that one: it
+/// waits in its place. In its turn it reads main again, finds the head behind, merges main in
+/// through GitHub and keeps its place while CI runs on the merge; it merges only that head,
+/// once its CI passed.
+#[test]
+fn a_pull_request_without_its_peer_merges_in_its_turn_and_only_on_ci_from_the_latest_main() {
+    with_fake_gh(
+        "a_pull_request_without_its_peer_merges_in_its_turn_and_only_on_ci_from_the_latest_main",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.save();
+            f.advance_main("other.txt", "Merged by someone else");
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run =
+                f.unattended_merge_plan(&["ship after impl pr @worker:app comments=off ci=off"]);
+            run.queue_says("2nd in the merge queue for acme/app, after #5")
+                .await;
+            run.says("ready to merge; waiting for its turn: 2nd in the merge queue for acme/app")
+                .await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss didn't merge it before #5"
+            );
+            assert!(f.calls("BossUpdateBranch").is_empty(), "not its turn yet");
+            assert_eq!(queued(&profile), [5, 7]);
+            unqueue_others(&profile, &["first"]);
+            run.queue_says(
+                "1st in the merge queue for acme/app: waiting for CI on the merge: the boss merged \
+                 main in through GitHub (worker is gone); it keeps its place. GitHub's Ready to \
+                 merge isn't enough: main moved since its CI ran",
+            )
+            .await;
+            // Read again right before its try, main had moved: no merge on the older CI.
+            assert_eq!(
+                f.calls("BossCompare"),
+                [json!({"head": f.signed, "behind": 1})]
+            );
+            let updates = f.calls("BossUpdateBranch");
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            let head = updates[0]["updated"].as_str().unwrap().to_owned();
+            assert_eq!(head, f.head());
+            // The boss looks again while CI runs on the merge, and doesn't merge meanwhile.
+            let looks = || f.calls("BossPullRequestState").len();
+            let before = looks();
+            wait_for("the boss to look again", || looks() >= before + 3).await;
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "the boss waits for CI on the merge"
+            );
+            assert_eq!(queued(&profile), [7], "it keeps its place");
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            let ship = run.finish().await;
+            let StepState::Done { output, .. } = &ship else {
+                panic!("{ship:?}");
+            };
+            assert!(
+                output.contains("merged by the boss: worker was gone"),
+                "{output}"
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            assert_eq!(
+                f.calls("BossCompare").last(),
+                Some(&json!({"head": head, "behind": 0}))
+            );
+            assert!(queued(&profile).is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3115: branch protection requires branches to be up to date, so GitHub reports the
+/// head of a pull request the boss watches without its peer `BEHIND` once main moved. Under
+/// the strict merge queue it still takes its turn: the boss merges main in through GitHub and
+/// merges the new head once its CI passed, rather than leaving it to a person.
+#[test]
+fn a_pull_request_without_its_peer_behind_under_branch_protection_is_brought_up_to_date_in_its_turn()
+ {
+    with_fake_gh(
+        "a_pull_request_without_its_peer_behind_under_branch_protection_is_brought_up_to_date_in_its_turn",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.state["requireUpToDate"] = json!(true);
+            f.save();
+            f.advance_main("other.txt", "Merged by someone else");
+            let run =
+                f.unattended_merge_plan(&["ship after impl pr @worker:app comments=off ci=off"]);
+            run.queue_says(
+                "1st in the merge queue for acme/app: waiting for CI on the merge: the boss merged \
+                 main in through GitHub (worker is gone); it keeps its place. GitHub's Ready to \
+                 merge isn't enough: main moved since its CI ran",
+            )
+            .await;
+            let updates = f.calls("BossUpdateBranch");
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            let head = updates[0]["updated"].as_str().unwrap().to_owned();
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            let ship = run.finish().await;
+            assert!(
+                matches!(&ship, StepState::Done { output, .. } if output.contains("merged by the boss")),
+                "{ship:?}"
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3115: under the strict merge queue, a pull request the boss watches without its peer
+/// gets its turn once the one before it merged, while GitHub computes its mergeability again.
+/// It keeps its place meanwhile, ahead of the one after it, and merges once GitHub reports it
+/// mergeable.
+#[test]
+fn a_pull_request_without_its_peer_keeps_its_place_while_github_computes_its_mergeability() {
+    with_fake_gh(
+        "a_pull_request_without_its_peer_keeps_its_place_while_github_computes_its_mergeability",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.save();
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            queue_other(&profile, 5, "first");
+            let run =
+                f.unattended_merge_plan(&["ship after impl pr @worker:app comments=off ci=off"]);
+            run.says("ready to merge; waiting for its turn: 2nd in the merge queue for acme/app")
+                .await;
+            queue_other(&profile, 9, "third");
+            assert_eq!(queued(&profile), [5, 7, 9]);
+            f.state["mergeableUnknown"] = json!(3);
+            f.save();
+            unqueue_others(&profile, &["first"]);
+            wait_for("GitHub to compute its mergeability again twice", || {
+                f.calls("MergeableUnknown").len() >= 2
+            })
+            .await;
+            assert_eq!(queued(&profile), [7, 9], "it keeps its place");
+            let ship = run.finish().await;
+            assert!(
+                matches!(&ship, StepState::Done { output, .. } if output.contains("merged by the boss")),
+                "{ship:?}"
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            assert_eq!(queued(&profile), [9]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3115: GitHub takes the boss's Update branch before it shows the pull request's new
+/// head, so the boss's next reads still find the old head ready, its CI passed. The boss waits
+/// for the new head in its place: it doesn't merge main in again, nor merge the old head, and
+/// merges the new head once its CI passed.
+#[test]
+fn a_pull_request_without_its_peer_waits_for_the_head_its_update_made() {
+    with_fake_gh(
+        "a_pull_request_without_its_peer_waits_for_the_head_its_update_made",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.state["updateLag"] = json!(true);
+            f.save();
+            f.advance_main("other.txt", "Merged by someone else");
+            let run =
+                f.unattended_merge_plan(&["ship after impl pr @worker:app comments=off ci=off"]);
+            wait_for("the boss to merge main in", || {
+                !f.calls("BossUpdateBranch").is_empty()
+            })
+            .await;
+            let looks = || f.calls("BossPullRequestState").len();
+            let before = looks();
+            wait_for("the boss to look again", || looks() >= before + 3).await;
+            let updates = f.calls("BossUpdateBranch");
+            assert_eq!(
+                updates.len(),
+                1,
+                "it doesn't merge main in again: {updates:?}"
+            );
+            assert!(
+                f.calls("MergeAttempt").is_empty(),
+                "nor merges the old head"
+            );
+            let head = updates[0]["updated"].as_str().unwrap().to_owned();
+            f.state["updateLag"] = json!(null);
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            let ship = run.finish().await;
+            assert!(
+                matches!(&ship, StepState::Done { output, .. } if output.contains("merged by the boss")),
+                "{ship:?}"
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Under the strict merge queue, its owner merged the pull request by hand with the boss's
 /// account after the boss's check, before the boss's first merge try. The boss finds it merged
 /// and doesn't record that merge as its own: no audit record, no comment.
@@ -4934,6 +5143,71 @@ fn a_batch_of_three_ready_pull_requests_merges_all_in_order_after_one_ci_run() {
             assert!(queued(&profile).is_empty());
             // The plan recorded its own merge as it records one it made alone.
             merge_recorded_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #3115: someone merges into main by hand right after the batch merged its first member,
+/// before the boss reads main again. The boss compares main, before the next member's merge,
+/// with the commit its own merge made, not with a read of main that already has the hand
+/// merge, so it doesn't merge the second member on CI that never saw that commit: the batch
+/// stops, and the boss makes it again on the new main with the two left, and merges them once
+/// CI passed there.
+#[test]
+fn a_batch_whose_base_moves_by_hand_between_members_stops_and_is_made_again() {
+    with_fake_gh(
+        "a_batch_whose_base_moves_by_hand_between_members_stops_and_is_made_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["realMerges"] = json!(true);
+            f.state["workflows"] = json!({ "ci.yml": BATCH_CI });
+            f.state["mainMovesAfterBatchMerge"] = json!(5);
+            f.merge_checks = ChecksWait {
+                every: Duration::from_millis(50),
+                up_to: TEST_WAIT,
+            };
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            let five = f.other_pull(5);
+            let nine = f.other_pull(9);
+            queue_other_ready(&profile, 5, "first", &five);
+            queue_other_ready(&profile, 9, "second", &nine);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            let moved = f.calls("MainMovedByHand");
+            assert_eq!(moved.len(), 1, "{moved:?}");
+            let by_hand = moved[0]["to"].as_str().unwrap().to_owned();
+            // The second member wasn't merged from the first batch: a second batch, built on
+            // main with the hand merge, tested the two left.
+            assert_eq!(
+                f.batches(),
+                BTreeMap::from([
+                    (
+                        "proofkin/queue/1".to_owned(),
+                        vec![five.clone(), nine.clone(), f.signed.clone()],
+                    ),
+                    (
+                        "proofkin/queue/2".to_owned(),
+                        vec![nine.clone(), f.signed.clone()],
+                    ),
+                ])
+            );
+            let built = f.calls("BatchBranch");
+            assert_eq!(built.len(), 2, "{built:?}");
+            assert_eq!(built[1]["sha"], by_hand.as_str());
+            assert_eq!(
+                f.calls("MergeAttempt"),
+                [
+                    json!({"head": five, "number": 5}),
+                    json!({"head": nine, "number": 9}),
+                    json!({"head": f.signed}),
+                ]
+            );
+            let tested = f.batch_head("proofkin/queue/2");
+            assert_eq!(f.tree("main"), f.tree(&tested), "main has the tested tree");
+            assert!(queued(&profile).is_empty());
             f.shutdown().await;
         },
     );

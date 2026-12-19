@@ -4087,7 +4087,15 @@ default; change it with
 `proofkin plans merge-queue strict|off --profile boss`. On, each pull request is brought up
 to date with main and merges only after its CI passes again: slower, but two pull requests
 can't break main together. Off, each merges as soon as its CI passes: faster, but pull
-requests that pass at the same time can conflict or break main.
+requests that pass at the same time can conflict or break main. The boss reads main again
+right before each merge, but GitHub's merge API pins only the pull request's head, not main,
+so a merge made by hand in that moment can still slip in. Turn on **Require branches to be up
+to date before merging** in the base branch's protection rules: GitHub then refuses a merge
+whose head doesn't hold the latest main, which makes the check atomic (#3115). It costs the
+batches' savings: a batch merges each pull request at its own head, which doesn't hold the
+batch's earlier merges, so GitHub refuses every member after the first, and the boss brings
+each pull request up to date and runs CI on it alone, one at a time. Choose between the safety
+and the shared CI runs.
 
 - A ready pull request (the sign-offs that hold it approved, its CI passed, and none of the
   files it changes in `.proofkin/`: [those wait for you](#what-the-boss-does-by-itself))
@@ -4105,7 +4113,10 @@ requests that pass at the same time can conflict or break main.
   at a time. A pull request that conflicts with main or with those before it in the batch
   takes its turn alone (below), and so does one GitHub refuses to merge, with those after
   it; if a member's head changes or it leaves the queue, the batch stops and the others are
-  tested again.
+  tested again. The boss reads main again before each member's merge and each retry, and
+  compares it with the commit the batch's own last merge made: if someone else moved it, for
+  example a merge by hand right after one member's merge, the batch stops without merging
+  the next one and is made again on the new main (#3115).
 - **A failing batch is split.** If CI fails on a batch, the boss tests its first half, then
   single pull requests, to find the one that breaks it: the others merge, and the one left
   takes its turn alone, with main merged in and CI on the merge. When CI fails there, it
@@ -4168,6 +4179,14 @@ requests that pass at the same time can conflict or break main.
   CI runs again, and the pull request keeps its first place while it
   does, for up to an hour; the others wait. GitHub's **Ready to merge** isn't enough: it
   doesn't know main moved since the pull request's CI ran.
+- **Without its step's peer, and in a batch** (#3115). Under the strict queue, a pull request
+  without its step's peer (a resumed run whose agent is gone) merges only in its turn and
+  only when its head holds the latest base; otherwise it waits, unmerged, and says why, while
+  the boss updates its branch through GitHub and its CI runs again. A batch reads the base
+  again before each member's merge and each retry; when someone else moved it, the batch
+  stops and is made again. GitHub's merge API pins only the head, so only branch protection's
+  **Require branches to be up to date before merging** makes the base check atomic on GitHub's
+  side: turn it on for the base branch ([more](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)).
 - If merging main in hits a conflict, only that pull request steps aside: it leaves the
   queue for the step's conflict round, the next one goes on, and it joins again at the end
   once ready. If GitHub refuses the update for another reason, the merge is left to you.
@@ -4180,6 +4199,14 @@ requests that pass at the same time can conflict or break main.
   a person (an unresolved thread, a person-only update, a conflict nobody could resolve)
   leaves so the others go on. Each joins again at the end once ready. A step with
   `update=off` that is behind main is left to you.
+- A pull request the boss watches without its peer (its folder's agent is gone, for example
+  in a resumed run) takes its place in the queue like the others: it merges only in its
+  turn, and only when its head contains main as read again right before the merge, and
+  meanwhile says **ready to merge; waiting for its turn: 2nd in the merge queue for
+  acme/app, after #5**. If main moved, the boss merges main in through GitHub's **Update
+  branch** (on Azure Repos, a merge commit Azure DevOps makes), keeps its place, and merges
+  once CI passes on the new head
+  ([#3115](https://github.com/mcbelton/proofkin/issues/3115)).
 - The plan card and `proofkin runs show` show the place, for example **2nd in the merge
   queue for mcbelton/proofkin, after #1082**, or the batch, for example **in batch 2 of 3
   with #1159 and #1170 · CI on the batch, 4 min so far** (before CI: **the boss is building
