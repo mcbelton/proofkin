@@ -59,19 +59,24 @@ const SCOPE: [&str; 9] = [
 /// under `.proofkin/`".
 const NARROW: [&str; 6] = ["under", "in", "inside", "within", "below", "beneath"];
 
-/// What can follow a [`SCOPE`] word and still mean every file: "change nothing at all", "make
-/// no changes to any file", "change nothing in the repository".
-const EVERY_FILE: [&str; 18] = [
+/// What can follow a [`SCOPE`] word and still mean every file, matched as whole words: "change
+/// nothing at all", "make no changes to any file", "change nothing in the repository", "make
+/// no changes to files".
+const EVERY_FILE: [&str; 22] = [
     "all",
     "any",
     "every",
+    "file",
+    "files",
     "this step",
     "this task",
     "this review",
     "this repo",
+    "this repository",
     "this branch",
     "this pull request",
     "the repo",
+    "the repository",
     "the branch",
     "the pull request",
     "the files",
@@ -80,6 +85,20 @@ const EVERY_FILE: [&str; 18] = [
     "the code",
     "the work",
     "the change",
+];
+
+/// What can follow a [`NARROW`] word at a clause's start without naming files: "in short,
+/// change nothing".
+const NOT_A_PLACE: [&str; 9] = [
+    "short",
+    "general",
+    "particular",
+    "addition",
+    "summary",
+    "brief",
+    "practice",
+    "the end",
+    "other words",
 ];
 
 /// Words that make a clause a condition: "if no page describes it, change nothing" changes
@@ -123,11 +142,40 @@ pub(crate) fn changes_nothing(step: &Step) -> bool {
     } else {
         &step.brief
     };
-    let text = own.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'");
+    let text = unwrapped(&own.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'"));
     CHANGES_NOTHING.iter().any(|&(said, how)| {
         text.match_indices(said)
             .any(|(at, _)| says_change_nothing(&text, at, said.len(), how))
     })
+}
+
+/// `text` with its wrapped lines joined: a line break inside a paragraph is a space; one
+/// before or after a blank line, or before a list item, heading, quote or fence, stays.
+fn unwrapped(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            let wrapped = !lines[i - 1].trim().is_empty()
+                && !line.trim().is_empty()
+                && !starts_block(line.trim_start());
+            out.push(if wrapped { ' ' } else { '\n' });
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Whether `line` starts a list item, heading, quote, table row or fence.
+fn starts_block(line: &str) -> bool {
+    let marker = line.split_whitespace().next().unwrap_or_default();
+    let number = marker
+        .strip_suffix(['.', ')'])
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    number
+        || ["-", "*", "+", ">", "|"].contains(&marker)
+        || marker.starts_with('#')
+        || marker.starts_with("```")
 }
 
 /// Whether the phrase at `at`, `len` bytes long, in `text` tells its step to change nothing.
@@ -137,14 +185,13 @@ fn says_change_nothing(text: &str, at: usize, len: usize, how: Said) -> bool {
     }
     let after = text[at + len..].trim_start_matches('s');
     let word = after.split_whitespace().next().unwrap_or_default();
-    let bare = word.trim_end_matches(|c: char| !c.is_alphanumeric());
-    if BUT.iter().any(|but| word.starts_with(but)) || IF.contains(&bare) {
+    if BUT.iter().any(|but| word.starts_with(but)) {
         return false;
     }
-    if how != Said::Is && scoped(after) {
+    if how != Said::Is && scoped(&tokens(until(after, ".;:,!?"))) {
         return false;
     }
-    if conditional(since(text, at, ".;!?")) {
+    if conditional(since(text, at, ".;!?")) || conditional_after(until(after, ".;:!?")) {
         return false;
     }
     let clause: Vec<&str> = words(since(text, at, ".;:,!?")).collect();
@@ -167,37 +214,34 @@ fn says_change_nothing(text: &str, at: usize, len: usize, how: Said) -> bool {
             {
                 return false;
             }
-            let first = subject
-                .split(|w| LEADS.contains(w))
-                .next()
-                .unwrap_or_default();
-            subject.is_empty() || the_step(first, first.len() < subject.len())
+            let parts: Vec<&[&str]> = subject.split(|w| LEADS.contains(w)).collect();
+            // The subject right before "changes nothing" governs it ("… and the action
+            // changes nothing"); with none there, it is the first clause's ("this step reads
+            // the diff and changes nothing").
+            let own = without_modals(parts.last().copied().unwrap_or_default());
+            if !own.is_empty() {
+                return the_step(own, false);
+            }
+            parts.len() < 2 || the_step(parts[0], true)
         }
     }
 }
 
-/// Whether `after`, the text after a phrase that says to change nothing, keeps it to some
+/// Whether `clause`, the words after a phrase that says to change nothing, keep it to some
 /// files: "under `.proofkin/`", "in docs/", "to any file under src/". Not "at all", "to any
-/// file" or "in the repository".
-fn scoped(after: &str) -> bool {
-    let mut clause = Vec::new();
-    for token in after.split_whitespace() {
-        clause.push(token);
-        if token.ends_with(['.', ';', ':', ',', '!', '?']) {
-            break;
-        }
-    }
+/// file", "to files" or "in the repository".
+fn scoped(clause: &[&str]) -> bool {
     let scope = |at: usize, words: &[&str]| {
         clause
             .get(at)
-            .is_some_and(|&w| words.contains(&w) && clause.len() > at + 1)
+            .is_some_and(|w| words.contains(w) && clause.len() > at + 1)
     };
     let every = |at: usize| {
-        let rest = clause[at..].join(" ");
         EVERY_FILE
             .iter()
-            .find(|every| rest.starts_with(*every))
-            .map(|every| every.split(' ').count())
+            .map(|every| every.split(' ').collect::<Vec<_>>())
+            .find(|every| clause[at..].starts_with(every))
+            .map(|every| every.len())
     };
     if !scope(0, &SCOPE) {
         return false;
@@ -208,21 +252,67 @@ fn scoped(after: &str) -> bool {
     (1 + long..(4 + long).min(clause.len())).any(|at| scope(at, &NARROW) && every(at + 1).is_none())
 }
 
+/// Whether `part`, a clause before a phrase that says to change nothing, keeps it to some
+/// files: "in .proofkin/plan-conventions.md, make no changes". Not "in short, ".
+fn scope_part(part: &[&str]) -> bool {
+    let start = part.iter().position(|w| !LEADS.contains(w));
+    let part = start.map_or(&[][..], |start| &part[start..]);
+    part.first().is_some_and(|w| NARROW.contains(w))
+        && !NOT_A_PLACE
+            .iter()
+            .any(|idiom| part[1..].starts_with(&idiom.split(' ').collect::<Vec<_>>()))
+        && scoped(part)
+}
+
 /// Whether the end of `sentence`, the text before a phrase since its sentence began, is under
-/// a condition: "if no page describes it, ", "and when it passes, ". A main clause after it
-/// ends it ("…, if any, and "), as does "if any" alone.
+/// a condition or kept to some files: "if no page describes it, ", "and when it passes, ", "in
+/// docs/, ". One that opens the sentence holds to its end ("if no page describes it, report
+/// that, and "); a later one ends at a main clause after it ("…, if any, and "), as does "if
+/// any" alone.
 fn conditional(sentence: &str) -> bool {
     let mut under = false;
+    let mut leading = false;
+    let mut main = false;
     for part in sentence.split([',', ':']) {
         let part: Vec<&str> = words(part).collect();
+        if part.is_empty() {
+            continue;
+        }
         let first = part.iter().find(|w| !LEADS.contains(w));
-        if first.is_some_and(|w| IF.contains(w)) && part != ["if", "any"] {
+        let condition = first.is_some_and(|w| IF.contains(w)) && part != ["if", "any"];
+        if condition || scope_part(&part) {
             under = true;
-        } else if part.first().is_some_and(|w| MAIN.contains(w)) {
-            under = false;
+            leading |= !main;
+        } else {
+            if part.first().is_some_and(|w| MAIN.contains(w)) {
+                under = false;
+            }
+            main = true;
         }
     }
-    under
+    under || leading
+}
+
+/// Whether `clause`, the text after a phrase that says to change nothing up to its clause's
+/// end, puts it under a condition before any main clause starts: "change nothing at all if it
+/// passes", "change nothing, if it passes". Not "even if", "if any" alone, or "…, and report
+/// it when it passes".
+fn conditional_after(clause: &str) -> bool {
+    for part in clause.split(',') {
+        let part: Vec<&str> = words(part).collect();
+        if part == ["if", "any"] {
+            continue;
+        }
+        for (i, w) in part.iter().enumerate() {
+            if MAIN.contains(w) {
+                return false;
+            }
+            if IF.contains(w) && (i == 0 || part[i - 1] != "even") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `words` without the [`MODALS`] at their end: "you must" is "you".
@@ -237,17 +327,24 @@ fn without_modals<'w>(words: &'w [&'w str]) -> &'w [&'w str] {
 }
 
 /// Whether `subject` names the step ("this step", "the review step", "your task"), with
-/// nothing after it but [`MODALS`], or anything when `more` follows it ("this step reads the
-/// diff and …").
+/// nothing after it but [`MODALS`]; or, when `more` follows it, with a verb next ("this step
+/// reads the diff and …", not "the task runner reads the config and …").
 fn the_step(subject: &[&str], more: bool) -> bool {
     let noun = match subject {
         [first, rest @ ..] if DETERMINERS.contains(first) => rest,
         _ => subject,
     };
-    let Some(at) = noun.iter().take(2).position(|w| THE_STEP.contains(w)) else {
-        return false;
-    };
-    more || without_modals(&noun[at + 1..]).is_empty()
+    (0..noun.len().min(2))
+        .filter(|&at| THE_STEP.contains(&noun[at]))
+        .any(|at| {
+            let rest = &noun[at + 1..];
+            if !more {
+                return without_modals(rest).is_empty();
+            }
+            rest.iter()
+                .find(|w| !MODALS.contains(w))
+                .is_none_or(|w| w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us"))
+        })
 }
 
 /// The part of `text` before `at` since the last of `ends` that ends a sentence or clause
@@ -263,6 +360,31 @@ fn since<'t>(text: &'t str, at: usize, ends: &str) -> &'t str {
         })
         .map_or(0, |(i, c)| i + c.len_utf8());
     &before[start..]
+}
+
+/// The start of `text` up to the first of `ends` that ends a sentence or clause there: one
+/// followed by a space or the text's end, or a line's end.
+fn until<'t>(text: &'t str, ends: &str) -> &'t str {
+    let end = text
+        .char_indices()
+        .find(|&(i, c)| {
+            let rest = &text[i + c.len_utf8()..];
+            c == '\n' || (ends.contains(c) && rest.chars().next().is_none_or(char::is_whitespace))
+        })
+        .map_or(text.len(), |(i, _)| i);
+    &text[..end]
+}
+
+/// The whitespace-separated tokens of `clause`, without the markup or punctuation around
+/// them: "`all_tests/`" is "all_tests", "files." is "files".
+fn tokens(clause: &str) -> Vec<&str> {
+    clause
+        .split_whitespace()
+        .map(|w| {
+            let bare = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '_');
+            if bare.is_empty() { w } else { bare }
+        })
+        .collect()
 }
 
 /// The words of `clause`, without markup or punctuation, and leaving out list numbers.
@@ -565,6 +687,15 @@ mod tests {
             "Fix the docs. When the check already passes, change nothing.",
             "Fix what you find, and if nothing is wrong, change nothing.",
             "Change nothing else.",
+            "Change nothing, if the check already passes.",
+            "Change nothing at all if the check already passes.",
+            "In .proofkin/plan-conventions.md, make no changes; fix tests/net.rs.",
+            "This step checks the action and the action changes nothing.",
+            "Fix what you find; change nothing in all_tests/.",
+            "Fix what you find; change nothing in the repository's src/ directory.",
+            "If no page describes it, report that, and change nothing.",
+            "Implement a dry run. The task runner reads the config and changes nothing.",
+            "If the check already passes,\n  change nothing.",
         ] {
             assert!(!says(some), "{some}");
         }
@@ -573,14 +704,19 @@ mod tests {
             "Review the change and change nothing at all.",
             "Review it and make no changes to any file.",
             "Review it and make no changes to any file in the repository.",
+            "Review the diff and make no changes to files.",
             "Read the diff. This step changes nothing: report each finding.",
             "This step reads the diff and changes nothing.",
+            "The review step reads the diff and changes nothing.",
             "- Change nothing, and commit and push nothing.",
             "Diagnose the failure and change no files.",
             "Report what you find. If unsure, ask; change nothing.",
             "Review the change. You must change nothing.",
             "Report each finding, if any, and change nothing.",
             "This is a report-only review in which you change nothing.",
+            "Change nothing, even if a check fails.",
+            "In short, change nothing.",
+            "Review the change.\n  - If you find nothing, say so\n  - Change nothing",
         ] {
             assert!(says(nothing), "{nothing}");
         }

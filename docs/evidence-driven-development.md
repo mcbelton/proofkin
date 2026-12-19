@@ -108,10 +108,13 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 nothing else*) and that applies other model steps' work (`apply=`) only reports what it
 finds. Only an unconditional instruction to the step counts (#3179): not one kept to some
 files (*change nothing under `.proofkin/`*, *change nothing in docs/*, *make no changes to
-any file under src/*), one for a single case (*if no page describes it, change nothing*, or
-after *unless* or *when*), or what something else does (*without it, the action changes
-nothing*, *it changes nothing*). *This step changes nothing*, *you must change nothing*,
-*change nothing at all* and *report each finding, if any, and change nothing* count. When its
+any file under src/*, *in docs/x.md, make no changes*), one for a single case (*if no page
+describes it, change nothing*, *if no page describes it, report that, and change nothing*,
+*change nothing if the check passes*, or after *unless* or *when*), or what something else
+does (*without it, the action changes nothing*, *it changes nothing*, *the task runner reads
+the config and changes nothing*). *This step changes nothing*, *you must change nothing*,
+*change nothing at all*, *make no changes to files* and *report each finding, if any, and
+change nothing* count. When its
 checks (`verify=`) fail on that work, the plan doesn't end there: the steps
 whose work it applied are done again from their work, told what the review found and the
 end of each failing check's output, then the review runs again on the new work (#2531). Its
