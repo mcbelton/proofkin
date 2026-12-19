@@ -52,6 +52,34 @@
       ]
     },
     {
+      "id": "GITHUB-EVENTS-FORWARD-READY",
+      "area": "github events",
+      "claim": "A repository's forward counts as connected, and the repository as listening, only once gh's webhook extension prints its ready line (Forwarding Webhook events from GitHub...) on stderr, not when gh starts (src/github_events/forward.rs, #2803): one that never prints it isn't listening, says after 30 s that its subscription isn't forwarding events yet, and its parts go on looking every 60 s while it keeps running; one that prints it after the 30 s listens from then, raising the reconnect counter and waking its parts.",
+      "tests": [
+        "lib::github_events::forward::a_forward_that_never_says_it_is_ready_isnt_listening_and_looking_stays_at_60_s",
+        "lib::github_events::forward::a_forward_that_says_it_is_ready_late_listens_from_then"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-FORWARD-HELD-ELSEWHERE",
+      "area": "github events",
+      "claim": "A forward that ends because GitHub says the repository's hook already exists (Hook already exists, #2803) says another agent holds the repository's webhook forward, not that it can't connect, and tries again about every 10 minutes, give or take up to 30 s at random so agents don't try together; however many times it fails so, it never waits a day, and it listens once the holder let go.",
+      "tests": [
+        "lib::github_events::forward::a_forward_another_agent_holds_says_so_and_tries_again_in_about_ten_minutes"
+      ]
+    },
+    {
+      "id": "GITHUB-EVENTS-BOSS-RELAYS",
+      "area": "github events",
+      "claim": "The boss holds the only gh webhook forward of a repository its workers' plan pull request steps need, and relays their events over the peer channel (src/agent/event_relay.rs, src/agent/pull_requests.rs, #2803): a worker whose boss's hello says relays_events starts no forward of its own and shows the repository as relayed; the boss starts the forward once and sends the step only the events about its pull request (by number, head or branch), as the routing fields of GithubEvent with no payload; an event for another pull request doesn't wake the step, one for its own makes it read the pull request at once, and while the boss says its forward listens the step looks every 5 to 10 minutes instead of 60 s. A worker whose hello doesn't say relays_events, as an older one's doesn't, gets no relay: the boss starts no forward for its step, and the worker's own forward wakes it. A relayed hold starts no forward in the hub, takes only events delivered to it for its repository, the repository's forward stops once only relayed holds remain, and once a hold of the agent's own starts it again the repository no longer says it is relayed.",
+      "tests": [
+        "agents::the_boss_holds_the_only_forward_and_relays_its_events_to_the_workers_pull_request_step",
+        "agents::the_boss_relays_nothing_to_a_worker_that_doesnt_take_relayed_events",
+        "lib::github_events::forward::relayed_holds_start_no_forward_and_take_the_events_sent_for_them",
+        "lib::protocol::hello_with_addresses_round_trips"
+      ]
+    },
+    {
       "id": "GITHUB-EVENTS-FORWARD-WHY",
       "area": "github events",
       "claim": "A forward that can't run says why: without gh's webhook extension (checked with gh extension list before each connect) gh webhook forward isn't run and the repository says to run gh extension install cli/gh-webhook; it checks again every five minutes, never waiting a day for it, so once it is installed it connects within five minutes, or at once on a retry; GitHub refusing the repository's webhooks to its account, gh having no webhook command and gh not starting each say so. proofkin doctor's helpers tell whether gh has the extension and install it only when asked.",

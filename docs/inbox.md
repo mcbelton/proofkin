@@ -1081,14 +1081,19 @@ it started: a follow setting you change counts for the follows it starts next.
   wakes the follow, which reads the pull request again. What an event says is never kept nor
   given to a model: each delivery is cut down to what routes it (its event, action, pull
   request or issue number, branch and head commit) and its payload dropped.
-  - A repository has one forward, which all its follows, the Inbox's GitHub source and the
+  - A repository has one forward for the whole boss and its workers
+    ([#2803](https://github.com/mcbelton/proofkin/issues/2803)), which all its follows, the
+    Inbox's GitHub source and the
     agent's other parts (plan pull request steps, Fix main first, the tracker and merge rules)
-    share: GitHub may allow only one at a time. It starts with the first of them, and stops,
+    share: GitHub allows only one at a time. It starts with the first of them, and stops,
     with the extension gh runs for it, when the last of them ends or is stopped. An event wakes
-    only the follows it is about.
+    only the follows it is about. The boss relays the events a worker's plan step needs to that
+    worker over the peer channel (see [GitHub events](github-events.md#one-subscription-per-repository)).
   - The subscription is renewed every 24 hours, once the forward it replaces has stopped. When
     it ends, it connects again a minute later, and if it ends again soon, five minutes later.
-    After each connect, its follows read their pull requests again, for what they missed.
+    After each connect, its follows read their pull requests again, for what they missed. It
+    counts as listening only once the forward prints its ready line (30 seconds to do so; a
+    late line counts from then), and its follows look every so often until it does.
   - Before each connect it checks that gh has its webhook extension (`gh extension list`);
     without it, gh isn't run, and it checks again every five minutes until gh has it.
   - While it doesn't run, its follows look every so often instead, as on GHE.com and Azure
@@ -1101,6 +1106,8 @@ it started: a follow setting you change counts for the follows it starts next.
   - GHE.com and Azure Repos aren't supported, and there is no public receiver; see [what
     isn't supported](github-events.md#what-isnt-supported).
   - When it can't connect 3 times in a row, it tries again a day later, and says so.
+  - When another agent holds the forward (`Hook already exists`), it says so, and tries again
+    about every 10 minutes, give or take 30 s at random, never after a day-long wait.
 - **For and max runs** (`for_hours`: 1 hour to 14 days, 3 days by default; `max_runs`: 1 to
   100, 10 by default). Past its deadline, or at a change once it has made all its runs, the
   follow stops and hands the request over to you:

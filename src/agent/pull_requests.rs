@@ -68,14 +68,89 @@ async fn events_woken(events: Option<&crate::github_events::Subscription>) {
 }
 
 /// How long a pull request step waits before it looks at `opened` again: longer while its
-/// repository's GitHub events (`events`) wake it (#2522).
+/// repository's GitHub events (`events`) wake it (#2522), heard here or by its requester's
+/// forward (`relay`, #2803).
 fn look_after(
     pulls: &dyn PullRequests,
     events: Option<&crate::github_events::Subscription>,
+    relay: &Relay,
     opened: &Opened,
 ) -> Duration {
-    let listening = events.is_some_and(|events| events.hold().listening());
+    let listening = events.is_some_and(|events| events.hold().listening() || relay.listening());
     pulls.poll_every(listening, &opened.url)
+}
+
+/// The events its requester's forward hears for a pull request step it gave this agent
+/// (#2803): each one its subscriptions want wakes it, as one this agent's forward heard would.
+/// Nothing of them is kept but what routes them, as this agent's own.
+#[derive(Default)]
+pub(super) struct Relay {
+    state: std::sync::Mutex<RelayState>,
+}
+
+#[derive(Default)]
+struct RelayState {
+    /// Where the events go: the step's subscriptions, once it made them.
+    targets: Vec<crate::github_events::Relayed>,
+    /// Until when the requester's forward counts as listening, as it last said.
+    until: Option<tokio::time::Instant>,
+}
+
+impl Relay {
+    /// Sends the events to come to `targets`.
+    fn to(&self, targets: Vec<crate::github_events::Relayed>) {
+        self.state.lock().unwrap().targets = targets;
+    }
+
+    /// The requester said its forward listens or not (`listening`), and sent `events`: each
+    /// goes to the subscriptions it is about. The step reads everything again if `reread`, or
+    /// if the forward started or stopped listening, as when this agent's own connects or drops.
+    pub(super) fn heard(
+        &self,
+        listening: bool,
+        events: &[crate::github_events::GithubEvent],
+        reread: bool,
+    ) {
+        let now = tokio::time::Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let was = state.until.is_some_and(|until| until > now);
+        state.until = listening.then(|| now + crate::protocol::PULL_EVENTS_FRESH);
+        // As many as the step's two subscriptions keep.
+        for event in events.iter().take(2 * crate::github_events::MAX_HEARD) {
+            state.targets.iter().for_each(|target| {
+                target.deliver(event);
+            });
+        }
+        if reread || was != listening {
+            state.targets.iter().for_each(|target| target.wake());
+        }
+    }
+
+    /// Whether the requester's forward listens, as it said lately.
+    fn listening(&self) -> bool {
+        let until = self.state.lock().unwrap().until;
+        until.is_some_and(|until| until > tokio::time::Instant::now())
+    }
+
+    /// Waits until the requester last said its forward listens too long ago: the step then
+    /// looks sooner. Forever while it doesn't say so.
+    async fn lapsed(&self) {
+        loop {
+            let until = self.state.lock().unwrap().until;
+            let Some(until) = until else {
+                return std::future::pending().await;
+            };
+            tokio::time::sleep_until(until).await;
+            let mut state = self.state.lock().unwrap();
+            if state
+                .until
+                .is_some_and(|until| until <= tokio::time::Instant::now())
+            {
+                state.until = None;
+                return;
+            }
+        }
+    }
 }
 
 /// What a paused pull request step's card says (#1035), with the round in progress it
@@ -1086,8 +1161,20 @@ impl Inner {
         // number, its branch or its head. Each wake reads its state, checks and threads; so
         // does each connect or drop of the repository's subscription, which wakes every step.
         let repo_events = pulls.events(&share.name);
+        // A requester that holds the repository's forward sends the events itself (#2803): this
+        // agent starts none for it, as GitHub lets a repository have only one. It sends them only
+        // to an agent whose hello says it takes them, as this one's does while it has a hub.
+        let relayed = self.github_events.is_some()
+            && (self.peers.lock().unwrap().get(id)).is_some_and(|peer| peer.relays_events);
+        let hold = |hub: &crate::github_events::Hub, repo: &str| {
+            if relayed {
+                hub.hold_relayed(repo)
+            } else {
+                hub.hold(repo)
+            }
+        };
         let events = repo_events.as_ref().map(|(hub, repo)| {
-            let events = hub.hold(repo).subscribe(
+            let events = hold(hub, repo).subscribe(
                 crate::pulls::STEP_EVENTS,
                 crate::github_events::Subject::PullRequest(opened.number),
             );
@@ -1099,11 +1186,15 @@ impl Inner {
         // read its base branch's merge rules again at once, not kept (#2496), and so does each
         // connect or drop of the subscription.
         let rule_events = repo_events.map(|(hub, repo)| {
-            hub.hold(&repo).subscribe(
+            hold(&hub, &repo).subscribe(
                 crate::pulls::merge_rules::RULE_EVENTS,
                 crate::github_events::Subject::Repository,
             )
         });
+        if relayed {
+            let targets = events.iter().chain(&rule_events);
+            asks.relay.to(targets.map(|sub| sub.relayed()).collect());
+        }
         let mut rules_changed = false;
         let mut rules_stale = false;
         // Its first look comes a poll after it subscribed, whether or not the subscription is
@@ -1181,11 +1272,12 @@ impl Inner {
                     rules_changed = true;
                     false
                 }
+                () = asks.relay.lapsed() => false,
                 Ok(()) = paused.changed() => false,
             };
             self.upgrades.take_up(&work).await;
             address_requested |= asks.address_reviews.swap(false, Ordering::SeqCst);
-            poll_after = look_after(pulls, events.as_ref(), opened);
+            poll_after = look_after(pulls, events.as_ref(), &asks.relay, opened);
             if let Some(text) = pulls.rate_notice() {
                 let _ = self.events.send(Event::GithubRateLow { text });
             }
@@ -1260,6 +1352,7 @@ impl Inner {
                 if let Some(events) = &events {
                     events.set_head(Some(&tip.commit));
                 }
+                self.report_head(id, task_id, &asks, &tip.commit);
             }
             let watch =
                 round_watch.get_or_insert_with(|| MaintenanceRounds::watch(&share.path, &tip.id));
