@@ -734,13 +734,13 @@ ship after ok pr @alice:shop
   `CI fix 2, asked for`), and the step records it for that head. If that fix fails, the
   card says "waiting for a person to push a fix: its 4 rounds are used up (review rounds 2,
   CI fixes 2), and `test` still fails on `abc1234` after the CI fix Try another round
-  started", no longer offers **Try another round**, and another Retry on the same head starts
-  no CI fix.
+  started", no longer offers **Try another round**, and another **Try another round** on the same head
+  starts no CI fix.
   A fix whose every try stopped for the machine or GitHub's connection doesn't count: the
   card offers **Try another round** again.
-  A new head, such as one a person pushes, gets its own Retry. The folder's agent keeps
-  that record only while it runs: after a restart, Retry can start one more CI fix on the
-  head. Use `ci=off` (the builder's **Leave
+  A new head, such as one a person pushes, gets its own **Try another round**. The folder's agent keeps
+  that record only while it runs: after a restart, **Try another round** can start one more
+  CI fix on the head. Use `ci=off` (the builder's **Leave
   failing checks to a person**) to turn off CI fixes without turning off other maintenance.
 - **The model a round runs on** (#2269). A CI fix or review round picks its model and
   reasoning effort by what it is about, among the models the folder's agent offers: a fix of
