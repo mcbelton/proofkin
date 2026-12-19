@@ -3120,6 +3120,11 @@ pub(crate) trait MergeHost: Send + Sync {
         seen: &mut UnattendedSeen,
     ) -> Result<UnattendedPull>;
 
+    /// The base branch of pull request `ready` of repository `slug` when its head doesn't
+    /// contain that branch's current commit, which the strict merge queue requires of the
+    /// pull requests the boss merges without their peer (#3115); `None` when it does.
+    async fn behind_base(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>>;
+
     /// Pull request `number` of repository `slug`, open from step branch `branch`, as the boss
     /// reviews the review threads a round declined on it.
     async fn review_pull(&self, slug: &str, number: u64, branch: &str) -> Result<ReviewPull>;
@@ -3283,6 +3288,12 @@ impl MergeHost for GithubCredentials {
     ) -> Result<UnattendedPull> {
         self.check_unattended_pull(host, slug, pull, branch, signed, seen)
             .await
+    }
+
+    async fn behind_base(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>> {
+        let base = self.plan_pull_base(slug, ready.number).await?;
+        let missing = self.base_missing(slug, &base, &ready.head).await?;
+        Ok(missing.then_some(base))
     }
 
     async fn review_pull(&self, slug: &str, number: u64, branch: &str) -> Result<ReviewPull> {

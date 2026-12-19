@@ -1338,6 +1338,29 @@ the queue if it left it. A check that waits for CI stops as soon as the pull req
 first anymore, so the one that is goes on. A pull request the boss was about to merge
 before the strict merge queue was turned on joins the queue's end instead of merging.
 
+A pull request the boss watches without its peer, such as one in a run resumed after its
+folder's agent went away, follows the same queue (issue
+[#3115](https://github.com/mcbelton/proofkin/issues/3115)). Under the strict queue it merges
+only in its turn and only when its head holds the latest base. Until its turn its card says
+**ready to merge; waiting for its turn: 2nd in the merge queue for acme/app, after #5**. In
+its turn the boss reads main again right before the merge; if main moved, it merges main in
+through GitHub's **Update branch** itself (**waiting for CI on the merge: the boss merged
+main in through GitHub (worker is gone); it keeps its place**) and merges once CI passes on
+that head. It never merges ahead of a pull request that keeps its place, nor on CI from
+before main moved. With the queue off it merges as soon as its CI passed, as before.
+
+A batch reads the base again before each member's merge and before each retry. If someone
+else moved it, for example by merging a pull request by hand between two members, the batch
+stops without merging the next member and is made again on the new base, so it never merges
+a combination CI didn't test.
+
+GitHub's merge API pins only the head (`sha`), not the base. So only branch protection's
+**Require branches to be up to date before merging** (a branch protection rule or a ruleset)
+makes the base check atomic on GitHub's side: GitHub then refuses a merge whose head doesn't
+hold the base, even when someone merges in the moment between the boss's check and its merge.
+Turn it on for the base branch of every repository the strict queue merges into. The boss's
+checks narrow the window; this setting closes it.
+
 The queue is in `merge-queue.json` in the boss's profile folder, shared by its running
 plans. A plan that stops takes its pull requests out; if a boss stopped without doing so,
 its entries are dropped after 5 minutes without being marked seen.

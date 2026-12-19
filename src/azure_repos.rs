@@ -2077,6 +2077,21 @@ impl MergeHost for AzureRepos {
         self.check_unattended_pull(pull, branch, signed, seen).await
     }
 
+    /// Behind when its base branch moved on from the commit its builds merged it with, as
+    /// [`Self::check_ready`] finds it under the strict merge queue.
+    async fn behind_base(&self, _slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>> {
+        self.ready_here(ready)?;
+        let pr = self.show(ready.number).await?;
+        if source_commit(&pr) != Some(ready.head.as_str()) {
+            bail!("the pull request's head changed on Azure DevOps");
+        }
+        let base = branch_of(&pr["targetRefName"])
+            .context("Azure DevOps didn't report the pull request's base branch")?;
+        let tested = pr["lastMergeTargetCommit"]["commitId"].as_str();
+        let behind = tested != Some(self.branch_head(base).await?.as_str());
+        Ok(behind.then(|| base.to_owned()))
+    }
+
     async fn review_pull(&self, _slug: &str, number: u64, branch: &str) -> Result<ReviewPull> {
         self.review_pull_request(number, branch).await
     }

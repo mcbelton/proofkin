@@ -343,6 +343,16 @@ if (args.includes("repos/acme/app/pulls/7/update-branch")) {
 if (args.at(-1).startsWith("repos/acme/app/compare/")) {
   assert.ok(boss, "only the boss compares a ready head with its base");
   assert.deepEqual(args.slice(0, 3), ["api", "--hostname", "github.com"]);
+  // Whether a head the boss watches without its peer still contains the signed work, once the
+  // boss merged main into it (#3115): their merge base.
+  const ancestry = args.at(-1).match(/^repos[/]acme[/]app[/]compare[/]([0-9a-f]{40})[.][.][.]([0-9a-f]{40})[?]per_page=1$/);
+  if (ancestry) {
+    const base = execFileSync("git", ["--git-dir", state.origin, "merge-base", ancestry[1],
+      ancestry[2]], { encoding: "utf8" }).trim();
+    record({ op: "BossAncestry", variables: { signed: ancestry[1], head: ancestry[2] } });
+    console.log(JSON.stringify({ merge_base_commit: { sha: base } }));
+    process.exit(0);
+  }
   const match = args.at(-1).match(/^repos[/]acme[/]app[/]compare[/]main[.][.][.]([0-9a-f]{40})[?]per_page=1$/);
   assert.ok(match, args.join(" "));
   const behind = Number(execFileSync("git", ["--git-dir", state.origin, "rev-list", "--count",
@@ -589,6 +599,23 @@ if (repoEndpoint) {
     assert.equal(method, "GET");
     const sha = branchHead(match[1]);
     if (!sha) refuse(404, "Not Found");
+    // With `state.mainMovesAfterBatchMerge` (a pull request's number), someone merges a commit
+    // into main by hand right after the boss's first read of main once that pull request merged:
+    // between two members of a batch (#3115). The boss reads main as it was.
+    const moves = match[1] === "main" && state.mainMovesAfterBatchMerge !== undefined
+      && otherMerged(state.mainMovesAfterBatchMerge)
+      && !prior.some((call) => call.op === "MainMovedByHand");
+    if (moves) {
+      const work = fs.mkdtempSync(path.join(__dirname, "hand-"));
+      execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", "--branch", "main", state.origin, work]);
+      const git = (...more) => spawnSync("git", ["-C", work, "-c", "user.name=someone",
+        "-c", "user.email=someone@example.com", ...more], { encoding: "utf8" });
+      fs.writeFileSync(path.join(work, "by-hand.txt"), "Merged by hand");
+      assert.equal(git("add", "--", "by-hand.txt").status, 0);
+      assert.equal(git("commit", "-qm", "Merged by hand").status, 0);
+      assert.equal(git("push", "-q", "origin", "HEAD:refs/heads/main").status, 0);
+      record({ op: "MainMovedByHand", variables: { from: sha, to: git("rev-parse", "HEAD").stdout.trim() } });
+    }
     reply({ ref: `refs/heads/${match[1]}`, object: { sha, type: "commit" } });
   }
   if (repoEndpoint === "repos/acme/app/git/refs") {
