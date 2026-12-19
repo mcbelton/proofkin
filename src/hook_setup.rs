@@ -8,7 +8,8 @@
 //!   config names, which pre-commit installs in its cache;
 //! - husky: hook files in `.husky/`; it needs Node;
 //! - lefthook: `lefthook.yml`, `.lefthook.yml` and their other names (see
-//!   [`LEFTHOOK_CONFIGS`]); it needs `lefthook`;
+//!   [`LEFTHOOK_CONFIGS`]), or only their `-local` variants (see [`LEFTHOOK_LOCAL_CONFIGS`]);
+//!   it needs `lefthook`;
 //! - a `core.hooksPath` that names a folder with hook files in the repository's tree, such as
 //!   `.githooks/`; its hooks need no tool.
 //!
@@ -77,6 +78,25 @@ pub const LEFTHOOK_CONFIGS: [&str; 20] = [
     ".config/.lefthook.toml",
     ".config/.lefthook.json",
     ".config/.lefthook.jsonc",
+];
+/// lefthook's local config files, which it merges into its config: a repository that commits
+/// only one of them still has a lefthook setup.
+pub const LEFTHOOK_LOCAL_CONFIGS: [&str; 15] = [
+    "lefthook-local.yml",
+    ".lefthook-local.yml",
+    ".config/lefthook-local.yml",
+    "lefthook-local.yaml",
+    ".lefthook-local.yaml",
+    ".config/lefthook-local.yaml",
+    "lefthook-local.toml",
+    ".lefthook-local.toml",
+    ".config/lefthook-local.toml",
+    "lefthook-local.json",
+    ".lefthook-local.json",
+    ".config/lefthook-local.json",
+    "lefthook-local.jsonc",
+    ".lefthook-local.jsonc",
+    ".config/lefthook-local.jsonc",
 ];
 /// The hooks folder Proofkin's own git commands name, relative to the repository (see
 /// `crate::worktree`): never a hook setup.
@@ -278,14 +298,16 @@ fn hooks_path_in(root: &Path, value: &str) -> Option<String> {
     tree_path(&folder).map(str::to_owned)
 }
 
-/// A git hook setup a repository has.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A git hook setup a repository has. In JSON, its `kind` is `pre-commit`, `husky`, `lefthook`
+/// or `hooks-path`, with its fields.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Setup {
     /// pre-commit, with its config file.
     PreCommit { config: String },
     /// husky, with the hooks in its folder.
     Husky { hooks: Vec<String> },
-    /// lefthook, with its config file.
+    /// lefthook, with its config file: its main one, or else the local one it has.
     Lefthook { config: String },
     /// A `core.hooksPath` folder in the tree, with its hooks.
     HooksPath { folder: String, hooks: Vec<String> },
@@ -337,7 +359,8 @@ pub fn detect(files: &dyn Files, hooks_path: Option<&str>) -> Vec<Setup> {
     if !hooks.is_empty() {
         found.push(Setup::Husky { hooks });
     }
-    if let Some(config) = LEFTHOOK_CONFIGS.iter().find(|c| files.read(c).is_some()) {
+    let mut lefthook = LEFTHOOK_CONFIGS.iter().chain(&LEFTHOOK_LOCAL_CONFIGS);
+    if let Some(config) = lefthook.find(|c| files.read(c).is_some()) {
         found.push(Setup::Lefthook {
             config: config.to_string(),
         });
@@ -439,33 +462,319 @@ pub fn pre_commit_home(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> 
     Some(Path::new(&home).join(".cache").join("pre-commit"))
 }
 
-/// The files in the repository's tree that the local `language: script` hooks of the
-/// pre-commit config `config` run: their `entry`'s program, which pre-commit takes from the
-/// repository's root.
-pub fn local_scripts(config: &str) -> Vec<String> {
-    let config = yaml(config);
-    let mut scripts = Vec::new();
-    for repo in config.get("repos").map(Yaml::items).unwrap_or_default() {
-        if repo.get("repo").and_then(Yaml::text) != Some("local") {
-            continue;
+/// A repository file a hook setup's pre-commit or commit-msg hooks run as a command or script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Script {
+    /// Its path in the repository's tree.
+    pub path: String,
+    /// The hook runs it only from the repository (a pre-commit `language: script` entry), so
+    /// the base commit must have it. Other commands name a repository file only where the
+    /// repository has it: `node_modules/.bin/eslint` is installed, not committed.
+    pub required: bool,
+}
+
+/// Programs that run the script their first other argument names.
+const INTERPRETERS: [&str; 13] = [
+    ".",
+    "source",
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "python",
+    "python3",
+    "node",
+    "ruby",
+    "perl",
+    "pwsh",
+    "powershell",
+];
+/// The extensions of scripts an interpreter runs, which name a file without a `/`.
+const SCRIPT_EXTENSIONS: [&str; 10] = [
+    "sh", "bash", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "ps1",
+];
+/// Shell words before a command that aren't its program.
+const SHELL_PREFIXES: [&str; 9] = [
+    "if", "then", "else", "elif", "do", "exec", "!", "command", "time",
+];
+
+/// `word` as a path in the repository's tree, if it names one: `./lint.sh` or
+/// `scripts/lint.sh`, or with `bare`, a script's name alone (`lint.py`). Words a shell would
+/// expand, or with quotes left in them, name none.
+fn repo_word(word: &str, bare: bool) -> Option<String> {
+    let word = ['"', '\'']
+        .iter()
+        .find_map(|q| word.strip_prefix(*q).and_then(|w| w.strip_suffix(*q)))
+        .unwrap_or(word);
+    if word.chars().any(|c| "$`{}*?[]<>=;&|\"'()~\\".contains(c)) {
+        return None;
+    }
+    let dotted = word.starts_with("./");
+    let mut path = word;
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    let script = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SCRIPT_EXTENSIONS.contains(&e));
+    if !(dotted || path.contains('/') || bare && script) {
+        return None;
+    }
+    tree_path(path).map(str::to_owned)
+}
+
+/// The repository file command line `command` runs, if it runs one: its program, when that is
+/// a path in the repository (`./lint.sh`, `scripts/lint.sh`), or the script an interpreter it
+/// starts runs (`sh scripts/lint.sh`, `python tools/check.py`).
+fn command_script(command: &str) -> Option<String> {
+    let mut words = command
+        .split_whitespace()
+        .skip_while(|w| SHELL_PREFIXES.contains(w));
+    let first = words.next()?;
+    let name = first.rsplit('/').next().unwrap_or(first);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    if INTERPRETERS.contains(&name) {
+        repo_word(words.find(|w| !w.starts_with('-'))?, true)
+    } else {
+        repo_word(first, false)
+    }
+}
+
+/// Whether a pre-commit hook in the stages `stages` (or else the config's `default`, or else
+/// every stage) runs at a commit: as a pre-commit or a commit-msg hook.
+fn at_commit(stages: Option<&Yaml>, default: Option<&Yaml>) -> bool {
+    let Some(stages) = stages.or(default) else {
+        return true;
+    };
+    let items = match stages {
+        Yaml::Text(one) => vec![one.as_str()],
+        other => other.items().iter().filter_map(Yaml::text).collect(),
+    };
+    items
+        .iter()
+        .any(|s| matches!(*s, "pre-commit" | "commit" | "commit-msg"))
+}
+
+/// The `run` commands under `value`, at any depth: lefthook's `commands` and `jobs`.
+fn runs_in<'a>(value: &'a Yaml, runs: &mut Vec<&'a str>) {
+    match value {
+        Yaml::Map(entries) => {
+            for (key, value) in entries {
+                match (key.as_str(), value) {
+                    ("run", Yaml::Text(run)) => runs.push(run),
+                    _ => runs_in(value, runs),
+                }
+            }
         }
-        for hook in repo.get("hooks").map(Yaml::items).unwrap_or_default() {
-            if hook.get("language").and_then(Yaml::text) != Some("script") {
-                continue;
+        Yaml::List(items) => items.iter().for_each(|item| runs_in(item, runs)),
+        Yaml::Text(_) => {}
+    }
+}
+
+/// The repository files the pre-commit and commit-msg hooks of `setup`, of the repository
+/// whose files are `files`, run as a command or script:
+/// - pre-commit: the `entry` of each local hook at those stages; a `language: script` entry's
+///   program is always a repository file, which pre-commit takes from the repository's root;
+/// - lefthook: each `run` command of its YAML config and local configs, and the YAML files
+///   they extend;
+/// - husky and a `core.hooksPath` folder: each command line of their hook scripts.
+///
+/// A command names one when its program is a path (`./lint.sh`, `scripts/lint.sh`), or an
+/// interpreter's script is (`sh scripts/lint.sh`, `python check.py`).
+pub fn scripts(setup: &Setup, files: &dyn Files) -> Vec<Script> {
+    let mut found: Vec<Script> = Vec::new();
+    let mut add = |path: String, required: bool| match found.iter_mut().find(|s| s.path == path) {
+        Some(known) => known.required |= required,
+        None => found.push(Script { path, required }),
+    };
+    match setup {
+        Setup::PreCommit { config } => {
+            let config = yaml(&files.read(config).unwrap_or_default());
+            let default = config.get("default_stages");
+            for repo in config.get("repos").map(Yaml::items).unwrap_or_default() {
+                if repo.get("repo").and_then(Yaml::text) != Some("local") {
+                    continue;
+                }
+                for hook in repo.get("hooks").map(Yaml::items).unwrap_or_default() {
+                    if !at_commit(hook.get("stages"), default) {
+                        continue;
+                    }
+                    let entry = hook.get("entry").and_then(Yaml::text).unwrap_or_default();
+                    if hook.get("language").and_then(Yaml::text) == Some("script") {
+                        let mut program = entry.split_whitespace().next().unwrap_or_default();
+                        while let Some(rest) = program.strip_prefix("./") {
+                            program = rest;
+                        }
+                        if let Some(path) = tree_path(program) {
+                            add(path.to_owned(), true);
+                        }
+                        continue;
+                    }
+                    let args: Vec<&str> = hook
+                        .get("args")
+                        .map(Yaml::items)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(Yaml::text)
+                        .collect();
+                    let command = std::iter::once(entry).chain(args).collect::<Vec<_>>();
+                    if let Some(path) = command_script(&command.join(" ")) {
+                        add(path, false);
+                    }
+                }
             }
-            let entry = hook.get("entry").and_then(Yaml::text).unwrap_or_default();
-            let mut program = entry.split_whitespace().next().unwrap_or_default();
-            while let Some(rest) = program.strip_prefix("./") {
-                program = rest;
+        }
+        Setup::Lefthook { .. } => {
+            for (_, config) in lefthook_yaml(files) {
+                let mut runs = Vec::new();
+                for hook in ["pre-commit", "commit-msg"] {
+                    if let Some(value) = config.get(hook) {
+                        runs_in(value, &mut runs);
+                    }
+                }
+                for run in runs {
+                    for command in run.split(['\n', ';', '|', '&']) {
+                        if let Some(path) = command_script(command) {
+                            add(path, false);
+                        }
+                    }
+                }
             }
-            if let Some(path) = tree_path(program)
-                && !scripts.iter().any(|s| s == path)
+        }
+        Setup::Husky { hooks } | Setup::HooksPath { hooks, .. } => {
+            let folder = match setup {
+                Setup::HooksPath { folder, .. } => folder.as_str(),
+                _ => HUSKY_DIR,
+            };
+            for hook in hooks
+                .iter()
+                .filter(|h| *h == "pre-commit" || *h == "commit-msg")
             {
-                scripts.push(path.to_owned());
+                let text = files.read(&format!("{folder}/{hook}")).unwrap_or_default();
+                for line in text.lines().map(str::trim) {
+                    if line.starts_with('#') {
+                        continue;
+                    }
+                    for command in line.split([';', '|', '&']) {
+                        if let Some(path) = command_script(command) {
+                            add(path, false);
+                        }
+                    }
+                }
             }
         }
     }
-    scripts
+    found
+}
+
+/// The folders lefthook runs scripts from when its config names none (`source_dir`,
+/// `source_dir_local`).
+const LEFTHOOK_SOURCE_DIRS: [&str; 2] = [".lefthook", ".lefthook-local"];
+/// The most lefthook YAML configs read, following `extends`.
+const MAX_LEFTHOOK_CONFIGS: usize = 64;
+
+fn is_yaml(path: &str) -> bool {
+    path.ends_with(".yml") || path.ends_with(".yaml")
+}
+
+fn has_glob(path: &str) -> bool {
+    path.contains(['*', '?', '['])
+}
+
+/// The paths a lefthook config `config` extends, as written, without a leading `./`.
+fn lefthook_extends(config: &Yaml) -> Vec<String> {
+    let items = match config.get("extends") {
+        Some(Yaml::Text(one)) => vec![one.as_str()],
+        Some(other) => other.items().iter().filter_map(Yaml::text).collect(),
+        None => Vec::new(),
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            let mut item = item.trim();
+            while let Some(rest) = item.strip_prefix("./") {
+                item = rest;
+            }
+            item.trim_end_matches('/').to_owned()
+        })
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// lefthook's YAML configs of the repository whose files are `files`, with their paths: its
+/// config and local configs, and the YAML files they extend, at any depth.
+fn lefthook_yaml(files: &dyn Files) -> Vec<(String, Yaml)> {
+    let mut queue: Vec<String> = LEFTHOOK_CONFIGS
+        .iter()
+        .chain(&LEFTHOOK_LOCAL_CONFIGS)
+        .filter(|c| is_yaml(c))
+        .map(|c| c.to_string())
+        .collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < queue.len() && found.len() < MAX_LEFTHOOK_CONFIGS {
+        let path = queue[at].clone();
+        at += 1;
+        let Some(text) = files.read(&path) else {
+            continue;
+        };
+        let config = yaml(&text);
+        for extended in lefthook_extends(&config) {
+            if is_yaml(&extended)
+                && !has_glob(&extended)
+                && tree_path(&extended).is_some()
+                && !queue.contains(&extended)
+            {
+                queue.push(extended);
+            }
+        }
+        found.push((path, config));
+    }
+    found
+}
+
+/// The paths of the repository whose files are `files` that its lefthook setup reads its
+/// config or runs scripts from, which the hooks check takes from the base branch: every config
+/// and local config name lefthook looks for (so a config only the step has is replaced by
+/// none), the files its YAML configs extend (the folder before a glob), and its script folders
+/// (`source_dir` and `source_dir_local`, else `.lefthook` and `.lefthook-local`).
+pub fn lefthook_paths(files: &dyn Files) -> Vec<String> {
+    let mut paths: Vec<String> = LEFTHOOK_CONFIGS
+        .iter()
+        .chain(&LEFTHOOK_LOCAL_CONFIGS)
+        .chain(&LEFTHOOK_SOURCE_DIRS)
+        .map(|p| p.to_string())
+        .collect();
+    let mut add = |path: &str| {
+        if let Some(path) = tree_path(path)
+            && !paths.iter().any(|p| p == path)
+        {
+            paths.push(path.to_owned());
+        }
+    };
+    for (_, config) in lefthook_yaml(files) {
+        for extended in lefthook_extends(&config) {
+            if !has_glob(&extended) {
+                add(&extended);
+            } else if let Some((folder, _)) = extended
+                .split_once(['*', '?', '['])
+                .and_then(|(before, _)| before.rsplit_once('/'))
+            {
+                add(folder);
+            }
+        }
+        for key in ["source_dir", "source_dir_local"] {
+            if let Some(folder) = config.get(key).and_then(Yaml::text) {
+                let mut folder = folder.trim();
+                while let Some(rest) = folder.strip_prefix("./") {
+                    folder = rest;
+                }
+                add(folder.trim_end_matches('/'));
+            }
+        }
+    }
+    paths
 }
 
 /// A hook environment a pre-commit config needs: a hook repository at a revision (with the
@@ -584,15 +893,76 @@ pub fn lines(found: &[Readiness]) -> Vec<Line> {
     lines
 }
 
+/// The hook setups of a repository as the connect API's result gives them to the web UI (the
+/// checks stage's `detail.hooks`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Report {
+    /// Each hook setup it has: empty when it has none.
+    pub setups: Vec<Shown>,
+    /// Why its setups couldn't be read, when they couldn't: `setups` is then empty, and doesn't
+    /// mean it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A hook setup in a [`Report`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Shown {
+    /// Its `kind` and fields (see [`Setup`]).
+    #[serde(flatten)]
+    pub setup: Setup,
+    /// It in words (see [`Setup::describe`]).
+    pub text: String,
+    /// The tool its hooks need (`pre-commit`, `lefthook`, `Node`); `None`: none.
+    pub tool: Option<&'static str>,
+    /// This machine has that tool, or its hooks need none.
+    pub has_tool: bool,
+}
+
+impl Report {
+    /// `found` for the web UI.
+    pub fn of(found: &[Readiness]) -> Self {
+        let setups = found
+            .iter()
+            .map(|ready| Shown {
+                setup: ready.setup.clone(),
+                text: ready.setup.describe(),
+                tool: ready.tool.as_ref().map(|(tool, _)| tool.name()),
+                has_tool: ready.tool.as_ref().is_none_or(|(_, at)| at.is_some()),
+            })
+            .collect();
+        Self {
+            setups,
+            error: None,
+        }
+    }
+}
+
 /// What Connect and doctor say of the hook setups of the clone at `folder`: those committed at
 /// its HEAD, with the `core.hooksPath` its config sets, and what `worker` lacks of them.
 pub fn folder_lines(folder: &Path, worker: &Worker) -> Vec<Line> {
+    folder_report(folder, worker).1
+}
+
+/// The hook setups of the clone at `folder` (see [`folder_lines`]), for the connect API's
+/// result, and its lines.
+pub fn folder_report(folder: &Path, worker: &Worker) -> (Report, Vec<Line>) {
     let tree = match GitTree::open(folder, "HEAD") {
         Ok(tree) => tree,
-        Err(e) => return vec![Line::Note(format!("Git hooks: not read: {e:#}"))],
+        Err(e) => {
+            let report = Report {
+                setups: Vec::new(),
+                error: Some(format!("{e:#}")),
+            };
+            return (
+                report,
+                vec![Line::Note(format!("Git hooks: not read: {e:#}"))],
+            );
+        }
     };
     let setups = detect(&tree, configured_hooks_path(folder).as_deref());
-    lines(&check(setups, &tree, worker))
+    let found = check(setups, &tree, worker);
+    (Report::of(&found), lines(&found))
 }
 
 /// pre-commit's subfolder of a hook repository it sets up for `language`, before its `-`
@@ -998,6 +1368,128 @@ mod tests {
         found.tool.as_ref().map(|(tool, at)| (*tool, at.is_some()))
     }
 
+    /// Issue #2523: the repository files each setup's pre-commit and commit-msg hooks run as a
+    /// command or script, which the hooks check takes from the base branch: a pre-commit
+    /// `language: script` entry always names one; other commands name one when their program,
+    /// or an interpreter's script, is a path. Hooks at other stages, remote hooks and programs
+    /// on the PATH name none.
+    #[test]
+    fn the_scripts_each_setups_hooks_run_are_found() {
+        let script = |path: &str, required: bool| Script {
+            path: path.into(),
+            required,
+        };
+        let pre_commit = "repos:\n\
+            - repo: https://github.com/psf/black\n\
+            \x20 rev: 24.1.0\n\
+            \x20 hooks:\n\
+            \x20   - id: black\n\
+            \x20     entry: ./remote.sh\n\
+            - repo: local\n\
+            \x20 hooks:\n\
+            \x20   - id: lint\n\
+            \x20     entry: tools/lint.sh --strict\n\
+            \x20     language: script\n\
+            \x20   - id: check\n\
+            \x20     entry: python\n\
+            \x20     args: [scripts/check.py]\n\
+            \x20     language: system\n\
+            \x20   - id: eslint\n\
+            \x20     entry: ./node_modules/.bin/eslint\n\
+            \x20     language: system\n\
+            \x20   - id: black\n\
+            \x20     entry: black\n\
+            \x20     language: system\n\
+            \x20   - id: push-only\n\
+            \x20     entry: ./scripts/push.sh\n\
+            \x20     language: system\n\
+            \x20     stages: [pre-push]\n";
+        let lefthook = "pre-commit:\n\
+            \x20 commands:\n\
+            \x20   lint:\n\
+            \x20     run: ./scripts/lint.sh {staged_files}\n\
+            \x20   fmt:\n\
+            \x20     run: npx prettier --check {staged_files}\n\
+            pre-push:\n\
+            \x20 commands:\n\
+            \x20   test:\n\
+            \x20     run: ./scripts/test.sh\n";
+        let lefthook_local = "commit-msg:\n\
+            \x20 jobs:\n\
+            \x20   - run: node tools/commitlint.mjs {1}\n";
+        let husky = "#!/bin/sh\n\
+            . \"$(dirname -- \"$0\")/_/husky.sh\"\n\
+            # ./commented.sh\n\
+            npx lint-staged && sh scripts/secrets.sh\n";
+        let files = tree(&[
+            (PRE_COMMIT_CONFIG, pre_commit),
+            ("lefthook.yml", lefthook),
+            ("lefthook-local.yml", lefthook_local),
+            (".husky/pre-commit", husky),
+            (
+                ".githooks/commit-msg",
+                "#!/bin/sh\nexec ./scripts/msg.sh \"$1\"\n",
+            ),
+        ]);
+        let files = WorkingTree(files.path());
+        let found = detect(&files, Some(".githooks"));
+        let scripts: Vec<Vec<Script>> = found.iter().map(|s| scripts(s, &files)).collect();
+        assert_eq!(
+            scripts,
+            [
+                vec![
+                    script("tools/lint.sh", true),
+                    script("scripts/check.py", false),
+                    script("node_modules/.bin/eslint", false),
+                ],
+                vec![script("scripts/secrets.sh", false)],
+                vec![
+                    script("scripts/lint.sh", false),
+                    script("tools/commitlint.mjs", false),
+                ],
+                vec![script("scripts/msg.sh", false)],
+            ]
+        );
+    }
+
+    /// Issue #2523: the paths a lefthook setup reads, which the hooks check takes from the base
+    /// branch: every config name lefthook looks for, the files its configs extend (at any
+    /// depth, and the folder before a glob) and the script folders they name.
+    #[test]
+    fn lefthook_paths_name_every_config_the_files_it_extends_and_its_script_folders() {
+        let files = tree(&[
+            (
+                ".lefthook.yml",
+                "extends:\n  - ./shared/base.yml\n  - presets/*.yml\nsource_dir: tools/hooks/\n",
+            ),
+            (
+                "shared/base.yml",
+                "extends: [more.yml]\nsource_dir_local: local-hooks\n",
+            ),
+            ("more.yml", "extends:\n  - ../outside.yml\n"),
+        ]);
+        let paths = lefthook_paths(&WorkingTree(files.path()));
+        for name in LEFTHOOK_CONFIGS
+            .iter()
+            .chain(&LEFTHOOK_LOCAL_CONFIGS)
+            .chain(&LEFTHOOK_SOURCE_DIRS)
+        {
+            assert!(paths.iter().any(|p| p == name), "{name} not in {paths:?}");
+        }
+        let known =
+            LEFTHOOK_CONFIGS.len() + LEFTHOOK_LOCAL_CONFIGS.len() + LEFTHOOK_SOURCE_DIRS.len();
+        assert_eq!(
+            &paths[known..],
+            [
+                "shared/base.yml",
+                "presets",
+                "tools/hooks",
+                "more.yml",
+                "local-hooks"
+            ]
+        );
+    }
+
     #[test]
     fn each_hook_setup_is_detected() {
         let pre_commit = tree(&[(PRE_COMMIT_CONFIG, "repos: []\n")]);
@@ -1025,6 +1517,25 @@ mod tests {
                 detect(&WorkingTree(lefthook.path()), None),
                 [Setup::Lefthook {
                     config: config.into()
+                }],
+                "{config}"
+            );
+        }
+        // A local config alone is a lefthook setup too; with a main one, the main one names it.
+        for config in LEFTHOOK_LOCAL_CONFIGS {
+            let local = tree(&[(config, "pre-commit:\n  commands: {}\n")]);
+            assert_eq!(
+                detect(&WorkingTree(local.path()), None),
+                [Setup::Lefthook {
+                    config: config.into()
+                }],
+                "{config}"
+            );
+            std::fs::write(local.path().join(".lefthook.yml"), "pre-push: {}\n").unwrap();
+            assert_eq!(
+                detect(&WorkingTree(local.path()), None),
+                [Setup::Lefthook {
+                    config: ".lefthook.yml".into()
                 }],
                 "{config}"
             );
@@ -1058,8 +1569,14 @@ mod tests {
     fn a_repository_with_no_hook_setup_has_none() {
         let none = repo(&[("README.md", "# App\n"), ("package.json", "{}\n")]);
         assert_eq!(detect(&WorkingTree(none.path()), None), []);
+        let (report, said) = folder_report(none.path(), &Worker::default());
+        assert_eq!(report, Report::default());
         assert_eq!(
-            texts(&folder_lines(none.path(), &Worker::default())),
+            serde_json::to_value(&report).unwrap(),
+            serde_json::json!({ "setups": [] })
+        );
+        assert_eq!(
+            texts(&said),
             [
                 "Git hooks: none (no pre-commit, husky or lefthook config, and no core.hooksPath \
                  folder in its tree)"
@@ -1083,6 +1600,71 @@ mod tests {
                     config: "lefthook.yml".into()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn the_connect_report_names_every_hook_setup_committed_at_head() {
+        let clone = repo(&[
+            (PRE_COMMIT_CONFIG, "repos: []\n"),
+            (".husky/pre-commit", "npx lint-staged\n"),
+            ("lefthook-local.yml", "pre-commit:\n  commands: {}\n"),
+            (".githooks/commit-msg", "#!/bin/sh\nexit 0\n"),
+        ]);
+        git_in(clone.path(), &["config", "core.hooksPath", ".githooks"]);
+        // A config only in the working tree isn't the commit's.
+        std::fs::write(clone.path().join("lefthook.yml"), "pre-push: {}\n").unwrap();
+        let (report, said) = folder_report(clone.path(), &Worker::default());
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            serde_json::json!({ "setups": [
+                {
+                    "kind": "pre-commit",
+                    "config": ".pre-commit-config.yaml",
+                    "text": "pre-commit (.pre-commit-config.yaml)",
+                    "tool": "pre-commit",
+                    "has_tool": false,
+                },
+                {
+                    "kind": "husky",
+                    "hooks": ["pre-commit"],
+                    "text": "husky (.husky/: pre-commit)",
+                    "tool": "Node",
+                    "has_tool": false,
+                },
+                {
+                    "kind": "lefthook",
+                    "config": "lefthook-local.yml",
+                    "text": "lefthook (lefthook-local.yml)",
+                    "tool": "lefthook",
+                    "has_tool": false,
+                },
+                {
+                    "kind": "hooks-path",
+                    "folder": ".githooks",
+                    "hooks": ["commit-msg"],
+                    "text": "core.hooksPath .githooks/ (commit-msg)",
+                    "tool": null,
+                    "has_tool": true,
+                },
+            ]})
+        );
+        assert!(
+            texts(&said).contains(
+                &"Git hooks: core.hooksPath .githooks/ (commit-msg); its hooks need no hook tool"
+            ),
+            "{said:?}"
+        );
+
+        // A clone whose HEAD can't be read: the report says why, not that it has none.
+        let empty = tree(&[("README.md", "# App\n")]);
+        git_in(empty.path(), &["init", "-q"]);
+        let (report, said) = folder_report(empty.path(), &Worker::default());
+        assert!(report.setups.is_empty());
+        assert!(report.error.is_some(), "{report:?}");
+        assert!(
+            said[0].text().starts_with("Git hooks: not read: "),
+            "{said:?}"
         );
     }
 

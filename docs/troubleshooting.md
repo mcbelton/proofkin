@@ -457,7 +457,10 @@ member lacks the tool its repository's hook setup needs (`pre-commit`, `lefthook
 husky) or its hook environments. The check's output says what is missing, on which member and
 how to install it, and Doctor's hook lines say it too. Install it on that member and restart
 its agent, or drop `hooks` from `verify:`
-([Git hooks](connect-repository.md#git-hooks)).
+([Git hooks](connect-repository.md#git-hooks)). It also fails, naming the hooks it found, on a
+member with no sandbox to run them in: on Linux, install Bubblewrap (the `bubblewrap` package)
+and allow unprivileged user namespaces; Windows has no such sandbox yet, so leave `hooks` to
+Linux or macOS members.
 
 **A model's own builds (Windows).** When a model builds or tests Rust code in its shell on a
 Windows worker and stops at `linker 'link.exe' not found` or `failed to find tool "cl.exe"`,

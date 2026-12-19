@@ -269,29 +269,47 @@ updates and pushes run git with them off too, since a hook is the repository's c
 step's change could rewrite one. A step that should still pass the
 repository's pre-commit and commit-msg hooks names the built-in `hooks` check:
 `fix @alice:app verify=fmt,clippy,hooks ...`. After the model finishes, the worker's runtime
-runs it as it runs the other checks: in a check slot, without the agent's credentials, and
-within the checks' time limit, its failure going back to the model while attempts are left.
-It:
+runs it as it runs the other checks: in a check slot, in the checks sandbox, without the
+agent's credentials, with no more network than other checks get, and within the checks' time
+limit. Its failure goes back to the model while attempts are left, with the failed hook's
+output, like another check's. A folder's [plan conventions](plan-conventions.md) can add it to
+`verify:`. It:
 
 - finds the hook setups of the commit the step started from, the way Connect and
   `proofkin doctor` find them (below): pre-commit's `.pre-commit-config.yaml`, hook files in
   husky's `.husky/`, lefthook's config, and a hooks folder committed to the repository that
   `core.hooksPath` names. Scripts only in a clone's `.git/hooks` never run;
-- takes their config and scripts from that commit's tree, never from the step's worktree,
-  so a hook config or script the step changed is not what runs. That includes the scripts a
-  pre-commit config's local `language: script` hooks run;
+- takes their config, and every repository script their hooks run, from that commit's tree,
+  never from the step's worktree, so a hook config or script the step changed is not what
+  runs. The scripts are those a pre-commit config's local hooks run (a `language: script`
+  hook's script or a path its entry names), the paths a lefthook `run` command names, and the
+  paths a husky or `core.hooksPath` hook's lines run, alone or after an interpreter such as
+  `sh`, `node` or `python`. lefthook reads its config from the copy it runs in, so the copy
+  has the base commit's lefthook configs under every name lefthook reads, the files they
+  `extends` and its script folders (`source_dir`, else `.lefthook/`), and none the step
+  added. A script they run that is missing on the base branch fails the check before any hook
+  runs, naming it and the hook that runs it;
 - first checks that what they need is installed on the member, as Connect and doctor check
   it: pre-commit and the hook environments its config needs (`pre-commit install-hooks`
   fetches them), lefthook, Node for husky, and the scripts' shell. Checks have no network, so
-  if one is missing it fails without running a hook, saying what is missing, on which member,
-  and how to install it;
+  if one is missing it fails without running a hook, under "Missing on this worker", naming
+  what is missing, on which member, and the command that sets it up. That isn't a fault in
+  the step's code, and the model is told not to change the code for it;
 - runs them on a scratch copy of the repository with the step's change staged, never in the
   step's folder: pre-commit hooks on the files the step changed, and commit-msg hooks on the
-  message the step's commit gets;
-- runs them only on a worker that can isolate them, denying them the network and writes
-  outside the check's scratch folder. No worker can yet: checks run on the host without an OS
-  sandbox. So there it launches no hook and fails, naming the hooks it found and why it ran
-  none; Connect and `proofkin doctor` still say which hook setup the repository has.
+  message the step's commit gets. pre-commit gets a scratch cache seeded from the worker's
+  (`PRE_COMMIT_HOME`), so it uses the environments installed there but never writes the
+  worker's cache. A hook environment or program found missing only while the hooks run is
+  reported under "Missing on this worker" too, apart from the hooks' own failures;
+- fails when a hook rewrites files, such as a formatter, naming them: the step's commit
+  doesn't get the hook's changes, so the step must make them itself. The next hook runs on
+  the step's change as it was;
+- runs them only in the worker's OS sandbox, which denies them the network and writes outside
+  the check's scratch folder: Bubblewrap (`bwrap`) on Linux and Seatbelt on macOS. Their temp
+  and cache folders are in the scratch folder; everything else, the worker's pre-commit cache
+  among it, they can only read. A worker without a sandbox (Windows, or Linux without
+  Bubblewrap) launches no hook and fails, naming the hooks it found and why it ran none;
+  Connect and `proofkin doctor` still say which hook setup the repository has.
 
 With no hook setup, or no change, it passes, saying "Nothing to run". It needs full access in
 the folder. It isn't run on demand, nor in a pull request's review, CI-fix or merge rounds,
