@@ -567,6 +567,45 @@ described ([the Lead page](develop-sessions.md#factory-agents-a-lead-recommends)
 - **Metrics** per agent and version, from the audit: tasks, done, failed, refused (by
   reason), p50 and p95 duration, attempts, check pass rate, model mix and usage
   (`proofkin factory metrics fin-analyst`).
+- **Work in a time window**, per release, from the boss's own records (#3049): its run
+  records, their ledgers and the factory's evaluations. A release's task is a plan step
+  whose agent is the release (`fin-analyst@1.0.0`), or one its deployed worker did as it,
+  counted once in the run it ran in (a resumed run's reused steps aren't counted again) and
+  in the window it ended in. The metrics count tasks by outcome (Passed, Failed, Timed out,
+  Lost contact, Cancelled and the rest of the status set), by purpose (production, an
+  automatic or a manual retry) and by kind (the step's own skill, else the agent's
+  capability); the plans and runs that used it, and whether more than one plan did; the
+  sign-offs a person answered and the rounds of changes they asked, manual retries, and the
+  cancellations, pauses and takeovers a person made; checks by outcome; durations and the
+  usage tasks reported. Its evaluations, canaries and drift watches are counted apart from
+  production work. Every count names the runs, tasks, checks or evaluation runs it counted.
+  A record that can't be read makes the counts that need it unknown, never zero, and is
+  named as a gap; a window with no task reads as unused, with the runs looked at.
+- **Time saved** is measured against baselines the owner sets per release, or per skill of
+  a release (the skill's wins): a duration entered, or the median of chosen tasks done
+  without the agent. A passed task saved its baseline minus its duration. With no baseline,
+  its saving is unknown, never zero. Each task's figure names the baseline it used: its
+  skill's, or the release's as the fallback.
+- **Work it did**, in the web UI (the agent's **Releases** tab): the owner picks a release
+  and a window (the last 24 hours, 7, 30 or 90 days, or between two dates). It shows production
+  work apart from retries, evaluations and canaries; Timed out and Lost contact apart from
+  Failed; "unknown" for every count a missing record leaves unknown, with the gaps named;
+  and each count as a button that lists its evidence, each run, plan or evaluation opening
+  where it lives. Time saved shows the baseline it used (the skill's or the release's), and
+  is unknown without one. The owner sets a baseline there: minutes entered, or the median of
+  finished tasks picked from the boss's runs that were done without the agent.
+- **Reading and setting them** (#3049): `proofkin factory work fin-analyst` shows its active
+  release's work in the last 7 days (`--version`, `--since 30d`, or `--from` and `--to`;
+  `--json` for the whole model with each count's evidence refs); what isn't known reads as
+  unknown. `proofkin factory baseline fin-analyst` shows its baselines; `--duration 45m`
+  enters one, `--tasks RUN:STEP,...` measures one, `--clear` clears one, each for the
+  release or for `--skill NAME`; `--comparable` lists the work done without the agent in the
+  last 30 days (of `--skill` when named), newest first, with its median, to pick from. The
+  web UI's API has the same, behind its token:
+  `GET /api/factory/agents/{name}/releases/{version}/work?since=` (or `from=` and `to=`),
+  `GET`, `PUT` (`{skill?, duration_ms}` or `{skill?, tasks: [{run, step}]}`) and
+  `DELETE ?skill=` on `.../releases/{version}/baselines`, and
+  `GET /api/factory/agents/{name}/comparable?skill=&since=` for the tasks to pick from.
 - **OpenTelemetry export** (`proofkin factory telemetry`) is off by default. The owner's
   agent sends metrics by release and one span per task to a collector the owner names:
   never prompts, outputs, errors, or who asked. Counters cover the audit; duration and check
@@ -582,6 +621,100 @@ described ([the Lead page](develop-sessions.md#factory-agents-a-lead-recommends)
   that alerts the owner with the failing cases, and a run that passes closes it. A run its
   worker can't take (busy, stopped, nothing deployed) is tried again for an hour, then
   skipped: it counts neither way.
+
+#### Measuring real work, reuse and human intervention
+
+([#3049](https://github.com/mcbelton/proofkin/issues/3049).) A release can be active and
+still do nothing: in one week the boss had an active release and no recorded deployment
+tasks. The metrics above tell the owner what a release did, so this part tells an unused
+release from one with no evidence. They are shown **by release and by time window** (the
+last 24 hours, 7, 30 or 90 days, or dates the owner picks), from the boss's run records,
+their ledgers and the factory's evaluations, never from text.
+
+**What each measure counts**
+
+- **Real tasks**: the plan steps that acted as the release (named it, or were done by its
+  deployed worker), each counted once in the run it ran in, in the window it ended in.
+- **Outcomes**: the same tasks by their status, from the closed set the whole page uses
+  (see [Tasks](tasks-groups.md#the-statuses-on-a-card)): **Done** (shown as Passed),
+  **Failed**, **Timed out**, **Lost contact**, **Needs you**, **Cancelling…**, **Paused**,
+  **Running**, **Waiting**, **Cancelled** and **Skipped**. **Timed out** and **Lost
+  contact** are counted apart from **Failed**: the first was stopped by its `timeout=`, and
+  in the second the work may be running still, so neither is a failure of the release.
+  Their checks are counted by outcome too, and a check its machine couldn't finish, or that
+  timed out, is never a failed one.
+- **Distinct plans**: how many different plans those tasks belong to. A resumed run is part
+  of the plan of the run it resumes; a run with no plan ID counts as a plan of its own.
+- **Repeated use**: whether more than one plan used the release in the window.
+- **Duration**: the total and the median of the tasks that ran, from their runs' ledgers.
+- **Usage or cost**: the tokens and cost providers reported, where they reported them.
+  Tasks with no report add nothing, and the total says how many tasks reported and how
+  many didn't.
+- **Human interventions**: the times a person had to act on the release's work: sign-offs
+  after its steps that a person answered (not the boss's model) and the rounds of changes
+  they asked for, its steps a person ran again, cancelled, paused or moved to another
+  member. They are counted by kind next to the task count, so a release that needs a person
+  on every task shows it.
+
+**Production work and the rest**
+
+Every task carries why it ran. These are kept apart, each with its own counts:
+
+- **Evaluations**: the runs of evaluations of the release's build.
+- **Canaries** and **drift watches**: the runs of its deployments' canaries and drift
+  watches.
+- **Retries**: a step run again in a run that resumes an earlier one, after a failure, a
+  lost contact or a timeout, by the boss on its own or by a person. Each retry is a task of
+  its own, counted as **run again by the boss** or **by a person** next to the **first
+  tries**, with its own outcome, so it never hides the failure it follows. A resumed run's
+  steps that it reused, already done, aren't counted again.
+
+Evaluations, canaries and drift watches are never added to the tasks.
+
+**Unknown, and no recorded work**
+
+- **No recorded work** is a number: **0 tasks** in a window whose records could all be
+  read. The release then reads as unused in that window, and names the runs it looked at.
+- **Unknown** is shown when Proofkin can't tell: the runs folder, a run, the run it
+  resumes, its ledger or its plan text, the agent's evaluations, the release or its
+  baselines can't be read. Each is named as a gap. Missing data is never shown as 0: a
+  count it leaves unknown says so, with how many records were found, and a release with
+  tasks found while records are missing had "at least" that many.
+
+**Links to evidence**
+
+Each count opens the list it counts: the tasks, their runs and plans, their checks, the
+ledger's records of a pause or a takeover, the sign-offs behind an intervention, and the
+evaluation, canary and drift-watch runs, in the same window. A known count's list is as
+long as the count; an unknown count lists what was found.
+
+**Time saved, and its baseline**
+
+Time saved is shown only against a **baseline the owner sets**: what the work takes
+without the agent. It is never estimated from the release's own durations or from other
+agents.
+
+- The owner sets a baseline **for a release**, and optionally **for a skill of it**.
+- A task's **kind of work** is its step's skill, else the release's capability.
+- The owner either **enters a duration** (for example "45 minutes per task"), or **picks
+  one from measured comparable work** that was done without the agent: tasks of the same
+  kind of work that no release took. The pick shows those tasks and their median, and
+  keeps the link to them as its evidence.
+- A task uses its **skill's baseline** if it has one, else the **release's own**.
+- Time saved for a task is its baseline minus its duration, and the total adds them over
+  the tasks that passed (ended **Done**). Each task's figure says which baseline it used.
+- It is **unknown** when the release has **neither** a skill baseline for the task nor its
+  own, even in a window where no task passed. The page then asks the owner to set one, and
+  shows no number. It is unknown too when a task's duration, or records that may hold more
+  of its tasks, can't be read.
+
+**Checking the totals**
+
+The totals are checked against a known mixed workload: a release used in three plans, a task
+that was retried by the boss and one by a person, a failure, a timeout, a lost contact, a
+canary and an evaluation run, and an empty window. The
+real-task, outcome, plan, intervention and time-saved counts, and each one's list of
+evidence, must match that workload exactly, and the empty window must show 0, not unknown.
 
 ### 12. Improvement
 
@@ -629,16 +762,17 @@ proofkin factory evaluate fin-analyst --yes                    # bob: on his own
 
 ### 14. Interfaces: CLI, web UI, API and MCP
 
-- **CLI**: `proofkin factory templates|new|list|show|edit|check|evaluate|report|release|verify|diff|deploy|rollback|deprecate|retire|metrics|budget|watch|improve|publish|catalog|import|init`.
+- **CLI**: `proofkin factory templates|new|list|show|edit|check|evaluate|report|release|verify|diff|deploy|rollback|deprecate|retire|metrics|work|baseline|budget|watch|improve|publish|catalog|import|init`.
 - **Web UI**: an **Agent factory** card: describe or start from a template, the blueprint
   as a form with its problems and capability increases, evaluations with their estimate,
-  matrix and failing cases, releases with their sign-offs, deployments with canary and
+  matrix and failing cases, releases with their sign-offs and the work each did (with its
+  evidence and time-saved baselines), deployments with canary and
   rollback, metrics, budgets, the drift watch with its trend and incidents, improvement
   proposals with their diff, publishing, and **Agents from peers** (**From peers**): what peers
   publish to you, to import from, and what you share, and with whom. It follows
   [docs/ux-guidelines.md](ux-guidelines.md).
 - **API**: `/api/factory/*`, as in the [contract](agent-factory/spec/openapi.json), behind the
-  web UI's token.
+  web UI's token; a release's work and baselines (section 11) aren't in the contract yet.
 - **MCP**: `factory_templates`, `factory_list`, `factory_draft`, `factory_check`,
   `factory_evaluate` and `factory_status` for editor agents. Releasing, deploying, rolling
   back, retiring, approving, publishing, importing, drift watches and improvements stay with

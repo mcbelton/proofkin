@@ -449,12 +449,12 @@ for (const [, id] of guarded.matchAll(/"(#[a-z-]+)"/g)) if ($(id)) sandbox.guard
 const confirmCancel = app.split(String.fromCharCode(10)).find((line) => line.includes('$("#confirm-cancel").addEventListener'));
 assert.ok(confirmCancel, "app.js wires up Cancel in the confirmation dialog");
 vm.runInContext(confirmCancel, sandbox, { filename: "app.js" });
-for (const file of ["factory.js", "factory-share.js"]) {
+for (const file of ["factory.js", "factory-share.js", "factory-work.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), sandbox, { filename: file });
 }
 const F = vm.runInContext(
   `({ factoryState, loadFactory, loadFactoryCatalog, renderFactoryDeployments, renderFactoryEvaluate,
-    renderFactoryReleases, refreshFactoryAgent, selectFactoryTab, factoryLastText })`,
+    renderFactoryReleases, refreshFactoryAgent, selectFactoryTab, factoryLastText, loadFactoryWork })`,
   sandbox,
 );
 
@@ -1080,13 +1080,246 @@ async function reuseCases() {
   console.log("ok: Find an agent and New agent show the agents that fit a goal with their release, fit, evidence and gaps, tell usable releases from imports that need a sign-off or an evaluation, and a variant stays possible");
 }
 
+// What /releases/{version}/work answers (src/factory/work.rs), for release `version`.
+const count = (value, refs = []) => ({ value, refs });
+const taskRef = (run, step) => ({ ref: "task", run, step });
+const workMetrics = (version, more = {}) => {
+  const outcomes = Object.fromEntries(["passed", "failed", "timed_out", "lost_contact", "needs_you", "cancelling", "paused",
+    "running", "waiting", "cancelled", "skipped"].map((k) => [k, count(0)]));
+  const evalCounts = () => ({ runs: count(0), passed: count(0), failed: count(0), unfinished: count(0) });
+  return {
+    release: { agent: NAME, version }, window: { start_unix_ms: 0, end_unix_ms: 1 }, activity: "used", scanned: [{ ref: "run", run: "r1" }],
+    tasks: count(3, [taskRef("r1", "a"), taskRef("r1", "b"), taskRef("r2", "a")]),
+    purposes: { production: count(2, [taskRef("r1", "a"), taskRef("r2", "a")]), automatic_retry: count(1, [taskRef("r1", "b")]), manual_retry: count(0) },
+    outcomes: { ...outcomes, passed: count(1, [taskRef("r1", "a")]), timed_out: count(1, [taskRef("r1", "b")]), lost_contact: count(null, [taskRef("r2", "a")]) },
+    kinds: [[{ skill: "review" }, count(3, [taskRef("r1", "a")])]],
+    plans: count(1, [{ ref: "plan", plan: "nightly" }]), runs: count(2, [{ ref: "run", run: "r1" }, { ref: "run", run: "r2" }]), repeated_use: null,
+    interventions: Object.fromEntries(["sign_offs", "changes_asked", "manual_retries", "cancellations", "pauses", "takeovers"].map((k) => [k, count(0)])),
+    checks: Object.fromEntries(["passed", "failed", "fails_anyway", "timed_out", "stopped"].map((k) => [k, count(0)])),
+    durations: { total_ms: null, median_ms: 60000, refs: [taskRef("r1", "a")] },
+    usage: { recorded: {}, reported: count(0), unreported: count(3) },
+    evaluations: { evaluation: evalCounts(), canary: evalCounts(), drift: evalCounts() },
+    time_saved: { total_ms: null, tasks: [
+      { task: taskRef("r1", "a"), baseline: { scope: "release", baseline: { source: "entered", duration_ms: 1800000, by: "me", at: "2026-03-02T10:00:00Z" } }, saved_ms: 1200000 },
+      { task: taskRef("r2", "a"), kind: { skill: "review" }, baseline: null },
+    ] },
+    task_list: [], gaps: [{ kind: "ledger", id: "r2", why: "it isn't there" }],
+    baselines: { baseline: { source: "entered", duration_ms: 1800000, by: "me", at: "2026-03-02T10:00:00Z" }, skills: {} },
+    ...more,
+  };
+};
+
+async function workCases() {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const opened = [];
+  sandbox.openRun = (id) => opened.push(["run", id]);
+  sandbox.openPlanGraph = (id) => opened.push(["plan", id]);
+  let confirmed = null;
+  sandbox.confirmDialog = async (asked) => {
+    confirmed = asked;
+    return true;
+  };
+  const agent = agentWith({ releases: [release("1.0.0", []), release("0.9.0", []),
+    release("1.1.0", [], { state: "pending-approval", pending: [{ approver: "me" }] })] });
+  const W = `${AGENT}/releases`;
+  open(agent, undefined, {
+    [`GET ${W}/1.0.0/work?since=7d`]: workMetrics("1.0.0"),
+    [`GET ${W}/1.0.0/work?since=30d`]: workMetrics("1.0.0", { activity: "unused", tasks: count(0), kinds: [], baselines: { baseline: null, skills: {} },
+      time_saved: { total_ms: null, tasks: [] }, gaps: [] }),
+    [`GET ${W}/0.9.0/work?since=30d`]: workMetrics("0.9.0", { tasks: count(null, [taskRef("r1", "a")]), baselines: null,
+      time_saved: { total_ms: null, tasks: [{ task: taskRef("r1", "a"), kind: { skill: "review" }, baseline: null, saved_ms: null }] },
+      gaps: [{ kind: "baselines", id: NAME, why: "baselines.json is damaged" }] }),
+  });
+  const gets = () => calls.filter((c) => c.method === "GET").map((c) => c.path);
+  const rowsOf = (caption) => $(`[aria-label="${caption}"]`).querySelectorAll("tr")
+    .map((tr) => [tr.querySelector("th").textContent, tr.querySelector("td").textContent]);
+
+  // Releases shows the active release's last 7 days, picked among its released ones only.
+  F.factoryState.tab = "releases";
+  F.renderFactoryReleases();
+  await settle();
+  assert.deepStrictEqual(gets(), [`${W}/1.0.0/work?since=7d`]);
+  const version = $("#factory-work-version");
+  assert.deepStrictEqual(version.querySelectorAll("option").map((o) => [o.value, o.textContent]), [["1.0.0", "1.0.0 (active)"], ["0.9.0", "0.9.0"]]);
+  assert.strictEqual(version.value, "1.0.0");
+  assert.strictEqual($("#factory-work-window").value, "7");
+  assert.strictEqual($("#factory-work-activity").textContent, `${NAME}@1.0.0 had 3 tasks in this time.`);
+
+  // Production work apart from retries; what can't be told reads unknown.
+  const work = Object.fromEntries(rowsOf("Production work"));
+  assert.strictEqual(work.Tasks, "3");
+  assert.strictEqual(work["First tries"], "2");
+  assert.strictEqual(work["Run again by the boss"], "1");
+  assert.strictEqual(work["Used by more than one plan"], "unknown");
+  assert.strictEqual(work["Time, in all"], "unknown");
+  assert.strictEqual(work["Time, the median task"], "1 min");
+  assert.strictEqual(work["Usage its tasks reported"], "unknown");
+  // Timed out and Lost contact are rows of their own, never Failed; a 0 nobody needs is left out.
+  assert.deepStrictEqual(rowsOf("How its tasks ended"), [["Passed", "1"], ["Failed", "0"], ["Timed out", "1"], ["Lost contact", "unknown (1 found)"]]);
+  assert.deepStrictEqual(rowsOf("Kinds of work"), [["Skill review", "3"]]);
+  assert.ok($('[aria-label="Evaluations, canaries and drift watches"]'), "evaluations are counted apart from its tasks");
+  assert.match($("#factory-work-gaps").textContent, /The ledger of run r2: it isn't there/);
+
+  // A count opens the records it counts, and each record opens what it names.
+  const evidence = $("#factory-work-evidence");
+  assert.ok(evidence.hidden);
+  const plans = $('[aria-label="Production work"]').querySelectorAll("button").find((b) => b.textContent === "1" && /plans/.test(b.getAttribute("aria-label")));
+  assert.strictEqual(plans.getAttribute("aria-label"), "1: show the plans");
+  await fire(plans, "click");
+  assert.ok(!evidence.hidden);
+  assert.strictEqual(document.activeElement, $("#factory-work-evidence-h"));
+  assert.strictEqual($("#factory-work-evidence-h").textContent, "Plans: 1 record");
+  await fire(evidence.querySelector("button"), "click");
+  const lost = $('[aria-label="How its tasks ended"]').querySelectorAll("button").find((b) => b.textContent === "unknown (1 found)");
+  await fire(lost, "click");
+  assert.deepStrictEqual(evidence.querySelectorAll("li button").map((b) => b.textContent), ["Step a of run r2"]);
+  await fire(evidence.querySelector("li button"), "click");
+  assert.deepStrictEqual(opened, [["plan", "nightly"], ["run", "r2"]]);
+
+  // Time saved names the baseline it is measured against, and is unknown without one.
+  const saved = $(".factory-work-saved").querySelectorAll("li").map((li) => li.textContent);
+  assert.strictEqual(saved[0], "1 task against the release's baseline, 30 min without the agent (entered), set by you 2026-03-02T10:00:00.000Z: 20 min saved.");
+  assert.strictEqual(saved[1], "1 task with no baseline: their time saved is unknown. Set the release's baseline, or their skill's, below.");
+  assert.strictEqual($("#factory-work-saved-total").textContent, "In all: unknown, as a task above has no baseline or no recorded time.");
+
+  // Another window, then another release: each asks for its own. With no passed task, time
+  // saved is nothing only against a baseline; with none set it is unknown, never zero.
+  const range = $("#factory-work-window");
+  routes[`GET ${W}/1.0.0/work?since=90d`] = workMetrics("1.0.0", { activity: "unused", tasks: count(0), kinds: [],
+    time_saved: { total_ms: 0, tasks: [] }, gaps: [] });
+  range.value = "90";
+  await fire(range, "change");
+  assert.strictEqual($("#factory-work-saved-total").textContent, "No task passed in this time, so it saved no time to count.");
+  range.value = "30";
+  await fire(range, "change");
+  assert.strictEqual(gets().at(-1), `${W}/1.0.0/work?since=30d`);
+  assert.match($("#factory-work-activity").textContent, /wasn't used in this time: no task in 1 run acted as it/);
+  assert.strictEqual($("#factory-work-saved-total").textContent,
+    "Unknown: no task passed, and the release has no baseline to measure against. Set one below.");
+  assert.strictEqual($("#factory-base-list").textContent, "None set: its time saved reads unknown.");
+  version.value = "0.9.0";
+  await fire(version, "change");
+  assert.strictEqual(gets().at(-1), `${W}/0.9.0/work?since=30d`);
+  // Tasks found while records are missing are "at least", and baselines that can't be read
+  // aren't "none set": both leave the time saved unknown, saying why.
+  assert.strictEqual($("#factory-work-activity").textContent,
+    `${NAME}@0.9.0 had at least 1 task in this time; records that may hold more couldn't be read (below).`);
+  assert.strictEqual($(".factory-work-saved").querySelector("li").textContent,
+    "1 task whose time saved is unknown: the release's baselines couldn't be read (below).");
+  assert.strictEqual($("#factory-work-saved-total").textContent, "In all: unknown, as its baselines couldn't be read.");
+  assert.strictEqual($("#factory-base-list").textContent, "They couldn't be read (below): its time saved reads unknown.");
+  // Between two dates: refused before it asks while they can't be a window; the last day counts.
+  version.value = "1.0.0";
+  F.factoryState.work.version = "1.0.0";
+  range.value = "custom";
+  const asked = calls.length;
+  await fire(range, "change");
+  assert.ok(!$("#factory-work-custom").hidden);
+  assert.strictEqual($("#factory-work-range-error").textContent, "Choose the first and the last day.");
+  const from = $("#factory-work-from");
+  const to = $("#factory-work-to");
+  from.value = "2026-03-05";
+  await fire(from, "change");
+  to.value = "2026-03-02";
+  await fire(to, "change");
+  assert.strictEqual($("#factory-work-range-error").textContent, "The first day comes after the last.");
+  assert.strictEqual(calls.length, asked);
+  const start = Date.parse("2026-03-02T00:00:00");
+  const end = Date.parse("2026-03-05T00:00:00") + 86400000;
+  const query = `?from=${encodeURIComponent(new Date(start).toISOString())}&to=${encodeURIComponent(new Date(end).toISOString())}`;
+  routes[`GET ${W}/1.0.0/work${query}`] = workMetrics("1.0.0");
+  from.value = "2026-03-02";
+  await fire(from, "change");
+  to.value = "2026-03-05";
+  await fire(to, "change");
+  assert.strictEqual($("#factory-work-range-error").textContent, "");
+  assert.strictEqual(gets().at(-1), `${W}/1.0.0/work${query}`);
+
+  // An entered baseline: refused before it sends without minutes; the server's refusal shows
+  // in its words, keeping what was typed; then it saves, for a skill.
+  const save = $("#factory-base-save");
+  const minutes = $("#factory-base-minutes");
+  await fire($("#factory-base-form"), "submit");
+  assert.strictEqual($("#factory-base-error").textContent, "Enter how many minutes it takes without the agent, more than 0.");
+  assert.strictEqual(document.activeElement, minutes);
+  assert.strictEqual(minutes.getAttribute("aria-invalid"), "true");
+  $("#factory-base-skill").value = "review";
+  minutes.value = "30";
+  routes[`PUT ${W}/1.0.0/baselines`] = new Error("ux-triage@1.0.0 has no skill review");
+  await fire($("#factory-base-form"), "submit");
+  assert.deepStrictEqual(calls.at(-1), { method: "PUT", path: `${W}/1.0.0/baselines`, body: { skill: "review", duration_ms: 1800000 } });
+  assert.strictEqual($("#factory-base-error").textContent, "ux-triage@1.0.0 has no skill review");
+  assert.strictEqual(minutes.value, "30");
+  assert.strictEqual(save.textContent, "Save baseline");
+  assert.ok(!save.hasAttribute("aria-disabled"));
+  assert.strictEqual(document.activeElement, save);
+  let busy = null;
+  const savedAnswer = { baseline: null, skills: { review: { source: "entered", duration_ms: 1800000, by: "me", at: "2026-03-02T10:00:00Z" } } };
+  Object.defineProperty(routes, `PUT ${W}/1.0.0/baselines`, { configurable: true, enumerable: true, get() {
+    busy = [save.textContent, save.getAttribute("aria-disabled")];
+    return savedAnswer;
+  } });
+  await fire($("#factory-base-form"), "submit");
+  assert.deepStrictEqual(busy, ["Saving…", "true"]);
+  assert.deepStrictEqual(calls.at(-2).body, { skill: "review", duration_ms: 1800000 });
+  assert.strictEqual(calls.at(-1).path, `${W}/1.0.0/work${query}`, "it shows the work again with the baseline set");
+  assert.strictEqual(document.activeElement, $("#factory-base-h"));
+
+  // A measured baseline: the median of finished steps done without the agent that the owner picks.
+  routes[`GET ${AGENT}/comparable?skill=review`] = { tasks: [
+    { run: "h1", step: "a", skill: "review", duration_ms: 600000, ended_unix_ms: 1 },
+    { run: "h2", step: "b", skill: "review", duration_ms: 1200000, ended_unix_ms: 2 },
+    { run: "h3", step: "c", skill: "review", duration_ms: 3600000, ended_unix_ms: 3 },
+  ], median_ms: 1200000, omitted: 0, gaps: [{ kind: "ledger", id: "h9", why: "it isn't there" }] };
+  $("#factory-base-skill").value = "review";
+  const [entered, measured] = $("#factory-base-form").querySelectorAll('input[name="factory-base-how"]');
+  entered.checked = false;
+  measured.checked = true;
+  await fire(measured, "change");
+  assert.strictEqual(gets().at(-1), `${AGENT}/comparable?skill=review`);
+  assert.ok($("#factory-base-minutes").closest(".field").hidden);
+  assert.match($("#factory-base-pick").textContent, /Runs that couldn't be read: h9/);
+  await fire($("#factory-base-form"), "submit");
+  assert.strictEqual($("#factory-base-error").textContent, "Choose at least one task done without the agent.");
+  const boxes = $("#factory-base-pick").querySelectorAll("input[type=checkbox]");
+  boxes[0].checked = true;
+  await fire(boxes[0], "change");
+  boxes[1].checked = true;
+  await fire(boxes[1], "change");
+  assert.strictEqual($("#factory-base-median").textContent, "The median of 2 tasks chosen: 15 min");
+  await fire($("#factory-base-pick").querySelectorAll("button")[2], "click");
+  assert.deepStrictEqual(opened.at(-1), ["run", "h3"]);
+  await fire($("#factory-base-form"), "submit");
+  assert.deepStrictEqual(calls.filter((c) => c.method === "PUT").at(-1).body, { skill: "review", tasks: [{ run: "h1", step: "a" }, { run: "h2", step: "b" }] });
+
+  // Clearing one asks first, then clears that one.
+  const clear = $("#factory-base-list").querySelector("button");
+  assert.strictEqual(clear.getAttribute("aria-label"), "Clear the release's baseline");
+  routes[`DELETE ${W}/1.0.0/baselines`] = {};
+  await fire(clear, "click");
+  assert.strictEqual(confirmed.title, "Clear the release's baseline?");
+  assert.deepStrictEqual(calls.filter((c) => c.method === "DELETE").map((c) => c.path), [`${W}/1.0.0/baselines`]);
+
+  // An agent with no release says what will show here, and asks for nothing.
+  calls.length = 0;
+  open(agentWith({ releases: [release("1.1.0", [], { state: "pending-approval" })] }));
+  F.factoryState.work = null;
+  F.renderFactoryReleases();
+  await settle();
+  assert.deepStrictEqual(gets(), []);
+  assert.match($("#fpanel-releases .factory-work").textContent, /Once it has a release, the work it does as that release is counted here/);
+
+  console.log("ok: a release's work by window, with unknowns, its evidence, time saved by baseline, and baselines entered, measured and cleared");
+}
+
 const modes = {
   "--accessibility": () => require("./factory-accessibility.cjs")({
-    $, document, fire, ui, F, NAME, AGENT, route, agentWith, open, release, sandbox,
+    $, document, fire, ui, F, NAME, AGENT, route, agentWith, open, release, sandbox, workMetrics,
   }),
   "--list": listCases,
   "--catalog": catalogCases,
   "--reuse": reuseCases,
+  "--work": workCases,
 };
 const run = (modes[process.argv[2]] ?? deploymentCases)();
 run.catch((err) => {

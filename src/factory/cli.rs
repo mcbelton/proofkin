@@ -15,6 +15,7 @@ use crate::factory::evals::check_fixtures;
 use crate::factory::report::{EvalState, Evaluation, RunState};
 use crate::factory::runner::{self, Judges, Planned, Request, Runner};
 use crate::factory::store::{Draft, FactoryStore, Provenance, now};
+use crate::factory::work_view::{self, Ask, BaselineChange};
 use crate::factory::{
     capabilities, code, draft, improve, manage, reuse, routing, telemetry, templates,
 };
@@ -368,6 +369,82 @@ or stops when there was none.")]
         /// Since when: 7d, 24h, a date or a time.
         #[arg(long, default_value = "7d")]
         since: String,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileOpt,
+    },
+    /// What a release did in a time window, from this boss's runs and the factory's
+    /// evaluations: its tasks and their outcomes (timed out and lost contact apart from
+    /// failed), checks, plans, runs, retries, the people who stepped in, durations, usage, its
+    /// evaluations apart from its production work, and the time it saved against its
+    /// baselines. What isn't known reads as unknown, and each count names what it counted.
+    #[command(after_help = "\
+examples:
+  proofkin factory work fin-analyst --profile alice    (its active release, the last 7 days)
+  proofkin factory work fin-analyst --version 1.2.0 --since 30d --profile alice
+  proofkin factory work fin-analyst --from 2026-11-01 --to 2026-12-01 --json --profile alice")]
+    Work {
+        name: String,
+        /// The release (default: the agent's active one).
+        #[arg(long)]
+        version: Option<String>,
+        /// Since when, until now: 7d, 24h, 30m, a date or a time (default: 7d).
+        #[arg(long, conflicts_with_all = ["from", "to"])]
+        since: Option<String>,
+        /// The window's start: 30d, a date or a time.
+        #[arg(long)]
+        from: Option<String>,
+        /// The window's end, not included (default: now).
+        #[arg(long, requires = "from")]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileOpt,
+    },
+    /// A release's time-saved baselines: how long a task takes without the agent, for the
+    /// release and for each of its skills (a task of a skill with none uses the release's).
+    /// Enter one, or measure it from comparable work done without the agent (--comparable
+    /// lists it with its median). Without options it shows them.
+    #[command(after_help = "\
+examples:
+  proofkin factory baseline fin-analyst --duration 45m --profile alice
+  proofkin factory baseline fin-analyst --skill summarize --duration 20m --profile alice
+  proofkin factory baseline fin-analyst --comparable --skill summarize --profile alice
+  proofkin factory baseline fin-analyst --skill summarize --tasks 20261103-101500-ab12:2,20261104-090000-cd34:1 --profile alice
+  proofkin factory baseline fin-analyst --skill summarize --clear --profile alice")]
+    Baseline {
+        name: String,
+        /// The release (default: the agent's active one).
+        #[arg(long)]
+        version: Option<String>,
+        /// The skill whose baseline it is (default: the release's own).
+        #[arg(long)]
+        skill: Option<String>,
+        /// Set it to this: a number and a unit (s, m, h or d), such as 45m.
+        #[arg(long, conflicts_with_all = ["tasks", "clear", "comparable"])]
+        duration: Option<String>,
+        /// Set it to the median of these tasks done without the agent, as RUN:STEP, comma
+        /// separated (--comparable lists them).
+        #[arg(long, value_delimiter = ',', conflicts_with_all = ["clear", "comparable"])]
+        tasks: Vec<String>,
+        /// Clear it.
+        #[arg(long, conflicts_with = "comparable")]
+        clear: bool,
+        /// List comparable work done without the agent (of --skill, when named), newest
+        /// first, with its median.
+        #[arg(long)]
+        comparable: bool,
+        /// With --comparable: since when, until now (default: 30d).
+        #[arg(long, requires = "comparable", conflicts_with_all = ["from", "to"])]
+        since: Option<String>,
+        /// With --comparable: the window's start.
+        #[arg(long, requires = "comparable")]
+        from: Option<String>,
+        /// With --comparable: the window's end, not included (default: now).
+        #[arg(long, requires = "from")]
+        to: Option<String>,
         #[arg(long)]
         json: bool,
         #[command(flatten)]
@@ -779,6 +856,65 @@ pub async fn run(command: FactoryCommand) -> Result<()> {
             json,
             profile,
         } => manage::print_metrics(&Profile::open(&profile.name)?, &name, &since, json)?,
+        FactoryCommand::Work {
+            name,
+            version,
+            since,
+            from,
+            to,
+            json,
+            profile,
+        } => work_view::print_work(
+            &Profile::open(&profile.name)?,
+            &name,
+            version.as_deref(),
+            (since.as_deref(), from.as_deref(), to.as_deref()),
+            json,
+        )?,
+        FactoryCommand::Baseline {
+            name,
+            version,
+            skill,
+            duration,
+            tasks,
+            clear,
+            comparable,
+            since,
+            from,
+            to,
+            json,
+            profile,
+        } => {
+            let change = if comparable {
+                BaselineChange::Comparable(since, from, to)
+            } else if clear {
+                BaselineChange::Clear
+            } else if let Some(duration) = duration {
+                BaselineChange::Set(Ask::Entered {
+                    duration_ms: work_view::parse_duration_ms(&duration)?,
+                })
+            } else if !tasks.is_empty() {
+                BaselineChange::Set(Ask::Measured {
+                    tasks: tasks
+                        .iter()
+                        .map(|t| work_view::parse_task(t))
+                        .collect::<Result<_>>()?,
+                })
+            } else {
+                BaselineChange::Show
+            };
+            print!(
+                "{}",
+                work_view::baseline(
+                    &Profile::open(&profile.name)?,
+                    &name,
+                    version.as_deref(),
+                    skill.as_deref(),
+                    change,
+                    json,
+                )?
+            );
+        }
         FactoryCommand::Budget {
             name,
             tasks_per_day,

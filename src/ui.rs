@@ -59,6 +59,7 @@ mod decisions;
 mod develop;
 mod documents;
 mod factory;
+mod factory_work;
 mod fix_main;
 mod folder_defaults;
 mod github;
@@ -282,6 +283,7 @@ const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const DEVELOP_FACTORY_JS: &str = include_str!("../ui/develop-factory.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
+const FACTORY_WORK_JS: &str = include_str!("../ui/factory-work.js");
 const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
 const DEVICES_JS: &str = include_str!("../ui/devices.js");
 const DOCS_JS: &str = include_str!("../ui/docs.js");
@@ -3020,6 +3022,20 @@ async fn start_inner(
             get(releases::get_release),
         )
         .route(
+            "/api/factory/agents/{name}/releases/{version}/work",
+            get(factory_work::get_work),
+        )
+        .route(
+            "/api/factory/agents/{name}/releases/{version}/baselines",
+            get(factory_work::get_baselines)
+                .put(factory_work::set_baseline)
+                .delete(factory_work::clear_baseline),
+        )
+        .route(
+            "/api/factory/agents/{name}/comparable",
+            get(factory_work::get_comparable),
+        )
+        .route(
             "/api/factory/agents/{name}/deployments",
             post(releases::deploy_agent),
         )
@@ -3348,6 +3364,10 @@ async fn start_inner(
         .route(
             "/factory-share.js",
             get(|| async { asset("text/javascript; charset=utf-8", FACTORY_SHARE_JS) }),
+        )
+        .route(
+            "/factory-work.js",
+            get(|| async { asset("text/javascript; charset=utf-8", FACTORY_WORK_JS) }),
         )
         .route(
             "/tunnel.js",

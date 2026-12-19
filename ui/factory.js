@@ -4,7 +4,8 @@
 // runs, live progress, and the report (the release gate, each model's results and the
 // failing runs). Then they run: signed releases and their sign-offs, deployments as
 // digital workers with a canary, rollback, budgets, metrics by release, deprecation and
-// retirement; drift watches, improvements and sharing with peers are in factory-share.js.
+// retirement; drift watches, improvements and sharing with peers are in factory-share.js,
+// and the work a release did, with its time-saved baselines, in factory-work.js.
 // Uses app.js helpers: $, el, api, toast, confirmDialog, stamp, providerLabel and
 // ACCESS_SHORT.
 "use strict";
@@ -27,6 +28,7 @@ const factoryState = {
   releaseOpen: new Set(), // releases whose details are open
   retiredOpen: false, // the list's Retired group is open
   metricsSince: "7d",
+  work: null, // Releases' Work it did (factory-work.js): its choices, kept for the agent shown
   rows: 0, // ids for the form's rows
   offered: null, // the goal ([template, description]) whose matching agents New agent shows: creating it again makes a variant
 };
@@ -440,6 +442,7 @@ async function openFactoryAgent(name, opener, tab = "overview") {
   factoryState.report = null;
   factoryState.reportPicked = false;
   factoryState.releaseOpen = new Set();
+  factoryState.work = null;
   try {
     await refreshFactoryAgent();
   } catch (err) {
@@ -523,6 +526,7 @@ function selectFactoryTab(name, focus = false) {
     if (on && focus) tab.focus();
   }
   if (name === "metrics") return loadFactoryMetrics();
+  if (name === "releases") return loadFactoryWork(false);
 }
 
 function factoryProblems(problems) {
@@ -1163,7 +1167,9 @@ function renderFactoryReleases() {
   parts.push(releases.length
     ? el("ul", { class: "factory-items", role: "list", id: "factory-release-list" }, ...releases.map((r) => factoryReleaseItem(agent, r)))
     : el("p", { class: "muted small", text: "None yet." }));
+  parts.push(factoryWorkSection(agent));
   panel.replaceChildren(...parts);
+  if (factoryState.tab === "releases") loadFactoryWork(false);
 }
 
 function factoryReleaseForm(agent, passed) {

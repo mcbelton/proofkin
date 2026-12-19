@@ -159,6 +159,56 @@ Rules that apply to every field:
 | Budgets | tasks_per_day | integer | No | Internal | Stop runaway agents | As long as the deployment | Tasks the agent takes per day, from everyone |
 | Budgets | attempts | integer, 1 to 5 | No | Internal | Cap retries | As long as the deployment | Most attempts per task |
 | Budgets | timeout_secs | integer, seconds | No | Internal | Cap time per task | As long as the deployment | Tasks are cancelled after it |
+| WorkMetrics | release | object {agent, version} | Yes | Internal | Name the release whose work is shown | Not stored (computed from the boss's run records) | The release asked for |
+| WorkMetrics | window | object {start_unix_ms, end_unix_ms} | Yes | Internal | Say what period is shown | Not stored | 7 days before now by default; a task counts in the window it ended in |
+| WorkMetrics | activity | string: used, unused or unknown | Yes | Internal | Tell no work apart from missing records | Not stored | unused only when every record needed was read |
+| WorkMetrics | scanned | array of WorkRef | Yes | Internal | Show what an unused window looked at | Not stored | The runs read |
+| WorkMetrics | tasks | Count | Yes | Internal | Count the release's tasks | Not stored | Each counted once, in the run it ran in |
+| WorkMetrics | purposes | object of Count: production, automatic_retry, manual_retry | Yes | Internal | Keep production work apart from retries | Not stored | Evaluations, canaries and drift watches are in evaluations |
+| WorkMetrics | outcomes | object of Count, one per way a task ended | Yes | Internal | Show how tasks ended | Not stored | Timed out and Lost contact are never counted as Failed |
+| WorkMetrics | kinds | array of [kind, Count] | Yes | Internal | Show what work it did | Not stored | The step's own skill, else the agent's capability |
+| WorkMetrics | plans | Count | Yes | Internal | Show which plans used it | Not stored | Plan numbers |
+| WorkMetrics | runs | Count | Yes | Internal | Show which runs used it | Not stored | Run ids |
+| WorkMetrics | repeated_use | boolean or null | Yes | Internal | Show reuse | Not stored | Whether more than one plan used it; null when unknown |
+| WorkMetrics | interventions | object of Count | Yes | Internal | Show what people had to do | Not stored | Sign-offs answered, changes asked, manual retries, cancellations, pauses and takeovers |
+| WorkMetrics | checks | object of Count | Yes | Internal | Show the checks' results | Not stored | Counts only: the output stays in the task's evidence |
+| WorkMetrics | durations | object {total_ms, median_ms, refs} | Yes | Internal | Show how long tasks took | Not stored | Null when unknown |
+| WorkMetrics | usage | object {recorded, reported, unreported} | Yes | Internal | Show usage | Not stored | Only what tasks reported, never prompt text |
+| WorkMetrics | evaluations | object {evaluation, canary, drift} | Yes | Internal | Keep tests of the release apart from its work | Not stored | Each with its runs and outcomes |
+| WorkMetrics | time_saved | object {total_ms, tasks} | Yes | Internal | Show time saved with its baseline | Not stored | Each passed task's baseline minus its duration; unknown, never zero, without a baseline |
+| WorkMetrics | task_list | array of tasks | Yes | Internal | Name each task counted | Not stored | Run, step, purpose, outcome and kind; never its text |
+| WorkMetrics | gaps | array of {kind, id, why} | Yes | Internal | Say what is missing | Not stored | Each record that couldn't be read |
+| WorkMetrics | baselines | ReleaseBaselines | Yes | Internal | Show the baselines time saved uses | As long as the agent (baselines.json) | Empty when none is set; null when they can't be read (a baselines gap says why); who set each is Baseline.by |
+| Count | value | integer or null | Yes | Internal | Count | Not stored | Null when a record it needs is missing: unknown, never zero |
+| Count | refs | array of WorkRef | Yes | Internal | Link a count to its evidence | Not stored | What was counted |
+| WorkRef | ref | string: run, plan, task, check, event or eval_run | Yes | Internal | Say what kind of record it is | Not stored | Decides which other fields it has |
+| WorkRef | run | string, a run id | No | Internal | Open the run | Not stored | For run, task, check and event |
+| WorkRef | plan | integer | No | Internal | Open the plan | Not stored | For plan |
+| WorkRef | step | string | No | Internal | Name the step | Not stored | For task, check and event |
+| WorkRef | task | integer | No | Internal | Name the task | Not stored | A task's number, when it has one |
+| WorkRef | check | string | No | Internal | Name the check | Not stored | For check |
+| WorkRef | at_unix_ms | integer | No | Internal | Say when it happened | Not stored | For event |
+| WorkRef | evaluation | string | No | Internal | Open the evaluation | Not stored | For eval_run |
+| WorkRef | case | string | No | Internal | Name the case | Not stored | For eval_run |
+| WorkRef | candidate | integer | No | Internal | Name the candidate | Not stored | For eval_run |
+| WorkRef | repetition | integer | No | Internal | Name the repetition | Not stored | For eval_run |
+| Baseline | source | string: entered or measured | Yes | Internal | Say where the baseline came from | As long as the agent | factory/agents/<name>/baselines.json |
+| Baseline | duration_ms | integer | No | Internal | Measure time saved | As long as the agent | Entered: the owner's estimate of the work without the agent |
+| Baseline | median_ms | integer | No | Internal | Measure time saved | As long as the agent | Measured: the median of its tasks' durations |
+| Baseline | tasks | array of {run, step, duration_ms} | No | Internal | Show what a measured baseline came from | As long as the agent | Tasks done without the agent; never their text |
+| Baseline | by | string | Yes | Personal | Say who set it | As long as the agent | The owner's profile name |
+| Baseline | at | string (date-time) | Yes | Internal | Say when it was set | As long as the agent | RFC 3339, when the owner set it |
+| ReleaseBaselines | release | object {agent, version} | Yes | Internal | Name the release the baselines are of | Not stored | The release asked for |
+| ReleaseBaselines | baseline | Baseline or null | Yes | Internal | Measure the release's time saved | As long as the agent | Used for tasks with no skill baseline; null when none is set |
+| ReleaseBaselines | skills | object, skill to Baseline | Yes | Internal | Measure a skill's time saved | As long as the agent | A skill's baseline wins over the release's |
+| BaselineRequest | skill | string | No | Internal | Set a skill's baseline | Kept as the baseline | The release's when empty |
+| BaselineRequest | duration_ms | integer, at least 1 | No | Internal | Enter a baseline | Kept as the baseline | One of duration_ms or tasks |
+| BaselineRequest | tasks | array of {run, step} | No | Internal | Measure a baseline | Kept as the baseline | Finished tasks done without the agent |
+| Comparables | skill | string or null | No | Internal | Say which skill's tasks are listed | Not stored | The skill asked for; null for all |
+| Comparables | median_ms | integer or null | No | Internal | Show the median a measured baseline would have | Not stored | Of the tasks listed; null when none is |
+| Comparables | tasks | array of {run, step, plan, skill, text, duration_ms, ended_unix_ms} | Yes | Internal | Offer tasks to measure a baseline from | Not stored (from the boss's run records) | Newest first; text is the first line of the step's own words, cut to 120 characters |
+| Comparables | omitted | integer | Yes | Internal | Say the list stopped early | Not stored | How many more than the 200 listed there were |
+| Comparables | gaps | array of {kind, id, why} | Yes | Internal | Say which runs couldn't be read | Not stored | Runs whose record or ledger is unreadable, left out of the list |
 | Watch | when | string, a schedule (daily 03:00, every 6h) | Yes | Internal | Say when the evaluation runs | As long as the agent | Same forms as proofkin schedule add --when |
 | Watch | fail_after | integer, 1 to 10 | Yes | Internal | Avoid alerting on one flaky run | As long as the agent | Failed runs in a row that open an incident |
 | Watch | enabled | boolean | Yes | Internal | Pause and resume the watch | As long as the agent | A paused watch runs nothing |
@@ -247,6 +297,7 @@ erDiagram
 | `factory/agents/<name>/releases/<version>/release.json` | The signed manifest and approvals | Until the agent is purged |
 | `factory/agents/<name>/state.json` | Lifecycle state, active version, deployments, history; its drift watch with its last run, its publication, and where an import came from | As long as the agent |
 | `factory/agents/<name>/proposals/<id>.json` | Improvement proposals: the cases, failed tasks' outcomes and note they came from, the draft they replaced and the one they propose | As long as the agent |
+| `factory/agents/<name>/baselines.json` | Time-saved baselines by release and skill: a duration entered, or the tasks a median was measured from, with who set it and when | As long as the agent |
 | `ops/metrics.jsonl`, `ops/incidents.jsonl` (monitor `factory:<name>`) | Each drift run's pass rate, and the incidents failed runs open | As the ops logs keep them |
 | `factory/imported/<publisher>/<name>/<version>/` | Imported bundles: the publisher's signed release, its files and fixtures, and its report without its runs' outputs | Until removed |
 | `knowledge/<lessons topic>.md` | Lessons from verified results, with labels | The blueprint's retention (90 days by default) |
