@@ -32,6 +32,8 @@ export default defineConfig({
     { name: "self-test", testMatch: /self-test\.spec\.mjs/ },
     // The page's connections to the agent (#2020): its live stream, hidden tabs, held requests.
     { name: "streams", testMatch: /streams\.spec\.mjs/ },
+    // The page's scripts (#3183): the release bundle when the binary embeds one (ux.yml).
+    { name: "page-scripts", testMatch: /page-scripts\.spec\.mjs/ },
     { name: "light", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "dark", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "dark" } },
     // The confirm dialog's contract and closing a changed form (#2565, rules 8 and 9), with

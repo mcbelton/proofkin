@@ -12,15 +12,13 @@
 // Rule 9, closing a changed form: a form dialog nothing changed in closes at once on Escape and on
 // its Cancel; changed, either asks "Discard …?" with Keep editing focused, Keep editing goes back
 // to the field with the edit kept, and Discard closes it.
-import fs from "node:fs";
-import { fileURLToPath } from "node:url";
 import { test, expect } from "../ux/fixtures.mjs";
 import { describeFailures, uxFailures } from "../ux/run.mjs";
 import { asksForName, confirmationsIn, confirmFailures, tierOf } from "../ux/confirms.mjs";
+import { pageSources } from "../ux/page-scripts.mjs";
 
 test.use({ viewport: { width: 1440, height: 900 } });
 
-const UI = fileURLToPath(new URL("../../ui/", import.meta.url));
 /** Fewer confirmations than this found means the reading broke, not that the page asks less. */
 const LEAST_CONFIRMATIONS = 60;
 /** Fewer form dialogs than this checked means the sweep broke. */
@@ -51,37 +49,13 @@ async function call(agent, method, route, body) {
   return json;
 }
 
-const unix = (text) => text.replace(/\r\n/g, "\n");
-
-/** The page's scripts as files of ui/ (/app.js is ui/app/'s parts joined in their names' order,
- * as src/ui.rs serves it), each { file, text }; and a failure for each served script that isn't
- * those files as they are, so what is read is what the page runs. */
+/** The page's scripts as files of ui/ (ux/page-scripts.mjs: each script on its own, or a release
+ * bundle read back through its source map), each { file, text }; and a failure for each served
+ * script that isn't those files as they are, so what is read is what the page runs and no
+ * confirmation goes unread. */
 async function pageScripts(page) {
-  const served = await page.evaluate(async () => Promise.all([...document.scripts].filter((s) => s.src).map(async (s) => {
-    const path = new URL(s.src).pathname;
-    const res = await fetch(s.src);
-    return { path, text: res.ok ? await res.text() : null };
-  })));
-  const scripts = [];
-  const failures = [];
-  for (const { path, text } of served) {
-    let files;
-    if (path === "/app.js") {
-      files = fs.readdirSync(`${UI}app`).filter((f) => f.endsWith(".js")).sort().map((f) => `app/${f}`);
-    } else if (/^\/[\w.-]+\.js$/.test(path) && fs.existsSync(`${UI}${path.slice(1)}`)) {
-      files = [path.slice(1)];
-    } else {
-      failures.push({ check: "confirm-dialog", element: path, measurement: "the page runs a script that isn't in ui/, so its confirmations go unread" });
-      continue;
-    }
-    const parts = files.map((f) => ({ file: `ui/${f}`, text: fs.readFileSync(`${UI}${f}`, "utf8") }));
-    if (text === null || unix(parts.map((p) => p.text).join("")) !== unix(text)) {
-      failures.push({ check: "confirm-dialog", element: path, measurement: `the agent serves other text than ${files.map((f) => `ui/${f}`).join(", ")}` });
-      continue;
-    }
-    scripts.push(...parts);
-  }
-  return { scripts, failures };
+  const { scripts, failures } = await pageSources(page);
+  return { scripts, failures: failures.map((f) => ({ check: "confirm-dialog", ...f })) };
 }
 
 /** A reading of a title or label with sample words in place of what it computes as it runs. */

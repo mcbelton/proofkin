@@ -29,6 +29,11 @@ COPY . .
 # The repository whose releases the binary names (as release.yml builds it).
 ARG PROOFKIN_RELEASE_REPO=mcbelton/proofkin
 ENV PROOFKIN_RELEASE_REPO=${PROOFKIN_RELEASE_REPO}
+# The web UI's scripts bundled and minified (scripts/bundle-ui.mjs), as the release's binaries
+# serve them: release.yml's image job bundles them into this folder of the build context and
+# names it. Empty, as in `docker build -t proofkin .`, the page loads each script on its own.
+ARG PROOFKIN_UI_BUNDLE=
+ENV PROOFKIN_UI_BUNDLE=${PROOFKIN_UI_BUNDLE}
 # Touched, so Cargo builds Proofkin's own code instead of the empty stand-ins above.
 RUN touch src/main.rs src/lib.rs \
     && cargo build --release --locked \

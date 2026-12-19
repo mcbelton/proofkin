@@ -29,7 +29,7 @@ for (const [, name, file] of served.matchAll(/const (\w+): &str = include_str!\(
 const appParts = /const APP_JS: &str = concat!\(([^;]*)\);/.exec(served)[1];
 consts.set("APP_JS", [...appParts.matchAll(/include_str!\("\.\.\/ui\/([^"]+)"\)/g)].map(([, file]) => read(`ui/${file}`)).join(""));
 const routes = new Map();
-for (const [, route, name] of served.matchAll(/\.route\(\s*"(\/[\w.-]+\.js)",\s*get\(\|\| async \{ asset\("text\/javascript; charset=utf-8", (\w+)\) \}\),?\s*\)/g)) {
+for (const [, route, name] of served.matchAll(/\.route\(\s*"(\/[\w.-]+\.js)",\s*get\(\|\| async \{ (?:built_in|asset)\("text\/javascript; charset=utf-8", (\w+)\) \}\),?\s*\)/g)) {
   routes.set(route, name);
 }
 const head = /<head>([\s\S]*?)<\/head>/.exec(index)[1];
