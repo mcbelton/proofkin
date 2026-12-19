@@ -25,23 +25,23 @@ const planText = (() => {
   ];
   // Step options (before what to do), by the option they set. Repeating a list
   // option adds to it; the others take one value.
-  const LISTS = new Map([["verify", "verify"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
+  const LISTS = new Map([["verify", "verify"], ["force", "force"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
     ["context", "context"], ["claims", "claims"], ["claim", "claims"], ["workiq", "workiq"],
     ["reviewers", "reviewers"], ["reviewer", "reviewers"], ["labels", "labels"], ["os", "os"]]);
   const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after", "pin", "access"]);
   const OPTION_KEYS = new Set([...LISTS.keys(), ...SINGLE]);
   // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort, system, search or access.
-  const NOT_IN_SIGNOFF = new Set(["verify", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base", "os", "access"]);
+  const NOT_IN_SIGNOFF = new Set(["verify", "force", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base", "os", "access"]);
   // A team step is done and proven by the lead's team plan.
-  const NOT_IN_TEAM = new Set(["verify", "attempts", "apply", "mcp", "agent", "model", "effort", "base", "os", "access"]);
+  const NOT_IN_TEAM = new Set(["verify", "force", "attempts", "apply", "mcp", "agent", "model", "effort", "base", "os", "access"]);
   // A step that only reads (access=read) has its model read its folder: nothing it applies, runs or reaches.
-  const NOT_WITH_ACCESS = ["verify", "attempts", "apply", "base", "mcp"];
+  const NOT_WITH_ACCESS = ["verify", "force", "attempts", "apply", "base", "mcp"];
   const IN_PR = new Set(["timeout", "issue", "reviewers", "approvers", "labels", "update", "comments", "ci", "draft", "merge", "delegate"]);
   // A @workiq step asks Microsoft 365 for an answer: context, never proof. Its agent= is a Work IQ
   // agent id; it has no skills, MCP servers, checks, claims, folder, model or search of its own.
   // With apply=STEP it makes the Microsoft 365 changes STEP proposed, once you signed them off.
   const WORKIQ = "@workiq";
-  const NOT_IN_WORKIQ = new Set(["verify", "attempts", "mcp", "skill", "claims", "levels", "context", "workiq", "model", "effort", "base", "os", "access"]);
+  const NOT_IN_WORKIQ = new Set(["verify", "force", "attempts", "mcp", "skill", "claims", "levels", "context", "workiq", "model", "effort", "base", "os", "access"]);
   /// Whether `target` is Microsoft 365 Copilot (@workiq; with a folder, which it can't have).
   const isWorkiq = (target) => target === WORKIQ || Boolean(target?.startsWith(`${WORKIQ}:`));
   // The options only a pull request step takes.
@@ -71,6 +71,7 @@ const planText = (() => {
     },
     options: {
       verify: "checks run after the step as signed proof of its work",
+      force: "checks it runs even when its change touches none of their files (not signed as not affected)",
       mcp: "MCP servers of the folder the step's model may use",
       skill: "skills the step's model follows",
       skills: "the same as skill=: skills the step's model follows",

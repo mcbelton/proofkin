@@ -70,7 +70,8 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 
 | Step option | What it does |
 | --- | --- |
-| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). `verify=hooks` runs the repository's own pre-commit and commit-msg hooks on the step's changes, from the base branch's hook config (see [the `hooks` check](#the-hooks-check)). |
+| `verify=a,b` | After the model finishes, the **worker's runtime** (not the model) runs those checks in the task's folder. It records exit codes, durations and the end of their output. The step fails if any check fails. See [the exception for pull requests](#checks-that-fail-without-the-change). For Rust dependency changes use `verify=deps,fmt,clippy` (with the folder's own check names) to update `Cargo.lock` first. A model step whose work goes to a pull request uses `verify=fmt,clippy,changed` to run the tests it adds or edits before its pull request opens (see [the `changed` check](#the-changed-check)). `verify=hooks` runs the repository's own pre-commit and commit-msg hooks on the step's changes, from the base branch's hook config (see [the `hooks` check](#the-hooks-check)). A check whose files the step's change doesn't touch, such as `clippy` on a Markdown-only change, isn't run and is signed as not affected ([checks a change doesn't affect](#checks-not-affected)). |
+| `force=a,b` | A comma list of checks (`force=clippy`) the step runs even when its change touches none of their files, so a worker doesn't skip them as not affected ([checks a change doesn't affect](#checks-not-affected)). A forced check is added to the step even when its `verify=` doesn't list it: the step's checks are its `verify=` list plus its forced ones, each once. It is signed passed or failed, never not affected. Not on pull request steps, sign-offs, team steps, `@workiq` steps or `access=read`, which can't have checks. A repository's [plan conventions](plan-conventions.md) can force checks too (`force:`). |
 | `attempts=N` | With `verify=`, the model can try up to N times (at most 5). A retry after failed checks gets the failing output. If a later `apply=` or pull request step needs the work and the worktree has no changes, the attempt fails before checks. The retry gets the reason and the previous reply as external content (secrets redacted, at most 2,000 characters). When attempts run out, the model step fails and steps that depend on it are skipped. A no-change failure keeps the last model reply before the reason in the step result and run report. A model run that stops before it finishes (a Copilot run may take up to an hour, not counting its own checks) also uses up an attempt: the next one goes on from what it changed. A Copilot run that reaches that limit on the step's last attempt, having changed files, goes on once more from where it stopped (*going on past the 1 h limit (once)*), and the step's checks then decide as usual; a second time-out fails the step ([a model run that stops](#model-run-stops)). |
 | `claims=ID,...` | The claims this step's evidence counts towards. Claims must be defined with a `claim:` line first. |
 | `apply=step` or `apply=a,b` | Applies that earlier step's commit (as a patch) in this step's own worktree first, to build on it or check it. The step must run after each step it applies (`after`), and the earlier step must leave changes to apply; reviews and other steps whose work nothing uses can still finish without changes. A step with no `issue=` or with the same issue checks the work independently when possible (see [squads and plans](plans.md#squads-and-plans)). If the repository moved on since that work was made, it is merged onto the repository as it is now, its conflicts left for this step's model (see *Earlier work on a repository that moved on* below). A change in that work to a file in the repository's `.proofkin/` applies only if this step's own words name the file as one it changes ([What tasks may do](security-model.md#what-tasks-may-do)). Needs edit access in a `--worktrees` folder. Several steps (`apply=a,b`) make a [fan-in](#fan-in-steps): it runs after all of them, starts from the first one's commit, merges the others' patches onto it in the order given, and leaves any conflict for its model. |
@@ -260,6 +261,53 @@ request step then signs its merged head's CI, which decides the step's claims. A
 timeout on a folder whose pull request CI doesn't run the tests, and other checks' timeouts,
 still stop the step as before. Workers do this, and record a `changed` left to CI as such,
 only for requesters on the same release or later, which verify these in the signed record.
+
+<a id="checks-not-affected"></a>
+
+**Checks a change doesn't affect** (issue #2884). A check can have a **scope**: the `paths` list
+of the files whose change can affect it. Before it runs a check that isn't forced, the worker
+compares the files the step's change touches (compared with the commit the step started from,
+including new files) with the check's scope. A check without a scope always runs. A built-in
+check declares its own scope, so a later one (such as `hooks`) can have its own; today these
+have one:
+
+| Check | Files that affect it |
+| --- | --- |
+| `changed` | Rust code and what builds it: `*.rs`, `Cargo.toml`, `Cargo.lock`, `.cargo/`, `clippy.toml`, `rust-toolchain` and `rust-toolchain.toml` (build scripts, `build.rs`, are `*.rs`) |
+| `clippy` | The same files, when the folder's `clippy` check runs only `cargo clippy ...` |
+| `fmt` | `*.rs` and `rustfmt.toml`, when the folder's `fmt` check runs only `cargo fmt ...` |
+
+A check with a custom command (another program, or `&&`, `;` or `|`), and every other check,
+such as the folder's Node or Python checks, has no scope and runs as before. A folder's own
+checks keep running whenever they would.
+
+When none of a scoped check's files is in the step's change, the worker doesn't run it: it
+records it as **not affected**, with why ("Markdown only", "changes no Rust code" or "no
+change"). A step that only edits Markdown then saves the minutes a `clippy` and a `changed`
+would take. The outcome is its own, never a pass:
+
+- the step's signed record lists the check under `not_affected`, with its reason, and the
+  signature covers it, so a changed reason fails verification;
+- the step's result, the run report, the Proof in the pull request's description and the
+  pull request's peer review show it as ⏭️ `clippy`: not affected (Markdown only), apart
+  from the checks that ran, and the step's card in the plan view shows it as its own line,
+  `clippy: not affected (Markdown only)`, never as passed or failed;
+- the step's claims are proven on the checks that ran, or by the record of checks not
+  affected when none ran, as when they pass. A step with no checks, and none not affected,
+  still proves nothing.
+
+A change that touches one of a check's files runs it as before: Rust code and Markdown in the
+same step still run `clippy`. A step can force a check with `force=clippy`, and a repository
+can with `force:` in its [plan conventions](plan-conventions.md), a comma list in both
+(`force: clippy, fmt`). A forced check runs whatever the change touches and is signed passed
+or failed, never not affected. Both add the check to the step's checks: `force=` to its
+`verify=` list, and `force:` to the conventions' `verify:` list, which each model step gets.
+Only a boss on this release or later asks a worker to skip checks; older workers run
+every check.
+
+A not-affected check proves only that the step's change left its inputs untouched. It says
+nothing about whether those inputs pass the check: the pull request's CI still runs the
+folder's checks on the merged result.
 
 <a id="the-hooks-check"></a>
 
@@ -574,7 +622,7 @@ review @alice:app verify=test Check the change:
 
 | Verdict | When |
 | --- | --- |
-| ✅ proven | Every step that claims it finished, each with verified evidence: all its checks passed, or the approver approved. A check left to the pull request's CI, or one that fails on its worker without the change too, counts once the pull request step signed that the merged head's CI passed (see **Checks left to the pull request's CI**) |
+| ✅ proven | Every step that claims it finished, each with verified evidence: all its checks passed or were [not affected](#checks-not-affected) by its change, or the approver approved. A check left to the pull request's CI, or one that fails on its worker without the change too, counts once the pull request step signed that the merged head's CI passed (see **Checks left to the pull request's CI**) |
 | ❌ failed | A step that claims it failed or was skipped (failed checks, rejected, unreachable) |
 | ⚠️ unverified | It rests on a model's word: a step that claims it has neither checks nor a sign-off (even if another step proves it), or no step claims it. The plan check warns about both before the run, and the web UI offers the fix (e.g. **Let review prove C-1**) |
 | ⏳ pending | The run was cancelled before its steps finished |

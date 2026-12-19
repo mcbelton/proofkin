@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "CHECKS-NOT-AFFECTED-ARE-SIGNED-NOT-RUN-2884",
+      "area": "checks",
+      "claim": "A step's checks with a file scope run only when the step's change touches one of their files: the built-in changed check and a clippy check whose command is a plain cargo clippy cover Rust code and the Rust build's files (*.rs, Cargo.toml, Cargo.lock, .cargo, clippy and toolchain files), and a plain cargo fmt check covers *.rs and rustfmt files; every other check, and a clippy or fmt check with a custom command, always runs. When the change touches none of a check's files, as a docs-only step's Markdown, the worker doesn't run it and signs it in the step's record as not affected, with the reason ('Markdown only', 'changes no Rust code' or 'no change'); the record, its proof and its peer review show it as not affected, never as passed, and the step proves its claims without it. A change to Rust code still runs those checks, even with Markdown in the same change (issue #2884).",
+      "tests": [
+        "lib::check_scope::a_docs_only_change_leaves_the_rust_checks_not_affected_and_rust_code_runs_them",
+        "lib::check_scope::only_checks_whose_command_is_the_usual_one_have_a_scope",
+        "lib::evidence::a_check_not_affected_is_signed_and_shown_as_not_affected_not_passed",
+        "lib::runs::a_step_whose_checks_its_change_didnt_affect_proves_its_claim",
+        "agents::a_docs_only_step_signs_its_rust_checks_not_affected_and_forced_or_rust_work_runs_them"
+      ]
+    },
+    {
+      "id": "FORCED-CHECKS-ALWAYS-RUN-2884",
+      "area": "plans",
+      "claim": "A step's force=a,b names checks it runs whatever its change touches; they are added to its checks as verify= would add them, and pull request, sign-off and read-only steps refuse force= as they refuse verify=. A repository's plan conventions can list force: checks, which are added to its verify: list as force= adds to verify=, so applying the conventions gives each model step in its folders those checks, and the boss forces them on each step there that runs them. A forced check runs on a change that doesn't affect it, from a step's force= or its repository's force:, and is never signed as not affected (issue #2884).",
+      "tests": [
+        "lib::check_scope::a_forced_check_runs_on_a_change_that_doesnt_affect_it",
+        "lib::plan::parsing::force_names_checks_the_step_runs_whatever_it_changes",
+        "lib::plan::conventions::a_repositorys_forced_checks_are_forced_on_its_folders_steps_that_run_them",
+        "agents::a_docs_only_step_signs_its_rust_checks_not_affected_and_forced_or_rust_work_runs_them"
+      ]
+    },
+    {
+      "id": "STEP-CARD-SHOWS-CHECKS-NOT-AFFECTED-2884",
+      "area": "ui",
+      "claim": "A step's card in the plan view shows each check its signed record has as not affected by the step's change as 'clippy: not affected (Markdown only)', with its name and why, on a line of its own styled apart from the checks that passed or failed, and its accessible name says the same; a step none of whose checks ran lists none as still to run. A forced check, one force= adds that verify= doesn't list too, shows as passed or failed like any other check (issue #2884).",
+      "tests": [
+        "lib::ui::plan_view::a_steps_card_keeps_its_checks_not_affected_apart_from_those_that_ran",
+        "ui::a_plan_graph_card_shows_checks_not_affected_apart_and_forced_checks_as_passed_or_failed"
+      ]
+    }
+  ]
+}

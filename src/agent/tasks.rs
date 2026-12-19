@@ -1982,6 +1982,8 @@ Your task:
             }
         };
         let mut results = Vec::<CheckResult>::new();
+        // The checks the last attempt's change didn't affect, which it didn't run (#2884).
+        let mut not_affected = Vec::<crate::evidence::NotAffected>::new();
         // The checks an attempt failed, until a later one passes them: development facts for a
         // plan's boss (#1550).
         let mut fixed_checks = crate::repo_lessons::FixedChecks::default();
@@ -2447,6 +2449,26 @@ Your task:
                 prompt.provider,
                 model.as_deref(),
             );
+            // A check whose files the work so far doesn't touch is signed as not affected,
+            // unrun, for a requester that verifies such a record (#2884); a forced one runs.
+            let unaffected = match start.filter(|_| task.skips_unaffected) {
+                Some((base, _)) => crate::check_scope::changed_files(&ctx.workspace, base)
+                    .await
+                    .map_err(|e| eprintln!("{}: listing the step's changes: {e:#}", self.name))
+                    .ok(),
+                None => None,
+            };
+            let to_run = match &unaffected {
+                Some(files) => {
+                    let (run, skipped) = crate::check_scope::split(&checks, files, &task.forced);
+                    not_affected = skipped;
+                    run
+                }
+                None => {
+                    not_affected.clear();
+                    checks.clone()
+                }
+            };
             let baseline = CheckBaseline {
                 share,
                 start,
@@ -2463,7 +2485,7 @@ Your task:
                     id,
                     task_id,
                     &ctx.workspace,
-                    &checks,
+                    &to_run,
                     (used, attempts),
                     CHECK_TIMEOUT,
                     lock.as_deref(),
@@ -2681,6 +2703,7 @@ Your task:
         evidence.checks = results;
         evidence.perf = perf_reports;
         evidence.left_to_ci = left_to_ci;
+        evidence.not_affected = not_affected;
         evidence.fallback = fallback.clone();
         // The agent it worked as: its own release, else what its requester asked for.
         evidence.agent = pinned

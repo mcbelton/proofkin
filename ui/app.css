@@ -3222,6 +3222,9 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .pg-node[data-status="failed"] .pg-status-line { fill: var(--danger); }
 .pg-svg .pg-problem[data-role="error"] { fill: var(--danger); }
 .pg-svg .pg-problem[data-role="warning"] { fill: var(--warn); }
+/* A check its step's change didn't affect, unrun (#2884): in italics on its own line, apart
+   from the checks that passed or failed. */
+.pg-svg .pg-unaffected { font-style: italic; }
 .pg-bar { fill: var(--border); }
 .pg-icon { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; color: var(--muted); }
 .pg-node[data-status="done"] .pg-bar { fill: var(--success); }

@@ -132,18 +132,19 @@ pub async fn branch_proof(
         origin,
         notes_pushed,
     };
-    let checks = if evidence.checks.is_empty() {
+    let mut checks: Vec<String> = (evidence.checks.iter())
+        .map(|c| {
+            let why = c.warning(true).map(|why| format!(" ({why})"));
+            format!("{} {}{}", c.short_mark(), c.name, why.unwrap_or_default())
+        })
+        .collect();
+    checks.extend(
+        (evidence.not_affected.iter()).map(|s| format!("⏭️ {} not affected ({})", s.name, s.why)),
+    );
+    let checks = if checks.is_empty() {
         "no checks ran".to_owned()
     } else {
-        evidence
-            .checks
-            .iter()
-            .map(|c| {
-                let why = c.warning(true).map(|why| format!(" ({why})"));
-                format!("{} {}{}", c.short_mark(), c.name, why.unwrap_or_default())
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        checks.join(", ")
     };
     Ok(Some(Proof {
         summary: format!(
@@ -226,8 +227,10 @@ fn proof_markdown(
         );
     }
 
-    if e.checks.is_empty() {
+    if e.checks.is_empty() && e.not_affected.is_empty() {
         md += "No checks ran after the model: the change rests on the model's word and your review.\n";
+    } else if e.checks.is_empty() {
+        md += "No check ran after the model: the change touches none of the files they check.\n\n";
     } else {
         md += &format!(
             "Checks its runtime ran on the change after the model finished ({} attempt{}):\n\n",
@@ -243,6 +246,14 @@ fn proof_markdown(
     // too large for it (#2790): that CI runs them.
     for name in &e.left_to_ci {
         md += &format!("- ⏭️ `{}`: {}\n", code(name), crate::evidence::LEFT_TO_CI);
+    }
+    // Checks the worker didn't run because the change touches none of their files (#2884).
+    for skipped in &e.not_affected {
+        md += &format!(
+            "- ⏭️ `{}`: not affected ({})\n",
+            code(&skipped.name),
+            code(&skipped.why)
+        );
     }
     if let Some(run) = run {
         md += &format!(

@@ -8176,6 +8176,158 @@ fn done_work<'a>(
     }
 }
 
+/// Writes `guide.md`, and `lib.rs` too when its task asks for code (#2884).
+struct DocsOrCode;
+
+#[async_trait]
+impl Executor for DocsOrCode {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        if task.prompt.contains("write the code") {
+            std::fs::write(ctx.workspace.join("lib.rs"), "pub fn f() {}\n")?;
+        }
+        std::fs::write(ctx.workspace.join("guide.md"), "# Guide\n")?;
+        Ok(Ran::new("wrote it", None))
+    }
+}
+
+/// The signed record of step `id` in `states`, done or failed.
+fn step_record<'a>(
+    states: &'a std::collections::BTreeMap<String, StepState>,
+    id: &str,
+) -> &'a proofkin::evidence::Evidence {
+    match &states[id] {
+        StepState::Done {
+            evidence: Some(e), ..
+        }
+        | StepState::Failed {
+            evidence: Some(e), ..
+        } => e,
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// Issue #2884: a step whose change is Markdown only signs its folder's `clippy` (which runs
+/// only `cargo clippy`) and check changed as not affected, without running them, and its
+/// claim is proven. A step that changes Rust code and Markdown runs clippy, and so does a
+/// docs-only step that forces it (`force=clippy`) or whose repository's plan conventions do
+/// (`force: clippy`): each signs it as run, never as not affected.
+#[tokio::test]
+async fn a_docs_only_step_signs_its_rust_checks_not_affected_and_forced_or_rust_work_runs_them() {
+    let repo = git_repo();
+    let mut worker = Node::new("worker");
+    worker.executor = Some(Arc::new(DocsOrCode));
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    // It fails at once if it runs: there is no such manifest.
+    let checks =
+        parse_checks(&["clippy=cargo clippy --manifest-path missing/Cargo.toml".into()]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let run = |text: &'static str, ctx: RunContext| {
+        let boss = &boss;
+        async move {
+            let plan = Plan::parse(text).unwrap();
+            let states = timeout(
+                wait(),
+                run_plan_with(boss, &SquadStore::default(), &plan, &ctx, |_, _| {}),
+            )
+            .await
+            .unwrap();
+            (plan, states)
+        }
+    };
+
+    let text = "claim: C-1 The guide is written\n\
+                docs @worker:app verify=clippy,changed claims=C-1 write the guide";
+    let (plan, states) = run(text, RunContext::default()).await;
+    let (output, _) = done_work(&states, "docs");
+    let e = step_record(&states, "docs");
+    assert!(e.checks.is_empty(), "{e:?}");
+    let skipped: Vec<(&str, &str)> = (e.not_affected.iter())
+        .map(|s| (s.name.as_str(), s.why.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [("clippy", "Markdown only"), ("changed", "Markdown only")]
+    );
+    assert!(
+        output.contains("- ⏭️ `clippy`: not affected (Markdown only)"),
+        "{output}"
+    );
+    let record = RunRecord::new("boss", "b", text, &plan, &states, 0);
+    assert_eq!(record.claim_results()[0].verdict, Verdict::Proven);
+
+    // The boss's linked clone of app has plan conventions that force clippy (`force:`).
+    let home = tempfile::tempdir().unwrap();
+    let clone = home.path().join("clone");
+    std::fs::create_dir_all(clone.join(".proofkin")).unwrap();
+    std::fs::write(
+        clone.join(".proofkin").join("plan-conventions.md"),
+        "---\nforce: clippy\n---\n",
+    )
+    .unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    proofkin::github::RepoStore {
+        repos: vec![proofkin::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone,
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let conventions = || RunContext {
+        owner_profile: Some(profile.clone()),
+        ..RunContext::default()
+    };
+
+    // Rust code with Markdown runs clippy; so does a docs-only step that forces it, or whose
+    // repository's conventions do, while its other check stays not affected.
+    for (id, text, ctx) in [
+        (
+            "code",
+            "code @worker:app verify=clippy write the code",
+            RunContext::default(),
+        ),
+        (
+            "forced",
+            "forced @worker:app verify=changed force=clippy write the guide",
+            RunContext::default(),
+        ),
+        (
+            "conventions",
+            "conventions @worker:app verify=clippy,changed write the guide",
+            conventions(),
+        ),
+    ] {
+        let (_, states) = run(text, ctx).await;
+        let e = step_record(&states, id);
+        let ran: Vec<&str> = e.checks.iter().map(|c| c.name.as_str()).collect();
+        assert!(ran.contains(&"clippy"), "{id}: {e:?}");
+        assert!(
+            !e.not_affected.iter().any(|s| s.name == "clippy"),
+            "{id}: {e:?}"
+        );
+        if id != "code" {
+            let skipped: Vec<&str> = e.not_affected.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(skipped, ["changed"], "{id}: {e:?}");
+        }
+    }
+}
+
 /// Issue #2309: a step that applies the work of several (`apply=core,docs,tests`) starts only
 /// once each of them is done. It starts from the first one's work and merges the others' onto
 /// it in the order `apply=` names them; work they share from an earlier step (ground's, which

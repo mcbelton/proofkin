@@ -176,6 +176,16 @@ pub struct LlmTask {
     /// ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timeouts_to_ci: bool,
+    /// The requester verifies a record that signs a check as not affected, unrun because the
+    /// step's change touches none of the files it checks (#2884, see [`crate::check_scope`]
+    /// and [`crate::evidence::Evidence::not_affected`]). Older requesters don't send it, and
+    /// their workers run every check as before; older workers ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skips_unaffected: bool,
+    /// Of [`LlmTask::checks`], those that run whatever the step changes (`force=`, or the plan
+    /// conventions' `force:`, #2884): never signed as not affected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced: Vec<String>,
     /// A patch (e.g. from another peer's step) applied in the task's own worktree
     /// before the model starts, so the work can be checked independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,6 +437,8 @@ impl LlmTask {
             patch_changes: None,
             left_to_ci: Vec::new(),
             timeouts_to_ci: false,
+            skips_unaffected: false,
+            forced: Vec::new(),
             patch: None,
             kept_work: false,
             fan_in: None,

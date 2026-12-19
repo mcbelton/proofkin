@@ -752,8 +752,9 @@ pub(super) const TODO_CLAIM: &str = "What must be true at the end";
 
 /// Step options (`name=value`, before what to do).
 const STEP_OPTIONS: &[&str] = &[
-    "verify", "attempts", "claims", "claim", "apply", "context", "skill", "skills", "mcp", "save",
-    "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin", "os", "access",
+    "verify", "force", "attempts", "claims", "claim", "apply", "context", "skill", "skills", "mcp",
+    "save", "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin", "os",
+    "access",
 ];
 
 /// How plan text is written, for a model that writes a plan (see [`crate::plan_draft`]):
@@ -871,6 +872,11 @@ pre-commit and commit-msg hooks (pre-commit, husky, lefthook or a `core.hooksPat
 the step's changes, from the hook config on the base branch, only on a worker that can isolate \
 them (no network, writes only in a scratch folder; none can yet, so elsewhere it fails without \
 running them), and fails if a hook tool is missing; it needs full access.
+- `force=a,b`: checks that run even when the step's change touches none of the files they \
+check, and that the step runs too (as `verify=`). Otherwise the worker skips such a check and \
+signs it as not affected: `changed` and the folder's `clippy` and `fmt` (when they run only \
+`cargo clippy` or `cargo fmt`) skip a change with no Rust code, manifest or tool settings, such \
+as a docs-only one.
 - `attempts=N` (1 to 5): the model tries again after failed checks or if it leaves no work \
 that a later `apply=` or pull request step needs; needs `verify=`.
 - `claims=ID,ID` (or `claim=ID`): the claims the step's checks prove.
@@ -1257,6 +1263,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let mut provider = Provider::Copilot;
     let mut using = false;
     let (mut checks, mut attempts, mut claims) = (Vec::new(), None, Vec::new());
+    let mut force: Vec<String> = Vec::new();
     let mut apply: Vec<String> = Vec::new();
     let (mut context, mut save, mut skills, mut mcp) = (Vec::new(), None, Vec::new(), Vec::new());
     let mut agent = None;
@@ -1358,6 +1365,11 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         delegate_off = true;
                     }
                     "verify" => add(&mut checks, value),
+                    // A forced check is one the step runs too (#2884).
+                    "force" => {
+                        add(&mut force, value);
+                        add(&mut checks, value);
+                    }
                     "model" => {
                         crate::models::check_name(value).map_err(|_| {
                             anyhow!(
@@ -1570,6 +1582,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     if pr {
         let given = [
             ("using", using),
+            ("force=", !force.is_empty()),
             ("verify=", !checks.is_empty()),
             ("attempts=", attempts.is_some()),
             ("claims=", !claims.is_empty()),
@@ -1727,6 +1740,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             bail!("access=read is for steps a model runs; step '{id}' {kind}");
         }
         let given = [
+            ("force=", !force.is_empty()),
             ("verify=", !checks.is_empty()),
             ("attempts=", attempts.is_some()),
             ("apply=", !apply.is_empty()),
@@ -1748,6 +1762,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         prompt,
         brief: String::new(),
         checks,
+        force,
         attempts,
         claims,
         apply,
@@ -3436,6 +3451,33 @@ p after a pr @bob:app {option}"
             }
         }
         found
+    }
+
+    /// Issue #2884: `force=a,b` forces checks the step runs too, as `verify=` adds them, each
+    /// once; a pull request step, a step that only reads and a sign-off refuse it.
+    #[test]
+    fn force_names_checks_the_step_runs_whatever_it_changes() {
+        let step = &Plan::parse("a @x:app verify=fmt,changed force=clippy,fmt force=clippy do it")
+            .unwrap()
+            .steps[0];
+        assert_eq!(step.checks, ["fmt", "changed", "clippy"]);
+        assert_eq!(step.force, ["clippy", "fmt"]);
+        assert!(
+            Plan::parse("a @x:app do it").unwrap().steps[0]
+                .force
+                .is_empty()
+        );
+        for (text, said) in [
+            ("a pr @x:app force=clippy", "it can't have force="),
+            (
+                "a @x:app access=read force=clippy Read it",
+                "it can't have force=",
+            ),
+            ("a approve @me force=clippy Sign it", "can't have checks"),
+        ] {
+            let err = format!("{:#}", Plan::parse(text).unwrap_err());
+            assert!(err.contains(said), "{text}: {err}");
+        }
     }
 
     #[test]
