@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use super::{Plan, Step, Target};
 use crate::agent::PeerInfo;
 use crate::factory::blueprint::Capabilities;
-use crate::factory::matching::{self, Fit, Proven};
+use crate::factory::matching::{self, Proven, ProvenFit};
 use crate::factory::release;
 use crate::factory::store::{FactoryStore, read_json, write_json};
 use crate::factory::{conflict, invalid, not_found};
@@ -310,7 +310,7 @@ pub(super) fn gives(caps: &Capabilities, folder: &Folder) -> Option<String> {
 }
 
 /// Why `candidate` suits a step: Lead's reason, its evaluation, and its folder.
-fn reasons(candidate: &Candidate, fit: &Fit, gives: Option<String>) -> Vec<String> {
+fn reasons(candidate: &Candidate, fit: &ProvenFit, gives: Option<String>) -> Vec<String> {
     let mut why = vec![fit.why.clone()];
     if let Some(e) = &candidate.eval {
         why.push(format!(
