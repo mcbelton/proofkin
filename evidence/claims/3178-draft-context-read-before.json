@@ -3,7 +3,7 @@
     {
       "id": "DRAFT-CONTEXT-READ-BEFORE-QUESTION",
       "area": "stand-in",
-      "claim": "Draft context, a chat read around its question (#3178): when the newest page holds neither the question nor a next link, the gatherer reads the messages sent before the question directly (createdDateTime lt the question's time, newest first, $top=50), follows that read's @odata.nextLink when it has one and only until it has 15, and otherwise reads again before the oldest message read. It drops any message the filtered read gives that isn't older than the question, so the draft gets the messages just before the question and none newer.",
+      "claim": "Draft context, a chat read around its question (#3178): when the newest page holds neither the question nor a next link, the gatherer reads the messages sent before the question directly (createdDateTime lt just after the question's time, so the first read gives the question too, newest first, $top=50), follows that read's @odata.nextLink when it has one and only until it has 15, and otherwise reads again before the oldest message read. It drops any message the filtered read gives that isn't older than the question, so the draft gets the messages just before the question and none newer.",
       "tests": [
         "lib::draft_context::an_old_question_without_a_next_link_gets_the_messages_just_before_it",
         "lib::draft_context::a_read_before_the_question_follows_its_next_link_until_fifteen_messages"
@@ -12,9 +12,10 @@
     {
       "id": "DRAFT-CONTEXT-START-ONLY-WHEN-REACHED",
       "area": "stand-in",
-      "claim": "Draft context (#3178): the reading says \"no earlier messages in the chat\" only when a read before the question, or before the oldest message read, comes back empty; a short or full page without the question or a next link never counts as the start. A reply to the whole chat, as Ask's reply cards draft, reads back from just after the newest message read, so it gets the same rule. When Work IQ ignores the filter, or the read before the question comes back empty though the newest page held messages before it, the reading says \"Work IQ couldn't page further back\"; when that read can't be read, it says why; and in both cases the draft says it was drafted without the earlier messages of the chat.",
+      "claim": "Draft context (#3178): the reading says \"no earlier messages in the chat\" only when a read before the question, or before the oldest message read, comes back empty; a short or full page without the question or a next link never counts as the start. A reply to the whole chat, as Ask's reply cards draft, reads back from just after the newest message read, so it gets the same rule. When Work IQ ignores the filter, or the first read back comes back empty, not even with the question (as when an older question is off the newest page), the reading says \"Work IQ couldn't page further back\"; when that read can't be read, it says why; and in both cases the draft says it was drafted without the earlier messages of the chat.",
       "tests": [
         "lib::draft_context::a_first_page_without_the_question_and_no_way_back_says_work_iq_couldnt_page_back",
+        "lib::draft_context::an_old_question_whose_filtered_read_comes_back_empty_says_work_iq_couldnt_page_back",
         "lib::draft_context::a_short_read_before_the_question_reads_again_before_its_oldest_until_one_is_empty",
         "lib::draft_context::a_chat_with_no_earlier_messages_gives_none_before_the_question_and_says_so",
         "lib::draft_context::a_reply_to_the_whole_chat_reads_back_from_just_after_its_newest_message"

@@ -2966,7 +2966,8 @@ is:
   for a chat's messages, and at most 20 messages for `$top=50`. It reads that page, for the
   messages after the question, then reads the messages sent before the question directly
   ([#3178](https://github.com/mcbelton/proofkin/issues/3178)):
-  `$filter=createdDateTime lt <the question's time>`, newest first, 50 at most, one more read
+  `$filter=createdDateTime lt <just after the question's time>`, so the first read gives the
+  question too and shows the filter reached it, newest first, 50 at most, one more read
   each, for at most 5 reads in all. It follows that read's `@odata.nextLink` when it has one;
   otherwise it reads again before the oldest message read. It drops any message such a read
   gives that isn't older than the question, and stops once it has found 15 messages with text
@@ -2990,7 +2991,7 @@ is:
   a short page, or one without a next link, never counts as the start), "stopped at 5 pages",
   "stopped at the 8000-character cap", "Work IQ couldn't page further back" (a read before the
   question gave only messages that aren't older than those read, as if Work IQ ignored the
-  filter, or came back empty though the newest page held messages before the question), or "an
+  filter, or the first read back came back empty, not even with the question), or "an
   earlier page couldn't be read: …" (with why, such as the budget refusing it). In the last two,
   the draft also says it was drafted without the earlier messages of the chat.
   Only the first page must be read: an earlier page that can't be read leaves the draft with
