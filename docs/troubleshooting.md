@@ -878,10 +878,12 @@ each job does to stay short (issue #1120):
   hand gives it a 500 ms input-closed grace (`PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS`), not 30 s.
 - **A machine with room, watched** (#3190). The `test` job's runner froze or shut down in
   the evidence step about one run in ten from 12-17: no log at all, or "The runner has
-  received a shutdown signal" while the 42 test binaries built. A runner that runs out of
-  disk or memory can't write its log. So the job first removes the runner's toolchains it
-  doesn't use (Android, .NET, GHC, CodeQL: about 25 GB), in the background. When memory and
-  swap run low, [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or
+  received a shutdown signal" while the test binaries built. It ran out of memory: the
+  library's unit-test build (`proofkin` lib test) takes up to 8.6 GB while the library itself
+  takes 5.7 GB, and the runner has 15.7 GB of memory and 3 GB of swap. So the job first adds
+  16 GB of swap on the disk, which has room, and removes the runner's toolchains it doesn't
+  use (Android, .NET, GHC, CodeQL: about 25 GB), in the background. When memory and swap
+  still run low, [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or
   test process, and the runner's own processes are the last any of them ends, so the run
   fails with a log instead. `scripts/ci_machine.py` samples the machine every 10 s: available
   memory, swap, free disk, processes and the biggest of them. The **Machine report** step

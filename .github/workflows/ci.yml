@@ -31,10 +31,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # The runner froze or shut down in the evidence step about one run in ten from 12-17
-      # (#3190): no log at all, or "The runner has received a shutdown signal" while the 42
-      # test binaries built. A runner out of disk or memory can't write its log. So: make room
-      # first, removing toolchains this job doesn't use (about 25 GB, in the background); spare
-      # the runner's own processes when memory runs out; and sample the machine all along
+      # (#3190): no log at all, or "The runner has received a shutdown signal" while the test
+      # binaries built. It runs out of memory: the library's unit-test build (`proofkin` lib
+      # test) takes up to 8.6 GB while the library itself takes 5.7 GB, and the runner has
+      # 15.7 GB of memory and 3 GB of swap. So: give it 16 GB more swap, on the disk, which has
+      # room; remove toolchains this job doesn't use (about 25 GB, in the background); spare the
+      # runner's own processes when memory runs out; and sample the machine all along
       # (scripts/ci_machine.py). It posts its latest sample every minute as the `ci / machine`
       # status, so a run that still loses its runner leaves it on the commit.
       - name: Make room and watch the machine
@@ -43,6 +45,12 @@ jobs:
           MACHINE_STATUS_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           df -h / "$GITHUB_WORKSPACE"
+          if sudo fallocate -l 16G /ci-swap && sudo chmod 600 /ci-swap \
+            && sudo mkswap /ci-swap > /dev/null && sudo swapon /ci-swap; then
+            echo "Added 16 GB of swap."
+          else
+            echo "::warning::couldn't add swap: the test build may run out of memory (#3190)"
+          fi
           free -m
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
             /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
