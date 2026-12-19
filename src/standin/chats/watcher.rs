@@ -3,6 +3,7 @@
 
 use super::addressed::mention_names;
 use super::*;
+use crate::draft_context::{self, Stopped};
 
 /// Something a poll fetches.
 enum Page {
@@ -12,12 +13,14 @@ enum Page {
     Mailbox,
     /// A page of the chat list.
     Chats(String),
-    /// A page of a chat's messages; `back` when it is older than the chat's checkpoint, read
-    /// only for the messages before a question it found (see [`short_of_context`]).
+    /// A page of a chat's messages: its newest, or the next by its `@odata.nextLink`, for its new
+    /// messages; or, with `before`, those sent before that time, read directly (see
+    /// [`crate::draft_context::before_url`]), only for the messages before a question it found
+    /// (see [`short_of_context`]).
     Messages {
         chat: String,
         url: String,
-        back: bool,
+        before: Option<i64>,
     },
 }
 
@@ -32,13 +35,19 @@ impl Page {
 
     /// Whether it is read only for the messages before a question.
     fn for_context(&self) -> bool {
-        matches!(self, Self::Messages { back: true, .. })
+        matches!(
+            self,
+            Self::Messages {
+                before: Some(_),
+                ..
+            }
+        )
     }
 }
 
 /// Whether a question the owner hasn't read, found in `chat` this poll, has fewer than
 /// [`crate::standin::MAX_THREAD_MESSAGES`] messages before it among those `read` there, so the
-/// page before them is worth reading for topic routing and the answer (#3043).
+/// messages sent before them are worth reading for topic routing and the answer (#3043).
 fn short_of_context(questions: &[Asked], chat: &str, read: Option<&Vec<(i64, Said)>>) -> bool {
     let read = read.map_or(&[][..], Vec::as_slice);
     questions
@@ -61,6 +70,8 @@ struct Candidate {
     checkpoint: i64,
     /// The newest message read in it.
     newest: i64,
+    /// The oldest message read in it, which the next direct read for context reads before.
+    oldest: Option<i64>,
     /// The pages of its messages read.
     pages: usize,
     /// Whether Work IQ gave a page of its messages.
@@ -82,6 +93,10 @@ struct Polled {
     cut: usize,
     /// Chats whose messages wait for the next poll.
     waiting: usize,
+    /// Chats where a direct read of the messages before a question gave only messages that
+    /// aren't older than those read: Work IQ couldn't page further back, so the questions there
+    /// go on without the earlier messages, not as if the chat had none (#3178).
+    no_paging: usize,
     /// Whether the rest of the chat list waits for the next poll.
     more_chats: bool,
     /// Whether the stand-in reads channels.
@@ -556,7 +571,8 @@ impl<Tz: TimeZone> Watcher<Tz> {
     /// comes with the messages before and after it in its chat or thread that it read, for the
     /// model (see [`thread_around`]), which nothing keeps: past a chat's checkpoint too, while
     /// an unread question has fewer than [`crate::standin::MAX_THREAD_MESSAGES`] before it
-    /// (see [`short_of_context`]).
+    /// (see [`short_of_context`]), read directly before the oldest message read there (see
+    /// [`draft_context::before_url`]), not by a next link.
     async fn read(
         &mut self,
         client: &Client,
@@ -705,7 +721,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
                                 queue.push(Page::Messages {
                                     chat: id.clone(),
                                     url,
-                                    back: false,
+                                    before: None,
                                 });
                             }
                             candidates.insert(id, candidate);
@@ -714,14 +730,15 @@ impl<Tz: TimeZone> Watcher<Tz> {
                             queue.push(Page::Chats(next));
                         }
                     }
-                    Page::Messages { chat, url, back } => {
+                    Page::Messages { chat, url, before } => {
+                        let before = *before;
                         let Some(candidate) = candidates.get_mut(chat) else {
                             continue;
                         };
                         candidate.pages += 1;
                         if !ok {
                             // A page read only for context leaves the question with what it has.
-                            if !back {
+                            if before.is_none() {
                                 polled.unreadable += 1;
                             }
                             continue;
@@ -736,11 +753,28 @@ impl<Tz: TimeZone> Watcher<Tz> {
                             mode: candidate.mode,
                             awaited: &awaited,
                         };
-                        let mut reached = *back;
-                        for message in values(data)? {
+                        let items = values(data)?;
+                        // A direct read for context keeps only the messages sent before its
+                        // bound, whatever Work IQ gave, and ends when it gives none (#3178):
+                        // only an empty one is the start of the chat.
+                        let given: Vec<&Value> = match before {
+                            None => items.iter().collect(),
+                            Some(bound) => match draft_context::sent_before(items, bound) {
+                                Ok(older) => older,
+                                Err(stopped) => {
+                                    if stopped == Stopped::NoPaging {
+                                        polled.no_paging += 1;
+                                    }
+                                    continue;
+                                }
+                            },
+                        };
+                        let mut reached = before.is_some();
+                        for message in given {
                             let Some(at) = time_of(message.get("createdDateTime")) else {
                                 continue;
                             };
+                            candidate.oldest = Some(candidate.oldest.map_or(at, |old| old.min(at)));
                             if let Some(said) = said(message) {
                                 threads.entry(chat.clone()).or_default().push(said);
                             }
@@ -776,16 +810,28 @@ impl<Tz: TimeZone> Watcher<Tz> {
                                 });
                             }
                         }
-                        // Past the checkpoint, only for a question short of the messages before
-                        // it (#3043), within the poll's pages.
-                        let more = !reached
-                            || short_of_context(&polled.questions, chat, threads.get(chat));
-                        let next = if more { next_link(data, url) } else { None };
-                        if let Some(next) = next {
+                        // The new messages, by the page's next link, until the checkpoint.
+                        let mut next = if reached {
+                            None
+                        } else {
+                            next_link(data, url).map(|next| (next, None))
+                        };
+                        // Then, for a question short of the messages before it (#3043), those
+                        // sent before the oldest read, the question or older, read directly
+                        // (#3178), never by a next link, which Work IQ was seen not to give;
+                        // within the poll's pages.
+                        if next.is_none()
+                            && short_of_context(&polled.questions, chat, threads.get(chat))
+                        {
+                            next = candidate.oldest.and_then(|bound| {
+                                Some((draft_context::before_url(chat, bound)?, Some(bound)))
+                            });
+                        }
+                        if let Some((url, before)) = next {
                             queue.push(Page::Messages {
                                 chat: chat.clone(),
-                                url: next,
-                                back: reached,
+                                url,
+                                before,
                             });
                         }
                     }
@@ -800,7 +846,9 @@ impl<Tz: TimeZone> Watcher<Tz> {
         let mut waiting = HashSet::new();
         for page in &queue {
             match page {
-                Page::Messages { back: true, .. } => {}
+                Page::Messages {
+                    before: Some(_), ..
+                } => {}
                 Page::Messages { chat, .. } => match candidates.get(chat) {
                     Some(candidate) if candidate.pages == 0 => {
                         waiting.insert(chat.clone());
@@ -1020,6 +1068,7 @@ impl<Tz: TimeZone> Watcher<Tz> {
             read: time_of(chat.pointer("/viewpoint/lastMessageReadDateTime")),
             checkpoint,
             newest: checkpoint,
+            oldest: None,
             pages: 0,
             given: false,
             naming: names::Naming::of(chat),
@@ -1075,6 +1124,13 @@ fn report(polled: &Polled, mode: &str) -> Option<String> {
             count(polled.waiting, "chat", "chats")
         ));
     }
+    if polled.no_paging > 0 {
+        parts.push(format!(
+            "Work IQ couldn't page further back in {}, so the questions there go on without the \
+             earlier messages",
+            count(polled.no_paging, "chat", "chats")
+        ));
+    }
     if polled.more_chats {
         parts.push(format!(
             "your chat list has more than {MAX_PAGES} pages; the rest isn't read"
@@ -1127,8 +1183,8 @@ mod tests {
     use serde_json::json;
 
     use super::super::tests::{
-        ADELE, Alice, GROUP, MEETING, MEGAN, NoWait, ONE, PRIVATE, QUESTION, SEEN, TENANT, adele,
-        busy, chat, colleagues, list, message, ms, next_page, refused, utc,
+        ADELE, Alice, GROUP, MEETING, MEGAN, NoWait, ONE, OWNER, PRIVATE, QUESTION, SEEN, TENANT,
+        adele, busy, chat, colleagues, list, megan, message, ms, next_page, refused, utc,
     };
     use super::*;
     use crate::llm::{LlmTask, Provider, Ran, TaskContext};
@@ -1151,16 +1207,22 @@ mod tests {
         alice.at("2026-12-15 09:02").await;
 
         // The owner, her working hours and the chat list in one fetch; then the messages of
-        // the chats with new messages she hasn't read, in one batched fetch.
+        // the chats with new messages she hasn't read, in one batched fetch; then, for their
+        // questions short of earlier messages, those sent before the oldest read, directly.
         assert_eq!(
             alice.batches(),
             [
-                vec![ME, away::MAILBOX_SETTINGS, CHATS],
-                vec![CHATS],
                 vec![
-                    "/chats/19:adele_alice@unq.gbl.spaces/messages?$orderby=createdDateTime%20desc",
-                    "/chats/19:release@thread.v2/messages?$orderby=createdDateTime%20desc",
-                    "/chats/19:meeting_standup@thread.v2/messages?$orderby=createdDateTime%20desc",
+                    ME.to_owned(),
+                    away::MAILBOX_SETTINGS.to_owned(),
+                    CHATS.to_owned()
+                ],
+                vec![CHATS.to_owned()],
+                vec![newest_sent(ONE), newest_sent(GROUP), newest_sent(MEETING)],
+                vec![
+                    read_back(ONE, "2026-12-15 08:59"),
+                    read_back(GROUP, "2026-12-15 08:50"),
+                    read_back(MEETING, "2026-12-15 09:01:15"),
                 ],
             ]
         );
@@ -1397,7 +1459,9 @@ mod tests {
         assert_eq!(batches[2], [newest_sent(ONE), rest.to_owned()]);
         let page = |n: usize| format!("/chats/{ONE}/messages?$skiptoken={n}");
         assert_eq!(batches[3], [page(2), newest_sent(two)]);
-        assert_eq!(batches[4], [page(3)]);
+        // The other chat's question has nothing before it: those sent before it are read
+        // directly, with the next page of the first.
+        assert_eq!(batches[4], [page(3), read_back(two, "2026-12-15 09:01:40")]);
         assert_eq!(batches[5], [page(4)]);
         let found = alice.found().concat();
         let ids: Vec<&str> = found.iter().map(|asked| asked.id.as_str()).collect();
@@ -1423,7 +1487,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_question_short_of_earlier_messages_reads_the_pages_before_its_checkpoint() {
+    async fn a_question_short_of_earlier_messages_reads_those_before_it_directly_past_its_checkpoint()
+     {
         let mut alice = Alice::new();
         alice.at("2026-12-15 09:00").await;
         let two = "19:adele_bob@unq.gbl.spaces";
@@ -1442,18 +1507,19 @@ mod tests {
                 &[],
             )
         };
-        // The newest page holds the question and one message before it, then the checkpoint.
+        // The newest page holds the question and one message before it, then the checkpoint,
+        // and a next link, which isn't followed.
         let ask = format!("<p>{QUESTION} Who signs off?</p>");
         let first = vec![
             message("one-q", adele(), "2026-12-15 09:01", &ask, &[]),
             earlier(13),
         ];
         alice.serve(&newest_sent(ONE), list(first, Some(&next_page(ONE, 2))));
-        // The page before it, all older than the checkpoint, links to one more.
+        // Those sent before the oldest read, all older than the checkpoint.
         let second: Vec<Value> = (1..=12).rev().map(earlier).collect();
-        let page = |n: usize| format!("/chats/{ONE}/messages?$skiptoken={n}");
-        alice.serve(&page(2), list(second, Some(&next_page(ONE, 3))));
-        // The other chat's page before its checkpoint can't be read.
+        let one_back = read_back(ONE, "2026-12-15 08:53");
+        alice.serve(&one_back, list(second, None));
+        // The other chat's messages before its checkpoint can't be read.
         let text = format!("<p>{QUESTION} two</p>");
         let other = vec![
             message("two-1", adele(), "2026-12-15 09:01:40", &text, &[]),
@@ -1463,12 +1529,11 @@ mod tests {
 
         alice.at("2026-12-15 09:02").await;
 
-        // One page back for each, read together, and no more once the question has enough.
+        // One read back for each, together, and no more once the question has enough.
         let batches = alice.batches();
         assert_eq!(batches.len(), 4, "{batches:?}");
         assert_eq!(batches[2], [newest_sent(ONE), newest_sent(two)]);
-        let two_back = format!("/chats/{two}/messages?$skiptoken=2");
-        assert_eq!(batches[3], [page(2), two_back]);
+        assert_eq!(batches[3], [one_back, read_back(two, "2026-12-15 08:30")]);
         let found = alice.found().concat();
         let one = found.iter().find(|asked| asked.id == "one-q").unwrap();
         let before: Vec<&str> = one.before.iter().map(|said| said.text.as_str()).collect();
@@ -1476,7 +1541,7 @@ mod tests {
         assert_eq!(before, expected, "the last 10, oldest first");
         let other = found.iter().find(|asked| asked.id == "two-1").unwrap();
         assert_eq!(other.before.len(), 1);
-        // The unreadable page counts neither as an unreadable chat nor as skipped messages.
+        // The unreadable read counts neither as an unreadable chat nor as skipped messages.
         assert_eq!(
             alice.logged(),
             [
@@ -1496,6 +1561,167 @@ mod tests {
         );
     }
 
+    /// The direct read of the messages of `chat` sent before `time` (see [`utc`]).
+    fn read_back(chat: &str, time: &str) -> String {
+        draft_context::before_url(chat, ms(time)).unwrap()
+    }
+
+    /// A message from Megan at `at` (see [`utc`]) saying `text`, mentioning no one.
+    fn from_megan(id: &str, at: &str, text: &str) -> Value {
+        message(id, megan(), at, &format!("<p>{text}</p>"), &[])
+    }
+
+    #[tokio::test]
+    async fn a_question_older_than_its_chats_newest_page_without_a_next_link_gets_the_messages_just_before_it()
+     {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        let chats = vec![chat(GROUP, "group", "2026-12-15 09:00:49", None)];
+        alice.serve(CHATS, list(chats, None));
+        // The newest page as Work IQ gave it (#3178): 20 messages and no next link, the
+        // question the oldest of them, so none before it.
+        let mut newest: Vec<Value> = (1..=19)
+            .rev()
+            .map(|n| {
+                let at = format!("2026-12-15 09:00:{}", 30 + n);
+                from_megan(&format!("after-{n}"), &at, &format!("after {n}"))
+            })
+            .collect();
+        let ask = format!("<p>Hi Alice, {QUESTION} who signs off?</p>");
+        let asked = message("group-q", megan(), "2026-12-15 09:00:30", &ask, &[OWNER]);
+        newest.push(asked);
+        alice.serve(&newest_sent(GROUP), list(newest, None));
+        // Read directly before the question, Work IQ slips in a newer message, and gives a
+        // next link, which isn't followed.
+        let mut back = vec![from_megan("slipped", "2026-12-15 09:00:45", "not older")];
+        back.extend((1..=12).rev().map(|n| {
+            let at = format!("2026-12-15 08:{}", 40 + n);
+            from_megan(&format!("earlier-{n}"), &at, &format!("earlier {n}"))
+        }));
+        let back_url = read_back(GROUP, "2026-12-15 09:00:30");
+        alice.serve(&back_url, list(back, Some(&next_page(GROUP, 2))));
+        let linked = vec![from_megan("linked", "2026-12-15 09:00:48", "linked")];
+        let link = format!("/chats/{GROUP}/messages?$skiptoken=2");
+        alice.serve(&link, list(linked, None));
+
+        alice.at("2026-12-15 09:02").await;
+
+        let batches = alice.batches();
+        assert_eq!(
+            batches[2..],
+            [vec![newest_sent(GROUP)], vec![back_url.clone()]]
+        );
+        let filter = "messages?$orderby=createdDateTime%20desc&$filter=createdDateTime%20lt%20\
+                      2026-12-15T09:00:30.000Z&$top=50";
+        assert!(back_url.ends_with(filter), "{back_url}");
+        let found = alice.found().concat();
+        let ids: Vec<&str> = found.iter().map(|asked| asked.id.as_str()).collect();
+        assert_eq!(ids, ["group-q"]);
+        let before: Vec<&str> = found[0].before.iter().map(|s| s.text.as_str()).collect();
+        let expected: Vec<String> = (3..=12).map(|n| format!("earlier {n}")).collect();
+        assert_eq!(before, expected, "the 10 just before it, oldest first");
+        let after: Vec<&str> = found[0].after.iter().map(|s| s.text.as_str()).collect();
+        let expected: Vec<String> = (10..=19).map(|n| format!("after {n}")).collect();
+        assert_eq!(after, expected, "none of the slipped or linked messages");
+        let chats = BTreeMap::from([(GROUP, ms("2026-12-15 09:00:49"))]);
+        let since = ms("2026-12-15 09:00");
+        assert_eq!(
+            alice.kept(),
+            Some(json!({ "since": since, "chats": chats }))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_before_a_question_that_gives_nothing_older_says_work_iq_couldnt_page_back() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        let two = "19:adele_bob@unq.gbl.spaces";
+        let chats = vec![
+            chat(ONE, "oneOnOne", "2026-12-15 09:01", None),
+            chat(two, "oneOnOne", "2026-12-15 09:01:40", None),
+        ];
+        alice.serve(CHATS, list(chats, None));
+        let ask = format!("<p>{QUESTION} Who signs off?</p>");
+        let newest = vec![message("one-q", adele(), "2026-12-15 09:01", &ask, &[])];
+        alice.serve(&newest_sent(ONE), list(newest.clone(), None));
+        // Work IQ ignores the filter: the read before the question gives the newest page.
+        let one_back = read_back(ONE, "2026-12-15 09:01");
+        alice.serve(&one_back, list(newest, None));
+        // The other chat starts with its question: the read before it comes back empty.
+        let text = format!("<p>{QUESTION} two</p>");
+        let first = vec![message("two-1", adele(), "2026-12-15 09:01:40", &text, &[])];
+        alice.serve(&newest_sent(two), list(first, None));
+        let two_back = read_back(two, "2026-12-15 09:01:40");
+        alice.serve(&two_back, list(Vec::new(), None));
+
+        alice.at("2026-12-15 09:02").await;
+
+        let batches = alice.batches();
+        assert_eq!(batches.len(), 4, "{batches:?}");
+        assert_eq!(batches[3], [one_back, two_back]);
+        let found = alice.found().concat();
+        assert!(found.iter().all(|asked| asked.before.is_empty()));
+        assert_eq!(
+            alice.logged(),
+            [
+                AWAY,
+                "stand-in: found 2 new questions to you in your Teams chats; Work IQ couldn't \
+                 page further back in 1 chat, so the questions there go on without the earlier \
+                 messages (a dry run: nothing is posted)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn new_messages_since_the_checkpoint_are_read_from_the_newest_page_only() {
+        let mut alice = Alice::new();
+        alice.at("2026-12-15 09:00").await;
+        let chats = vec![chat(ONE, "oneOnOne", "2026-12-15 09:01", None)];
+        alice.serve(CHATS, list(chats, None));
+        // The question and ten messages before it, past the checkpoint, and a next link.
+        let earlier: Vec<Value> = (1..=10)
+            .rev()
+            .map(|n| {
+                let at = format!("2026-12-15 08:{}", 40 + n);
+                message(&format!("one-e{n}"), adele(), &at, "<p>earlier</p>", &[])
+            })
+            .collect();
+        let ask = format!("<p>{QUESTION} Who signs off?</p>");
+        let mut page = vec![message("one-q", adele(), "2026-12-15 09:01", &ask, &[])];
+        page.extend(earlier);
+        alice.serve(
+            &newest_sent(ONE),
+            list(page.clone(), Some(&next_page(ONE, 2))),
+        );
+
+        alice.at("2026-12-15 09:02").await;
+
+        assert_eq!(alice.batches()[2..], [vec![newest_sent(ONE)]]);
+        let found = alice.found().concat();
+        assert_eq!(found[0].before.len(), 10);
+
+        // The next poll's new message: the newest page again, and nothing before it.
+        let chats = vec![chat(ONE, "oneOnOne", "2026-12-15 09:03", None)];
+        alice.serve(CHATS, list(chats, None));
+        let again = format!("<p>{QUESTION} Any news?</p>");
+        page.insert(
+            0,
+            message("one-r", adele(), "2026-12-15 09:03", &again, &[]),
+        );
+        alice.serve(&newest_sent(ONE), list(page, Some(&next_page(ONE, 2))));
+
+        alice.at("2026-12-15 09:04").await;
+
+        let batches = alice.batches();
+        assert_eq!(
+            batches[3..],
+            [vec![CHATS.to_owned()], vec![newest_sent(ONE)]]
+        );
+        let found = alice.found().concat();
+        let ids: Vec<&str> = found.iter().map(|asked| asked.id.as_str()).collect();
+        assert_eq!(ids, ["one-r"]);
+    }
+
     #[tokio::test]
     async fn a_page_read_only_for_context_that_work_iq_throttles_keeps_the_question_and_backs_off()
     {
@@ -1509,7 +1735,7 @@ mod tests {
             message("one-e", adele(), "2026-12-15 08:50", "<p>earlier</p>", &[]),
         ];
         alice.serve(&newest_sent(ONE), list(first, Some(&next_page(ONE, 2))));
-        let back = format!("/chats/{ONE}/messages?$skiptoken=2");
+        let back = read_back(ONE, "2026-12-15 08:50");
         let slow_down = json!({ "statusCode": 429, "data": { "error": { "message": PRIVATE } } });
         alice.serve(&back, slow_down);
 
@@ -1741,10 +1967,11 @@ mod tests {
         assert_eq!(run.read, 1);
         assert_eq!(alice.fetches(), 4);
 
-        // The next poll reads her chat list and their new messages, and finds the questions.
+        // The next poll reads her chat list, their new messages and those before the questions
+        // short of earlier messages, and finds the questions.
         busy(&alice);
         alice.at("2026-12-15 09:02").await;
-        assert_eq!(alice.fetches(), 6);
+        assert_eq!(alice.fetches(), 7);
         assert_eq!(alice.found().concat().len(), 4);
         let logged = alice.logged().join("\n");
         assert!(!logged.contains("pauses"), "{logged}");
@@ -1754,7 +1981,7 @@ mod tests {
             .into_iter()
             .map(|entry| entry.outcome)
             .collect();
-        assert_eq!(outcomes, ["ok"; 6]);
+        assert_eq!(outcomes, ["ok"; 7]);
     }
 
     #[tokio::test]
@@ -1763,8 +1990,9 @@ mod tests {
         alice.at("2026-12-15 09:00").await;
         busy(&alice);
         alice.at("2026-12-15 09:02").await;
-        // One initial fetch, then separate fetches for the chat list and new messages.
-        assert_eq!(alice.fetches(), 3);
+        // One initial fetch, then separate fetches for the chat list, new messages and those
+        // before the questions short of earlier messages.
+        assert_eq!(alice.fetches(), 4);
         assert_eq!(alice.found().concat().len(), 4);
         let file = path(&alice.profile);
         assert!(file.exists());
@@ -1780,7 +2008,7 @@ mod tests {
         turn(false);
         assert!(!file.exists());
         alice.at("2026-12-15 09:04").await;
-        assert_eq!(alice.fetches(), 3);
+        assert_eq!(alice.fetches(), 4);
         // Checkpoints left behind while it is off are deleted too.
         let left = Checkpoints {
             since: Some(1),
@@ -1790,12 +2018,12 @@ mod tests {
         left.save(&file).unwrap();
         alice.at("2026-12-15 09:05").await;
         assert!(!file.exists());
-        assert_eq!(alice.fetches(), 3);
+        assert_eq!(alice.fetches(), 4);
 
         // On again, it starts over from then, so nothing before is found again.
         turn(true);
         alice.at("2026-12-15 09:06").await;
-        assert_eq!(alice.fetches(), 4);
+        assert_eq!(alice.fetches(), 5);
         assert!(alice.found().is_empty());
         let since = ms("2026-12-15 09:06");
         assert_eq!(alice.kept(), Some(json!({ "since": since })));
@@ -1808,7 +2036,7 @@ mod tests {
         .unwrap();
         alice.at("2026-12-15 09:08").await;
         assert_eq!(alice.kept(), None);
-        assert_eq!(alice.fetches(), 4);
+        assert_eq!(alice.fetches(), 5);
         let deleted = "so your Teams chats aren't polled; their checkpoints are deleted";
         assert_eq!(
             alice.logged(),

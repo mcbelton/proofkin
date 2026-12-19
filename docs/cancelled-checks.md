@@ -132,14 +132,14 @@ The step waits for a person when a run of the job was cancelled again after it r
 re-run, or another):
 
 *`windows / test-windows` was cancelled on `d38eed2` and no other run replaced it: re-run it,
-or press Retry*
+or press Try another round*
 
 It waits for a person too when GitHub refused to re-run the job though its workflow run
 finished. The card says what GitHub said, once and on one line:
 
 *`windows / test-windows` was cancelled on `d38eed2` and no other run replaced it: GitHub
 refused to re-run it (Resource not accessible by integration (HTTP 403)); re-run it, or press
-Retry*
+Try another round*
 
 The step then asks GitHub no more on its own, doesn't call the head ready, and the boss doesn't
 merge it. **Try another round** on its card (Retry: `POST /api/pr/retry`, or

@@ -2306,7 +2306,7 @@ impl Inner {
                     Waiting::Github
                 };
                 let run_ci = ci_wait.is_some();
-                // What it says of a cancelled check names its Retry (#1717).
+                // What it says of a cancelled check names the card's button (#1717, #2979).
                 let cancelled_retry = cancelled.as_ref().is_some_and(|found| found.retry);
                 let reasons: Vec<&str> = waiting.iter().map(|(why, _)| why.as_str()).collect();
                 let mut notes: Vec<String> = ci_wait
@@ -2321,7 +2321,8 @@ impl Inner {
                 // Why its Azure Boards work item isn't linked: a branch policy may need it.
                 notes.extend(unlinked.clone());
                 let mut note = notes.join("; ");
-                // Once the rounds are used up, what it says of the failed check names Retry.
+                // Once the rounds are used up, what it says of the failed check names the card's
+                // button (#2979).
                 if can_retry && !ci_names_retry && !cancelled_retry {
                     note.push_str("; you can ask for another round");
                 }

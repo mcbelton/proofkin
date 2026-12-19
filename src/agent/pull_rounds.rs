@@ -26,7 +26,7 @@ use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread};
 use crate::pulls::round_model::{About, RoundPick};
 use crate::pulls::{
     CiLog, CommitStatus, Conflict, FailedCheck, Opened, PullHead, PullRequestAsk, PullRequests,
-    Updated,
+    TRY_ANOTHER_ROUND, Updated,
 };
 use crate::shares::{Share, effective_access};
 use crate::step_activity::EventKind;
@@ -2643,7 +2643,7 @@ impl Inner {
                     };
                     format!(
                         "Another round can help: `proofkin pr retry {} --profile {boss}`, or \
-                         **Try another round** on the step's card.",
+                         **{TRY_ANOTHER_ROUND}** on the step's card.",
                         opened.number
                     )
                 } else {
