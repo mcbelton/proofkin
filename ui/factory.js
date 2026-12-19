@@ -983,8 +983,14 @@ function renderFactoryReleases() {
   if (!agent) return;
   const releases = agent.releases ?? [];
   // An import's releases are its publisher's versions, each made once from what passed here.
-  // A proposal its owner declined is never released: its build isn't offered.
-  const declined = new Set((agent.proposals ?? []).filter((p) => p.declined && p.build).map((p) => p.build));
+  // A proposal its owner declined is never released: a build all of whose proposals were
+  // declined isn't offered (one also proposed again is, as the server releases it).
+  const proposed = new Map();
+  for (const p of agent.proposals ?? []) {
+    if (!p.build) continue;
+    proposed.set(p.build, (proposed.get(p.build) ?? true) && Boolean(p.declined));
+  }
+  const declined = new Set([...proposed].filter(([, all]) => all).map(([build]) => build));
   const passed = (agent.evaluations ?? []).filter((e) => e.state === "passed" && e.gate?.passed && !e.canary
     && !declined.has(e.build) && !(agent.imported && releases.some((r) => r.build === e.build)));
   const parts = [el("p", { class: "muted small", text: `A release is a signed, exact copy of a build that passed its evaluation. Plans use the active one as agent=${agent.name}; digital workers run the one you deploy. Your approvers sign off first, and you sign off on anything it asks for beyond the release before.` })];
@@ -1000,7 +1006,8 @@ function renderFactoryReleases() {
 }
 
 function factoryReleaseForm(agent, passed) {
-  const proposalOf = (e) => (agent.proposals ?? []).find((p) => p.build && p.build === e.build);
+  const ofBuild = (e) => (agent.proposals ?? []).filter((p) => p.build && p.build === e.build);
+  const proposalOf = (e) => ofBuild(e).find((p) => !p.declined) ?? ofBuild(e)[0];
   const evaluation = el("select", {}, ...passed.map((e) => el("option", {
     value: e.id, selected: e.id === factoryState.releaseFrom || undefined,
     text: `${stamp(Date.parse(e.finished ?? e.started))} · build ${e.build.slice(0, 8)}${proposalOf(e) ? ` · improvement ${proposalOf(e).id}` : ""}`,

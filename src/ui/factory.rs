@@ -1023,12 +1023,13 @@ fn improvement_refused(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// A proposal for the page: without the draft it replaced, with its evaluation's state and
-/// its comparison with the active release's evaluation.
+/// A proposal for the page: without the draft it replaced (or its fingerprint), with its
+/// evaluation's state and its comparison with the active release's evaluation.
 pub(super) fn proposal_view(store: &FactoryStore, name: &str, p: &improve::Proposal) -> Value {
     let mut value = json!(p);
     if let Some(object) = value.as_object_mut() {
         object.remove("previous_draft");
+        object.remove("draft_sha256");
         object.insert(
             "evaluation".into(),
             improve::evaluation_of(store, name, p)

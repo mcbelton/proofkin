@@ -474,20 +474,24 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
   would have observed over the last 30 days (failed tasks, drift incidents, about how many a
   week); and what each regression case drafted from them adds to every evaluation and to the
   drift watch's tasks a day, against the deployments' budget. The owner's agent watches only
-  once the owner sends it again with `"confirm": true` (recorded in the agent's history,
-    with the estimate it accepted). Sent with the `estimate` the owner was shown, as the web UI
-    does, the confirm turns it on only if that is still the estimate; if it changed, nothing
-    turns on and the new one is answered with `confirm_needed`, so the estimate kept as
+  once the owner sends it again with `"confirm": true` and the `estimate` it was shown
+    (recorded in the agent's history, with the estimate it accepted). The confirm turns it
+    on only if that is still the estimate; without one, or if it changed, nothing turns on
+    and the current one is answered with `confirm_needed`, so the estimate kept as
     accepted is the one the owner saw. Every minute, each task a deployment of the agent failed (from
-  its worker's audit; an evaluation's own runs left out) and each incident its drift watch
+  its worker's audit, counted when it ended; an evaluation's own runs, by their worker,
+  requester and task id, left out) and each incident its drift watch
   opened becomes an **observation** (`factory/agents/<name>/monitoring.json`, the newest
-  500). An observation refers to its evidence: the worker, task id, plan run, attempts,
+  500; a failure older than those isn't observed). An observation refers to its evidence: the worker, task id, plan run, attempts,
     check tally, duration and model, with a `link` to the plan run when the task was a step of
-    one; or the incident, the drift evaluation that opened it (its `link`), its tallies and
+    one; or the incident, the drift evaluation that opened it (the newest that finished just
+    before it; its `link`), its tallies and
     failing case ids. It keeps no prompt, output, error, incident text, requester
   or account, and its one-line summary is redacted. It drafts a **regression case**: from a
   drift incident, `<case>-regression` for each failing case of the agent's own suite; from a
-  failed task, a case whose input the owner still writes, since the task's text isn't kept.
+  failed task, or a drift incident none of the suite's own cases failed (only built-in
+  attacks or the gate did, or its evaluation isn't kept), `O<n>-regression`, a case whose
+  input is still to write, since the failure's text isn't kept.
   Turning monitoring off stops it and keeps the observations.
 - **Watch status**: each agent in the API has a `watch_status`: `unwatched` (neither
   failure monitoring nor a drift watch is on), `watching`, or `attention` (a drift incident
@@ -522,19 +526,23 @@ and each failing case gets a regression case. The proposal keeps the draft it re
 shown as a diff next to the active release; `--evaluate` evaluates it on the model the active
 release runs on. Only a release changes what runs. An imported agent is its publisher's to
 improve. An improvement asked for through the API can name `observations`: the cases their
-regression drafts come from join the failing cases, the model is shown each observation's
+regression drafts come from are added to the cases asked for (to every failing case when
+none is named), the model is shown each observation's
 summary (references and counts, never a task's text) and asked to write the regression case
-a failed task drafts (`O3-regression`), and the observations are marked with the proposal.
+an observation without a failing case drafts (`O3-regression`), and the observations are marked with the proposal.
 Those it didn't write are listed in the proposal's `unwritten`, for the owner to write. The
 owner's note is kept redacted, and the proposal keeps no prompt, error, origin, requester
 or account of a failed task.
 
 Each proposal, in the agent's `proposals` and in the answer to an improvement, has its
 `comparison`: its build's newest full evaluation next to the active release's (the newest
-finished full evaluation of the release's build, else the one it was released from), both
-counted on the model the release runs on, case by case (`improved`, `regressed`, `same`,
+full evaluation of the release's build that passed or failed on the model it runs on, a
+cancelled one being no baseline, else the one it was released from), both
+counted on the model the release runs on and each judged by that model's gate, case by case (`improved`, `regressed`, `same`,
 `added`, `removed`, `pending`), with a verdict (`better`, `worse`, `mixed`, `same`,
-`pending`, or `no-active` when no release runs) and a sentence. A proposal that fails the
+`pending`, or `no-active` when no release runs) and a sentence. A proposal whose evaluation
+didn't run on that model, or whose release has no such evaluation, is `pending`: evaluate it
+on that model to compare. A proposal that fails the
 gate the active release passed is `worse`.
 
 Nothing promotes a proposal by itself: a release of its build waits for the owner's own

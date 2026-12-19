@@ -3,7 +3,7 @@
     {
       "id": "FACTORY-MONITORING-OPT-IN",
       "area": "agent-factory",
-      "claim": "Failure monitoring of a factory agent is off until its owner opts in: while it is off, a look reads and writes nothing. Asking to turn it on first only answers confirm_needed with its budget impact (no model calls, the failed tasks and drift incidents it would have observed over the last 30 days), and writes nothing. Only the owner's confirm turns it on, recorded in the agent's history with the estimate accepted; a confirm naming an estimate that is no longer the one turns nothing on and answers the new estimate again. Then each failed task of the agent's deployments is observed once. Turned off, it observes nothing new and keeps its observations.",
+      "claim": "Failure monitoring of a factory agent is off until its owner opts in: while it is off, a look reads and writes nothing. Asking to turn it on first only answers confirm_needed with its budget impact (no model calls, the failed tasks and drift incidents it would have observed over the last 30 days), and writes nothing. Only the owner's confirm turns it on, recorded in the agent's history with the estimate accepted; a confirm naming an estimate that is no longer the one, or naming none, turns nothing on and answers the current estimate again. Then each failed task of the agent's deployments is observed once. Turned off, it observes nothing new and keeps its observations.",
       "tests": [
         "lib::factory::observe::monitoring_stays_off_until_the_owner_opts_in_after_seeing_its_budget_impact"
       ]

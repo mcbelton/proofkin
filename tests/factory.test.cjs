@@ -972,6 +972,12 @@ async function improveCases() {
   assert.strictEqual($("#fprop-imp-2-release"), null);
   assert.strictEqual(document.activeElement, $("#fprop-imp-2"));
   assert.ok(!$("#fpanel-releases").textContent.includes("improvement imp-2"));
+  // The same build proposed again, and not declined, is offered again, as the server releases it.
+  F.factoryState.agent = { ...F.factoryState.agent, proposals: [declined, { ...proposal, id: "imp-3" }] };
+  F.renderFactoryReleases();
+  assert.match($("#factory-rel-eval").textContent, /improvement imp-3/);
+  F.factoryState.agent = { ...F.factoryState.agent, proposals: [declined] };
+  F.renderFactoryReleases();
   // Nothing was released, deployed or rolled back on the way.
   assert.deepStrictEqual(calls.filter((c) => c.method !== "GET" && !c.path.endsWith("/decline")), []);
 

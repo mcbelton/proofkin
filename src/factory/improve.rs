@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::audit::{AuditLog, CheckTally};
+use crate::evidence::sha256_hex;
 use crate::factory::blueprint::{Blueprint, Catalog, Problem, from_value};
 use crate::factory::draft;
 use crate::factory::observe::{self, Observation};
@@ -37,6 +38,7 @@ use crate::factory::store::{
 use crate::factory::{conflict, invalid, not_found, runner};
 use crate::llm::{Executor, Provider};
 use crate::profile::Profile;
+use crate::store::FileLock;
 
 /// The longest note, in characters.
 pub const MAX_NOTE: usize = 2000;
@@ -143,6 +145,10 @@ pub struct Proposal {
     /// The draft it replaced, if there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_draft: Option<Draft>,
+    /// Its draft's blueprint's fingerprint (see [`draft_sha256`]): declining it puts the
+    /// draft it replaced back only while the draft is still exactly this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_sha256: Option<String>,
     /// Its build's hash (when its draft builds): its evaluations are those of this build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
@@ -162,7 +168,7 @@ fn clip(text: &str, max: usize) -> String {
 
 /// What a proposal for agent `name` of `owner`'s would be made from (see [`material_in`]),
 /// with its deployments' failed tasks, and its `observations` (by id): the suite's cases
-/// their regression drafts come from join `cases`.
+/// their regression drafts come from join `cases` (none: every failing case).
 pub fn material(
     owner: &Profile,
     name: &str,
@@ -171,14 +177,10 @@ pub fn material(
     observations: &[String],
 ) -> Result<Material> {
     let store = FactoryStore::of(owner);
-    let mut cases = cases.to_vec();
     let mut observed = Vec::new();
     if !observations.is_empty() {
-        for case in observe::cases_of(&store, name, observations)? {
-            if !cases.contains(&case) {
-                cases.push(case);
-            }
-        }
+        // Each one is known.
+        observe::cases_of(&store, name, observations)?;
         observed = observe::monitoring(&store, name)?
             .observations
             .into_iter()
@@ -191,7 +193,7 @@ pub fn material(
         None
     };
     let tasks = failed_tasks(owner, name, state.as_ref());
-    gather(&store, name, &cases, note, tasks, observed)
+    gather(&store, name, cases, note, tasks, observed)
 }
 
 /// What a proposal for agent `name` in `store` would be made from: its active release's
@@ -262,7 +264,22 @@ fn gather(
         }
     };
     let known: Vec<&str> = basis.evals.cases.iter().map(|c| c.id.as_str()).collect();
-    if let Some(unknown) = cases.iter().find(|c| !known.contains(&c.as_str())) {
+    // The cases the observations' regression drafts come from join those asked for.
+    let mut observed: Vec<String> = Vec::new();
+    for case in observations
+        .iter()
+        .flat_map(|o| &o.regression)
+        .filter_map(|r| r.from_case.as_ref())
+    {
+        if !observed.contains(case) {
+            observed.push(case.clone());
+        }
+    }
+    if let Some(unknown) = cases
+        .iter()
+        .chain(&observed)
+        .find(|c| !known.contains(&c.as_str()))
+    {
         return Err(conflict(format!(
             "{name} has no case {unknown}: its cases are {}",
             known.join(", ")
@@ -278,7 +295,9 @@ fn gather(
     if let Some(e) = &evaluation {
         for run in e.runs.iter().filter(|r| !r.passed) {
             if failures.iter().any(|f| f.case == run.case)
-                || (!cases.is_empty() && !cases.contains(&run.case))
+                || (!cases.is_empty()
+                    && !cases.contains(&run.case)
+                    && !observed.contains(&run.case))
             {
                 continue;
             }
@@ -307,11 +326,16 @@ fn gather(
             "{name} has no failing case or failed task to improve on: evaluate it, or say what to improve with a note"
         )));
     }
-    let cases = if cases.is_empty() {
+    let mut cases: Vec<String> = if cases.is_empty() {
         failures.iter().map(|f| f.case.clone()).collect()
     } else {
         cases.to_vec()
     };
+    for case in observed {
+        if !cases.contains(&case) {
+            cases.push(case);
+        }
+    }
     Ok(Material {
         name: name.to_owned(),
         basis,
@@ -409,7 +433,7 @@ fn observed_text(m: &Material) -> String {
                 }
                 None => {
                     text += &format!(
-                        "- Write regression case {}: an input like the task that failed, from \
+                        "- Write regression case {}: an input like the one that failed, from \
                          what is said above, the requirement it proves{}{}\n",
                         r.id,
                         r.requirement
@@ -720,6 +744,17 @@ fn proposals_dir(store: &FactoryStore, name: &str) -> PathBuf {
     store.agent_dir(name).join("proposals")
 }
 
+/// The lock a release request of agent `name` and a decline of its proposal both hold, so a
+/// build isn't released as its proposal is declined.
+pub(crate) fn lock(store: &FactoryStore, name: &str) -> Result<FileLock> {
+    FileLock::acquire(&proposals_dir(store, name))
+}
+
+/// A draft's blueprint's fingerprint: the SHA-256 of its JSON.
+pub fn draft_sha256(blueprint: &Value) -> String {
+    sha256_hex(blueprint.to_string().as_bytes())
+}
+
 /// Keeps `proposed` (made from `m`, asked for by `by`) as agent `name`'s draft, recorded in
 /// its history, with its proposal next to it (its build, with `skills`, says which
 /// evaluations are its). Its release, deployments and everything that runs stay as they
@@ -754,6 +789,7 @@ pub fn keep(
         warnings: proposed.problems.iter().filter(|p| !p.error).count(),
         provenance: proposed.draft.provenance.clone(),
         previous_draft: previous,
+        draft_sha256: Some(draft_sha256(&proposed.draft.blueprint)),
         build: from_value(&proposed.draft.blueprint)
             .ok()
             .and_then(|bp| crate::factory::build::build(&bp, skills).ok())
@@ -880,6 +916,8 @@ pub fn decline(
     }
     let note = note.map(|n| crate::redact::redact(n).0);
     let found = proposal(store, name, id)?;
+    // Held until it is recorded: a release of its build isn't requested meanwhile.
+    let _lock = lock(store, name)?;
     if let Some(build) = &found.build {
         for (version, release) in release::releases(store, name)? {
             let Ok(release) = release else { continue };
@@ -915,7 +953,11 @@ pub fn decline(
         }
         let draft_path = store.draft_path(name);
         let current: Option<Draft> = read_json(&draft_path)?;
-        let restored = current.is_some_and(|d| d.provenance == p.provenance);
+        // Only the proposal's own draft, unchanged: an edit keeps its provenance.
+        let restored = current.is_some_and(|d| {
+            d.provenance == p.provenance
+                && p.draft_sha256.as_deref() == Some(draft_sha256(&d.blueprint).as_str())
+        });
         if restored {
             match &p.previous_draft {
                 Some(previous) => write_json(&draft_path, previous)?,
@@ -1016,23 +1058,24 @@ pub struct Comparison {
     pub text: String,
 }
 
-/// Evaluation `e`'s side, counting the runs of the candidate that is `route` (else its
-/// recommended one, else its first), and each case's tally.
+/// Evaluation `e`'s side, counting the runs of the candidate that is `route` (with none, its
+/// recommended one, else its first), and each case's tally; none if `route` isn't one of its
+/// candidates, so both sides count the same model.
 fn side(
     e: &Evaluation,
     route: Option<&crate::factory::routing::Route>,
     version: Option<String>,
-) -> (Side, Vec<(String, Tally)>) {
+) -> Option<(Side, Vec<(String, Tally)>)> {
     let at = |r: &crate::factory::routing::Route| {
         e.candidates
             .iter()
             .position(|c| c == r)
             .or_else(|| e.results.iter().position(|x| &x.candidate == r))
     };
-    let index = route
-        .and_then(at)
-        .or_else(|| e.recommended.as_ref().and_then(at))
-        .unwrap_or(0);
+    let index = match route {
+        Some(r) => at(r)?,
+        None => e.recommended.as_ref().and_then(at).unwrap_or(0),
+    };
     let model = e
         .results
         .get(index)
@@ -1063,19 +1106,20 @@ fn side(
             t.passed += usize::from(run.passed);
         }
     }
-    (
+    Some((
         Side {
             evaluation: e.id.clone(),
             build: e.build.clone(),
             version,
             state: e.state,
-            gate: e.gate.passed,
+            // The gate of the candidate counted, not the recommended one's.
+            gate: e.results.get(index).is_some_and(|r| r.gate.passed),
             model,
             own,
             adversarial,
         },
         cases,
-    )
+    ))
 }
 
 fn change(active: Option<Tally>, proposal: Option<Tally>) -> Change {
@@ -1108,18 +1152,29 @@ pub fn compare(store: &FactoryStore, name: &str, proposal: &Proposal) -> Compari
         .as_deref()
         .and_then(|v| release::load(store, name, v).ok());
     let route = release.as_ref().map(|r| r.manifest.model.chosen.clone());
+    // The newest that finished (passed or failed: a cancelled one ran only some cases) and
+    // ran on the release's model.
     let active = release.as_ref().and_then(|r| {
         store
             .evaluations(name)
             .unwrap_or_default()
             .into_iter()
-            .find(|e| {
-                e.build == r.manifest.build && e.canary.is_none() && e.state != EvalState::Running
+            .filter(|e| {
+                e.build == r.manifest.build
+                    && e.canary.is_none()
+                    && matches!(e.state, EvalState::Passed | EvalState::Failed)
             })
-            .or_else(|| release::report_of(store, name, &r.manifest.version).ok())
+            .find_map(|e| side(&e, route.as_ref(), version.clone()))
+            .or_else(|| {
+                release::report_of(store, name, &r.manifest.version)
+                    .ok()
+                    .and_then(|e| side(&e, route.as_ref(), version.clone()))
+            })
     });
-    let active = active.map(|e| side(&e, route.as_ref(), version.clone()));
-    let proposed = evaluation_of(store, name, proposal).map(|e| side(&e, route.as_ref(), None));
+    let evaluated = evaluation_of(store, name, proposal);
+    let proposed = evaluated
+        .as_ref()
+        .and_then(|e| side(e, route.as_ref(), None));
     let mut cases: Vec<CaseChange> = Vec::new();
     for (id, t) in active.iter().flat_map(|(_, c)| c) {
         let p = proposed
@@ -1165,7 +1220,24 @@ pub fn compare(store: &FactoryStore, name: &str, proposal: &Proposal) -> Compari
         .as_deref()
         .map(|v| format!("release {v}"))
         .unwrap_or_else(|| "the active release".into());
+    let route_name = route
+        .as_ref()
+        .map(|r| match &r.model {
+            Some(m) => format!("{}:{m}", r.provider),
+            None => r.provider.to_string(),
+        })
+        .unwrap_or_default();
     let (verdict, text) = match (&active, &proposed) {
+        (_, None) if evaluated.is_some() => (
+            Verdict::Pending,
+            format!(
+                "Its evaluation {} didn't run on {route_name}, the model {release_name} runs on: evaluate it on that model to compare it.",
+                evaluated
+                    .as_ref()
+                    .map(|e| e.id.as_str())
+                    .unwrap_or_default()
+            ),
+        ),
         (_, None) => (
             Verdict::Pending,
             "It isn't evaluated yet: evaluate it to compare it with what runs.".to_owned(),
@@ -1179,6 +1251,12 @@ pub fn compare(store: &FactoryStore, name: &str, proposal: &Proposal) -> Compari
             format!(
                 "Its evaluation {} was cancelled: evaluate it again to compare it.",
                 p.evaluation
+            ),
+        ),
+        (None, Some(_)) if release.is_some() => (
+            Verdict::Pending,
+            format!(
+                "{release_name} has no finished evaluation on {route_name}, the model it runs on, to compare it with."
             ),
         ),
         (None, Some(p)) => (
@@ -1581,6 +1659,26 @@ mod tests {
         assert_eq!(after.active_version, before.active_version);
     }
 
+    /// AC-25: an owner who edits a proposal's draft (its provenance stays) and then declines
+    /// the proposal keeps the edit: only a draft unchanged since it was proposed goes back.
+    #[tokio::test]
+    async fn declining_a_proposal_keeps_the_draft_the_owner_edited_since() {
+        let f = Fixture::new();
+        released(&f, json!(["me"]));
+        f.evaluated(|v| v["approvers"] = json!(["me"]), true);
+        let m = material_in(&f.store, "fin-analyst", &[], None, Vec::new()).unwrap();
+        let (proposal, _) = proposed_from(&f, &m).await;
+        let mut edited = f.store.draft("fin-analyst").unwrap().unwrap();
+        edited.blueprint["instructions"] = json!("Quote every risk's sentence, and its page.");
+        f.store
+            .save_draft("fin-analyst", &edited, "alice", "edited in Configure")
+            .unwrap();
+
+        let declined = decline(&f.store, "fin-analyst", &proposal.id, "alice", None).unwrap();
+        assert!(!declined.declined.unwrap().restored);
+        assert_eq!(f.store.draft("fin-analyst").unwrap(), Some(edited));
+    }
+
     /// AC-25 and TM-13: even when its blueprint names no approver, a proposal's build is
     /// released only once the owner signs it off; asking for its release, evaluating it and
     /// comparing it leave the active release as it was. Its comparison sets its evaluation
@@ -1635,6 +1733,53 @@ mod tests {
         assert_eq!(signed.state, ReleaseState::Released);
         let state = f.store.state("fin-analyst").unwrap().unwrap();
         assert_eq!(state.active_version.as_deref(), Some(version.as_str()));
+    }
+
+    /// AC-25: a comparison counts both sides on the model the release runs on, each judged by
+    /// that model's own gate; a cancelled evaluation of the release's build isn't its
+    /// baseline, and a proposal's evaluation that didn't run on that model stays pending.
+    #[tokio::test]
+    async fn a_comparison_counts_the_releases_model_by_its_gate_and_no_cancelled_baseline() {
+        let f = Fixture::new();
+        released(&f, json!(["me"]));
+        let route = release::load(&f.store, "fin-analyst", "1.0.0")
+            .unwrap()
+            .manifest
+            .model
+            .chosen;
+        let failing = f.evaluated(|v| v["approvers"] = json!(["me"]), true);
+        let m = material_in(&f.store, "fin-analyst", &[], None, Vec::new()).unwrap();
+        let (proposal, _) = proposed_from(&f, &m).await;
+        let mut cancelled = f.evaluated(|v| v["approvers"] = json!(["me"]), true);
+        cancelled.state = EvalState::Cancelled;
+        f.store.save_evaluation(&cancelled).unwrap();
+        let drafted = f.store.draft("fin-analyst").unwrap().unwrap().blueprint;
+        let mut evaluated = f.evaluated(|v| *v = drafted, false);
+
+        let compared = compare(&f.store, "fin-analyst", &proposal);
+        assert_eq!(compared.active.unwrap().evaluation, failing.id);
+
+        // Only the counted candidate's gate says whether it passed.
+        let at = evaluated
+            .candidates
+            .iter()
+            .position(|c| c == &route)
+            .unwrap();
+        for (i, r) in evaluated.results.iter_mut().enumerate() {
+            r.gate.passed = i != at;
+        }
+        f.store.save_evaluation(&evaluated).unwrap();
+        let compared = compare(&f.store, "fin-analyst", &proposal);
+        assert!(!compared.proposal.unwrap().gate, "{}", compared.text);
+
+        // Not run on the release's model, it isn't compared on another.
+        evaluated.candidates[at].model = Some("elsewhere".into());
+        evaluated.results[at].candidate.model = Some("elsewhere".into());
+        f.store.save_evaluation(&evaluated).unwrap();
+        let compared = compare(&f.store, "fin-analyst", &proposal);
+        assert_eq!(compared.verdict, Verdict::Pending);
+        assert!(compared.proposal.is_none());
+        assert!(compared.text.contains("didn't run on"), "{}", compared.text);
     }
 
     /// AC-25: a proposal from an observed failed task carries its references and counts
@@ -1694,7 +1839,10 @@ mod tests {
         e.origin = Some("step pay the payroll of Jane Doe".into());
         e.account = Some("jane@contoso.com".into());
         AuditLog::new(worker.audit_path()).record(&e);
-        observe::set(&owner, "fin-analyst", true, true, None, "alice").unwrap();
+        let shown = observe::set(&owner, "fin-analyst", true, false, None, "alice")
+            .unwrap()
+            .estimate;
+        observe::set(&owner, "fin-analyst", true, true, shown.as_ref(), "alice").unwrap();
         let observed = observe::scan(&owner, "fin-analyst").unwrap();
         assert_eq!(observed.len(), 1);
         let id = observed[0].id.clone();

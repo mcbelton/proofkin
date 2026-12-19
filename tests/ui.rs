@@ -29630,11 +29630,29 @@ async fn the_factory_api_answers_as_its_contract_says() {
         (false.into(), true.into(), 0.into())
     );
     assert!(!dir.join("factory/agents/ask/monitoring.json").exists());
-    let on = call(
+    // A confirm without the estimate it was shown only shows it.
+    let unseen = call(
         "PUT",
         "/api/factory/agents/ask/monitoring".into(),
         monitoring,
         Some(serde_json::json!({ "enabled": true, "confirm": true })),
+        200,
+    )
+    .await;
+    assert_eq!(
+        (unseen["enabled"].clone(), unseen["confirm_needed"].clone()),
+        (false.into(), true.into())
+    );
+    assert!(!dir.join("factory/agents/ask/monitoring.json").exists());
+    let on = call(
+        "PUT",
+        "/api/factory/agents/ask/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({
+            "enabled": true,
+            "confirm": true,
+            "estimate": asked["estimate"].clone()
+        })),
         200,
     )
     .await;

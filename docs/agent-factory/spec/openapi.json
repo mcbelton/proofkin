@@ -1775,7 +1775,18 @@
               },
               "example": {
                 "enabled": true,
-                "confirm": true
+                "confirm": true,
+                "estimate": {
+                  "model_calls": 0,
+                  "days": 30,
+                  "failed_tasks": 4,
+                  "drift_incidents": 1,
+                  "observations_a_week": 2,
+                  "runs_per_regression_case": 3,
+                  "drift_tasks_a_day": 12,
+                  "drift_tasks_per_case_a_day": 1,
+                  "text": "the estimate exactly as the first answer showed it"
+                }
               }
             }
           }
@@ -3422,6 +3433,121 @@
           "watch_status": {
             "$ref": "#/components/schemas/WatchStatus"
           },
+          "monitoring": {
+            "type": "object",
+            "nullable": true,
+            "description": "In the agent's detail only (null in the list): its failure monitoring and its newest 50 observations",
+            "required": [
+              "enabled",
+              "total",
+              "observations"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "since": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true
+              },
+              "by": {
+                "type": "string",
+                "nullable": true
+              },
+              "accepted": {
+                "type": "object",
+                "nullable": true,
+                "description": "The estimate the owner accepted when they turned it on"
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "observations": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "key",
+                    "kind",
+                    "happened",
+                    "observed",
+                    "evidence",
+                    "summary",
+                    "regression"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "key": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "failed-task",
+                        "drift-incident"
+                      ]
+                    },
+                    "happened": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "observed": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "evidence": {
+                      "type": "object",
+                      "description": "References only: worker, task_id, run, attempts, checks, secs, model, incident, monitor, evaluation, own, adversarial, failed_cases, link"
+                    },
+                    "summary": {
+                      "type": "string"
+                    },
+                    "regression": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "todo"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "from_case": {
+                            "type": "string"
+                          },
+                          "requirement": {
+                            "type": "string"
+                          },
+                          "expect": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "todo": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "proposal": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "proposals": {
             "type": "array",
             "items": {
@@ -4018,7 +4144,7 @@
           "estimate": {
             "type": "object",
             "nullable": true,
-            "description": "The budget impact the owner was shown: if it changed since, nothing turns on and the new one is answered with confirm_needed"
+            "description": "The budget impact the owner was shown, needed with confirm: without it, or if it changed since, nothing turns on and the current one is answered with confirm_needed"
           }
         }
       },

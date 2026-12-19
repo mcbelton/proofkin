@@ -710,7 +710,8 @@ pub fn request(
     });
     // An improvement proposal's build waits for the owner's own signed sign-off, whoever
     // else approves it: nothing promotes a proposal by itself. A declined one isn't
-    // released.
+    // released. Held until it is kept: a proposal isn't declined as its build is released.
+    let _proposals = crate::factory::improve::lock(store, name)?;
     let proposals = if import.is_some() {
         Vec::new()
     } else {

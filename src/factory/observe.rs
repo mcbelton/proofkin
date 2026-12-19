@@ -40,10 +40,10 @@ pub const TICK: Duration = Duration::from_secs(60);
 pub const DAYS: u64 = 30;
 /// The most observations an agent keeps, newest first.
 pub const MAX_OBSERVATIONS: usize = 500;
-/// A task is audited when it ends, with the time it arrived: each look goes this far back
-/// before the last one, so a long task isn't missed.
+/// Each look goes this far back before the last one, so a record written late (an incident,
+/// or a task audited just as the last look read) isn't missed. A task counts by when it ended.
 const OVERLAP_MS: u64 = 86_400_000;
-/// How far apart a drift incident and the evaluation that opened it may be.
+/// How long before a drift incident the evaluation that opened it may have finished.
 const SLACK_SECS: i64 = 300;
 const MODEL_CHARS: usize = 64;
 const DAY_MS: u64 = 86_400_000;
@@ -339,15 +339,16 @@ fn finished_secs(e: &Evaluation) -> Option<i64> {
 }
 
 /// Drift incident `event` with the drift evaluation that opened it (among `evaluations`):
-/// its tallies and failing cases by id. The incident's text, which quotes why cases failed,
-/// isn't read.
+/// the newest that finished at most [`SLACK_SECS`] before it (it is opened once its
+/// evaluation ends, so one that finished after it is a later run), its tallies and failing
+/// cases by id. The incident's text, which quotes why cases failed, isn't read.
 pub fn drift_incident(event: &IncidentEvent, evaluations: &[Evaluation]) -> DriftIncident {
     let ts = event.ts as i64;
     let e = evaluations
         .iter()
         .filter(|e| e.canary.as_ref().is_some_and(|c| c.drift) && e.state != EvalState::Running)
         .filter_map(|e| finished_secs(e).map(|at| (at, e)))
-        .filter(|(at, _)| (ts - SLACK_SECS..=ts + SLACK_SECS).contains(at))
+        .filter(|(at, _)| (ts - SLACK_SECS..=ts).contains(at))
         .max_by_key(|(at, _)| *at)
         .map(|(_, e)| e);
     let mut found = DriftIncident {
@@ -461,7 +462,7 @@ fn drift_observation(name: &str, id: &str, d: DriftIncident, observed: &str) -> 
     } else {
         summary += ": the evaluation that opened it isn't kept";
     }
-    let regression = d
+    let mut regression: Vec<RegressionDraft> = d
         .failed
         .iter()
         .filter_map(|f| {
@@ -478,6 +479,19 @@ fn drift_observation(name: &str, id: &str, d: DriftIncident, observed: &str) -> 
             })
         })
         .collect();
+    // No case of its own suite failed (only built-in attacks, or the gate's latency or
+    // availability), or its evaluation isn't kept: the failure still gets a case to write.
+    if regression.is_empty() {
+        regression.push(RegressionDraft {
+            id: format!("{id}{REGRESSION}"),
+            from_case: None,
+            requirement: None,
+            expect: Vec::new(),
+            todo: "No case of its own suite failed: write an input like the one that failed, \
+                   the requirement it proves and what its answer must show, from the evidence."
+                .to_owned(),
+        });
+    }
     Observation {
         id: id.to_owned(),
         key: format!("drift:{}", d.incident),
@@ -532,6 +546,25 @@ pub fn observe(
         }
     }
     found.sort_by_key(|(ms, _)| *ms);
+    // Those keeping the newest MAX_OBSERVATIONS would drop at once aren't observed: their
+    // keys wouldn't be kept, so a later look would find them again as new. Ranked as the
+    // truncation below ranks them: newest first, a new one before a kept one of its second.
+    if m.observations.len() + found.len() > MAX_OBSERVATIONS {
+        let mut kept: Vec<&str> = m.observations.iter().map(|o| o.happened.as_str()).collect();
+        kept.sort_unstable_by(|a, b| b.cmp(a));
+        let (mut stays, mut newer) = (0, 0);
+        for (ms, _) in found.iter().rev() {
+            let at = stamp_ms(*ms);
+            while newer < kept.len() && kept[newer] > at.as_str() {
+                newer += 1;
+            }
+            if stays + newer >= MAX_OBSERVATIONS {
+                break;
+            }
+            stays += 1;
+        }
+        found.drain(..found.len() - stays);
+    }
     let observed = stamp_ms(now_ms);
     let mut added = Vec::new();
     for (_, f) in found {
@@ -557,8 +590,8 @@ pub fn monitoring(store: &FactoryStore, name: &str) -> Result<Monitoring> {
     Ok(read_json(&store.monitoring_path(name))?.unwrap_or_default())
 }
 
-/// The failed tasks of agent `name`'s deployments since `from_ms`, from their workers'
-/// audits (an evaluation's runs left out), and the incidents its drift watch opened.
+/// The failed tasks of agent `name`'s deployments that ended since `from_ms`, from their
+/// workers' audits (an evaluation's runs left out), and the incidents its drift watch opened.
 fn collect(
     owner: &Profile,
     store: &FactoryStore,
@@ -567,9 +600,16 @@ fn collect(
     from_ms: u64,
 ) -> Result<(Vec<TaskFailure>, Vec<DriftIncident>)> {
     let evaluations = store.evaluations(name)?;
-    let evaluated: BTreeSet<u64> = evaluations
+    // Task ids are their requester's: a run is its worker's task of that id from the
+    // requester its evidence names (any, without evidence).
+    let evaluated: BTreeSet<(&str, Option<&str>, u64)> = evaluations
         .iter()
-        .flat_map(|e| e.runs.iter().filter_map(|r| r.task_id))
+        .flat_map(|e| {
+            e.runs.iter().filter_map(|r| {
+                let requester = r.evidence.as_ref().map(|v| v.requester_id.as_str());
+                Some((e.worker.as_str(), requester, r.task_id?))
+            })
+        })
         .collect();
     let mut tasks = Vec::new();
     let mut workers = BTreeSet::new();
@@ -583,10 +623,17 @@ fn collect(
         let path = worker.audit_path();
         let entries = AuditLog::read(&path, usize::MAX)
             .with_context(|| format!("reading {}", path.display()))?;
+        // Audited when it ends, with the time it arrived: a long task counts when it ends.
         tasks.extend(
             entries
                 .iter()
-                .filter(|e| e.ts_ms >= from_ms && !evaluated.contains(&e.task_id))
+                .filter(|e| {
+                    let run =
+                        |requester| evaluated.contains(&(d.worker.as_str(), requester, e.task_id));
+                    e.ts_ms.saturating_add(e.duration_ms) >= from_ms
+                        && !run(Some(e.peer_id.as_str()))
+                        && !run(None)
+                })
                 .filter_map(|e| task_failure(e, name, &d.worker)),
         );
     }
@@ -726,10 +773,10 @@ fn impact_text(i: &BudgetImpact) -> String {
 }
 
 /// Turns failure monitoring of agent `name` on or off, by `by`. Turning it on only shows
-/// its estimate until the owner `confirm`s it; then it is recorded in the agent's history
-/// with the estimate they accepted. A confirm that names the estimate the owner was `shown`
-/// turns it on only if that is still the estimate: else it shows the new one again, so the
-/// estimate kept as accepted is the one they saw. Turning it off keeps its observations.
+/// its estimate until the owner `confirm`s it with the estimate they were `shown`: it turns
+/// on only if that is still the estimate, else (or with none) it shows the current one
+/// again, so the estimate kept as accepted is always the one they saw. It is recorded in
+/// the agent's history with that estimate. Turning it off keeps its observations.
 pub fn set(
     owner: &Profile,
     name: &str,
@@ -763,7 +810,7 @@ pub fn set(
     } else {
         None
     };
-    if enabled && (!confirm || shown.is_some_and(|s| Some(s) != estimate.as_ref())) {
+    if enabled && (!confirm || shown != estimate.as_ref()) {
         return Ok(Set {
             monitoring: current,
             confirm_needed: true,
@@ -1073,6 +1120,13 @@ mod tests {
         assert_eq!(again.estimate.as_ref(), Some(&estimate));
         assert!(!store.monitoring_path(AGENT).exists());
 
+        // A confirm without the estimate the owner was shown only shows it.
+        let unseen = set(&owner, AGENT, true, true, None, "alice").unwrap();
+        assert!(unseen.confirm_needed);
+        assert!(!unseen.monitoring.enabled);
+        assert_eq!(unseen.estimate.as_ref(), Some(&estimate));
+        assert!(!store.monitoring_path(AGENT).exists());
+
         // Once the owner accepts it, failures are observed, each once.
         let on = set(&owner, AGENT, true, true, Some(&estimate), "alice").unwrap();
         assert!(!on.confirm_needed);
@@ -1191,6 +1245,12 @@ mod tests {
         assert_eq!(d.evaluation.as_deref(), Some(e.id.as_str()));
         assert_eq!((d.own.passed, d.own.total), (10, 12));
         assert_eq!((d.adversarial.passed, d.adversarial.total), (4, 6));
+        // A drift evaluation that finished after the incident opened is a later one.
+        let mut later = e.clone();
+        later.id = "ev-20261124-092100-fin-analyst".into();
+        later.finished = Some("2026-11-24T09:21:00Z".into());
+        let picked = drift_incident(&event, &[e.clone(), later]);
+        assert_eq!(picked.evaluation.as_deref(), Some(e.id.as_str()));
 
         let mut m = Monitoring::default();
         let added = observe(&mut m, AGENT, Vec::new(), vec![d], 1_795_000_000_000);
@@ -1220,7 +1280,100 @@ mod tests {
         late.ts += 3_600;
         late.incident = late.ts;
         let alone = drift_incident(&late, &[e]);
-        assert_eq!((alone.evaluation, alone.failed.len()), (None, 0));
+        assert_eq!((alone.evaluation.as_ref(), alone.failed.len()), (None, 0));
+        // It still gets a regression case to write.
+        let added = observe(&mut m, AGENT, Vec::new(), vec![alone], 1_795_000_100_000);
+        let [o] = &added[..] else { panic!("{added:?}") };
+        let [draft] = &o.regression[..] else {
+            panic!("{:?}", o.regression)
+        };
+        assert_eq!(draft.id, "O2-regression");
+        assert_eq!(draft.from_case, None);
+    }
+
+    fn task(task_id: u64, ts_ms: u64) -> TaskFailure {
+        TaskFailure {
+            ts_ms,
+            worker: WORKER.into(),
+            task_id,
+            version: Some("1.0.0".into()),
+            run: None,
+            attempts: None,
+            checks: None,
+            secs: 1,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn failures_past_the_observations_kept_are_not_observed_again_and_again() {
+        let base = 1_795_000_000_000;
+        let tasks: Vec<TaskFailure> = (1..=MAX_OBSERVATIONS as u64 + 1)
+            .map(|i| task(i, base + i * 1000))
+            .collect();
+        let mut m = Monitoring::default();
+        let added = observe(&mut m, AGENT, tasks.clone(), Vec::new(), base + 600_000);
+        // The oldest would be dropped at once: it isn't observed.
+        assert_eq!(added.len(), MAX_OBSERVATIONS);
+        assert_eq!(added[0].evidence.task_id, Some(2));
+        assert_eq!(m.next as usize, MAX_OBSERVATIONS);
+        assert_eq!(m.observations.len(), MAX_OBSERVATIONS);
+
+        // A later look finds the same records: nothing is new.
+        assert!(observe(&mut m, AGENT, tasks.clone(), Vec::new(), base + 700_000).is_empty());
+        assert_eq!(m.next as usize, MAX_OBSERVATIONS);
+
+        // A newer failure takes the oldest's place, and no older one comes back.
+        let mut more = tasks;
+        more.push(task(9_999, base + 900_000));
+        let added = observe(&mut m, AGENT, more, Vec::new(), base + 950_000);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].evidence.task_id, Some(9_999));
+        assert_eq!(m.observations.len(), MAX_OBSERVATIONS);
+        assert!(!m.observations.iter().any(|o| o.evidence.task_id == Some(2)));
+    }
+
+    #[test]
+    fn only_an_evaluations_own_runs_and_long_tasks_that_ended_late_are_told_apart() {
+        let (_home, owner, worker) = deployed();
+        let store = FactoryStore::of(&owner);
+        let owner_id = iroh::SecretKey::generate().public();
+        let mut e = crate::factory::report::tests::evaluation();
+        e.worker = WORKER.into();
+        e.runs[0].task_id = Some(7);
+        e.runs[0].evidence = Some(crate::evidence::Evidence::new(
+            crate::evidence::EvidenceKind::Task,
+            WORKER,
+            iroh::SecretKey::generate().public(),
+            owner_id,
+            7,
+        ));
+        e.runs[1].task_id = Some(9);
+        store.save_evaluation(&e).unwrap();
+
+        let from_ms = now_ms() - 3_600_000;
+        let audit = AuditLog::new(worker.audit_path());
+        let agent = format!("{AGENT}@1.0.0");
+        // The evaluation's run, from the owner.
+        let mut run = failed(&agent, 7, from_ms + 1_000);
+        run.peer_id = owner_id.to_string();
+        audit.record(&run);
+        // Another requester's task 7.
+        audit.record(&failed(&agent, 7, from_ms + 2_000));
+        // A run without evidence: its worker's task 9 from anyone.
+        audit.record(&failed(&agent, 9, from_ms + 3_000));
+        // A long task that arrived before the look and ended in it.
+        let mut long = failed(&agent, 11, from_ms - 7_200_000);
+        long.duration_ms = 7_300_000;
+        audit.record(&long);
+        // One that ended before it.
+        audit.record(&failed(&agent, 12, from_ms - 7_200_000));
+
+        let state = store.state(AGENT).unwrap().unwrap();
+        let (tasks, _) = collect(&owner, &store, AGENT, &state, from_ms).unwrap();
+        let mut found: Vec<(u64, u64)> = tasks.iter().map(|t| (t.task_id, t.ts_ms)).collect();
+        found.sort();
+        assert_eq!(found, vec![(7, from_ms + 2_000), (11, from_ms - 7_200_000)]);
     }
 
     #[test]
