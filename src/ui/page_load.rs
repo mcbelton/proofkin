@@ -1,0 +1,322 @@
+//! #3183's targets, measured on the web UI as this build serves it: what a first visit and a
+//! repeat visit send for the page and every static file it loads, and API JSON compressed. A
+//! build without the release bundle (PROOFKIN_UI_BUNDLE, docs/develop.md) serves the page's
+//! source files; one with it serves the bundle, and its first load must fit the target.
+//! `cargo test --locked --lib ui::page_load -- --nocapture` prints what each file sends.
+
+use std::io::Read;
+use std::sync::atomic::Ordering;
+
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::{MIN_COMPRESS_BYTES, UiInfo, UiServer, bundle};
+use crate::agent::{Agent, AgentConfig, Network};
+
+/// The most the release page's static files may send on a first load (#3183), as
+/// scripts/bundle-ui.mjs checks the bundle a release embeds.
+const FIRST_LOAD_TARGET: usize = 1_000_000;
+/// What #3183 measured a first load's static files at: 52 files, 3.6 MB, sent as they are.
+const MEASURED_BEFORE: usize = 3_600_000;
+/// A browser's `Accept-Encoding`.
+const BROWSER: (&str, &str) = ("Accept-Encoding", "br, gzip");
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+/// A reply as it came over the connection.
+struct Reply {
+    status: u16,
+    /// Its status line and headers, as sent.
+    head: String,
+    /// Its body as sent, compressed or not.
+    body: Vec<u8>,
+    /// Every byte of it, head and body.
+    sent: usize,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    /// The body unpacked by its `Content-Encoding`.
+    fn plain(&self) -> Vec<u8> {
+        let mut plain = Vec::new();
+        match self.header("content-encoding") {
+            None => plain.extend_from_slice(&self.body),
+            Some("br") => {
+                brotli::Decompressor::new(&self.body[..], 4096)
+                    .read_to_end(&mut plain)
+                    .unwrap();
+            }
+            Some("gzip") => {
+                flate2::read::GzDecoder::new(&self.body[..])
+                    .read_to_end(&mut plain)
+                    .unwrap();
+            }
+            Some(other) => panic!("an unknown coding, {other}: {}", self.head),
+        }
+        plain
+    }
+}
+
+/// `GET path` on 127.0.0.1:`port` with `headers`, read to its end.
+async fn get(port: u16, path: &str, headers: &[(&str, &str)]) -> Reply {
+    let mut request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request += &format!("{name}: {value}\r\n");
+    }
+    request += "\r\n";
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a whole reply");
+    let head = String::from_utf8(raw[..end].to_vec()).unwrap();
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("a status line: {head}"));
+    let reply = Reply {
+        status,
+        body: raw[end + 4..].to_vec(),
+        sent: raw.len(),
+        head,
+    };
+    assert!(
+        reply.header("transfer-encoding").is_none(),
+        "{}",
+        reply.head
+    );
+    reply
+}
+
+/// The web UI of a new profile in `root`: its agent, its server and the server's port.
+async fn served(root: &std::path::Path) -> (Agent, UiServer, u16) {
+    let profile = crate::profile::Profile::open_in(root, "owner").unwrap();
+    let mut config = AgentConfig::new("owner", profile.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: crate::llm::Access::Full,
+        workspace: root.to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = super::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let port = server.shared.port.load(Ordering::Relaxed);
+    (agent, server, port)
+}
+
+/// The static files `page` loads from this server, as its tags ask for them: each script's
+/// and stylesheet's address. Source maps, which only the browser's tools fetch, aren't.
+fn loaded_files(page: &str) -> Vec<&str> {
+    page.split('<')
+        .filter_map(|tag| {
+            let tag = &tag[..tag.find('>')?];
+            let attr = if tag.starts_with("script ") {
+                " src=\""
+            } else if tag.starts_with("link ") && tag.contains(" rel=\"stylesheet\"") {
+                " href=\""
+            } else {
+                return None;
+            };
+            let url = &tag[tag.find(attr)? + attr.len()..];
+            Some(&url[..url.find('"')?])
+        })
+        .filter(|url| url.starts_with('/') && !url.starts_with("//"))
+        .filter(|url| {
+            !url.split(['?', '#'])
+                .next()
+                .is_some_and(|p| p.ends_with(".map"))
+        })
+        .collect()
+}
+
+/// #3183's first load: asked with `Accept-Encoding: br, gzip`, the page and every static file
+/// it loads come compressed (any file at least [`MIN_COMPRESS_BYTES`] as brotli), in at most
+/// 30% of their size, and the test reports the bytes each sends. A build that embeds the
+/// release bundle sends at most 1 MB of static files.
+#[tokio::test]
+async fn a_first_visit_gets_the_page_and_its_static_files_compressed() {
+    let root = tempfile::tempdir().unwrap();
+    let (agent, _server, port) = served(root.path()).await;
+
+    let page = get(port, "/", &[BROWSER]).await;
+    assert_eq!(page.status, 200, "{}", page.head);
+    let text = String::from_utf8(page.plain()).unwrap();
+    let files = loaded_files(&text);
+    let least = if bundle::EMBEDDED.is_some() { 2 } else { 40 };
+    assert!(files.len() >= least, "{files:?}");
+
+    // Each file: its address, its size, and the bytes it sent as its body and in all.
+    let mut rows = vec![("/", text.len(), page.body.len(), page.sent)];
+    for &url in &files {
+        let reply = get(port, url, &[BROWSER]).await;
+        assert_eq!(reply.status, 200, "{url}: {}", reply.head);
+        let size = reply.plain().len();
+        if size >= MIN_COMPRESS_BYTES {
+            assert_eq!(
+                reply.header("content-encoding"),
+                Some("br"),
+                "{url}: {}",
+                reply.head
+            );
+        }
+        rows.push((url, size, reply.body.len(), reply.sent));
+    }
+
+    let size: usize = rows.iter().map(|r| r.1).sum();
+    let body: usize = rows.iter().map(|r| r.2).sum();
+    let sent: usize = rows.iter().map(|r| r.3).sum();
+    let static_size: usize = rows[1..].iter().map(|r| r.1).sum();
+    let static_body: usize = rows[1..].iter().map(|r| r.2).sum();
+    let what = if bundle::EMBEDDED.is_some() {
+        "the release bundle"
+    } else {
+        "the source files"
+    };
+    println!("First load with {what}, Accept-Encoding: br, gzip:");
+    for (url, size, body, sent) in &rows {
+        println!("  {url}: {size} bytes, sent as {body} ({sent} with its headers)");
+    }
+    println!(
+        "  The page and {} static files: {size} bytes, sent as {body} ({sent} with headers).",
+        files.len()
+    );
+    println!(
+        "  Static files alone: {static_size} bytes, sent as {static_body}, against the \
+         {MEASURED_BEFORE} #3183 measured and its {FIRST_LOAD_TARGET} target."
+    );
+
+    assert!(
+        body * 10 <= size * 3,
+        "{body} of {size} bytes sent: more than 30%"
+    );
+    if bundle::EMBEDDED.is_some() {
+        assert!(
+            static_body <= FIRST_LOAD_TARGET,
+            "{static_body} bytes of static files sent: over {FIRST_LOAD_TARGET}"
+        );
+    }
+    agent.shutdown().await;
+}
+
+/// #3183's repeat visit: every static file the page loads says `immutable`, so a browser keeps
+/// it and doesn't ask for it again, and the page asked with its `ETag` in `If-None-Match` gets
+/// `304` with no body. The visit sends about 0 static bytes: none in bodies, only the 304's
+/// head.
+#[tokio::test]
+async fn a_repeat_visit_sends_no_static_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let (agent, _server, port) = served(root.path()).await;
+
+    let page = get(port, "/", &[BROWSER]).await;
+    assert_eq!(page.status, 200, "{}", page.head);
+    assert_eq!(
+        page.header("cache-control"),
+        Some("no-cache"),
+        "{}",
+        page.head
+    );
+    let etag = page.header("etag").expect("the page's ETag").to_owned();
+    let text = String::from_utf8(page.plain()).unwrap();
+    let files = loaded_files(&text);
+    assert!(!files.is_empty(), "{text}");
+
+    // What a browser would ask for again, and the bytes it would get: every file not kept.
+    let mut asked_again = Vec::new();
+    for &url in &files {
+        let reply = get(port, url, &[BROWSER]).await;
+        assert_eq!(reply.status, 200, "{url}: {}", reply.head);
+        if reply.header("cache-control") != Some(IMMUTABLE) {
+            asked_again.push((url, reply.body.len()));
+        }
+    }
+
+    let again = get(port, "/", &[BROWSER, ("If-None-Match", etag.as_str())]).await;
+    assert_eq!(again.status, 304, "{}", again.head);
+    assert_eq!(again.header("etag"), Some(etag.as_str()));
+    let resent: usize = again.body.len() + asked_again.iter().map(|(_, n)| n).sum::<usize>();
+    println!(
+        "Repeat visit: {} static files kept, {resent} static bytes sent; the page's 304 is a \
+         {}-byte head.",
+        files.len() - asked_again.len(),
+        again.sent
+    );
+    assert_eq!(resent, 0, "asked for again: {asked_again:?}");
+    agent.shutdown().await;
+}
+
+/// #3183: API JSON comes compressed when the browser accepts it: `GET /api/state` as brotli for
+/// `br, gzip` and as gzip for gzip alone, smaller than sent as it is, and the same JSON.
+#[tokio::test]
+async fn api_json_is_compressed() {
+    let root = tempfile::tempdir().unwrap();
+    let (agent, server, port) = served(root.path()).await;
+    let bearer = format!("Bearer {}", server.shared.token);
+    let auth = ("Authorization", bearer.as_str());
+
+    let plain = get(port, "/api/state", &[auth, ("Accept-Encoding", "identity")]).await;
+    assert_eq!(plain.status, 200, "{}", plain.head);
+    assert!(
+        plain
+            .header("content-type")
+            .is_some_and(|kind| kind.starts_with("application/json")),
+        "{}",
+        plain.head
+    );
+    assert_eq!(plain.header("content-encoding"), None, "{}", plain.head);
+    assert!(
+        plain.body.len() >= MIN_COMPRESS_BYTES,
+        "{}",
+        plain.body.len()
+    );
+
+    for (accept, coding) in [("br, gzip", "br"), ("gzip", "gzip")] {
+        let reply = get(port, "/api/state", &[auth, ("Accept-Encoding", accept)]).await;
+        assert_eq!(reply.status, 200, "{accept}: {}", reply.head);
+        assert_eq!(
+            reply.header("content-encoding"),
+            Some(coding),
+            "{}",
+            reply.head
+        );
+        assert!(
+            reply.body.len() < plain.body.len(),
+            "{accept}: {} of {} bytes",
+            reply.body.len(),
+            plain.body.len()
+        );
+        let state: Value = serde_json::from_slice(&reply.plain()).unwrap();
+        assert_eq!(state["me"]["version"], env!("CARGO_PKG_VERSION"), "{state}");
+        println!(
+            "GET /api/state, {accept}: {} bytes sent as {} in {coding}",
+            plain.body.len(),
+            reply.body.len()
+        );
+    }
+    agent.shutdown().await;
+}

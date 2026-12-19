@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "UI-CACHED-STATIC-AND-REVALIDATED-API",
+      "area": "web ui",
+      "claim": "A built-in script or style asked for with the agent's version in its URL (?v=<version>) is sent with Cache-Control: public, max-age=31536000, immutable, and compressed (issue #3183). Asked for without the version or with another one, it says no-cache, never immutable. The page (GET /) says no-cache, asks for every script and style by the current version, and carries a weak ETag that is the same in every encoding. Every GET answered with JSON, such as the runs list, carries a weak ETag of its uncompressed body. A request whose If-None-Match names it (weak comparison, in a list, or *) gets 304 with no body and the same ETag and Vary. Another tag gets the full answer.",
+      "tests": [
+        "ui::a_versioned_script_is_compressed_and_immutable_and_any_other_version_is_revalidated",
+        "ui::the_page_revalidates_by_its_etag_and_asks_for_this_releases_scripts",
+        "ui::an_api_list_is_compressed_with_an_etag_and_a_matching_if_none_match_gets_304",
+        "ui::the_page_and_its_assets_match_the_agents_version",
+        "lib::ui::caching::if_none_match_compares_weakly_across_lists_and_star_and_refuses_anything_else"
+      ]
+    }
+  ]
+}

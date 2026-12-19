@@ -1,0 +1,56 @@
+{
+  "claims": [
+    {
+      "id": "UI-BUNDLE-PAGE-3183",
+      "area": "ui",
+      "claim": "A build that embeds the web UI's bundle serves a page that loads the bundles in their order, in place of every script between ui/index.html's bundle markers, keeping the page's indent and line ends and everything around the markers; a build without a bundle, or a page without both markers, serves the page as it is, loading each script on its own.",
+      "tests": [
+        "lib::ui::bundle::the_page_loads_the_bundles_in_place_of_the_separate_scripts",
+        "lib::ui::bundle::the_bundles_keep_the_pages_indent_and_line_ends",
+        "lib::ui::bundle::without_a_bundle_or_its_markers_the_page_loads_each_script_on_its_own"
+      ]
+    },
+    {
+      "id": "UI-BUNDLE-ROUTES-3183",
+      "area": "ui",
+      "claim": "Each embedded bundle is served as JavaScript and its source map as JSON, with the web UI's asset headers; without a bundle there is no bundle route. A bundle asked for by this release's version, as the page asks, is kept for good (immutable), as the separate scripts are; without that version, as a source map is asked for, it is revalidated (no-cache).",
+      "tests": [
+        "lib::ui::bundle::the_bundles_and_their_source_maps_are_served_with_their_types",
+        "lib::ui::bundle::a_bundle_asked_for_by_this_releases_version_is_kept_for_good"
+      ]
+    },
+    {
+      "id": "UI-BUNDLE-BUILD-3183",
+      "area": "ui",
+      "claim": "build.rs embeds the bundle folder PROOFKIN_UI_BUNDLE names in the order its scripts.txt lists, each bundle with its source map, and refuses a folder that isn't absolute, has no or an empty scripts.txt, lists a name other than bundle-*.js or one twice, or lacks a listed bundle or its map.",
+      "tests": [
+        "lib::ui::bundle::the_build_embeds_the_bundle_folder_in_its_listed_order",
+        "lib::ui::bundle::the_build_refuses_a_bundle_folder_it_cant_embed_whole"
+      ]
+    },
+    {
+      "id": "UI-BUNDLE-SCRIPT-3183",
+      "area": "ui",
+      "claim": "scripts/bundle-ui.mjs bundles exactly the scripts between ui/index.html's markers, in order, with /app.js's parts in the order src/ui.rs joins them; it joins only neighbours that run alike, strict or sloppy, and its source maps take every word of every line back to its own file, line and column; it names the original files from the repository's root, lists the bundles in scripts.txt, and fails when esbuild's output runs differently or its map lost the files. After esbuild it measures a first load, the bundles and the other files the page loads (app.css, not source maps), each brotli-compressed with src/ui/compress.rs's minimum size, quality and window, and fails, naming what each file sends, when they come to more than 1 MB (the target src/ui/page_load.rs holds a bundled build to); a load exactly at the budget passes.",
+      "tests": [
+        "ui::the_release_bundle_keeps_the_pages_scripts_in_order_and_maps_them_back"
+      ]
+    },
+    {
+      "id": "UI-BUNDLE-UX-CHECK-3183",
+      "area": "ui",
+      "claim": "The UX check's browser tests run against the bundle a release serves: each ux-shard bundles the page's scripts with the esbuild release.yml pins before it builds the test agent, and builds and tests with PROOFKIN_UI_BUNDLE naming that folder, as release.yml builds with it.",
+      "tests": [
+        "build_profiles::the_ux_check_builds_its_test_agent_with_the_bundle_a_release_serves"
+      ]
+    },
+    {
+      "id": "UI-BUNDLE-IMAGE-3183",
+      "area": "ui",
+      "claim": "A release's container image serves the web UI's scripts bundled, as the release's binaries do: release.yml's image job bundles them with the esbuild the build job pins, into a folder of the build context that .dockerignore keeps, before it builds the image with PROOFKIN_UI_BUNDLE naming that folder, and the Dockerfile hands it to Proofkin's build after the dependencies' layer. Built without the argument, the image's page loads each script on its own.",
+      "tests": [
+        "container::the_release_image_embeds_the_web_uis_bundle_as_the_release_binaries_do"
+      ]
+    }
+  ]
+}
