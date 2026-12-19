@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PEER-UPGRADE-WAITS-FOR-WRITTEN-RESULT",
+      "area": "network",
+      "claim": "A peer's task a worker serves holds the worker busy until its result has been written and flushed to its requester's connection, or that connection has closed, not only until the result is queued (#3219). An upgrade or a restart its owner asked for when idle, and going offline when idle, take the worker only after that. A worker asked to upgrade when idle while it serves a task whose large result its requester doesn't read yet doesn't install before its requester reads it; stopped as soon as it restarts, it has given its requester the whole result, done, then says goodbye and ends its stream once its requester has received it all, rather than close the connection on what its requester hasn't received yet.",
+      "tests": [
+        "agents::a_peer_upgrade_when_idle_waits_until_its_requester_has_a_served_tasks_whole_result"
+      ]
+    }
+  ]
+}

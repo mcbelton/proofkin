@@ -550,7 +550,10 @@ impl Upgrades {
             .is_some_and(|pending| pending.installing)
     }
 
-    /// Do not queue a writer: accepted work can still need to take another read lock.
+    /// Do not queue a writer: accepted work can still need to take another read lock. A peer's
+    /// task holds its read lock until its result has been written and flushed to its
+    /// requester's connection, or that connection has closed, so an upgrade or a restart that
+    /// takes this lock doesn't lose the result (#3219).
     pub(super) fn try_idle(&self) -> Option<OwnedRwLockWriteGuard<()>> {
         self.work.clone().try_write_owned().ok()
     }
@@ -861,7 +864,7 @@ impl PeerInfo {
     }
 }
 
-fn version(text: &str) -> Option<Version> {
+pub(super) fn version(text: &str) -> Option<Version> {
     (text.len() <= 64).then(|| text.parse().ok()).flatten()
 }
 
@@ -1182,13 +1185,13 @@ impl Inner {
         request_id: u64,
         status: UpgradeStatus,
     ) {
-        let Some((name, conn)) = self
-            .peers
-            .lock()
-            .unwrap()
-            .get(&peer)
-            .map(|p| (p.name.clone(), p.conn_id))
-        else {
+        let Some((name, conn, running)) = self.peers.lock().unwrap().get(&peer).map(|p| {
+            (
+                p.name.clone(),
+                p.conn_id,
+                p.version.as_deref().and_then(version),
+            )
+        }) else {
             return;
         };
         let mut attempts = self.upgrades.attempts.lock().unwrap();
@@ -1229,8 +1232,10 @@ impl Inner {
             }
             _ => {
                 // It restarts onto the upgrade: a pull request step whose branch it holds waits
-                // for it until it connects again (#2111).
-                if matches!(status, UpgradeStatus::Restarting) {
+                // for it until it connects again (#2111). Not when it already runs that release:
+                // it reports again, as it connects, what it said before its restart (#3219).
+                let restarted = running.is_some_and(|running| running >= requested);
+                if matches!(status, UpgradeStatus::Restarting) && !restarted {
                     self.upgrades.holds.restarting(peer, &name, conn);
                 }
                 attempts.asked.remove(&endpoint);

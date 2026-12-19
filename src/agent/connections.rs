@@ -247,6 +247,7 @@ impl Inner {
             if task.peer == id && task.is_plan_step() {
                 task.outages.lost = true;
                 task.outages.count += 1;
+                task.outages.release = handle.version.clone();
                 // It didn't stay back the whole grace (see `Self::renew_grace`).
                 task.outages.back_on = None;
             }
@@ -668,6 +669,8 @@ impl Inner {
             && task.peer == peer
             && let Some(tx) = &task.progress
         {
+            // A step sent to it again reached it (#3219).
+            task.outages.reached = true;
             task.queued = progress.phase == Phase::Queued;
             // Only a question's answer reports its tool calls (#2757), and only as counts.
             let question = matches!(
@@ -712,7 +715,10 @@ impl Inner {
     /// this agent's `peer` says it holds (none from an older peer, which is sent them all
     /// again, as before), and its card says what became of it (#2260): one `peer` still has
     /// goes on. One it came back without, its agent restarted, is sent to it again, once, if
-    /// it can still take it; else the step fails, so its plan moves it. The feed says which.
+    /// it can still take it; else the step fails, so its plan moves it. The feed says which,
+    /// and why when `peer` came back on a newer release: it restarted onto an upgrade (#3219).
+    /// A sending lost with its connection before `peer` said anything of the step doesn't
+    /// count as that once (see `Outages::reached`).
     /// The grace of one that goes on is whole again once `peer` stays back that long (see
     /// [`Self::renew_grace`]).
     fn send_pending_again(
@@ -807,7 +813,19 @@ impl Inner {
             return Ok(());
         }
         let step = step_named(origin);
-        let refused = if pending.outages.resent {
+        // Back on a newer release, it restarted onto an upgrade before the step's result
+        // reached this agent (#3219).
+        if let Some(release) = upgraded_from(pending.outages.release.as_deref(), handle) {
+            let _ = self.events.send(Event::LostStep {
+                warn: true,
+                text: restarted_to_upgrade(origin, name, release),
+            });
+        }
+        // A sending that didn't reach it, its connection lost before it said anything of the
+        // step, isn't a time it came back without it (#3219), up to a limit.
+        let outages = &pending.outages;
+        let refused = if outages.resends > 0 && (outages.reached || outages.resends >= MOST_RESENDS)
+        {
             Some((
                 format!("{name} came back without it a second time"),
                 format!(
@@ -829,7 +847,8 @@ impl Inner {
             });
             return Err(why);
         }
-        pending.outages.resent = true;
+        pending.outages.resends += 1;
+        pending.outages.reached = false;
         let text = format!("sent again to {name}, which came back without it");
         pending.tell(Progress::new(Phase::Queued, text.clone()));
         let _ = self.events.send(Event::LostStep {
@@ -933,6 +952,66 @@ impl Inner {
         served.pulls.remove(&key);
         served.paused_pulls.remove(&key);
         self.served_finished.notify_waiters();
+    }
+
+    /// Answers `peer`'s served task `key`, `task`, with its result `msg`, and waits until that
+    /// has been written and flushed to `peer`'s connection, or that connection has closed: the
+    /// task holds this agent busy until then (#3219).
+    async fn answer_served(&self, peer: EndpointId, key: TaskKey, task: LlmTask, msg: Message) {
+        let written = {
+            // Queue the real result before another thread sees this task as finished and
+            // closes the connection (e.g. on standby).
+            let peers = self.peers.lock().unwrap();
+            let written = peers
+                .get(&peer)
+                .and_then(|handle| handle.send_written(msg.clone()));
+            self.finish_serving(key, task, msg.clone());
+            written
+        };
+        self.forget_rank(&key);
+        let written = match written {
+            Some(written) => Some(written),
+            None => self.deliver_written(peer, msg).await,
+        };
+        if let Some(written) = written {
+            // Answered once written, or dropped once the connection closes. A requester that
+            // stays connected but doesn't read holds this agent busy only so long.
+            let _ = tokio::time::timeout(RESULT_WRITE_LIMIT, written).await;
+        }
+    }
+
+    /// Whether this agent stops for a restart (an upgrade, or one its owner asked for) or for
+    /// its owner taking it offline: what its connections still carry, such as a task's result,
+    /// reaches its peers before they close (#3219).
+    pub(super) fn drains_on_stop(&self) -> bool {
+        *self.upgrades.restarting.borrow() || *self.controls.worker_stopping.borrow()
+    }
+
+    /// Says goodbye on every connection, and waits, up to [`RESULT_DRAIN`], for each to close:
+    /// its writer sends all that was queued before, finishes its stream and waits for its peer
+    /// to have received it all (#3219). Closing a connection at once drops what its peer
+    /// hasn't acknowledged yet, such as the end of a large result on a slow connection.
+    pub(super) async fn drain_connections(&self) {
+        let open: Vec<(EndpointId, u64)> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, handle)| handle.tx.send(Message::Goodbye).is_ok())
+            .map(|(id, handle)| (*id, handle.conn_id))
+            .collect();
+        let deadline = Instant::now() + RESULT_DRAIN;
+        while Instant::now() < deadline {
+            let draining = {
+                let peers = self.peers.lock().unwrap();
+                open.iter()
+                    .any(|(id, conn)| peers.get(id).is_some_and(|h| h.conn_id == *conn))
+            };
+            if !draining {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub(super) fn stop_serving(&self) -> bool {
@@ -1383,6 +1462,41 @@ fn shown_name(name: Option<String>) -> Option<String> {
     crate::profile::check_display_name(&name?).ok().flatten()
 }
 
+/// How many times a plan step is sent again to a peer that came back without it while none
+/// of those sendings reached it (see `Outages::reached`, #3219): it is then given up as one its
+/// peer came back without a second time.
+const MOST_RESENDS: u32 = 3;
+
+/// How long a served task's result may take to be written to its requester's connection
+/// while the task holds this agent busy (#3219): a requester that is gone closes its
+/// connection sooner, which ends the wait.
+const RESULT_WRITE_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// How long a stop for a restart, or for going offline, waits for its peers to have received
+/// what its connections still carry (#3219).
+pub(super) const RESULT_DRAIN: Duration = Duration::from_secs(30);
+
+/// The release peer `handle` came back on, if newer than `before`, the one it ran when its
+/// connection was lost: it restarted onto an upgrade meanwhile (#3219).
+fn upgraded_from<'a>(before: Option<&str>, handle: &'a PeerHandle) -> Option<&'a str> {
+    let now = handle.version.as_deref()?;
+    let newer = peer_upgrade::version(now)? > peer_upgrade::version(before?)?;
+    newer.then_some(now)
+}
+
+/// The feed's line for a plan step (`origin`) whose peer `name` restarted onto `release`
+/// before the step's result reached this agent (#3219).
+fn restarted_to_upgrade(origin: Option<&Origin>, name: &str, release: &str) -> String {
+    let step = origin.and_then(|o| o.step.as_deref()).unwrap_or_default();
+    let lost = format!(
+        "{name} restarted to upgrade to v{release} before step {step}'s result reached the boss"
+    );
+    match origin.and_then(|o| o.run.as_deref()) {
+        Some(run) => format!("Plan run {run}: {lost}"),
+        None => lost,
+    }
+}
+
 /// How the feed names the plan step a task is part of (`origin`): "Plan run R: step S".
 fn step_named(origin: Option<&Origin>) -> String {
     let step = origin.and_then(|o| o.step.as_deref()).unwrap_or_default();
@@ -1640,6 +1754,7 @@ async fn run_connection(
     inner.remember_device(peer_id, crate::device::Facts { device, devbox });
 
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let (written, mut written_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
     let close = Arc::new(Notify::new());
     let conn_id = inner.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let handle = PeerHandle {
@@ -1685,6 +1800,7 @@ async fn run_connection(
         reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
         tx: tx.clone(),
+        written,
         close: close.clone(),
     };
     let known = inner.known_addrs();
@@ -1713,7 +1829,30 @@ async fn run_connection(
     let writer = inner.clone();
     let writer_close = close.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        // Waits for what was queued before them to be written (#3219).
+        let mut waits: Vec<oneshot::Sender<()>> = Vec::new();
+        loop {
+            let msg = match rx.try_recv() {
+                Ok(msg) => msg,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    // Everything queued before these waits began is written and flushed.
+                    for done in waits.drain(..) {
+                        let _ = done.send(());
+                    }
+                    tokio::select! {
+                        biased;
+                        msg = rx.recv() => match msg {
+                            Some(msg) => msg,
+                            None => break,
+                        },
+                        Some(done) = written_rx.recv() => {
+                            waits.push(done);
+                            continue;
+                        }
+                    }
+                }
+            };
             if matches!(msg, Message::Chat { .. } | Message::PrivateChat { .. })
                 && !writer.with_chat_allowlist(|allowed| allowed(&peer_id))
             {
@@ -1724,8 +1863,14 @@ async fn run_connection(
             }
             if matches!(msg, Message::Goodbye) {
                 let _ = send.finish();
-                // Give older peers time to see the FIN.
-                let _ = tokio::time::timeout(Duration::from_millis(200), send.stopped()).await;
+                // Give older peers time to see the FIN. Stopping for a restart, wait until the
+                // peer has received all that was sent, such as a task's result (#3219).
+                let wait = if writer.drains_on_stop() {
+                    RESULT_DRAIN
+                } else {
+                    Duration::from_millis(200)
+                };
+                let _ = tokio::time::timeout(wait, send.stopped()).await;
                 writer_close.notify_one();
                 break;
             }
@@ -1908,26 +2053,16 @@ async fn run_connection(
                     let (inner, from) = (inner.clone(), name.clone());
                     let original = task.clone();
                     tokio::spawn(async move {
-                        let _work = work;
                         let (result, refused, machine_stop, moved) = inner
                             .serve_task(&peer_id, &from, task_id, task, origin, cancel_rx)
                             .await;
                         let msg =
                             inner.task_answer(&peer_id, task_id, result, refused, machine_stop, moved);
-                        let sent = {
-                            // Queue the real result before another thread sees this task as
-                            // finished and closes the connection (e.g. on standby).
-                            let peers = inner.peers.lock().unwrap();
-                            let sent = peers
-                                .get(&peer_id)
-                                .is_some_and(|handle| handle.tx.send(msg.clone()).is_ok());
-                            inner.finish_serving(key, original, msg.clone());
-                            sent
-                        };
-                        inner.forget_rank(&key);
-                        if !sent {
-                            inner.deliver(peer_id, msg).await;
-                        }
+                        inner.answer_served(peer_id, key, original, msg).await;
+                        // Only once its result has reached its requester's connection, or that
+                        // connection is gone, does an upgrade or a restart when idle find this
+                        // agent idle: restarting earlier would lose the result (#3219).
+                        drop(work);
                     });
                 }
                 Message::ApprovalRequest {
@@ -2439,6 +2574,18 @@ async fn run_connection(
     result
 }
 
+impl PeerHandle {
+    /// Queues `msg` for this connection, with a wait that ends once it has been written and
+    /// flushed, or the connection has closed (#3219); none if the connection is gone.
+    pub(super) fn send_written(&self, msg: Message) -> Option<oneshot::Receiver<()>> {
+        self.tx.send(msg).ok()?;
+        let (done, written) = oneshot::channel();
+        // A writer that is gone drops `done`, which ends the wait.
+        let _ = self.written.send(done);
+        Some(written)
+    }
+}
+
 pub(super) fn refused_task(task_id: u64, output: String) -> Message {
     Message::TaskResult {
         task_id,
@@ -2592,6 +2739,8 @@ pub(super) mod tests {
                 reviews: Vec::new(),
                 context_conn: None,
                 tx,
+                // No writer: a wait for what it sent ends at once.
+                written: mpsc::unbounded_channel().0,
                 close: Arc::new(Notify::new()),
             },
             agent.id() < peer,
@@ -3185,6 +3334,12 @@ pub(super) mod tests {
             ]
         );
 
+        // It says something of the step sent to it again: that sending reached it (#3219).
+        boss.inner.progress_from(
+            peer,
+            lost_id,
+            Progress::new(Phase::Running, "the model is working"),
+        );
         let mut sent = back(3, Some(&[kept_id]));
         let error = lost.reply.try_recv().unwrap().unwrap_err();
         assert_eq!(error, "peer came back without it a second time");
@@ -3211,6 +3366,95 @@ pub(super) mod tests {
             kept.reply.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
+    }
+
+    /// Issue #3219: a member asked to upgrade when idle restarts onto the new release before
+    /// its plan step's result reached the boss. The feed says why it came back without the
+    /// step, which is sent to it again. As it connects, it reports again what it said of its
+    /// upgrade before its restart: that isn't another restart. A connection lost before the
+    /// member said anything of the step sent to it again, such as the loser of a simultaneous
+    /// dial, isn't a second time it came back without it: the step stays with it, up to a
+    /// limit.
+    #[tokio::test]
+    async fn a_member_back_from_an_upgrade_restart_keeps_the_step_sent_to_it_again() {
+        use crate::protocol::UpgradeStatus;
+        let mut config = local_peer("boss");
+        config.version = "0.40.0".into();
+        let (boss, mut events) = Agent::bind(config).await.unwrap();
+        let peer = SecretKey::generate().public();
+        let on = |conn_id: u64, version: &str| {
+            let sent = connected_peer(&boss, peer, conn_id);
+            let mut peers = boss.inner.peers.lock().unwrap();
+            let handle = peers.get_mut(&peer).unwrap();
+            handle.name = "worker".into();
+            handle.version = Some(version.into());
+            handle.can_upgrade = true;
+            sent
+        };
+        let mut sent = on(1, "0.39.0");
+        boss.request_peer_upgrade("worker").unwrap();
+        let request_id = std::iter::from_fn(|| sent.try_recv().ok())
+            .find_map(|message| match message {
+                Message::UpgradeRequest { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .unwrap();
+        let report = |status| boss.inner.upgrade_status(peer, request_id, status);
+        report(UpgradeStatus::Waiting {
+            instead_of: None,
+            now: false,
+        });
+        let (task, origin) = step_task("front", None);
+        let mut step = boss.send_task(peer, task, origin).unwrap();
+        let task_id = step.task_id();
+        let back = |conn_id: u64| {
+            let _lost = boss.inner.unregister(peer, conn_id - 1).unwrap();
+            let sent = on(conn_id, "0.40.0");
+            boss.inner
+                .send_pending_again(peer, conn_id, Some(&[]), |_| true);
+            sent
+        };
+        let again = (
+            false,
+            "Plan run r1: step front sent again to worker, which came back without it".to_owned(),
+        );
+
+        // Its connection drops as it restarts onto v0.40.0, and it comes back without the step.
+        let mut sent = back(2);
+        assert_eq!(requested(&mut sent), [task_id]);
+        assert_eq!(
+            step_notes(&mut events),
+            [
+                again.clone(),
+                (
+                    true,
+                    "Plan run r1: worker restarted to upgrade to v0.40.0 before step front's \
+                     result reached the boss"
+                        .into()
+                ),
+            ]
+        );
+        // What it said before its restart, reported again: it isn't restarting.
+        report(UpgradeStatus::Installing);
+        report(UpgradeStatus::Installed { note: None });
+        report(UpgradeStatus::Restarting);
+        assert_eq!(boss.peer_upgrade_status(peer), None);
+        assert!(!boss.restarts_for_upgrade("worker"));
+
+        // That connection is lost before it said anything of the step: the step stays with it.
+        for conn_id in [3, 4] {
+            let mut sent = back(conn_id);
+            assert!(matches!(
+                step.reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(requested(&mut sent), [task_id]);
+            assert_eq!(step_notes(&mut events), std::slice::from_ref(&again));
+        }
+        // Up to a limit.
+        let _sent = back(5);
+        let error = step.reply.try_recv().unwrap().unwrap_err();
+        assert_eq!(error, "worker came back without it a second time");
     }
 
     /// Issue #2260: a worker's hello names to a requester the tasks of its the worker holds: the
