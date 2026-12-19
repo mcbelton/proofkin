@@ -160,6 +160,7 @@ jobs:
         if: always()
         run: |
           mkdir -p target/evidence
+          python3 scripts/ci_machine.py sample --log "$RUNNER_TEMP/machine.log" || true
           python3 scripts/ci_machine.py report --log "$RUNNER_TEMP/machine.log" \
             | tee target/evidence/machine.md
           cp "$RUNNER_TEMP/machine.log" target/evidence/machine.log 2> /dev/null || true

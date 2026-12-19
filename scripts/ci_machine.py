@@ -18,6 +18,8 @@ the machine as the job goes:
   report --log FILE   prints the least memory and disk the job left, when, the biggest
                       processes then, the most pressure, what the cgroup used and ended, and
                       the last samples.
+  sample --log FILE   appends one sample now: the report step's first, so the report and the
+                      artifact hold the final counters.
 
 The status needs GITHUB_TOKEN with `statuses: write`, GITHUB_REPOSITORY and
 MACHINE_STATUS_SHA; without them it isn't posted. Linux only (/proc); the standard library only.
@@ -239,7 +241,16 @@ def watch(args):
                 told = True
                 with open(args.log, "a", encoding="utf-8") as f:
                     f.write(json.dumps({"status_error": error[:300]}) + "\n")
-        time.sleep(args.interval)
+        # Under pressure it samples often enough to post every `pressed_every` seconds.
+        time.sleep(min(args.interval, args.pressed_every / 3) if pressed(s) else args.interval)
+
+
+def append(args):
+    """Appends one sample to the log: the last, as the report step starts, so the report and
+    the artifact hold the final counters, an out-of-memory kill between samples included."""
+    s = sample(os.environ.get("GITHUB_WORKSPACE", os.getcwd()))
+    with open(args.log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(s) + "\n")
 
 
 def report(args):
@@ -317,9 +328,13 @@ def main():
     watching.add_argument("--max-minutes", type=float, default=90)
     reporting = commands.add_parser("report", help="print what a watch recorded")
     reporting.add_argument("--log", required=True)
+    appending = commands.add_parser("sample", help="append one sample to the log now")
+    appending.add_argument("--log", required=True)
     args = parser.parse_args()
     if args.command == "watch":
         watch(args)
+    elif args.command == "sample":
+        append(args)
     else:
         report(args)
 
