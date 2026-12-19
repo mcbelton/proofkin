@@ -921,6 +921,10 @@ struct PeerHandle {
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     context_conn: Option<Connection>,
     tx: mpsc::UnboundedSender<Message>,
+    /// Waits its connection's writer ends once all that was queued in `tx` before the wait
+    /// has been written and flushed; it drops them unanswered once the connection closes
+    /// (#3219).
+    written: mpsc::UnboundedSender<oneshot::Sender<()>>,
     close: Arc<Notify>,
 }
 
@@ -952,7 +956,8 @@ struct PendingTask {
 /// toward the step's grace ([`AgentConfig::step_task_grace`]) over the drops that come close
 /// together, so a peer that drops and comes back over and over doesn't hold the step forever,
 /// while one that comes back and stays the whole grace gets it whole again for its next drop;
-/// and a peer that comes back without the step is sent it again once.
+/// and a peer that comes back without the step is sent it again once (more, while those
+/// sendings didn't reach it, see [`Outages::reached`]).
 #[derive(Debug, Default)]
 struct Outages {
     /// Its peer's connection dropped while it waited, and its peer hasn't come back since.
@@ -968,8 +973,15 @@ struct Outages {
     /// The connection its peer came back on with it, while its peer hasn't dropped since: once
     /// its peer stays back the whole grace, the grace is whole again.
     back_on: Option<u64>,
-    /// Its peer came back without it once, and it was sent to its peer again.
-    resent: bool,
+    /// How many times its peer came back without it and it was sent to its peer again.
+    resends: u32,
+    /// Its peer said something of it since it was last sent again: that sending reached it
+    /// (#3219). A connection lost before then, such as the loser of a simultaneous dial as its
+    /// peer comes back, didn't take it to its peer.
+    reached: bool,
+    /// The release its peer ran when its connection was last lost: back on a newer one, its
+    /// peer restarted onto an upgrade meanwhile (#3219).
+    release: Option<String>,
 }
 
 impl Outages {
@@ -2519,7 +2531,11 @@ impl Agent {
         let said = !self.standby() && self.inner.cancel_delegations_on_shutdown();
         // Served tasks publish their results only after their workspaces are clear.
         self.inner.wait_for_served_tasks().await;
-        if self.standby() || said || served || *self.inner.upgrades.restarting.borrow() {
+        if self.inner.drains_on_stop() {
+            // A restart or going offline, which may have waited for a task's result to be
+            // written: its peers receive it all before the connections close (#3219).
+            self.inner.drain_connections().await;
+        } else if self.standby() || said || served {
             // Let the connections' writers send it before they close.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -3303,16 +3319,32 @@ impl Inner {
     /// Sends `msg` to `peer` over its current connection, waiting out a brief
     /// reconnect (e.g. a duplicate connection being replaced).
     async fn deliver(&self, peer: EndpointId, msg: Message) {
+        let _ = self.deliver_written(peer, msg, None).await;
+    }
+
+    /// [`Self::deliver`], over a connection other than `closed`, with that connection's id and
+    /// a wait that ends once `msg` has been written and flushed to it, or it has closed
+    /// (#3219); none if it wasn't sent.
+    async fn deliver_written(
+        &self,
+        peer: EndpointId,
+        msg: Message,
+        closed: Option<u64>,
+    ) -> Option<(u64, oneshot::Receiver<()>)> {
         let deadline = Instant::now() + DISCONNECT_GRACE * 2;
         loop {
-            let tx = self.peers.lock().unwrap().get(&peer).map(|h| h.tx.clone());
-            if let Some(tx) = tx
-                && tx.send(msg.clone()).is_ok()
-            {
-                return;
+            let written = self
+                .peers
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .filter(|handle| Some(handle.conn_id) != closed)
+                .and_then(|handle| Some((handle.conn_id, handle.send_written(msg.clone())?)));
+            if written.is_some() {
+                return written;
             }
             if Instant::now() >= deadline {
-                return;
+                return None;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

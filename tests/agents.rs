@@ -3413,6 +3413,195 @@ async fn a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiti
     boss.shutdown().await;
 }
 
+/// Issue #3219: a worker asked to upgrade when idle while it serves a task whose result is slow
+/// to write (a large result, to a requester that doesn't read it yet) holds the upgrade off
+/// until its requester has the whole result. The worker stops as soon as it restarts, as the
+/// program does, and its requester still gets the task's result, done there, then a goodbye and
+/// the end of the stream once it has received it all, not a connection closed on it.
+#[tokio::test]
+async fn a_peer_upgrade_when_idle_waits_until_its_requester_has_a_served_tasks_whole_result() {
+    use proofkin::protocol::{ALPN, Message, UpgradeStatus, write_message};
+    use proofkin::upgrade::{Installed, PeerUpdater, Version};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    /// Answers with its text once told to finish.
+    struct Gated(Notify, String);
+
+    #[async_trait]
+    impl Executor for Gated {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+            self.0.notified().await;
+            Ok(Ran::new(self.1.clone(), None))
+        }
+    }
+
+    #[derive(Default)]
+    struct Updater(AtomicBool);
+
+    #[async_trait]
+    impl PeerUpdater for Updater {
+        async fn install(&self, version: Version) -> anyhow::Result<Installed> {
+            assert_eq!(version.to_string(), "0.40.0");
+            self.0.store(true, Ordering::SeqCst);
+            Ok(Installed {
+                restart: Box::new(|| Ok(())),
+                note: None,
+            })
+        }
+    }
+
+    // Larger than what a connection takes in before its reader reads.
+    let result = "The front page links to each area's own page.\n".repeat(100_000);
+    let gated = Arc::new(Gated(Notify::new(), result.clone()));
+    let key = SecretKey::generate();
+    let mut worker = Node::new("worker");
+    worker.executor = Some(gated.clone());
+    worker.trust.allow(TrustedPeer {
+        name: "boss".into(),
+        id: key.public(),
+        addrs: BTreeSet::new(),
+        can_delegate: true,
+        can_upgrade: true,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::ReadOnly,
+        shares: vec![DATA_SHARE.to_owned()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    });
+    let updater = Arc::new(Updater::default());
+    let (worker, mut worker_events) = worker
+        .start_with(|config| {
+            config.version = "0.39.0".into();
+            config.updater = Some(updater.clone());
+        })
+        .await;
+
+    let boss = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(key)
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let conn = timeout(wait(), boss.connect(worker.addr(), ALPN))
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    let mut lines = BufReader::new(recv).lines();
+    let hello = serde_json::from_value(serde_json::json!({
+        "type": "hello", "name": "boss", "addr": boss.addr(), "version": "0.40.0",
+    }))
+    .unwrap();
+    write_message(&mut send, &hello).await.unwrap();
+    let task = Message::TaskRequest {
+        task_id: 1,
+        task: Box::new(LlmTask::new(Provider::Copilot, "rewrite README.md")),
+        origin: None,
+        rank: Default::default(),
+    };
+    write_message(&mut send, &task).await.unwrap();
+    next_matching(&mut worker_events, |e| {
+        matches!(e, Event::TaskReceived { .. })
+    })
+    .await;
+    let upgrade = Message::UpgradeRequest {
+        request_id: 1,
+        version: "0.40.0".into(),
+    };
+    write_message(&mut send, &upgrade).await.unwrap();
+    timeout(wait(), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("the worker's messages");
+            if let Ok(Message::UpgradeStatus {
+                request_id: 1,
+                status: UpgradeStatus::Waiting { now: false, .. },
+            }) = serde_json::from_str(&line)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the worker waits to be idle");
+
+    // The program stops as soon as it restarts.
+    let restarting = worker.clone();
+    let stopped = tokio::spawn(async move {
+        restarting.wait_restarting().await;
+        restarting.shutdown().await;
+    });
+    gated.0.notify_one();
+    // The requester doesn't read for a while: the result is still being written.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !updater.0.load(Ordering::SeqCst),
+        "it installed before its requester had the result"
+    );
+
+    let (ok, output) = timeout(wait(), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("the whole result")
+                .expect("the result before the worker stopped");
+            if let Ok(Message::TaskResult {
+                task_id: 1,
+                ok,
+                output,
+                ..
+            }) = serde_json::from_str(&line)
+            {
+                break (ok, output);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(ok, "{}", &output[..output.len().min(500)]);
+    assert!(output.contains(result.trim_end()), "the whole result");
+    // It says goodbye and ends its stream once its requester has received all it sent, rather
+    // than close the connection on what its requester hasn't received yet.
+    let after: Vec<String> = timeout(wait(), async {
+        let mut after = Vec::new();
+        while let Some(line) = lines
+            .next_line()
+            .await
+            .expect("an end, not a lost connection")
+        {
+            after.push(line);
+        }
+        after
+    })
+    .await
+    .unwrap();
+    assert!(
+        after
+            .iter()
+            .any(|line| matches!(serde_json::from_str(line), Ok(Message::Goodbye))),
+        "{after:?}"
+    );
+    timeout(wait(), stopped)
+        .await
+        .expect("it restarts once its requester has the result")
+        .unwrap();
+    assert!(updater.0.load(Ordering::SeqCst));
+    boss.close().await;
+}
+
 #[tokio::test]
 async fn a_restarted_requester_gets_the_same_plan_steps_progress_and_result() {
     #[derive(Default)]
