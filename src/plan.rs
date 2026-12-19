@@ -79,6 +79,7 @@ use crate::workiq::context::{ClientWork, GROUNDING_FALLBACK_NOTE, WorkContext};
 use crate::workiq::notice::Notifier;
 
 mod absences;
+pub mod agent_picks;
 mod away;
 mod checking;
 mod controls;
@@ -103,6 +104,7 @@ mod placement;
 pub mod priority;
 mod prompts;
 mod pull_requests;
+pub mod releases;
 mod remakes;
 mod restarts;
 mod review_fixes;
@@ -142,6 +144,7 @@ pub use priority::{
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_with};
 pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
+pub use releases::AgentRelease;
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
 pub use review_fixes::FIX_ROUNDS;

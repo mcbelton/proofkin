@@ -1942,6 +1942,10 @@ pub(super) fn with_agent(step: &Step, plan: &Plan, skills: &Skills) -> Result<St
         if step.model.is_none() && step.runs_model() {
             step.model = agent.model.clone();
         }
+        // A factory agent's release, as Plan::prepare names it for the run.
+        if let Some(version) = &agent.version {
+            step.agent = Some(format!("{}@{version}", agent.name));
+        }
     }
     Ok(step)
 }

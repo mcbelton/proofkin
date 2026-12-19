@@ -2345,6 +2345,21 @@ mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radiu
 .plan-problems .info p { margin: 4px 0 0; font-weight: 400; }
 /* What the plan's model steps run on and cost (#2269): its total, then a line per step. */
 .plan-problems p.plan-estimate { margin-top: 6px; }
+/* The factory agents the check recommends a plan's steps, and the releases its steps' agent=
+   run (#3048): in the check list, and on the builder's cards. */
+.plan-agents { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.plan-problems .plan-agents p { margin: 0; font-weight: 400; overflow-wrap: anywhere; }
+.plan-problems .plan-agents p.plan-agents-h { font-weight: 600; }
+.plan-agent { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font-size: 13px; }
+.plan-agent p { margin: 0; overflow-wrap: anywhere; }
+.plan-agent ul { margin: 0; padding-left: 18px; }
+.plan-agent .form-error:empty { display: none; }
+.plan-agent-change { display: flex; flex-direction: column; gap: 6px; }
+.plan-agent-change select { max-width: 100%; }
+.plan-agent-kept { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.plan-agent-kept.bad { color: var(--danger); }
+.pb-agent-pick:empty { display: none; }
+.pb-agent-pick { display: flex; flex-direction: column; gap: 6px; }
 /* A plan's colors (ui/plan-colors.js): the text box stays the browser's own, its text turned
    transparent only once the layer behind it shows the same text, colored part by part, in
    the same place, font, padding and wrapping. Colors are the theme's (WCAG AA on --surface in

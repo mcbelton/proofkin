@@ -429,6 +429,10 @@ pub(super) fn unable(step: &Step, peer: &PeerInfo) -> Option<String> {
     if !peer.capabilities.contains(&step.provider) {
         return Some(format!("{} doesn't serve {}", peer.name, step.provider));
     }
+    // A deployed agent runs only its own release, never the one the step is pinned to.
+    if let Some(why) = super::releases::deployed_refusal(step, peer) {
+        return Some(why);
+    }
     // A worker from before it would run a task that only reads with all the access it has.
     if step.read_only && peer.older_than(crate::llm::READ_ONLY_SINCE) {
         return Some(format!(
@@ -933,6 +937,8 @@ pub fn preflight(
             }),
     );
     let mut m365_refused: Vec<(String, String, EndpointId, super::M365Refusal)> = Vec::new();
+    // What each pinned step's release is (#3048): shown after the problems.
+    let mut releases_shown: Vec<Problem> = Vec::new();
     let mut report = |step: Option<&Step>, error: bool, message: String| {
         problems.push(Problem {
             step: step.map(|s| s.id.clone()),
@@ -1016,6 +1022,25 @@ pub fn preflight(
             && let Some(why) = agent.deprecated
         {
             report(Some(own), false, why);
+        }
+        // The release a pinned step runs as, as its run resolves and sends it (#3048).
+        if super::releases::pinned(own).is_some()
+            && let Ok(Some(release)) = super::releases::resolve(skills, own)
+        {
+            releases_shown.push(Problem {
+                step: Some(own.id.clone()),
+                claim: None,
+                code: Some("agent-release"),
+                error: false,
+                info: true,
+                details: Vec::new(),
+                message: format!(
+                    "it runs agent release {} ({})",
+                    release.label(),
+                    release.provenance()
+                ),
+                fixes: Vec::new(),
+            });
         }
         let prose = without_code_spans(&step.prompt);
         if let Some(word) = prose.split_whitespace().find(|w| is_option(w)) {
@@ -1487,6 +1512,7 @@ pub fn preflight(
     problems.extend(super::os_runs::warnings(plan, peers, squads, recipients));
     // Reviews told to change nothing whose checks can fail (#2531).
     problems.extend(super::review_fixes::plan_notes(plan));
+    problems.extend(releases_shown);
     problems
 }
 

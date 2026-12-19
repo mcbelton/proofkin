@@ -283,6 +283,58 @@ async fn a_deployed_worker_runs_its_release_on_every_task_at_the_access_it_asks_
     );
 }
 
+/// #3048: a task pinned to a factory release is recorded with it, name, version and
+/// provenance, in the deployed worker's signed evidence; one pinned to another release is
+/// refused before any model call, naming both, so it never runs on another release.
+#[tokio::test]
+async fn a_deployed_worker_signs_the_pinned_release_it_ran_and_refuses_another() {
+    let model = Arc::new(Model::default());
+    let w = world(
+        Deployed::fixed(pinned(DeployState::Running, false, Budgets::default())),
+        model.clone(),
+    )
+    .await;
+    let id = w.worker.id();
+    let release = |version: &str| proofkin::plan::AgentRelease {
+        name: "fin-analyst".into(),
+        version: version.into(),
+        manifest_sha256: "ab".repeat(32),
+        signer: "alice".into(),
+        signer_id: "11".repeat(32),
+        imported: None,
+    };
+    let mut task =
+        LlmTask::new(Provider::Copilot, "Extract the revenue from q3.md.").in_share("reports");
+    task.agent = Some("fin-analyst@1.2.0".into());
+    task.release = Some(release("1.2.0"));
+    let done = w.bob.delegate_verified(id, task.clone()).await.unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.agent.as_deref(), Some("fin-analyst@1.2.0"));
+    assert_eq!(evidence.release, Some(release("1.2.0")), "signed with it");
+
+    let mut other = task.clone();
+    other.agent = Some("fin-analyst@1.1.0".into());
+    other.release = Some(release("1.1.0"));
+    let why = refused(&w.bob, id, other).await;
+    assert!(
+        why.contains(
+            "runs only its deployed release fin-analyst@1.2.0, not agent release fin-analyst@1.1.0"
+        ),
+        "{why}"
+    );
+    // A release that isn't the agent the task acts as is refused too.
+    let mut mismatched = task;
+    mismatched.agent = Some("fin-analyst".into());
+    let why = refused(&w.bob, id, mismatched).await;
+    assert!(why.contains("doesn't match the agent it acts as"), "{why}");
+    assert_eq!(
+        model.calls.lock().unwrap().len(),
+        1,
+        "refused tasks ran no model"
+    );
+}
+
 /// AC-23: a task over the deployment's budgets is refused before any model call, with a
 /// line naming the budget, and audited as refused by it.
 #[tokio::test]

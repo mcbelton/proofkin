@@ -647,13 +647,15 @@ pub struct Applied {
     pub notes: Vec<String>,
 }
 
-/// What a step's line gets: who runs it, the checks it adds, and those it drops.
+/// What a step's line gets: who runs it, the checks it adds, and those it drops, and other
+/// options it adds (`agent=name@version`, see [`with_option`]).
 #[derive(Debug, Default)]
 struct StepEdit {
     target: Option<String>,
     verify: Vec<String>,
     /// Its checks that run the whole suite, which its conventions leave to CI (#2835).
     drop: Vec<String>,
+    options: Vec<String>,
 }
 
 /// A repository whose conventions ship through pull requests, where a plan opens none
@@ -2426,8 +2428,30 @@ fn edit_line(line: &str, edit: &StepEdit) -> String {
     if !edit.verify.is_empty() {
         out += &format!(" verify={}", edit.verify.join(","));
     }
+    for option in &edit.options {
+        out += &format!(" {option}");
+    }
     out += &without_checks(&line[options_at..], &edit.drop);
     out
+}
+
+/// Plan `text` with `option` (such as `agent=fin-analyst@1.2.0`) added to step `step`'s line,
+/// after who runs it, as the plan check's fixes add one (ui/plan-text.js); its other lines as
+/// they are. None: the plan has no such step.
+pub(crate) fn with_option(text: &str, step: &str, option: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (at, _) = step_lines(&lines).into_iter().find(|(_, id)| id == step)?;
+    let edit = StepEdit {
+        options: vec![option.to_owned()],
+        ..StepEdit::default()
+    };
+    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    out[at] = edit_line(lines[at], &edit);
+    let mut edited = out.join("\n");
+    if text.ends_with('\n') {
+        edited.push('\n');
+    }
+    Some(edited)
 }
 
 /// The rest of a step's line after who runs it, `rest`, with checks `drop` taken out of its

@@ -1995,6 +1995,28 @@ impl Skills {
     /// release. A retired agent, an unknown version and a release that doesn't verify are
     /// errors.
     fn factory_agent(&self, name: &str, version: Option<&str>) -> Result<Option<AgentDef>> {
+        Ok(self.factory_release(name, version)?.map(|(def, _)| def))
+    }
+
+    /// The factory release `label` (`name@version`) names, as a plan step pinned to it runs
+    /// it (#3048): verified, released, and its agent not retired, with where it came from.
+    /// `None`: `label` names no version. Fails, naming why, when the release can't be used.
+    pub fn agent_release(&self, label: &str) -> Result<Option<crate::plan::AgentRelease>> {
+        let Some((name, version)) = label.split_once('@') else {
+            return Ok(None);
+        };
+        let (_, release) = self.factory_release(name, Some(version))?.ok_or_else(|| {
+            anyhow::anyhow!("there is no factory agent '{name}' (see proofkin factory list)")
+        })?;
+        Ok(Some(crate::plan::AgentRelease::of(&release)))
+    }
+
+    /// [`Skills::factory_agent`] with the verified release it is.
+    fn factory_release(
+        &self,
+        name: &str,
+        version: Option<&str>,
+    ) -> Result<Option<(AgentDef, crate::factory::release::Release)>> {
         use crate::factory::release;
         let Some(store) = &self.factory else {
             return Ok(None);
@@ -2029,7 +2051,7 @@ impl Skills {
             .model
             .clone()
             .filter(|m| crate::models::check_name(m).is_ok());
-        Ok(Some(AgentDef {
+        let def = AgentDef {
             name: name.to_owned(),
             description: found.manifest.purpose.clone(),
             skills: Vec::new(),
@@ -2047,7 +2069,8 @@ impl Skills {
             version: Some(version),
             deprecated: note.map(|(_, why)| why),
             notes: Vec::new(),
-        }))
+        };
+        Ok(Some((def, found)))
     }
 
     /// The factory's agents plans can use: each one's active release.

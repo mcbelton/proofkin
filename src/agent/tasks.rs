@@ -639,6 +639,25 @@ impl Inner {
             check_reads_only(task)?;
         }
         self.check_repo_access(id, task).await?;
+        // A step pinned to a factory release runs on it or not at all (#3048).
+        if let Some(release) = &task.release {
+            if !release.well_formed(task.agent.as_deref()) {
+                bail!("the task's agent release doesn't match the agent it acts as");
+            }
+            if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok())
+                && pinned.label() != release.label()
+            {
+                return Err(anyhow::Error::new(crate::audit::Refusal {
+                    by: "agent-release",
+                    message: format!(
+                        "{} runs only its deployed release {}, not agent release {}",
+                        self.name,
+                        pinned.label(),
+                        release.label()
+                    ),
+                }));
+            }
+        }
         if task.check_run.is_some() {
             if !self.serve_checks {
                 bail!("{} does not serve checks on demand", self.name);
@@ -2647,6 +2666,12 @@ Your task:
             .as_ref()
             .map(|p| p.label())
             .or_else(|| task.agent.clone().filter(|a| a.len() <= 140));
+        // And the release it was pinned to, with where it came from, when it is the one it
+        // worked as.
+        evidence.release = task
+            .release
+            .clone()
+            .filter(|r| evidence.agent.as_deref() == Some(r.label().as_str()));
         let mut patch = None;
         if let Some(wt) = &worktree {
             self.send_progress(

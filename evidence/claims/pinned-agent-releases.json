@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PINNED-AGENT-RELEASE-SAME-IN-CHECK-AND-RUN",
+      "area": "agent-factory",
+      "claim": "A plan step pinned to a factory release (agent=name@version) resolves to the same release, by name, version and manifest hash, in the plan check, which shows it with its provenance, and in the run, which sends exactly that release with the step's task.",
+      "tests": [
+        "lib::plan::releases::the_plan_check_and_the_run_resolve_a_pinned_step_to_the_same_release"
+      ]
+    },
+    {
+      "id": "PINNED-AGENT-RELEASE-UNAVAILABLE-FAILS",
+      "area": "agent-factory",
+      "claim": "Before a pinned step is sent, the run checks its release again: retired since, changed since the run started, or a member deployed with another release fails the step with a message naming the release, and placement skips such a deployed member. A deployed worker refuses a task pinned to another release before any model call, naming both; the step never runs on another release.",
+      "tests": [
+        "lib::plan::releases::a_pinned_release_no_longer_available_at_run_time_fails_its_step_naming_it",
+        "deploy::a_deployed_worker_signs_the_pinned_release_it_ran_and_refuses_another"
+      ]
+    },
+    {
+      "id": "PINNED-AGENT-RELEASE-IN-EVIDENCE",
+      "area": "agent-factory",
+      "claim": "The member that runs a pinned step records the release it ran (name, version, manifest hash, releaser and, for an imported agent, its publisher) in its signed task evidence, and the requester fails a result whose evidence names another agent or release than the one the step was pinned to and sent with.",
+      "tests": [
+        "deploy::a_deployed_worker_signs_the_pinned_release_it_ran_and_refuses_another",
+        "lib::plan::releases::a_result_from_another_release_does_not_count_as_the_pinned_releases_work"
+      ]
+    }
+  ]
+}

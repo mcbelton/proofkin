@@ -438,13 +438,98 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
 
 - **In plans**: `agent=fin-analyst` uses the active release, `agent=fin-analyst@1.1.0` that
   release; the plan check refuses unknown versions and retired agents and warns about
-  deprecated ones. Signed evidence names the agent and version.
+  deprecated ones. Signed evidence names the agent and version. Plans also
+  [recommend proven agents](#recommended-agents-in-plans) for steps they suit.
+  A pinned step (`@version`, or `agent=fin-analyst` once its run starts on the then active
+  release) runs that release or nothing: the plan check shows a pinned release and its
+  provenance, and the run resolves it the same way and checks it again before sending the
+  step. A release retired, no longer verifying or changed since the run started, or a member
+  deployed with another release, fails the step naming the release. The member's signed
+  evidence records the release's name, version, manifest hash, releaser and publisher (for
+  an imported agent), and a result naming another agent or release fails.
+- **Recommended in plans** (#3048): drafting a plan and checking one in the plan editor
+  recommend a proven agent for each model step without `agent=` that it suits. Proven and
+  suits are Lead's matching rules (`src/factory/matching.rs`, #3046), the one copy for
+  anything that recommends agents. Proven means active, with its active release released
+  and verifying. It suits a step when one of its blueprint's requirements shares two of the
+  step's words (or all of a shorter requirement's), or one of its skills is named in the
+  step, and what fits shares at least a fifth of the step's words; the best fit is the one
+  that shares the most, then the first by name. Where the step names a connected peer, the
+  folder must also give at least the agent's access, every check it runs and every MCP
+  server it uses. Each recommendation names the agent and release, says why it matches
+  (Lead's reason: the requirements and skills that fit and the words they share; its
+  evaluation's pass rate; the folder) and lists what it needs: folder access, MCP servers,
+  checks and Microsoft 365 sources. The owner **accepts** it, which writes
+  `agent=name@version` on the step (refused if that release is no longer the one
+  recommended), **changes** it to another agent that suits the step, or **declines** it,
+  which is remembered for the step's words in the factory's `plan-declines.json`. An
+  `agent=` the owner wrote is never replaced. The plan check's answer (`/api/plans/check`)
+  and a drafted plan carry them as `agents: {recommendations, kept}`; the actions are
+  `POST /api/plans/agents`, `/api/plans/agents/accept`, `/change` and `/decline`, each with
+  `{text, step, agent}` (only `text` for the first).
+  In the web UI, the plan check (the composer's, and the plan editor's Text and Graph views)
+  lists them under **Factory agents**, and the Builder on each step's card: the agent and
+  release, why it suits the step, what it needs, and **Decline**, **Change agent…** (when
+  another agent suits the step) and **Accept name@version**. Accept and Change write
+  `agent=` into the plan's text and check it again; a refusal shows under the
+  recommendation, in the server's words, and the plan stays as it was. A step nothing suits
+  shows nothing. A step with its own `agent=` gets no actions: the check, its Builder card
+  and New from an idea's preview show the release it runs (`kept[].release`: the pinned one,
+  or its agent's active release now), or, when that release is unavailable
+  (`kept[].unavailable`: unknown, retired, unreleased), why, and that the run won't use
+  another release instead.
 - **By peers**: a deployed agent is a worker; peers delegate to it as to any worker, within
   their grants, the folder's access and the agent's budgets.
 - **As a team lead**: an agent whose blueprint brings a team plan can take team steps in the
   folders it is deployed to.
 - **By other agents**: a deployed agent is a peer, so editor agents hand it work with MCP
   `delegate` or A2A `SendMessage` naming it as the peer, like any other.
+
+#### Recommended agents in plans
+
+([#3048](https://github.com/mcbelton/proofkin/issues/3048), on the matching rules of Lead,
+[#3046](https://github.com/mcbelton/proofkin/issues/3046).) When a plan is created or
+edited, Proofkin looks at each model step and recommends a proven Factory agent for it where
+one suits it. It matches with the same rules Lead uses to pick an agent for a task, so a plan
+and Lead never disagree about which agent suits a step. Only a **proven** release is
+recommended: one that is active, passed its release gate and is neither deprecated nor
+retired. A step with no match gets no recommendation and runs as it would have, with no
+message and no `agent=`.
+
+- **Each recommendation explains itself.** It names the agent and the release, says why the
+  step matches (the requirements and skills of the agent's blueprint the rules matched and
+  the words they share, and the release's evaluation result), and lists the **access** the
+  step would run with: the folder access (read or edit), the MCP servers, the checks and the
+  Microsoft 365 sources the release asks for, so you see what the agent brings before you
+  say yes.
+- **You decide.** **Accept** writes `agent=name@version` on the step. **Change** lets you
+  pick another proven agent that suits the step, at its active release. **Decline** leaves
+  the step as it is, and Proofkin doesn't recommend that agent for that step again while the
+  step's text stays the same. Nothing is applied until you accept: a recommendation is a
+  suggestion, never an edit.
+- **Explicit assignments are kept.** A step that already names an agent (`agent=name` or
+  `agent=name@version`) is never recommended another, and an accepted pin is never replaced
+  by a newer release or another agent when the plan is edited. Recommendations are only for
+  steps without an `agent=`.
+- **Accepting pins the release.** An accepted recommendation is written as
+  `agent=name@version`, never as `agent=name`, so a later activation of a newer release
+  doesn't change what the plan runs. The preview, the plan check and the run all read the
+  same pin, so **the release you see in the preview is the release that runs**.
+- **The run checks again.** Before the step's task is sent, Proofkin rechecks that the
+  pinned release is still eligible: the agent isn't retired, the release exists, is released
+  and verifies, it is the very release (the same manifest) the run started with, and the
+  member it goes to isn't a deployment of another release. It never silently substitutes
+  another release, even a newer active one.
+- **An unavailable release is reported, not replaced.** If the pinned release is no longer
+  eligible, the step is not started on another one. The plan check shows which release is
+  unavailable and why, and the step fails before its task is sent, so no model runs, naming
+  the release and why on the step's card. You choose what next: pin another release,
+  **Change** the step, or remove `agent=`. A deployed member sent another release refuses it
+  before any model call, and its audit records the refusal.
+- **Task evidence names the release.** A step that ran as a pinned release has the agent,
+  its version, the release's manifest hash, who released it and, for an imported agent, its
+  publisher, in the task's signed evidence, so a result can be traced to the exact release
+  that produced it. A result whose evidence names another agent or release fails the step.
 
 ### 11. Observability, budgets and drift
 

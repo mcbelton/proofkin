@@ -342,12 +342,15 @@ pub(super) async fn plan_check(s: &Shared, text: &str) -> Value {
     problems.sort_by_key(|p| p.info);
     // Each model step's model, effort and premium requests, and the plan's (#2269).
     let estimate = crate::plan::estimate(&plan, &peers, &squads, &skills);
+    // The proven factory agents its model steps could act as (#3048).
+    let agents = super::plan_agents::picks_of(s, text);
     json!({
         "ok": !problems.iter().any(|p| p.error),
         "problems": problems,
         "steps": plan.steps.len(),
         "claims": plan.claims.len(),
         "estimate": estimate,
+        "agents": agents,
     })
 }
 
