@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "UI-COMPRESSED-RESPONSES",
+      "area": "web ui",
+      "claim": "The web UI compresses every text response, API JSON and its static files alike, with brotli when the request's Accept-Encoding accepts it and gzip when only gzip is accepted (issue #3183). A coding with q=0 is refused. Such a response says Content-Encoding and Vary: Accept-Encoding, and unpacks to the same body. The page's script (/app.js?v=<version>), asked for with Accept-Encoding: br, gzip, comes in at most 30% of its size; a built-in file is compressed once and its compressed body kept. API JSON is compressed when accepted and sent as it is when not. A body below the minimum size (ui::MIN_COMPRESS_BYTES), an event stream, a body streamed with no known length, and an image are sent as they are.",
+      "tests": [
+        "ui::the_web_uis_scripts_and_api_json_are_compressed_when_the_browser_accepts_it",
+        "lib::ui::compress::brotli_goes_first_when_both_are_accepted_and_a_zero_weight_refuses_a_coding",
+        "lib::ui::compress::api_json_is_compressed_when_accepted_and_sent_as_is_when_not",
+        "lib::ui::compress::a_body_below_the_minimum_an_event_stream_or_an_image_is_sent_as_is"
+      ]
+    }
+  ]
+}

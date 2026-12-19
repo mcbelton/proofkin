@@ -84,6 +84,13 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # Proves the release workflow can bundle the web UI's scripts (scripts/bundle-ui.mjs,
+      # docs/develop.md), and fails when a first load of the bundle would send over 1 MB (#3183).
+      # Keep ESBUILD_VERSION as release.yml and ux.yml have it.
+      - name: Bundle the web UI
+        env:
+          ESBUILD_VERSION: "0.25.5"
+        run: node scripts/bundle-ui.mjs target/ui-bundle
       - name: Install Linux build dependencies
         run: |
           # Proofkin's builds need only Ubuntu's own packages. Drop only the runner's entries for
