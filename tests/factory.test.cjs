@@ -454,7 +454,8 @@ for (const file of ["factory.js", "factory-share.js"]) {
 }
 const F = vm.runInContext(
   `({ factoryState, loadFactory, loadFactoryCatalog, renderFactoryDeployments, renderFactoryEvaluate,
-    renderFactoryReleases, refreshFactoryAgent, selectFactoryTab, factoryLastText })`,
+    renderFactoryReleases, refreshFactoryAgent, selectFactoryTab, factoryLastText, renderFactoryDrift,
+    renderFactoryImprove, factoryWatchBadge })`,
   sandbox,
 );
 
@@ -812,6 +813,193 @@ async function catalogCases() {
   console.log("ok: Agents from peers lists what peers publish to you and what you share, with empty states that say what to do, in keyboard order");
 }
 
+async function improveCases() {
+  const at = "2026-03-02T10:00:00Z";
+  const toasts = [];
+  sandbox.toast = (text) => toasts.push(text);
+  const runsOpened = [];
+  sandbox.openRun = (id) => runsOpened.push(id);
+  const puts = () => calls.filter((c) => c.method === "PUT").map((c) => [c.path, c.body]);
+  const estimate = {
+    model_calls: 0, days: 30, failed_tasks: 2, drift_incidents: 1, observations_a_week: 1,
+    runs_per_regression_case: 3, drift_tasks_a_day: 2, drift_tasks_per_case_a_day: 1, tasks_per_day: 40,
+    text: "It makes no model calls: it reads records. It would have observed 3 failures in the last 30 days.",
+  };
+  const unwatched = { state: "unwatched", monitoring: false, drift: "off", open: 0, observations: 0, text: "Nothing watches its real failures" };
+  const observations = [
+    { id: "O2", kind: "drift-incident", happened: at, observed: at, version: "1.0.0", summary: "Its drift run failed E1",
+      evidence: { evaluation: "ev-7", own: { passed: 2, total: 3 }, failed_cases: ["E1"], link: "/api/factory/evaluations/ev-7" },
+      regression: [{ id: "O2-R1", from_case: "E1", requirement: "R1", expect: ["contains"], todo: "Ask E1 from another angle" }] },
+    { id: "O1", kind: "failed-task", happened: at, observed: at, version: "1.0.0", summary: "A task failed 1 of its 2 checks",
+      evidence: { worker: NAME, task_id: 7, run: "run-9", attempts: 2, checks: { passed: 1, total: 2 }, secs: 40, model: "copilot:gpt-5" },
+      regression: [{ id: "O1-R1", todo: "Write the input it failed on" }] },
+  ];
+  const watching = { state: "attention", monitoring: true, drift: "off", open: 2, observations: 2, last_observed: at, text: "2 observed failures have no proposal" };
+  const on = { enabled: true, since: at, by: "boss", accepted: estimate, total: 2, observations };
+
+  // The list says when failures wait to be reviewed, and nothing for an agent never released.
+  assert.strictEqual(F.factoryWatchBadge(agentWith({ watch_status: watching })).textContent, "2 failures to review");
+  assert.strictEqual(F.factoryWatchBadge(agentWith({ watch_status: unwatched })).textContent, "Not watched");
+  assert.strictEqual(F.factoryWatchBadge(agentWith({ watch_status: unwatched, active_version: null })), null);
+  assert.strictEqual(F.factoryWatchBadge(agentWith({})), null);
+
+  // Failure monitoring is off: turning it on shows its budget impact first and changes nothing.
+  open(agentWith({ watch_status: unwatched, monitoring: { enabled: false, total: 0, observations: [] } }), null, {
+    [`PUT ${AGENT}/monitoring`]: { enabled: false, confirm_needed: true, estimate, watch_status: unwatched },
+  });
+  F.renderFactoryDrift();
+  F.renderFactoryImprove();
+  assert.match($("#factory-watch-status").textContent, /Not watched.*Nothing watches its real failures/);
+  assert.match($("#factory-observations-box").textContent, /Failure monitoring is off/);
+  await fire($("#factory-observations-turn-on"), "click");
+  assert.strictEqual(document.activeElement, $("#factory-monitoring-show"));
+  await fire($("#factory-monitoring-show"), "click");
+  assert.deepStrictEqual(puts(), [[`${AGENT}/monitoring`, { enabled: true }]]);
+  assert.strictEqual($("#factory-monitoring-impact").textContent, estimate.text);
+  assert.match($("#factory-monitoring").textContent, /None: it only reads records/);
+  assert.match($("#factory-monitoring").textContent, /3 more runs in every evaluation of a proposal, and 1 more drift task a day \(now 2 a day, of a budget of 40\)/);
+  assert.strictEqual(document.activeElement, $("#factory-monitoring-on"));
+  // Cancel sends nothing more.
+  await fire($("#factory-monitoring-cancel"), "click");
+  assert.strictEqual(puts().length, 1);
+  assert.strictEqual($("#factory-monitoring-impact"), null);
+  assert.strictEqual(document.activeElement, $("#factory-monitoring-show"));
+  // Turn on sends the confirmation; what it observed shows under Improve.
+  await fire($("#factory-monitoring-show"), "click");
+  routes[`PUT ${AGENT}/monitoring`] = new Error("the factory's store is busy: try again");
+  await fire($("#factory-monitoring-on"), "click");
+  assert.strictEqual($("#factory-monitoring .form-error").textContent, "the factory's store is busy: try again");
+  assert.strictEqual($("#factory-monitoring-on").textContent, "Turn on monitoring");
+  assert.strictEqual(document.activeElement, $("#factory-monitoring-on"));
+  // An estimate that changed since it was shown is shown again to accept, and nothing turns on.
+  const changed = { ...estimate, failed_tasks: 3, text: "It would have observed 4 failures in the last 30 days." };
+  routes[`PUT ${AGENT}/monitoring`] = { enabled: false, confirm_needed: true, estimate: changed, watch_status: unwatched };
+  await fire($("#factory-monitoring-on"), "click");
+  assert.deepStrictEqual(puts().slice(-1), [[`${AGENT}/monitoring`, { enabled: true, confirm: true, estimate }]]);
+  assert.strictEqual($("#factory-monitoring-impact").textContent, changed.text);
+  assert.match($("#factory-monitoring .form-error").textContent, /changed since you saw it/);
+  assert.strictEqual(document.activeElement, $("#factory-monitoring-on"));
+  routes[`PUT ${AGENT}/monitoring`] = { enabled: true, confirm_needed: false, estimate: changed, watch_status: watching };
+  routes[`GET ${AGENT}`] = agentWith({ watch_status: watching, monitoring: on, evaluations: [{ id: "ev-7", build: "b", started: at, state: "failed" }] });
+  await fire($("#factory-monitoring-on"), "click");
+  assert.deepStrictEqual(puts().slice(-1), [[`${AGENT}/monitoring`, { enabled: true, confirm: true, estimate: changed }]]);
+  assert.strictEqual(toasts.at(-1), `Failure monitoring of ${NAME} is on: 2 failures observed so far`);
+  assert.strictEqual(document.activeElement, $("#factory-monitoring-off"));
+  assert.match($("#factory-monitoring").textContent, /The budget impact you accepted: It makes no model calls/);
+  assert.match($("#factory-watch-status").textContent, /Needs you.*2 observed failures have no proposal/);
+
+  // Each observation: its evidence and its drafted regression cases; a drift run opens under
+  // Evaluations, a failed task is named by its worker's task.
+  const items = $("#factory-observations").children;
+  assert.deepStrictEqual(items.map((li) => li.dataset.observation), ["O2", "O1"]);
+  assert.match(items[0].textContent, /Failing casesE1/);
+  assert.match(items[0].textContent, /O2-R1 \(R1\), from case E1, checks contains: Ask E1 from another angle/);
+  assert.match(items[1].textContent, /Task#7 of run run-9/);
+  assert.match(items[1].textContent, /Checks passed1 of 2/);
+  // A failed plan step's evidence opens as its run.
+  await fire(items[1].querySelector(".factory-release-details button"), "click");
+  assert.deepStrictEqual(runsOpened, ["run-9"]);
+  routes["GET /api/factory/evaluations/ev-7"] = new Error("its report isn't needed here");
+  await fire(items[0].querySelector(".factory-release-details button"), "click");
+  assert.strictEqual($("#factory-report-pick").value, "ev-7");
+  assert.strictEqual(document.activeElement, $("#ftab-reports"));
+
+  // Ticked observations go with the improvement, and its proposal is drawn.
+  F.selectFactoryTab("improve");
+  const proposal = {
+    id: "imp-2", at, by: "boss", basis: "1.0.0", build: "c0ffee", observations: ["O1"], unwritten: ["O1-R1"], regression: ["O2-R1"],
+    diff: ["+ Quote the source"], instructions: [], failures: [], tasks: [], errors: 0, warnings: 0, provenance: {},
+    evaluation: { id: "ev-8", build: "c0ffee", state: "passed", started: at, gate: { passed: true } },
+    comparison: {
+      verdict: "better", text: "It passed 3 of its cases where 1.0.0 passed 2.",
+      active: { evaluation: "ev-6", build: "a", version: "1.0.0", state: "passed", gate: true, model: "copilot:gpt-5", own: { passed: 2, total: 3 }, adversarial: { passed: 4, total: 4 } },
+      proposal: { evaluation: "ev-8", build: "c0ffee", state: "passed", gate: true, model: "copilot:gpt-5", own: { passed: 3, total: 3 }, adversarial: { passed: 4, total: 4 } },
+      cases: [{ case: "E1", active: { passed: 0, total: 1 }, proposal: { passed: 1, total: 1 }, change: "improved" },
+        { case: "O2-R1", proposal: { passed: 1, total: 1 }, change: "added" }],
+    },
+  };
+  const ev8 = { id: "ev-8", build: "c0ffee", started: at, finished: at, state: "passed", gate: { passed: true } };
+  const improved = agentWith({ watch_status: { ...watching, open: 1 }, monitoring: { ...on, observations: [observations[0], { ...observations[1], proposal: "imp-2" }] },
+    evaluations: [ev8], proposals: [proposal] });
+  routes[`POST ${AGENT}/improvements`] = { proposal: { id: "imp-2" }, evaluation: { id: "ev-8" } };
+  routes[`GET ${AGENT}`] = improved;
+  $("#fobs-O1").checked = true;
+  await fire($("#fobs-O1"), "change");
+  await fire($("#fpanel-improve form"), "submit");
+  assert.deepStrictEqual(posts().map((c) => [c.path, c.body]), [[`${AGENT}/improvements`, { cases: [], evaluate: true, observations: ["O1"] }]]);
+  assert.deepStrictEqual([...F.factoryState.observationsPicked], []);
+  assert.ok(!$("#fobs-O1").checked);
+  const item = $('#factory-proposals [data-proposal="imp-2"]');
+  assert.match(item.querySelector(".sub").textContent, /from observed failure O1/);
+  assert.match(item.textContent, /Still yours to write under Configure \(a failed task's text isn't kept\): O1-R1/);
+  const comparison = item.querySelector("[data-comparison]");
+  assert.match(comparison.textContent, /Better/);
+  assert.match(comparison.textContent, /1\.0\.0, evaluation ev-6: 2 of 3 of its cases passed/);
+  assert.deepStrictEqual(comparison.querySelectorAll("tbody tr").map((tr) => tr.children.map((c) => c.textContent)),
+    [["E1", "0 of 1", "1 of 1", "Improved"], ["O2-R1", "none", "1 of 1", "Added"]]);
+  await fire($('[data-observation="O1"] .factory-actions button'), "click");
+  assert.strictEqual(document.activeElement, $("#fprop-imp-2"));
+
+  // Release it for sign-off picks its evaluation in the release form: nothing is released
+  // until its owner sends that form.
+  calls.length = 0;
+  await fire($("#fprop-imp-2-release"), "click");
+  assert.strictEqual($("#factory-rel-eval").value, "ev-8");
+  assert.match($("#factory-rel-eval").querySelector("option[selected]").textContent, /improvement imp-2/);
+  assert.strictEqual(document.activeElement, $("#factory-rel-eval"));
+  assert.deepStrictEqual(posts(), []);
+
+  // Declining: a note, the refusal in the server's words, then declined. What runs stays, and
+  // its evaluation isn't offered for release any more.
+  F.selectFactoryTab("improve");
+  await fire($("#fprop-imp-2-decline"), "click");
+  const note = $("#fprop-imp-2-note");
+  assert.strictEqual(document.activeElement, note);
+  note.value = "Not the change I want";
+  await fire(note, "input");
+  // A refresh while the form is open keeps it and what was typed.
+  routes[`GET ${AGENT}`] = { ...improved, proposals: [{ ...proposal, evaluation: { ...proposal.evaluation, finished: at } }] };
+  await F.refreshFactoryAgent(false);
+  assert.strictEqual($("#fprop-imp-2-note").value, "Not the change I want");
+  assert.strictEqual(document.activeElement, $("#fprop-imp-2-note"));
+  const refusal = "proposal imp-2 is release 1.1.0 of ux-triage, waiting for its sign-offs: reject that release instead";
+  routes[`POST ${AGENT}/proposals/imp-2/decline`] = new Error(refusal);
+  await fire($("#fprop-imp-2-confirm").closest("form"), "submit");
+  assert.strictEqual($("#fprop-imp-2-error").textContent, refusal);
+  assert.strictEqual($("#fprop-imp-2-confirm").textContent, "Decline proposal");
+  assert.strictEqual($("#fprop-imp-2-note").value, "Not the change I want");
+  const declined = { ...proposal, declined: { at, by: "boss", note: "Not the change I want", restored: true } };
+  routes[`POST ${AGENT}/proposals/imp-2/decline`] = declined;
+  routes[`GET ${AGENT}`] = { ...improved, proposals: [declined] };
+  await fire($("#fprop-imp-2-confirm").closest("form"), "submit");
+  assert.deepStrictEqual(posts().map((c) => [c.path, c.body]).slice(-1), [[`${AGENT}/proposals/imp-2/decline`, { note: "Not the change I want" }]]);
+  assert.strictEqual(toasts.at(-1), `Declined imp-2 of ${NAME}: what runs didn't change`);
+  const after = $('#factory-proposals [data-proposal="imp-2"]');
+  assert.strictEqual(after.querySelector(".tag").textContent, "Declined");
+  assert.match(after.textContent, /Declined .* by boss: Not the change I want\. Its draft went back to the one it replaced; what runs didn't change/);
+  assert.strictEqual($("#fprop-imp-2-decline"), null);
+  assert.strictEqual($("#fprop-imp-2-release"), null);
+  assert.strictEqual(document.activeElement, $("#fprop-imp-2"));
+  assert.ok(!$("#fpanel-releases").textContent.includes("improvement imp-2"));
+  // The same build proposed again, and not declined, is offered again, as the server releases it.
+  F.factoryState.agent = { ...F.factoryState.agent, proposals: [declined, { ...proposal, id: "imp-3" }] };
+  F.renderFactoryReleases();
+  assert.match($("#factory-rel-eval").textContent, /improvement imp-3/);
+  F.factoryState.agent = { ...F.factoryState.agent, proposals: [declined] };
+  F.renderFactoryReleases();
+  // Nothing was released, deployed or rolled back on the way.
+  assert.deepStrictEqual(calls.filter((c) => c.method !== "GET" && !c.path.endsWith("/decline")), []);
+
+  // A released proposal can't be declined: its release is rolled back instead.
+  open(agentWith({ releases: [release("1.1.0", [], { build: "c0ffee" })], proposals: [proposal], evaluations: [ev8] }));
+  F.renderFactoryImprove();
+  assert.strictEqual($('[data-proposal="imp-2"] .tag').textContent, "Released as 1.1.0");
+  assert.strictEqual($("#fprop-imp-2-decline"), null);
+  assert.match($('[data-proposal="imp-2"]').textContent, /its canary runs first, and you can roll back/);
+
+  console.log("ok: the factory shows watch status, monitoring's budget impact before it turns on, observed failures with their evidence, and proposals to compare, decline or send to release sign-off");
+  }
+
 async function reuseCases() {
   const words = (n) => n.textContent.replace(/\s+/g, " ").trim();
   const items = (box) => box.querySelectorAll("[data-match]");
@@ -1086,6 +1274,7 @@ const modes = {
   }),
   "--list": listCases,
   "--catalog": catalogCases,
+  "--improve": improveCases,
   "--reuse": reuseCases,
 };
 const run = (modes[process.argv[2]] ?? deploymentCases)();

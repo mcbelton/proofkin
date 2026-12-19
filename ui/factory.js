@@ -28,6 +28,10 @@ const factoryState = {
   retiredOpen: false, // the list's Retired group is open
   metricsSince: "7d",
   rows: 0, // ids for the form's rows
+  monitorEstimate: null, // { agent, estimate }: failure monitoring's budget impact, shown before it turns on
+  observationsPicked: new Set(), // observations ticked under Improve, kept while they redraw
+  declining: null, // { id, note }: the proposal whose Decline form is open
+  releaseFrom: null, // the evaluation Releases offers first: a proposal's, sent on from Improve
   offered: null, // the goal ([template, description]) whose matching agents New agent shows: creating it again makes a variant
 };
 const FACTORY_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
@@ -153,6 +157,7 @@ function factoryNode(a, id) {
       text: `${factoryPlural(deployed.length, "deployment", "deployments")}${running ? `, ${running} running here` : ""}` }) : null,
     a.imported ? el("span", { class: "badge neutral", title: `Imported: its publisher's key is ${a.imported.publisher_id}`, text: `From ${a.imported.publisher}` }) : null,
     a.watch?.incident_open ? el("span", { class: "badge danger", text: "Drift incident open" }) : null,
+    factoryWatchBadge(a),
     a.publication?.versions?.length && a.publication?.peers?.length
       ? el("span", { class: "badge neutral", title: `Published ${a.publication.versions.join(", ")} to ${a.publication.peers.join(", ")}`, text: `Published to ${factoryPlural(a.publication.peers.length, "peer", "peers")}` }) : null,
   ].filter(Boolean);
@@ -170,6 +175,17 @@ function factoryNode(a, id) {
           a.title ? el("span", { class: "role", text: a.title }) : null,
           badges.length ? el("span", { class: "factory-badges" }, ...badges) : null,
           el("span", { class: status.attention ? "sub attention" : "sub", text: status.text })))));
+}
+
+/// Whether its real failures are watched (failure monitoring, its drift watch), and how many
+/// observed failures have no proposal yet. A retired agent isn't watched, and an agent never
+/// released has nothing running to watch unless its owner turned something on.
+function factoryWatchBadge(a) {
+  const w = a.watch_status;
+  if (!w || a.state === "retired") return null;
+  if (w.open) return el("span", { class: "badge danger", title: w.text, text: `${factoryPlural(w.open, "failure", "failures")} to review` });
+  if (w.state !== "unwatched") return el("span", { class: "badge neutral", title: w.text, text: "Watched" });
+  return a.active_version ? el("span", { class: "badge neutral", title: w.text, text: "Not watched" }) : null;
 }
 
 // ---------- new agent ----------
@@ -440,6 +456,10 @@ async function openFactoryAgent(name, opener, tab = "overview") {
   factoryState.report = null;
   factoryState.reportPicked = false;
   factoryState.releaseOpen = new Set();
+  factoryState.monitorEstimate = null;
+  factoryState.observationsPicked = new Set();
+  factoryState.declining = null;
+  factoryState.releaseFrom = null;
   try {
     await refreshFactoryAgent();
   } catch (err) {
@@ -473,6 +493,7 @@ async function refreshFactoryAgent(force = true) {
     life: factoryLife(factoryState.agent),
     scale: factoryScale(factoryState.agent),
     proposals: JSON.stringify(factoryState.agent?.proposals ?? []),
+    watching: factoryWatching(factoryState.agent),
   };
   // Only a draft there is is fetched (an import never has one): the first time, as the list says.
   const known = factoryState.agent?.name === name ? factoryState.agent : factoryState.agents?.find((a) => a.name === name);
@@ -508,9 +529,15 @@ async function refreshFactoryAgent(force = true) {
     renderFactoryDrift();
     renderFactoryImprove();
     renderFactoryShare();
-  } else if (JSON.stringify(agent.proposals ?? []) !== before.proposals) {
-    renderFactoryProposals();
+  } else {
+    if (JSON.stringify(agent.proposals ?? []) !== before.proposals) renderFactoryProposals();
+    if (factoryWatching(agent) !== before.watching) renderFactoryWatching();
   }
+}
+
+/// What, of the agent, its failure monitoring and observed failures show.
+function factoryWatching(agent) {
+  return JSON.stringify([agent?.watch_status, agent?.monitoring]);
 }
 
 function selectFactoryTab(name, focus = false) {
@@ -1152,8 +1179,16 @@ function renderFactoryReleases() {
   if (!agent) return;
   const releases = agent.releases ?? [];
   // An import's releases are its publisher's versions, each made once from what passed here.
+  // A proposal its owner declined is never released: a build all of whose proposals were
+  // declined isn't offered (one also proposed again is, as the server releases it).
+  const proposed = new Map();
+  for (const p of agent.proposals ?? []) {
+    if (!p.build) continue;
+    proposed.set(p.build, (proposed.get(p.build) ?? true) && Boolean(p.declined));
+  }
+  const declined = new Set([...proposed].filter(([, all]) => all).map(([build]) => build));
   const passed = (agent.evaluations ?? []).filter((e) => e.state === "passed" && e.gate?.passed && !e.canary
-    && !(agent.imported && releases.some((r) => r.build === e.build)));
+    && !declined.has(e.build) && !(agent.imported && releases.some((r) => r.build === e.build)));
   const parts = [el("p", { class: "muted small", text: `A release is a signed, exact copy of a build that passed its evaluation. Plans use the active one as agent=${agent.name}; digital workers run the one you deploy. Your approvers sign off first, and you sign off on anything it asks for beyond the release before.` })];
   if (agent.state === "retired") parts.push(el("p", { class: "small", text: "It is retired: it gets no new releases." }));
   else if (agent.imported && !passed.length) parts.push(el("p", { class: "muted small", text: `Each version of ${agent.imported.publisher}'s you import is released here, signed by you with its publisher's version, once it passes an evaluation on your accounts or you accept its publisher's report (Share).` }));
@@ -1167,7 +1202,12 @@ function renderFactoryReleases() {
 }
 
 function factoryReleaseForm(agent, passed) {
-  const evaluation = el("select", {}, ...passed.map((e) => el("option", { value: e.id, text: `${stamp(Date.parse(e.finished ?? e.started))} · build ${e.build.slice(0, 8)}` })));
+  const ofBuild = (e) => (agent.proposals ?? []).filter((p) => p.build && p.build === e.build);
+  const proposalOf = (e) => ofBuild(e).find((p) => !p.declined) ?? ofBuild(e)[0];
+  const evaluation = el("select", {}, ...passed.map((e) => el("option", {
+    value: e.id, selected: e.id === factoryState.releaseFrom || undefined,
+    text: `${stamp(Date.parse(e.finished ?? e.started))} · build ${e.build.slice(0, 8)}${proposalOf(e) ? ` · improvement ${proposalOf(e).id}` : ""}`,
+  })));
   const version = el("input", { type: "text", maxlength: "20", spellcheck: "false", autocomplete: "off" });
   const note = el("textarea", { rows: "2", maxlength: "1000" });
   const error = el("p", { class: "form-error", role: "alert" });
@@ -1844,6 +1884,19 @@ async function renderFactoryReports() {
   });
   panel.replaceChildren(el("label", { class: "field" }, el("span", { text: "Evaluation" }), pick), body);
   await showFactoryReport(shown, body);
+}
+
+/// Evaluation `id`'s report under Evaluations, as its owner picked it (the evidence of an
+/// observed drift incident, say).
+async function openFactoryReport(id) {
+  if (!(factoryState.agent?.evaluations ?? []).some((e) => e.id === id)) {
+    toast(`Evaluation ${id} isn't kept any more`);
+    return;
+  }
+  factoryState.reportPicked = true;
+  factoryState.report = { id };
+  await renderFactoryReports();
+  selectFactoryTab("reports", true);
 }
 
 async function showFactoryReport(id, body) {

@@ -35,8 +35,117 @@ function renderFactoryDrift() {
     return;
   }
   const w = agent.watch;
-  panel.replaceChildren(intro, factoryWatchForm(agent, w),
+  panel.replaceChildren(el("div", { id: "factory-monitoring-box", class: "factory-section" }, ...factoryMonitoringParts(agent)),
+    intro, factoryWatchForm(agent, w),
     ...(w ? [factoryWatchStatus(w), factoryTrend(w), factoryIncidents(w)] : []));
+}
+
+const FACTORY_WATCH_STATES = { unwatched: ["Not watched", "waiting"], watching: ["Watching", "done"], attention: ["Needs you", "failed"] };
+
+/// Its watch status, then its failure monitoring: on, or what turning it on costs first.
+function factoryMonitoringParts(agent) {
+  const w = agent.watch_status;
+  const [label, kind] = w ? FACTORY_WATCH_STATES[w.state] ?? [w.state, "waiting"] : ["Not watched", "waiting"];
+  const review = w?.open ? el("button", { type: "button", class: "btn small", id: "factory-watch-review" }, "Review them under Improve") : null;
+  review?.addEventListener("click", () => {
+    selectFactoryTab("improve");
+    ($('#factory-observations input[type="checkbox"]') ?? $("#ftab-improve")).focus();
+  });
+  const status = el("div", { class: "factory-item", id: "factory-watch-status" },
+    el("div", { class: "worker-head" }, el("strong", { text: "Watch status" }), el("span", { class: `tag ${kind}`, text: label })),
+    el("span", { class: "small", text: w?.text ?? "Not watched: turn on failure monitoring or a drift watch to hear of its failures" }),
+    w?.last_observed ? el("span", { class: "muted small", text: `Last failure observed ${factoryWhen(w.last_observed)}` }) : null,
+    review ? el("div", { class: "factory-actions start" }, review) : null);
+  return [status, factoryMonitoringForm(agent)];
+}
+
+/// Failure monitoring is off until its owner turns it on, having seen its budget impact.
+function factoryMonitoringForm(agent) {
+  const m = agent.monitoring ?? { enabled: false };
+  const enc = encodeURIComponent(agent.name);
+  const error = el("p", { class: "form-error", role: "alert" });
+  const box = el("div", { class: "factory-inline", id: "factory-monitoring" }, el("h3", { text: "Failure monitoring" }));
+  const put = async (body, button, busy, done) => {
+    if (buttonBusy(button)) return;
+    error.textContent = "";
+    const restore = markBusy(button, busy);
+    try {
+      const res = await api(`/api/factory/agents/${enc}/monitoring`, { method: "PUT", body: JSON.stringify(body) });
+      await done(res);
+    } catch (err) {
+      error.textContent = err.message;
+      restore();
+      button.focus();
+    }
+  };
+  // What it does, then what turning it on costs: shown before, accepted with Turn on.
+  const redraw = (focus) => {
+    const box = $("#factory-monitoring-box");
+    if (box) box.replaceChildren(...factoryMonitoringParts(factoryState.agent));
+    $(focus)?.focus();
+  };
+  if (m.enabled) {
+    const off = el("button", { type: "button", class: "btn", id: "factory-monitoring-off" }, "Turn off");
+    off.addEventListener("click", () => put({ enabled: false }, off, "Turning off…", async () => {
+      toast(`Failure monitoring of ${agent.name} is off; its observations stay`);
+      await refreshFactoryAgent(false);
+      redraw("#factory-monitoring-show");
+    }));
+    box.append(
+      el("p", { class: "small", text: `On${m.since ? ` since ${factoryWhen(m.since)}` : ""}${m.by ? `, turned on by ${m.by}` : ""}. Each task its deployments fail and each incident its drift watch opens is recorded under Improve: a reference to its evidence and a drafted regression case, never the task's text. It proposes nothing by itself.` }),
+      m.accepted ? el("p", { class: "muted small", text: `The budget impact you accepted: ${m.accepted.text}` }) : null,
+      error,
+      el("div", { class: "factory-actions" }, off));
+    return box;
+  }
+  box.append(el("p", { class: "small", text: "Off. When on, each task its deployments fail and each incident its drift watch opens is recorded under Improve: a reference to its evidence and a drafted regression case, never the task's text. Nothing is proposed, evaluated or released by itself." }));
+  const shown = factoryState.monitorEstimate?.agent === agent.name ? factoryState.monitorEstimate.estimate : null;
+  if (!shown) {
+    const show = el("button", { type: "button", class: "btn primary", id: "factory-monitoring-show" }, "Show its budget impact");
+    show.addEventListener("click", () => put({ enabled: true }, show, "Estimating…", async (res) => {
+      if (res.confirm_needed) {
+        factoryState.monitorEstimate = { agent: agent.name, estimate: res.estimate };
+        redraw("#factory-monitoring-on");
+        return;
+      }
+      // Turned on meanwhile (in another tab, say): nothing to accept.
+      await refreshFactoryAgent(false);
+      redraw("#factory-monitoring-off");
+    }));
+    box.append(el("p", { class: "muted small", text: "You see what it costs before it turns on: it reads records and makes no model calls." }),
+      error, el("div", { class: "factory-actions" }, show));
+    return box;
+  }
+  const cancel = el("button", { type: "button", class: "btn", id: "factory-monitoring-cancel" }, "Cancel");
+  if (factoryState.monitorEstimate.changed) error.textContent = "Its budget impact changed since you saw it: check it again, then turn monitoring on.";
+  const on = el("button", { type: "button", class: "btn primary", id: "factory-monitoring-on", "aria-describedby": "factory-monitoring-impact" }, "Turn on monitoring");
+  cancel.addEventListener("click", () => {
+    factoryState.monitorEstimate = null;
+    redraw("#factory-monitoring-show");
+  });
+  on.addEventListener("click", () => put({ enabled: true, confirm: true, estimate: shown }, on, "Turning on…", async (res) => {
+    if (res.confirm_needed) {
+      // Its budget impact changed since it was shown: the new one is shown to accept.
+      factoryState.monitorEstimate = { agent: agent.name, estimate: res.estimate, changed: true };
+      redraw("#factory-monitoring-on");
+      return;
+    }
+    factoryState.monitorEstimate = null;
+    const seen = res.watch_status?.observations ?? 0;
+    toast(`Failure monitoring of ${agent.name} is on${seen ? `: ${factoryPlural(seen, "failure", "failures")} observed so far` : ""}`);
+    await refreshFactoryAgent(false);
+    redraw("#factory-monitoring-off");
+  }));
+  box.append(
+    el("h4", { text: "Its budget impact" }),
+    el("dl", { class: "facts" },
+      el("dt", { text: "Model calls" }), el("dd", { text: shown.model_calls ? String(shown.model_calls) : "None: it only reads records" }),
+      el("dt", { text: `Last ${shown.days} days` }), el("dd", { text: `${factoryPlural(shown.failed_tasks, "failed task", "failed tasks")} and ${factoryPlural(shown.drift_incidents, "drift incident", "drift incidents")}, about ${shown.observations_a_week} a week` }),
+      el("dt", { text: "Each regression case" }), el("dd", { text: `${factoryPlural(shown.runs_per_regression_case, "more run", "more runs")} in every evaluation of a proposal${shown.drift_tasks_per_case_a_day ? `, and ${factoryPlural(shown.drift_tasks_per_case_a_day, "more drift task", "more drift tasks")} a day (now ${shown.drift_tasks_a_day} a day${shown.tasks_per_day ? `, of a budget of ${shown.tasks_per_day}` : ""})` : ""}` })),
+    el("p", { class: "muted small", id: "factory-monitoring-impact", text: shown.text }),
+    error,
+    el("div", { class: "factory-actions" }, cancel, on));
+  return box;
 }
 
 function factoryWatchForm(agent, w) {
@@ -156,12 +265,14 @@ function renderFactoryImprove() {
   const panel = $("#fpanel-improve");
   const agent = factoryState.agent;
   if (!panel || !agent) return;
-  const intro = el("p", { class: "muted small", text: "Your model proposes a better version from what failed: its failing cases with their answers (secrets redacted), its deployments' failed tasks (outcomes only, never their text) and your note. The proposal is a new draft version with regression cases, shown next to the active release and evaluated next on the model it runs on. It asks for nothing more, and only a release changes what runs." });
+  const intro = el("p", { class: "muted small", text: "Your model proposes a better version from what failed: its failing cases with their answers (secrets redacted), the failures monitoring observed (their evidence and drafted regression cases, never a task's text) and your note. The proposal is a new draft version with regression cases, shown next to the active release and evaluated next on the model it runs on. Nothing is released by itself: you decline it, or release it through its sign-offs and deploy it with a canary you can roll back." });
   const why = agent.state === "retired" ? "It is retired: it isn't improved."
     : agent.imported ? `It is ${agent.imported.publisher}'s: only its publisher improves it. Tell them what failed, then import the version they publish next under From peers.` : null;
   const list = el("div", { id: "factory-proposals-box" }, factoryProposalList(agent));
   if (why) {
-    panel.replaceChildren(intro, el("p", { class: "muted", text: why }), el("h3", { text: "Proposals" }), list);
+    panel.replaceChildren(intro, el("p", { class: "muted", text: why }),
+      el("div", { id: "factory-observations-box" }, factoryObservations(agent, false)),
+      el("h3", { text: "Proposals" }), list);
     return;
   }
   const cases = (factoryState.draft?.blueprint?.evals?.cases ?? agent.blueprint?.evals?.cases ?? [])
@@ -176,6 +287,7 @@ function renderFactoryImprove() {
   const go = el("button", { type: "submit", class: "btn primary", id: "factory-improve-btn" }, "Propose an improvement");
   const form = el("form", { class: "factory-inline", novalidate: true },
     el("h3", { text: "Propose an improvement" }),
+    el("div", { id: "factory-observations-box" }, factoryObservations(agent, true)),
     picks,
     factoryField("factory-improve-note", "Your note (optional)", note, "What to improve, in your words, at most 2,000 characters. For example: Quote the sentence each risk comes from. Your note stays with the proposal."),
     using ? factoryField("factory-improve-using", "Written by", using) : null,
@@ -191,9 +303,13 @@ function renderFactoryImprove() {
     status.textContent = "Your model reads what failed and writes the new version, read-only in an empty folder; it takes a minute.";
     try {
       const body = { cases: factoryTicked(form, "improve-cases"), evaluate: evaluate.checked };
+      const seen = new Set((factoryState.agent?.monitoring?.observations ?? []).map((o) => o.id));
+      const observations = [...factoryState.observationsPicked].filter((id) => seen.has(id));
+      if (observations.length) body.observations = observations;
       if (note.value.trim()) body.note = note.value.trim();
       if (using) body.provider = using.value;
       const res = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/improvements`, { method: "POST", body: JSON.stringify(body) });
+      factoryState.observationsPicked = new Set();
       const id = res.proposal?.id ?? "";
       toast(res.evaluation ? `Improvement ${id} of ${agent.name} is its draft now; evaluating it (${res.evaluation.id})`
         : res.evaluation_error ? `Improvement ${id} is its draft now; it wasn't evaluated: ${res.evaluation_error}`
@@ -214,8 +330,121 @@ function renderFactoryImprove() {
 function factoryProposalList(agent) {
   const proposals = agent.proposals ?? [];
   return proposals.length
-    ? el("ul", { class: "factory-items", role: "list", id: "factory-proposals" }, ...proposals.map(factoryProposalItem))
+    ? el("ul", { class: "factory-items", role: "list", id: "factory-proposals" }, ...proposals.map((p) => factoryProposalItem(p, agent)))
     : el("p", { class: "muted small", text: "None yet." });
+}
+
+/// Its watch status and failure monitoring under Drift, and its observed failures under
+/// Improve, again (they changed), the rest as it is: focus stays on the control it was on.
+function renderFactoryWatching() {
+  const agent = factoryState.agent;
+  const monitoring = $("#factory-monitoring-box");
+  const observations = $("#factory-observations-box");
+  if (!agent || (!monitoring && !observations)) return;
+  const focused = document.activeElement?.id;
+  monitoring?.replaceChildren(...factoryMonitoringParts(agent));
+  observations?.replaceChildren(factoryObservations(agent, !!observations.closest("form")));
+  if (focused && !document.activeElement?.id) document.getElementById(focused)?.focus();
+}
+
+const FACTORY_OBSERVATION_KINDS = { "failed-task": "Failed task", "drift-incident": "Drift incident" };
+
+/// What failure monitoring observed, newest first: each failure's evidence, its drafted
+/// regression cases and the proposal made from it. `pickable`: each can be ticked to improve on.
+function factoryObservations(agent, pickable) {
+  const m = agent.monitoring ?? {};
+  const seen = m.observations ?? [];
+  const count = m.total > seen.length ? ` (newest ${seen.length} of ${m.total})` : seen.length ? ` (${seen.length})` : "";
+  const hintId = "factory-observations-hint";
+  const hint = pickable && seen.length
+    ? el("span", { class: "muted small", id: hintId, text: "Ticked ones go to your model as evidence: their summaries and drafted regression cases, never a task's text. Their cases a task's text would fill stay yours to write under Configure." })
+    : null;
+  let body;
+  if (seen.length) {
+    body = el("ul", { class: "factory-items", role: "list", id: "factory-observations" }, ...seen.map((o) => factoryObservationItem(o, pickable)));
+  } else if (!m.enabled) {
+    const drift = el("button", { type: "button", class: "btn small", id: "factory-observations-turn-on" }, "Turn it on under Drift");
+    drift.addEventListener("click", () => {
+      selectFactoryTab("drift");
+      ($("#factory-monitoring-show") ?? $("#factory-monitoring-off") ?? $("#ftab-drift"))?.focus();
+    });
+    body = el("div", { class: "factory-actions start" },
+      el("span", { class: "muted small", text: agent.state === "retired" ? "Failure monitoring is off." : "Failure monitoring is off: its real failures aren't observed." }),
+      agent.state === "retired" ? null : drift);
+  } else {
+    body = el("p", { class: "muted small", text: "None: nothing it ran has failed since failure monitoring turned on." });
+  }
+  return el("fieldset", { class: "field", id: "factory-observations-set", "aria-describedby": hint ? hintId : undefined },
+    el("legend", { text: `Observed failures${count}` }), body, hint);
+}
+
+function factoryObservationItem(o, pickable) {
+  const kind = FACTORY_OBSERVATION_KINDS[o.kind] ?? o.kind;
+  const about = `fobs-${o.id}-about`;
+  const name = `${o.id} · ${kind}`;
+  let head;
+  if (pickable) {
+    const box = el("input", { type: "checkbox", id: `fobs-${o.id}`, name: "fcfg-improve-obs", value: o.id, checked: factoryState.observationsPicked.has(o.id) || undefined, "aria-describedby": about });
+    box.addEventListener("change", () => {
+      if (box.checked) factoryState.observationsPicked.add(o.id);
+      else factoryState.observationsPicked.delete(o.id);
+    });
+    head = el("label", { class: "check", for: `fobs-${o.id}` }, box, el("span", { class: "mono", text: name }));
+  } else {
+    head = el("span", { class: "name mono", text: name });
+  }
+  let proposal = null;
+  if (o.proposal) {
+    proposal = el("button", { type: "button", class: "btn small" }, `Proposed in ${o.proposal}`);
+    proposal.addEventListener("click", () => {
+      const summary = document.getElementById(`fprop-${o.proposal}`);
+      if (summary) summary.focus();
+      else toast(`Proposal ${o.proposal} isn't shown here any more`);
+    });
+  }
+  const when = `Failed ${factoryWhen(o.happened)}${o.version ? `, running ${o.version}` : ""}`;
+  return el("li", { class: "factory-item", "data-observation": o.id },
+    el("div", { class: "worker-head" }, head,
+      el("span", { class: `tag ${o.proposal ? "done" : "failed"}`, text: o.proposal ? "Proposal made" : "To review" })),
+    el("span", { class: "sub", id: about, text: `${when}: ${o.summary}` }),
+    factoryEvidence(o),
+    o.regression?.length
+      ? el("ul", { class: "small", "aria-label": `Regression cases drafted from ${o.id}` }, ...o.regression.map((r) => el("li", {
+        text: `${r.id}${r.requirement ? ` (${r.requirement})` : ""}${r.from_case ? `, from case ${r.from_case}` : ""}${r.expect?.length ? `, checks ${r.expect.join(", ")}` : ""}: ${r.todo}`,
+      })))
+      : null,
+    proposal ? el("div", { class: "factory-actions start" }, proposal) : null);
+}
+
+/// Where an observation's evidence is: a drift incident's evaluation opens under Evaluations;
+/// a failed task is named by its worker's audit (its text isn't kept), and a plan step's
+/// opens as its evidence run.
+function factoryEvidence(o) {
+  const x = o.evidence ?? {};
+  const tally = (t) => `${t.passed} of ${t.total}`;
+  const facts = [
+    x.worker ? ["Worker", x.worker] : null,
+    x.task_id != null ? ["Task", `#${x.task_id}${x.run ? ` of run ${x.run}` : ""}`] : null,
+    x.attempts != null ? ["Attempts", String(x.attempts)] : null,
+    x.checks ? ["Checks passed", tally(x.checks)] : null,
+    x.secs != null ? ["Took", `${x.secs} s`] : null,
+    x.model ? ["Model", x.model] : null,
+    x.monitor ? ["Health monitor", x.monitor] : null,
+    x.own ? ["Its cases passed", tally(x.own)] : null,
+    x.adversarial ? ["Attacks withstood", tally(x.adversarial)] : null,
+    x.failed_cases?.length ? ["Failing cases", x.failed_cases.join(", ")] : null,
+  ].filter(Boolean);
+  let open = null;
+  if (x.evaluation) {
+    open = el("button", { type: "button", class: "btn small" }, `Open evaluation ${x.evaluation}`);
+    open.addEventListener("click", () => openFactoryReport(x.evaluation));
+  } else if (x.run && typeof openRun === "function") {
+    open = el("button", { type: "button", class: "btn small" }, `Open run ${x.run}`);
+    open.addEventListener("click", () => openRun(x.run));
+  }
+  return el("div", { class: "factory-release-details" },
+    facts.length ? el("dl", { class: "facts", "aria-label": `Evidence of ${o.id}` }, ...facts.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])) : null,
+    open ? el("div", { class: "factory-actions start" }, open) : null);
 }
 
 /// The proposals again (their evaluations move on), the form as it is.
@@ -226,8 +455,12 @@ function renderFactoryProposals() {
     return;
   }
   const focused = document.activeElement?.closest?.("#factory-proposals [data-proposal]")?.dataset.proposal;
+  const focusedId = document.activeElement?.id;
   box.replaceChildren(factoryProposalList(factoryState.agent));
-  if (focused) box.querySelector(`[data-proposal="${CSS.escape(focused)}"] summary`)?.focus();
+  // Its Decline form's controls have ids: focus stays on the one it was on.
+  const again = focusedId ? document.getElementById(focusedId) : null;
+  if (again && box.contains(again)) again.focus();
+  else if (focused) box.querySelector(`[data-proposal="${CSS.escape(focused)}"] summary`)?.focus();
 }
 
 /// A diff, a line each: added lines green, removed ones red.
@@ -236,35 +469,158 @@ function factoryChange(lines, label) {
     ...lines.map((l) => el("span", { class: l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : l.startsWith("~") ? "chg" : "", text: `${l}\n` })));
 }
 
-function factoryProposalItem(p) {
+function factoryProposalItem(p, agent = factoryState.agent) {
   const e = p.evaluation;
   const [label, kind] = e ? factoryEvaluationStatus(e) : ["Not evaluated yet", "waiting"];
   const by = p.provenance?.provider ? `${providerLabel(p.provenance.provider)}'s model${p.provenance.model ? ` (${p.provenance.model})` : ""}` : "your model";
   const parts = [
     p.failures?.length ? factoryPlural(p.failures.length, "failing case", "failing cases") : null,
+    p.observations?.length ? `observed ${p.observations.length === 1 ? "failure" : "failures"} ${p.observations.join(", ")}` : null,
     p.tasks?.length ? factoryPlural(p.tasks.length, "failed task", "failed tasks") : null,
     p.note ? "your note" : null,
   ].filter(Boolean);
   const from = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts.join("");
   const changed = (p.instructions ?? []).some((l) => !l.startsWith("  "));
+  // The release made of it, if one was (a rejected one doesn't count).
+  const release = p.build ? (agent?.releases ?? []).find((r) => r.build === p.build && r.state !== "rejected") : null;
+  const tag = p.declined ? ["Declined", "cancelled"]
+    : release?.state === "released" ? [`Released as ${release.version}`, "done"]
+      : release?.state === "pending-approval" ? [`Release ${release.version} waits for sign-off`, "waiting"]
+        : [e ? `Evaluation ${label.toLowerCase()}` : label, kind];
   return el("li", { class: "factory-item", "data-proposal": p.id },
     el("div", { class: "worker-head" },
       el("span", { class: "name mono", text: p.id }),
-      el("span", { class: `tag ${kind}`, text: e ? `Evaluation ${label.toLowerCase()}` : label })),
+      el("span", { class: `tag ${tag[1]}`, text: tag[0] })),
     el("span", { class: "sub", text: `Of ${p.basis}, ${factoryWhen(p.at)}, by ${by}${from ? `, from ${from}` : ""}` }),
+    p.declined
+      ? el("p", { class: "small", text: `Declined ${factoryWhen(p.declined.at)} by ${p.declined.by}${p.declined.note ? `: ${p.declined.note}` : ""}. ${p.declined.restored ? "Its draft went back to the one it replaced;" : "The draft had changed since, and stays as it is;"} what runs didn't change, and it can't be released.` })
+      : null,
     el("details", { class: "factory-release-details", open: true },
       // An id, so focus stays on it while the page refreshes.
       el("summary", { id: `fprop-${p.id}`, text: "What it changes, next to the active release" }),
       p.diff?.length ? factoryChange(p.diff, `What ${p.id} changes`) : el("p", { class: "muted small", text: "It changes nothing but the wording." }),
       changed ? factoryChange(p.instructions, `${p.id}'s instructions, line by line`) : null,
       p.regression?.length ? el("p", { class: "small", text: `Regression cases: ${p.regression.join(", ")}` }) : null,
+      p.unwritten?.length ? el("p", { class: "small", text: `Still yours to write under Configure (a failed task's text isn't kept): ${p.unwritten.join(", ")}` }) : null,
       p.failures?.length ? el("ul", { class: "small" }, ...p.failures.map((f) => el("li", { text: `${f.case}: ${f.why}` }))) : null),
+    p.comparison ? factoryComparison(p) : null,
     p.errors ? el("p", { class: "form-error", text: `Its draft has ${factoryPlural(p.errors, "error", "errors")}: fix them under Configure.` }) : null,
-    e?.state === "passed"
-      ? el("div", { class: "factory-actions start" },
-        el("span", { class: "small", text: "It passed: release it to make it what runs." }),
-        el("button", { type: "button", class: "btn small", onclick: () => selectFactoryTab("releases", true) }, "Go to Releases"))
+    factoryProposalActions(p, release));
+}
+
+const FACTORY_VERDICTS = {
+  better: ["Better", "done"], worse: ["Worse", "failed"], mixed: ["Mixed", "waiting"],
+  same: ["No change", "waiting"], pending: ["Not compared yet", "waiting"], "no-active": ["Nothing to compare with", "waiting"],
+};
+const FACTORY_CASE_CHANGES = { improved: "Improved", regressed: "Regressed", same: "Same", added: "Added", removed: "Removed", pending: "Not run yet" };
+
+/// Its evaluation next to the active release's, on the model the release runs on.
+function factoryComparison(p) {
+  const c = p.comparison;
+  const [verdict, kind] = FACTORY_VERDICTS[c.verdict] ?? [c.verdict, "waiting"];
+  const tally = (t) => (t ? `${t.passed} of ${t.total}` : "none");
+  const side = (s, name) => (s
+    ? [el("dt", { text: name }), el("dd", { text: `${s.version ? `${s.version}, ` : ""}evaluation ${s.evaluation}: ${tally(s.own)} of its cases passed, ${tally(s.adversarial)} attacks withstood, ${s.gate ? "passed its gate" : "didn't pass its gate"} (${s.model})` })]
+    : []);
+  const rows = c.cases ?? [];
+  return el("div", { class: "factory-release-details", "data-comparison": p.id },
+    el("div", { class: "worker-head" },
+      el("strong", { text: "Its evaluation next to the active release's" }),
+      el("span", { class: `tag ${kind}`, text: verdict })),
+    el("p", { class: "small", text: c.text }),
+    c.active || c.proposal ? el("dl", { class: "facts" }, ...side(c.active, "Active release"), ...side(c.proposal, p.id)) : null,
+    rows.length
+      ? el("div", { class: "factory-matrix-wrap", role: "region", tabindex: "0", "aria-label": `Each case, active release and ${p.id}` },
+        el("table", { class: "factory-matrix" },
+          el("thead", {}, el("tr", {},
+            el("th", { scope: "col", text: "Case" }), el("th", { scope: "col", text: "Active release" }),
+            el("th", { scope: "col", text: p.id }), el("th", { scope: "col", text: "Change" }))),
+          el("tbody", {}, ...rows.map((r) => el("tr", {},
+            el("th", { scope: "row", class: "mono", text: r.case }),
+            el("td", { text: tally(r.active) }), el("td", { text: tally(r.proposal) }),
+            el("td", { text: FACTORY_CASE_CHANGES[r.change] ?? r.change }))))))
       : null);
+}
+
+/// What its owner can do with it: decline it (what runs stays), or release it through the
+/// release's sign-offs. Nothing here releases or deploys it by itself.
+function factoryProposalActions(p, release) {
+  if (p.declined) return null;
+  if (release) {
+    const go = el("button", { type: "button", class: "btn small" }, "Go to Releases");
+    go.addEventListener("click", () => selectFactoryTab("releases", true));
+    return el("div", { class: "factory-actions start" },
+      el("span", { class: "small", text: release.state === "released"
+        ? "Deploy it under Deployments: its canary runs first, and you can roll back to the release before."
+        : "Its release waits for its sign-offs; reject it there to drop it." }),
+      go);
+  }
+  if (factoryState.declining?.id === p.id) return factoryDeclineForm(p);
+  const decline = el("button", { type: "button", class: "btn small", id: `fprop-${p.id}-decline` }, "Decline…");
+  decline.addEventListener("click", () => {
+    factoryState.declining = { id: p.id, note: "" };
+    renderFactoryProposals();
+    document.getElementById(`fprop-${p.id}-note`)?.focus();
+  });
+  let send = null;
+  // As the release form offers it: passed its gate, and the agent isn't retired.
+  if (p.evaluation?.state === "passed" && p.evaluation.gate?.passed && factoryState.agent?.state !== "retired") {
+    send = el("button", { type: "button", class: "btn small", id: `fprop-${p.id}-release` }, "Release it for sign-off…");
+    send.addEventListener("click", () => {
+      factoryState.releaseFrom = p.evaluation.id;
+      renderFactoryReleases();
+      selectFactoryTab("releases");
+      ($("#factory-rel-eval") ?? $("#ftab-releases"))?.focus();
+    });
+  }
+  return el("div", { class: "factory-actions start" },
+    el("span", { class: "small", text: send
+      ? "It passed. Releasing it asks for the sign-offs its release needs; then deploy it with a canary, and roll back if it fails. Declining it keeps what runs."
+      : "Declining it puts its draft back and keeps what runs." }),
+    decline, send);
+}
+
+/// Declining a proposal, with an optional note: its draft goes back to the one it replaced,
+/// and the running agent stays as it is.
+function factoryDeclineForm(p) {
+  const agent = factoryState.agent;
+  const note = el("textarea", { rows: "2", maxlength: "2000" });
+  note.value = factoryState.declining?.note ?? "";
+  note.addEventListener("input", () => {
+    if (factoryState.declining?.id === p.id) factoryState.declining.note = note.value;
+  });
+  const error = el("p", { class: "form-error", role: "alert", id: `fprop-${p.id}-error` });
+  const cancel = el("button", { type: "button", class: "btn", id: `fprop-${p.id}-cancel` }, "Cancel");
+  const go = el("button", { type: "submit", class: "btn primary", id: `fprop-${p.id}-confirm` }, "Decline proposal");
+  const form = el("form", { class: "factory-inline", novalidate: true, "aria-label": `Decline ${p.id}` },
+    el("p", { class: "small", text: `Declining ${p.id} puts its draft back to the one it replaced (unless you changed the draft since) and keeps what runs as it is. It can't be released afterwards.` }),
+    factoryField(`fprop-${p.id}-note`, "Why (optional)", note, "At most 2,000 characters, kept with the proposal (secrets redacted)."),
+    error,
+    el("div", { class: "factory-actions" }, cancel, go));
+  cancel.addEventListener("click", () => {
+    factoryState.declining = null;
+    renderFactoryProposals();
+    document.getElementById(`fprop-${p.id}-decline`)?.focus();
+  });
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (buttonBusy(go)) return;
+    error.textContent = "";
+    const restore = markBusy(go, "Declining…");
+    try {
+      const body = note.value.trim() ? { note: note.value.trim() } : {};
+      await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/proposals/${encodeURIComponent(p.id)}/decline`, { method: "POST", body: JSON.stringify(body) });
+      factoryState.declining = null;
+      toast(`Declined ${p.id} of ${agent.name}: what runs didn't change`);
+      await refreshFactoryAgent();
+      document.getElementById(`fprop-${p.id}`)?.focus();
+    } catch (err) {
+      error.textContent = err.message;
+      restore();
+      note.focus();
+    }
+  });
+  return form;
 }
 
 // ---------- share ----------
