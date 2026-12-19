@@ -106,7 +106,13 @@ fix @alice:app verify=test Keep the empty lines in a step's text
 **A review told to change nothing.** A model step whose words tell it to change nothing
 (*change nothing*, *make no changes*, *report-only*, *do not modify any file*; not *change
 nothing else*) and that applies other model steps' work (`apply=`) only reports what it
-finds. When its checks (`verify=`) fail on that work, the plan doesn't end there: the steps
+finds. Only an unconditional instruction to the step counts (#3179): not one kept to some
+files (*change nothing under `.proofkin/`*, *change nothing in docs/*, *make no changes to
+any file under src/*), one for a single case (*if no page describes it, change nothing*, or
+after *unless* or *when*), or what something else does (*without it, the action changes
+nothing*, *it changes nothing*). *This step changes nothing*, *you must change nothing*,
+*change nothing at all* and *report each finding, if any, and change nothing* count. When its
+checks (`verify=`) fail on that work, the plan doesn't end there: the steps
 whose work it applied are done again from their work, told what the review found and the
 end of each failing check's output, then the review runs again on the new work (#2531). Its
 card says, for example, **reviews again once impl is fixed with what it found (fix round 1

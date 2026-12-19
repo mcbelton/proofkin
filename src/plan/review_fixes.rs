@@ -15,31 +15,105 @@ use crate::knowledge::union_labels;
 /// The most rounds of fixes a review that changes nothing sends the work it reviews back for.
 pub const FIX_ROUNDS: u32 = 2;
 
+/// How a step's text says it changes no file (#3179).
+#[derive(Clone, Copy, PartialEq)]
+enum Said {
+    /// An instruction to the step ("change nothing"): it counts at the start of a sentence or
+    /// clause.
+    Told,
+    /// What a step does ("changes nothing"): it counts only when the step is its subject
+    /// ("this step changes nothing"), not when something else is ("the action changes
+    /// nothing").
+    Does,
+    /// What kind of step it is ("a report-only review").
+    Is,
+}
+
 /// What a step's text says to tell its model to change no file.
-const CHANGES_NOTHING: [&str; 12] = [
-    "change nothing",
-    "changes nothing",
-    "change no file",
-    "changes no file",
-    "make no change",
-    "makes no change",
-    "report-only",
-    "read-only review",
-    "do not change any file",
-    "don't change any file",
-    "do not modify any file",
-    "don't modify any file",
+const CHANGES_NOTHING: [(&str, Said); 12] = [
+    ("change nothing", Said::Told),
+    ("changes nothing", Said::Does),
+    ("change no file", Said::Told),
+    ("changes no file", Said::Does),
+    ("make no change", Said::Told),
+    ("makes no change", Said::Does),
+    ("report-only", Said::Is),
+    ("read-only review", Said::Is),
+    ("do not change any file", Said::Told),
+    ("don't change any file", Said::Told),
+    ("do not modify any file", Said::Told),
+    ("don't modify any file", Said::Told),
 ];
 
 /// Words after [`CHANGES_NOTHING`] that let the step change some files after all ("change
 /// nothing else", "change nothing but the docs").
 const BUT: [&str; 5] = ["else", "but", "except", "other", "outside"];
 
+/// Words after [`CHANGES_NOTHING`] that scope it to some files, so the step may change others
+/// ("change nothing under `.proofkin/`", "change nothing in docs/").
+const SCOPE: [&str; 9] = [
+    "under", "in", "inside", "within", "below", "beneath", "at", "on", "to",
+];
+
+/// The [`SCOPE`] words that narrow an every-file scope again: "make no changes to any file
+/// under `.proofkin/`".
+const NARROW: [&str; 6] = ["under", "in", "inside", "within", "below", "beneath"];
+
+/// What can follow a [`SCOPE`] word and still mean every file: "change nothing at all", "make
+/// no changes to any file", "change nothing in the repository".
+const EVERY_FILE: [&str; 18] = [
+    "all",
+    "any",
+    "every",
+    "this step",
+    "this task",
+    "this review",
+    "this repo",
+    "this branch",
+    "this pull request",
+    "the repo",
+    "the branch",
+    "the pull request",
+    "the files",
+    "the workspace",
+    "your workspace",
+    "the code",
+    "the work",
+    "the change",
+];
+
+/// Words that make a clause a condition: "if no page describes it, change nothing" changes
+/// nothing in that one case only.
+const IF: [&str; 4] = ["if", "unless", "when", "whenever"];
+
+/// Words that can come right before an instruction at a clause's start ("review it and change
+/// nothing").
+const LEADS: [&str; 6] = ["and", "then", "but", "so", "please", "just"];
+
+/// The [`LEADS`] that start a main clause again after a condition: "report each finding, if
+/// any, and change nothing".
+const MAIN: [&str; 3] = ["and", "but", "so"];
+
+/// Words naming the step as the subject of what it does ("this step changes nothing").
+const THE_STEP: [&str; 3] = ["step", "review", "task"];
+
+/// Words that can come before [`THE_STEP`] ("this step", "your review").
+const DETERMINERS: [&str; 3] = ["this", "the", "your"];
+
+/// Words between a subject and what it is told or does: "you must change nothing", "this step
+/// only changes nothing".
+const MODALS: [&str; 8] = [
+    "must", "should", "shall", "will", "only", "also", "still", "itself",
+];
+
 /// The longest end of one failing check's output a fix round is told, in characters.
 const CHECK_OUTPUT_CHARS: usize = 3_000;
 
 /// Whether `step` is a model step whose own words tell it to change nothing: a review that
-/// only reports what it finds.
+/// only reports what it finds. Only an unconditional instruction to the step counts (#3179):
+/// not one scoped to some files ("change nothing under `.proofkin/`"), one for a single case
+/// ("if no page describes it, change nothing"), or what something else does ("without it, the
+/// action changes nothing").
 pub(crate) fn changes_nothing(step: &Step) -> bool {
     if !step.runs_model() {
         return false;
@@ -50,13 +124,153 @@ pub(crate) fn changes_nothing(step: &Step) -> bool {
         &step.brief
     };
     let text = own.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'");
-    CHANGES_NOTHING.iter().any(|said| {
-        text.match_indices(said).any(|(at, _)| {
-            let after = text[at + said.len()..].trim_start_matches('s');
-            let next = after.split_whitespace().next().unwrap_or_default();
-            !BUT.iter().any(|but| next.starts_with(but))
-        })
+    CHANGES_NOTHING.iter().any(|&(said, how)| {
+        text.match_indices(said)
+            .any(|(at, _)| says_change_nothing(&text, at, said.len(), how))
     })
+}
+
+/// Whether the phrase at `at`, `len` bytes long, in `text` tells its step to change nothing.
+fn says_change_nothing(text: &str, at: usize, len: usize, how: Said) -> bool {
+    if text[..at].ends_with(|c: char| c.is_alphanumeric()) {
+        return false;
+    }
+    let after = text[at + len..].trim_start_matches('s');
+    let word = after.split_whitespace().next().unwrap_or_default();
+    let bare = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+    if BUT.iter().any(|but| word.starts_with(but)) || IF.contains(&bare) {
+        return false;
+    }
+    if how != Said::Is && scoped(after) {
+        return false;
+    }
+    if conditional(since(text, at, ".;!?")) {
+        return false;
+    }
+    let clause: Vec<&str> = words(since(text, at, ".;:,!?")).collect();
+    match how {
+        Said::Is => true,
+        Said::Told => {
+            let tail = clause
+                .rsplit(|w| LEADS.contains(w))
+                .next()
+                .unwrap_or_default();
+            let subject = without_modals(tail);
+            subject.is_empty() || subject == ["you"] || the_step(subject, false)
+        }
+        Said::Does => {
+            let start = clause.iter().position(|w| !LEADS.contains(w));
+            let subject = start.map_or(&[][..], |start| &clause[start..]);
+            if subject
+                .iter()
+                .any(|w| IF.contains(w) || ["that", "whether"].contains(w))
+            {
+                return false;
+            }
+            let first = subject
+                .split(|w| LEADS.contains(w))
+                .next()
+                .unwrap_or_default();
+            subject.is_empty() || the_step(first, first.len() < subject.len())
+        }
+    }
+}
+
+/// Whether `after`, the text after a phrase that says to change nothing, keeps it to some
+/// files: "under `.proofkin/`", "in docs/", "to any file under src/". Not "at all", "to any
+/// file" or "in the repository".
+fn scoped(after: &str) -> bool {
+    let mut clause = Vec::new();
+    for token in after.split_whitespace() {
+        clause.push(token);
+        if token.ends_with(['.', ';', ':', ',', '!', '?']) {
+            break;
+        }
+    }
+    let scope = |at: usize, words: &[&str]| {
+        clause
+            .get(at)
+            .is_some_and(|&w| words.contains(&w) && clause.len() > at + 1)
+    };
+    let every = |at: usize| {
+        let rest = clause[at..].join(" ");
+        EVERY_FILE
+            .iter()
+            .find(|every| rest.starts_with(*every))
+            .map(|every| every.split(' ').count())
+    };
+    if !scope(0, &SCOPE) {
+        return false;
+    }
+    let Some(long) = every(1) else {
+        return true;
+    };
+    (1 + long..(4 + long).min(clause.len())).any(|at| scope(at, &NARROW) && every(at + 1).is_none())
+}
+
+/// Whether the end of `sentence`, the text before a phrase since its sentence began, is under
+/// a condition: "if no page describes it, ", "and when it passes, ". A main clause after it
+/// ends it ("…, if any, and "), as does "if any" alone.
+fn conditional(sentence: &str) -> bool {
+    let mut under = false;
+    for part in sentence.split([',', ':']) {
+        let part: Vec<&str> = words(part).collect();
+        let first = part.iter().find(|w| !LEADS.contains(w));
+        if first.is_some_and(|w| IF.contains(w)) && part != ["if", "any"] {
+            under = true;
+        } else if part.first().is_some_and(|w| MAIN.contains(w)) {
+            under = false;
+        }
+    }
+    under
+}
+
+/// `words` without the [`MODALS`] at their end: "you must" is "you".
+fn without_modals<'w>(words: &'w [&'w str]) -> &'w [&'w str] {
+    let keep = words.len()
+        - words
+            .iter()
+            .rev()
+            .take_while(|w| MODALS.contains(w))
+            .count();
+    &words[..keep]
+}
+
+/// Whether `subject` names the step ("this step", "the review step", "your task"), with
+/// nothing after it but [`MODALS`], or anything when `more` follows it ("this step reads the
+/// diff and …").
+fn the_step(subject: &[&str], more: bool) -> bool {
+    let noun = match subject {
+        [first, rest @ ..] if DETERMINERS.contains(first) => rest,
+        _ => subject,
+    };
+    let Some(at) = noun.iter().take(2).position(|w| THE_STEP.contains(w)) else {
+        return false;
+    };
+    more || without_modals(&noun[at + 1..]).is_empty()
+}
+
+/// The part of `text` before `at` since the last of `ends` that ends a sentence or clause
+/// there: one followed by a space, or a line's end.
+fn since<'t>(text: &'t str, at: usize, ends: &str) -> &'t str {
+    let before = &text[..at];
+    let start = before
+        .char_indices()
+        .rev()
+        .find(|&(i, c)| {
+            let rest = &before[i + c.len_utf8()..];
+            c == '\n' || (ends.contains(c) && rest.starts_with(char::is_whitespace))
+        })
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    &before[start..]
+}
+
+/// The words of `clause`, without markup or punctuation, and leaving out list numbers.
+fn words(clause: &str) -> impl Iterator<Item = &str> {
+    clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+        .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Whether `step` only reports (#2615): a model step told to change nothing that starts from
@@ -324,6 +538,75 @@ mod tests {
         }
         let signoff = Plan::parse("ok approve @me Change nothing, just approve").unwrap();
         assert!(!changes_nothing(&signoff.steps[0]));
+    }
+
+    /// Issue #3179: a scoped exclusion, a description of something else, and a conditional
+    /// aren't an instruction to the step to change nothing; an unconditional one still is.
+    #[test]
+    fn only_an_unconditional_instruction_to_the_step_counts_as_changing_nothing() {
+        let says = |text: &str| {
+            let plan = Plan::parse(&format!("review @worker:app {text}")).unwrap();
+            changes_nothing(&plan.steps[0])
+        };
+        for some in [
+            "Change docs/x.md. Change nothing under `.proofkin/`.",
+            "Change docs/x.md and change nothing in docs/old/.",
+            "Each action requires an explicit confirmation; without it, the action changes nothing.",
+            "Fix the reader so a failed read changes nothing.",
+            "Change docs/x.md. If no page in docs/ describes it, change nothing and say so.",
+            "Change docs/x.md. Unless a page in docs/ describes it, change nothing and say so.",
+            "Change docs/x.md. When no page in docs/ describes it, change nothing and say so.",
+            "Fix what you find; otherwise change nothing.",
+            "Change docs/x.md, or change nothing if it already says so.",
+            "Fix what you find; change nothing within src/.",
+            "Fix what you find and make no changes to any file under `.proofkin/`.",
+            "Read the diff; it changes nothing.",
+            "The review fails when this step changes nothing.",
+            "Fix the docs. When the check already passes, change nothing.",
+            "Fix what you find, and if nothing is wrong, change nothing.",
+            "Change nothing else.",
+        ] {
+            assert!(!says(some), "{some}");
+        }
+        for nothing in [
+            "Review the change and report what you find; change nothing.",
+            "Review the change and change nothing at all.",
+            "Review it and make no changes to any file.",
+            "Review it and make no changes to any file in the repository.",
+            "Read the diff. This step changes nothing: report each finding.",
+            "This step reads the diff and changes nothing.",
+            "- Change nothing, and commit and push nothing.",
+            "Diagnose the failure and change no files.",
+            "Report what you find. If unsure, ask; change nothing.",
+            "Review the change. You must change nothing.",
+            "Report each finding, if any, and change nothing.",
+            "This is a report-only review in which you change nothing.",
+        ] {
+            assert!(says(nothing), "{nothing}");
+        }
+    }
+
+    /// A review that applies work and fixes what it finds, kept out of `.proofkin/` (#3179).
+    const FIXING: &str = "impl @worker:app create feature.txt\n\
+        review after impl @worker:app apply=impl verify=clippy Review the whole change and fix \
+        what you find; change nothing under `.proofkin/`.";
+
+    #[test]
+    fn a_fixing_review_kept_out_of_a_folder_gets_no_change_nothing_note() {
+        let plan = Plan::parse(FIXING).unwrap();
+        assert!(plan.steps[1].checks == ["clippy"] && plan.steps[1].apply == ["impl"]);
+        assert!(plan_notes(&plan).is_empty());
+    }
+
+    #[test]
+    fn a_fixing_review_kept_out_of_a_folder_fixes_its_own_failed_checks() {
+        let plan = Plan::parse(FIXING).unwrap();
+        let states: BTreeMap<String, StepState> = [("impl".to_owned(), done("the patch"))].into();
+        let failed = failed_with(vec![check("clippy", false, "error")]);
+        assert!(fix_round(&plan, &plan.steps[1], &failed, &states).is_none());
+        // The same review told to change nothing sends the work back.
+        let reporting = Plan::parse(&FIXING.replace(" under `.proofkin/`", "")).unwrap();
+        assert!(fix_round(&reporting, &reporting.steps[1], &failed, &states).is_some());
     }
 
     #[test]

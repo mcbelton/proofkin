@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "CHANGES-NOTHING-ONLY-WHEN-TOLD",
+      "area": "plans",
+      "claim": "A step counts as told to change nothing (for the plan check's review-changes-nothing note, a review's fix rounds, report-only steps and the Tasks card's changes_nothing flag) only by an unconditional instruction to the step: change nothing at a sentence or clause start (after . ; : , and or then, or after you must), or changes nothing with the step as its subject (this step changes nothing). Not by a scoped exclusion (change nothing under `.proofkin/`, in docs/, within src/, make no changes to any file under `.proofkin/`), a conditional clause (if, unless or when ..., change nothing), change nothing else, or something else that changes nothing (without it, the action changes nothing; it changes nothing). A condition ends at a semicolon or a following main clause: report each finding, if any, and change nothing still counts. A fixing review that says change nothing under `.proofkin/` gets no review-changes-nothing note and fixes its own failed checks instead of sending them back.",
+      "tests": [
+        "lib::plan::review_fixes::only_an_unconditional_instruction_to_the_step_counts_as_changing_nothing",
+        "lib::plan::review_fixes::a_fixing_review_kept_out_of_a_folder_gets_no_change_nothing_note",
+        "lib::plan::review_fixes::a_fixing_review_kept_out_of_a_folder_fixes_its_own_failed_checks"
+      ]
+    }
+  ]
+}
