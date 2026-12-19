@@ -20,7 +20,7 @@ use crate::factory::report::{EvalState, Evaluation};
 use crate::factory::routing::Route;
 use crate::factory::runner::{self, Judges, Request, Runner};
 use crate::factory::store::{Draft, FactoryStore, Lifecycle, Provenance, now};
-use crate::factory::{capabilities, draft, improve, templates};
+use crate::factory::{capabilities, draft, improve, reuse, templates};
 use crate::llm::{Executor, ExecutorConfig, Provider, SdkExecutor};
 
 fn status(code: StatusCode, message: impl ToString) -> ApiError {
@@ -99,6 +99,9 @@ pub(super) struct NewDraft {
     /// The provider whose model writes it (default: the first the profile is signed in to).
     #[serde(default)]
     pub provider: Option<Provider>,
+    /// Draft it even when an agent here already fits its goal: a variant made on purpose.
+    #[serde(default)]
+    pub variant: bool,
 }
 
 pub(super) async fn create_draft(
@@ -106,8 +109,42 @@ pub(super) async fn create_draft(
     Json(body): Json<NewDraft>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let by = owner(&s);
-    let draft = new_draft(&s, body, &by).await?;
-    Ok((StatusCode::CREATED, Json(draft)))
+    let (code, answer) = new_draft(&s, body, &by).await?;
+    Ok((code, Json(answer)))
+}
+
+/// What a goal asks of an agent, to find the agents that already fit it.
+#[derive(Debug, Deserialize)]
+pub(super) struct MatchAsk {
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub needs: Vec<String>,
+}
+
+/// The matches `found`, as the contract shows them, with the offer to make the owner.
+fn matches_json(found: &reuse::Found) -> Value {
+    let mut value = serde_json::to_value(found).unwrap_or_default();
+    value["offer"] = json!(found.offer());
+    value
+}
+
+/// The owner's identity key, which signs the releases and reports a match must have here.
+fn owner_id(s: &Shared) -> String {
+    s.agent.id().to_string()
+}
+
+/// `POST /api/factory/matches`: the factory's agents that fit a goal, best first, with the
+/// one to reuse when exactly one fits it wholly (#3046).
+pub(super) async fn match_agents(
+    State(s): State<AppState>,
+    Json(body): Json<MatchAsk>,
+) -> Result<Json<Value>, ApiError> {
+    let goal =
+        reuse::Goal::new(&body.goal, &body.needs).map_err(|e| bad_request(format!("{e:#}")))?;
+    let store = FactoryStore::of(&s.profile_now());
+    let found = reuse::find(&store, &owner_id(&s), &goal).map_err(internal)?;
+    Ok(Json(matches_json(&found)))
 }
 
 /// An executor that runs `provider`: the agent's, when it serves it, else one started for
@@ -133,8 +170,14 @@ pub(super) async fn executor_for(
     Ok((started.clone(), Some(started)))
 }
 
-/// Makes draft `body` asks for; `by` made it.
-pub(super) async fn new_draft(s: &Shared, body: NewDraft, by: &str) -> Result<Value, ApiError> {
+/// Makes draft `body` asks for; `by` made it: `201 Created` with the draft. Unless it is a
+/// variant made on purpose, the agents that already fit its goal come first: `200 OK` with
+/// them and the offer, and no draft (#3046).
+pub(super) async fn new_draft(
+    s: &Shared,
+    body: NewDraft,
+    by: &str,
+) -> Result<(StatusCode, Value), ApiError> {
     let profile = s.profile_now();
     let catalog = Catalog::of(&profile).map_err(internal)?;
     let template = body
@@ -160,20 +203,35 @@ pub(super) async fn new_draft(s: &Shared, body: NewDraft, by: &str) -> Result<Va
             bad_request(problem.message)
         });
     }
-    let (draft, what) = match body.description {
+    let description = match body.description.as_deref().map(str::trim) {
+        Some("") => {
+            return Err(bad_request(
+                "the description is empty: say what the agent should do",
+            ));
+        }
+        Some(d) if d.chars().count() > draft::MAX_DESCRIPTION => {
+            return Err(bad_request(format!(
+                "the description is over {} characters: say it in fewer words",
+                draft::MAX_DESCRIPTION
+            )));
+        }
+        d => d,
+    };
+    if description.is_none() && template.is_none() {
+        return Err(bad_request(
+            "describe what the agent should do, or start from a template",
+        ));
+    }
+    let store = FactoryStore::of(&profile);
+    let goal = reuse::goal_of_draft(template, description);
+    let id = || Ok(owner_id(s));
+    if let Some(found) =
+        reuse::before_draft(&store, id, goal.as_ref(), body.variant).map_err(internal)?
+    {
+        return Ok((StatusCode::OK, matches_json(&found)));
+    }
+    let (draft, what) = match description {
         Some(description) => {
-            let description = description.trim();
-            if description.is_empty() {
-                return Err(bad_request(
-                    "the description is empty: say what the agent should do",
-                ));
-            }
-            if description.chars().count() > draft::MAX_DESCRIPTION {
-                return Err(bad_request(format!(
-                    "the description is over {} characters: say it in fewer words",
-                    draft::MAX_DESCRIPTION
-                )));
-            }
             let provider = match body.provider {
                 Some(p) if catalog.providers.contains(&p) => p,
                 Some(p) => {
@@ -240,7 +298,6 @@ pub(super) async fn new_draft(s: &Shared, body: NewDraft, by: &str) -> Result<Va
             (draft, format!("drafted from template {template}"))
         }
     };
-    let store = FactoryStore::of(&profile);
     store
         .create_draft(&name, &draft, by, &what)
         .map_err(|e| conflict(format!("{e:#}")))?;
@@ -250,7 +307,7 @@ pub(super) async fn new_draft(s: &Shared, body: NewDraft, by: &str) -> Result<Va
     }
     let problems = runner::draft_problems(&store, &name, &draft.blueprint, &catalog.without(&name));
     s.send(json!({ "type": "factory" }));
-    Ok(draft_json(&draft, &problems))
+    Ok((StatusCode::CREATED, draft_json(&draft, &problems)))
 }
 
 fn draft_of(store: &FactoryStore, name: &str) -> Result<Draft, ApiError> {

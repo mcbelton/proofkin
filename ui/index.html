@@ -1484,6 +1484,7 @@
               <button type="button" class="btn small primary" id="factory-new-btn">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>New agent
               </button>
+              <button type="button" class="btn small" id="factory-find-btn">Find an agent</button>
               <button type="button" class="btn small" id="factory-catalog-btn" aria-label="From peers">From peers <span class="count" id="factory-catalog-count" aria-hidden="true" hidden></span></button>
             </div>
             <ul class="list" role="list" id="factory-list"></ul>
@@ -3051,12 +3052,40 @@
         <textarea id="factory-description" rows="4" maxlength="4000" aria-describedby="factory-description-hint"></textarea>
         <span class="muted small" id="factory-description-hint">For example: Analyze quarterly reports, flag risks and write a summary. Your model writes the draft from your words, read-only in an empty folder. Without words, the template is the draft.</span>
       </div>
+      <p class="factory-offer" id="factory-new-offer" role="status"></p>
+      <div class="factory-matches" id="factory-new-matches" hidden></div>
       <div class="dialog-footer">
         <p class="muted small" id="factory-new-progress" role="status"></p>
         <p class="form-error" id="factory-new-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="btn" id="factory-new-cancel">Cancel</button>
           <button type="submit" class="btn primary" id="factory-new-submit" data-icon="sparkle">Create draft</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="factory-find-dialog" class="wide" aria-labelledby="factory-find-h">
+    <form method="dialog" id="factory-find-form" novalidate>
+      <h2 id="factory-find-h">Find an agent</h2>
+      <p class="muted small">The agents here that already do what you need, before you make another: the release that would be used, how much of your goal it covers, the evaluation behind it and why it falls short. Retired agents, and releases that don't verify or that you didn't authorize, are never offered.</p>
+      <div class="field">
+        <label for="factory-find-goal">What it should do</label>
+        <textarea id="factory-find-goal" rows="3" maxlength="4000" aria-describedby="factory-find-goal-hint"></textarea>
+        <span class="muted small" id="factory-find-goal-hint">Each sentence is one need, for example: Answer the question first. Cite the file and line behind every claim.</span>
+      </div>
+      <div class="field">
+        <label for="factory-find-needs">What it must have <span class="muted">(optional)</span></label>
+        <input id="factory-find-needs" type="text" maxlength="4000" spellcheck="false" autocomplete="off" aria-describedby="factory-find-needs-hint">
+        <span class="muted small" id="factory-find-needs-hint">Separated by commas: access:full, mcp:SERVER or mcp:SERVER/TOOL, check:NAME, workiq:SOURCE, skill:NAME or delegate.</span>
+      </div>
+      <p class="factory-offer" id="factory-find-offer" role="status"></p>
+      <div class="factory-matches" id="factory-find-matches" hidden></div>
+      <div class="dialog-footer">
+        <p class="form-error" id="factory-find-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="factory-find-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="factory-find-submit">Find agents</button>
         </div>
       </div>
     </form>

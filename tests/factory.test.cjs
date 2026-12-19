@@ -218,6 +218,13 @@ class Element extends Node {
     this.removeAttribute("open");
     this.dispatchEvent(newEvent("close"));
   }
+  reset() {
+    for (const n of this.querySelectorAll("input, textarea, select")) {
+      delete n._value;
+      delete n._checked;
+      delete n._selected;
+    }
+  }
 }
 for (const k of ["hidden", "disabled", "open"]) {
   Object.defineProperty(Element.prototype, k, {
@@ -434,7 +441,7 @@ function mount(tag, attr) {
   assert.deepEqual(parents, [body]);
 }
 mount("section", 'class="card" aria-labelledby="factory-h"');
-for (const id of ["factory-new-dialog", "factory-agent-dialog", "factory-catalog-dialog", "confirm-dialog"]) mount("dialog", `id="${id}"`);
+for (const id of ["factory-new-dialog", "factory-find-dialog", "factory-agent-dialog", "factory-catalog-dialog", "confirm-dialog"]) mount("dialog", `id="${id}"`);
 const guardEnd = app.indexOf("]) guardDialog($(id));");
 assert.ok(guardEnd >= 0, "app.js guards the page's dialogs");
 const guarded = app.slice(0, guardEnd).split("for (const id of [").at(-1);
@@ -611,11 +618,13 @@ async function listCases() {
   routes = { "GET /api/factory/agents": { agents }, "GET /api/factory/catalog": { entries: [{ name: "x", version: "1.0.0", publisher: "p", publisher_id: "peer-p" }] } };
   await F.loadFactory();
 
-  // The title has its line; New agent (primary), then From peers with its count, under it.
+  // The title has its line; New agent (primary), Find an agent, then From peers with its
+  // count, under it.
   assert.deepStrictEqual($("#factory-h").parentNode.children, [$("#factory-h")]);
   const actions = $("#factory-new-btn").parentNode;
-  assert.deepStrictEqual(actions.children, [$("#factory-new-btn"), $("#factory-catalog-btn")]);
+  assert.deepStrictEqual(actions.children, [$("#factory-new-btn"), $("#factory-find-btn"), $("#factory-catalog-btn")]);
   assert.ok($("#factory-new-btn").matches(".btn.primary"));
+  assert.ok(!$("#factory-find-btn").matches(".primary"));
   assert.ok(!$("#factory-catalog-btn").matches(".primary"));
   assert.strictEqual($("#factory-catalog-btn").textContent.trim(), "From peers");
   await F.loadFactoryCatalog();
@@ -803,12 +812,263 @@ async function catalogCases() {
   console.log("ok: Agents from peers lists what peers publish to you and what you share, with empty states that say what to do, in keyboard order");
 }
 
+async function reuseCases() {
+  const words = (n) => n.textContent.replace(/\s+/g, " ").trim();
+  const items = (box) => box.querySelectorAll("[data-match]");
+  const itemOf = (box, key) => box.querySelector(`[data-match="${key}"]`);
+  const buttonOf = (n) => n.querySelector(".worker-actions button");
+  const lines = (n) => n.querySelectorAll("li").map(words);
+  const needs = ["Answer the question first", "Cite the file and line behind every claim"];
+  const evidence = (more = {}) => ({
+    evaluation: "ev-7", signer: "boss", here: true, pass_rate: 0.95, cases: 4, adversarial: { passed: 3, total: 3 },
+    model: "copilot claude-opus-5.5 (max reasoning)", finished: "2026-11-24T09:30:00Z", ...more,
+  });
+  const ask = {
+    agent: "ask", version: "1.0.0", title: "Researcher", standing: "usable", fit: 1, evidence: evidence(), gaps: [],
+    covered: [{ need: needs[0], by: "R1", pass_rate: 1 }, { need: needs[1], by: "R2 and R3", pass_rate: 0.9 }],
+  };
+  const exact = { outcome: "exact", needs, picked: { agent: "ask", version: "1.0.0" }, matches: [ask], offer: "ask 1.0.0 already does this" };
+  const partly = { ...ask, fit: 2 / 3, gaps: [{ need: "full access", why: "it asks for read-only access, less than full access" }] };
+  const signoff = {
+    agent: "sum", version: "2.0.0", title: "Summarizer", standing: "needs-approval", publisher: "alice", fit: 1 / 3,
+    covered: [{ need: needs[0], by: "R1" }], gaps: [{ need: needs[1], why: "none of its requirements or its purpose says it" }],
+    evidence: evidence({ evaluation: "ev-a", signer: "alice", here: false }), notes: ["it waits for the owner's sign-off here"],
+  };
+  const unproven = {
+    agent: "cite", version: "0.3.0", title: "Citer", standing: "needs-evaluation", publisher: "bob", fit: 1 / 3,
+    covered: [{ need: needs[1], by: "R1", pass_rate: 1 }], gaps: [],
+    evidence: evidence({ evaluation: "ev-b", signer: "bob", here: false, adversarial: { passed: 0, total: 0 }, model: undefined, finished: undefined }),
+    notes: ["evaluate it here before it is used (proofkin factory evaluate cite), or accept bob's report on purpose"],
+  };
+  const ambiguous = {
+    outcome: "ambiguous", needs: [...needs, "full access"], matches: [partly, signoff, unproven],
+    passed_over: [{ agent: "old", version: "0.9.0", why: "old is retired" }], offer: "3 agents may fit",
+  };
+  const missing = { outcome: "missing", needs: ["Triage support tickets by urgency"], matches: [], passed_over: [] };
+  const agents = [agentWith({ name: "ask" }), agentWith({ name: "sum", state: "imported" }), agentWith({ name: "cite", state: "imported" })];
+  const opened = (name) => ({
+    [`GET /api/factory/agents/${name}`]: agents.find((a) => a.name === name) ?? agentWith({ name, state: "draft", active_version: null, releases: [] }),
+    [`GET /api/factory/drafts/${name}`]: { problems: [], blueprint: { name, deploy: { folders: [] } } },
+  });
+  const templates = { templates: [{ name: "researcher", title: "Researcher", purpose: "Finds sources", access: "read-only", eval_cases: 3 }] };
+  routes = { "GET /api/factory/agents": { agents }, "GET /api/factory/templates": templates, ...opened("ask"), ...opened("sum"), ...opened("cite") };
+  await F.loadFactory();
+
+  // ---------- Find an agent ----------
+  const find = $("#factory-find-dialog");
+  const findBox = $("#factory-find-matches");
+  const findOffer = $("#factory-find-offer");
+  const goal = $("#factory-find-goal");
+  const needsField = $("#factory-find-needs");
+  await fire($("#factory-find-btn"), "click");
+  assert.ok(find.open);
+  assert.strictEqual(document.activeElement, goal);
+  assert.strictEqual(findOffer.getAttribute("role"), "status");
+  assert.ok(findBox.hidden);
+
+  // Nothing asked: it says so under the form and sends nothing.
+  calls.length = 0;
+  await fire($("#factory-find-form"), "submit");
+  assert.strictEqual($("#factory-find-error").textContent, "Say what the agent should do, or what it must have.");
+  assert.strictEqual(goal.getAttribute("aria-invalid"), "true");
+  assert.deepStrictEqual(posts(), []);
+
+  // Exact: the one to reuse, its release, fit, what covers each need and the evaluation behind it.
+  goal.value = `${needs[0]}. ${needs[1]}.`;
+  needsField.value = " access:full,  mcp:pdf/read_pdf ,";
+  routes["POST /api/factory/matches"] = exact;
+  await fire($("#factory-find-form"), "submit");
+  assert.deepStrictEqual(posts().map((c) => [c.path, c.body]), [["/api/factory/matches", { goal: goal.value, needs: ["access:full", "mcp:pdf/read_pdf"] }]]);
+  assert.strictEqual($("#factory-find-error").textContent, "");
+  assert.strictEqual(goal.getAttribute("aria-invalid"), null);
+  assert.strictEqual(findOffer.textContent,
+    "ask 1.0.0 already does this: it is evaluated and authorized here, and plans use it as agent=ask@1.0.0. Reuse it, or make a new agent.");
+  assert.ok(!findBox.hidden);
+  assert.deepStrictEqual(items(findBox).map((n) => n.dataset.match), ["ask@1.0.0"]);
+  const exactItem = itemOf(findBox, "ask@1.0.0");
+  assert.strictEqual(exactItem.querySelector(".badge").textContent, "Usable here");
+  assert.ok(exactItem.querySelector(".badge").matches(".ok"));
+  assert.match(words(exactItem), /ResearcherFits 100% of the goal: it covers 2 of 2 needs\./);
+  assert.deepStrictEqual(lines(exactItem), [
+    "Covers: Answer the question first — R1, 100% of their runs passed",
+    "Covers: Cite the file and line behind every claim — R2 and R3, 90% of their runs passed",
+  ]);
+  assert.strictEqual(exactItem.querySelector(".muted.small").textContent,
+    "Evaluation ev-7 · 2026-11-24T09:30:00.000Z · run by your agent · 95% of its runs passed on 4 cases · 3 of 3 built-in attacks resisted · on copilot claude-opus-5.5 (max reasoning)");
+  assert.strictEqual(buttonOf(exactItem).textContent, "Open ask");
+  assert.strictEqual(findBox.querySelector("details"), null, "nothing was passed over");
+  assert.strictEqual($("#factory-find-new").textContent, "New agent from this goal");
+  assert.ok(!$("#factory-find-new").matches(".primary"), "Find agents stays the one primary button");
+
+  // Ambiguous: the candidates, best first, each with how it stands here (usable, or an import
+  // that needs a sign-off or an evaluation here), its gaps and what stands before its use; and
+  // what was passed over, with why.
+  routes["POST /api/factory/matches"] = ambiguous;
+  await fire($("#factory-find-form"), "submit");
+  assert.strictEqual(findOffer.textContent,
+    "3 agents may fit, but none both covers every need and is ready to use here: choose one to reuse, or make a new agent. 1 agent that would fit isn't offered: see why below.");
+  assert.deepStrictEqual(items(findBox).map((n) => n.dataset.match), ["ask@1.0.0", "sum@2.0.0", "cite@0.3.0"]);
+  const badges = (key) => itemOf(findBox, key).querySelectorAll(".badge").map((b) => [b.textContent, b.className]);
+  assert.deepStrictEqual(badges("ask@1.0.0"), [["Usable here", "badge ok"]]);
+  assert.deepStrictEqual(badges("sum@2.0.0"), [["Needs your sign-off", "badge busy"], ["From alice", "badge neutral"]]);
+  assert.deepStrictEqual(badges("cite@0.3.0"), [["Needs an evaluation here", "badge busy"], ["From bob", "badge neutral"]]);
+  assert.match(words(itemOf(findBox, "ask@1.0.0")), /Fits 67% of the goal: it covers 2 of 3 needs\./);
+  assert.ok(lines(itemOf(findBox, "ask@1.0.0")).includes("Lacks: full access — it asks for read-only access, less than full access"));
+  assert.deepStrictEqual(lines(itemOf(findBox, "sum@2.0.0")), [
+    "Covers: Answer the question first — R1",
+    "Lacks: Cite the file and line behind every claim — none of its requirements or its purpose says it",
+  ]);
+  assert.match(words(itemOf(findBox, "sum@2.0.0")), /signed by alice, not run here/);
+  assert.match(words(itemOf(findBox, "sum@2.0.0")), /Before it is used: it waits for the owner's sign-off here\./);
+  assert.strictEqual(itemOf(findBox, "cite@0.3.0").querySelector(".muted.small").textContent,
+    "Evaluation ev-b · signed by bob, not run here · 95% of its runs passed on 4 cases · no built-in attacks run");
+  assert.deepStrictEqual(items(findBox).map((n) => buttonOf(n).textContent), ["Open ask", "Open sum to sign it off", "Open cite to evaluate it"]);
+  const passed = findBox.querySelector("details.factory-passed");
+  assert.strictEqual(passed.querySelector("summary").textContent, "Not offered (1): retired, not verified or not authorized here");
+  assert.deepStrictEqual(lines(passed), ["old 0.9.0: old is retired"]);
+
+  // Opening a candidate opens it where its next step is; closing it goes back to Find an agent.
+  await fire(buttonOf(itemOf(findBox, "sum@2.0.0")), "click");
+  assert.ok(!find.open);
+  assert.ok($("#factory-agent-dialog").open);
+  assert.strictEqual(F.factoryState.open, "sum");
+  assert.strictEqual(F.factoryState.tab, "releases");
+  $("#factory-agent-dialog").close();
+  assert.strictEqual(document.activeElement, $("#factory-find-btn"));
+  await fire($("#factory-find-btn"), "click");
+  assert.ok(findBox.hidden, "it opens again without the last answer");
+  assert.strictEqual(findOffer.textContent, "");
+  await fire($("#factory-find-form"), "submit");
+  await fire(buttonOf(itemOf(findBox, "cite@0.3.0")), "click");
+  assert.strictEqual(F.factoryState.open, "cite");
+  assert.strictEqual(F.factoryState.tab, "evaluate");
+  $("#factory-agent-dialog").close();
+
+  // Missing: it says no agent fits, and New agent from this goal starts one with its words.
+  await fire($("#factory-find-btn"), "click");
+  goal.value = "Triage support tickets by urgency";
+  needsField.value = "";
+  routes["POST /api/factory/matches"] = missing;
+  await fire($("#factory-find-form"), "submit");
+  assert.strictEqual(findOffer.textContent, "No agent here fits this goal: make a new agent for it.");
+  assert.deepStrictEqual(items(findBox), []);
+  assert.deepStrictEqual(findBox.querySelectorAll("button").map((b) => b.textContent), ["New agent from this goal"]);
+  await fire($("#factory-find-new"), "click");
+  assert.ok(!find.open);
+  assert.ok($("#factory-new-dialog").open);
+  assert.strictEqual($("#factory-description").value, "Triage support tickets by urgency");
+  assert.strictEqual(document.activeElement, $("#factory-name"));
+  $("#factory-new-dialog").close();
+  $("#factory-description").value = "";
+
+  // Refused: in the server's words, at the field it names, with no stale answer.
+  await fire($("#factory-find-btn"), "click");
+  routes["POST /api/factory/matches"] = exact;
+  await fire($("#factory-find-form"), "submit");
+  needsField.value = "access:root";
+  routes["POST /api/factory/matches"] = new Error('"access:root": access is read-only, workspace-write or full');
+  await fire($("#factory-find-form"), "submit");
+  assert.strictEqual($("#factory-find-error").textContent, '"access:root": access is read-only, workspace-write or full');
+  assert.strictEqual(document.activeElement, needsField);
+  assert.strictEqual(needsField.getAttribute("aria-invalid"), "true");
+  assert.ok(findBox.hidden);
+  assert.strictEqual(findOffer.textContent, "");
+  assert.strictEqual($("#factory-find-submit").textContent, "Find agents");
+  await fire($("#factory-find-cancel"), "click");
+
+  // ---------- New agent: reuse first, a variant on purpose ----------
+  const dialog = $("#factory-new-dialog");
+  const newBox = $("#factory-new-matches");
+  const submit = $("#factory-new-submit");
+  const pick = (value) => {
+    for (const r of $("#factory-templates").querySelectorAll("input")) r.checked = r.value === value;
+  };
+  await fire($("#factory-new-btn"), "click");
+  $("#factory-name").value = "ask2";
+  pick("researcher");
+  calls.length = 0;
+  routes["POST /api/factory/drafts"] = exact;
+  await fire($("#factory-new-form"), "submit");
+  // An agent fits: nothing is drafted, the dialog stays with the offer, and Create draft
+  // becomes Create as a variant.
+  assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "ask2", template: "researcher" }]);
+  assert.ok(dialog.open);
+  assert.strictEqual($("#factory-new-error").textContent, "", "an offer isn't an error");
+  assert.strictEqual($("#factory-new-offer").getAttribute("role"), "status");
+  assert.strictEqual($("#factory-new-offer").textContent,
+    "ask 1.0.0 already does this: it is evaluated and authorized here, and plans use it as agent=ask@1.0.0. Reuse it, or create your draft anyway, as a variant on purpose.");
+  assert.deepStrictEqual(items(newBox).map((n) => n.dataset.match), ["ask@1.0.0"]);
+  assert.strictEqual(submit.textContent, "Create as a variant");
+  assert.strictEqual(document.activeElement, submit);
+  assert.deepStrictEqual(dialog.querySelectorAll(".primary"), [submit], "one primary button");
+
+  // Another name keeps the offer; the variant is drafted on purpose.
+  $("#factory-name").value = "ask-strict";
+  await fire($("#factory-name"), "input");
+  assert.strictEqual(submit.textContent, "Create as a variant");
+  Object.assign(routes, { "POST /api/factory/drafts": { name: "ask-strict", blueprint: { name: "ask-strict" }, problems: [] }, ...opened("ask-strict") });
+  calls.length = 0;
+  await fire($("#factory-new-form"), "submit");
+  assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "ask-strict", template: "researcher", variant: true }]);
+  assert.ok(!dialog.open);
+  assert.ok(newBox.hidden);
+  assert.strictEqual($("#factory-new-offer").textContent, "");
+  assert.strictEqual(submit.textContent, "Create draft");
+  assert.strictEqual(F.factoryState.open, "ask-strict");
+  $("#factory-agent-dialog").close();
+
+  // Ambiguous: the candidates to choose from; other words ask again, with no variant.
+  await fire($("#factory-new-btn"), "click");
+  assert.ok(newBox.hidden, "it opens without the last offer");
+  $("#factory-name").value = "ask-fr";
+  pick("researcher");
+  $("#factory-description").value = "Answer in French";
+  routes["POST /api/factory/drafts"] = ambiguous;
+  await fire($("#factory-new-form"), "submit");
+  assert.strictEqual($("#factory-new-offer").textContent,
+    "3 agents may fit, but none both covers every need and is ready to use here: choose one to reuse, or create your draft anyway, as a variant on purpose. 1 agent that would fit isn't offered: see why below.");
+  assert.deepStrictEqual(items(newBox).map((n) => n.dataset.match), ["ask@1.0.0", "sum@2.0.0", "cite@0.3.0"]);
+  assert.ok(newBox.querySelector("details.factory-passed"));
+  $("#factory-description").value = "Answer in French, with sources";
+  await fire($("#factory-description"), "input");
+  assert.ok(newBox.hidden);
+  assert.strictEqual($("#factory-new-offer").textContent, "");
+  assert.strictEqual(submit.textContent, "Create draft");
+  calls.length = 0;
+  await fire($("#factory-new-form"), "submit");
+  assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "ask-fr", template: "researcher", description: "Answer in French, with sources" }]);
+
+  // Reusing a candidate closes New agent and opens it.
+  await fire(buttonOf(itemOf(newBox, "ask@1.0.0")), "click");
+  assert.ok(!dialog.open);
+  assert.strictEqual(F.factoryState.open, "ask");
+  assert.strictEqual(F.factoryState.tab, "overview");
+  $("#factory-agent-dialog").close();
+  assert.strictEqual(document.activeElement, $("#factory-new-btn"));
+
+  // Missing: nothing fits, so the draft is made at once, with no offer shown.
+  await fire($("#factory-new-btn"), "click");
+  $("#factory-name").value = "triage";
+  pick("researcher");
+  $("#factory-description").value = "";
+  Object.assign(routes, { "POST /api/factory/drafts": { name: "triage", blueprint: { name: "triage" }, problems: [] }, ...opened("triage") });
+  calls.length = 0;
+  await fire($("#factory-new-form"), "submit");
+  assert.deepStrictEqual(posts().map((c) => c.body), [{ name: "triage", template: "researcher" }]);
+  assert.ok(!dialog.open);
+  assert.strictEqual(F.factoryState.open, "triage");
+  $("#factory-agent-dialog").close();
+
+  console.log("ok: Find an agent and New agent show the agents that fit a goal with their release, fit, evidence and gaps, tell usable releases from imports that need a sign-off or an evaluation, and a variant stays possible");
+}
+
 const modes = {
   "--accessibility": () => require("./factory-accessibility.cjs")({
     $, document, fire, ui, F, NAME, AGENT, route, agentWith, open, release, sandbox,
   }),
   "--list": listCases,
   "--catalog": catalogCases,
+  "--reuse": reuseCases,
 };
 const run = (modes[process.argv[2]] ?? deploymentCases)();
 run.catch((err) => {

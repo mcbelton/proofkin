@@ -28,6 +28,7 @@ const factoryState = {
   retiredOpen: false, // the list's Retired group is open
   metricsSince: "7d",
   rows: 0, // ids for the form's rows
+  offered: null, // the goal ([template, description]) whose matching agents New agent shows: creating it again makes a variant
 };
 const FACTORY_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 const FACTORY_STATES = { running: ["Running", "running"], passed: ["Passed", "done"], failed: ["Failed", "failed"], cancelled: ["Cancelled", "cancelled"] };
@@ -174,6 +175,7 @@ function factoryNode(a, id) {
 // ---------- new agent ----------
 async function openFactoryNew() {
   $("#factory-new-error").textContent = "";
+  factoryNewOffer(null);
   try {
     if (!factoryState.templates) factoryState.templates = (await api("/api/factory/templates")).templates;
   } catch (err) {
@@ -220,7 +222,18 @@ async function submitFactoryNew(e) {
     const body = { name };
     if (template) body.template = template;
     if (description) body.description = description;
+    // The offer stands for this goal: drafting it again as it is makes a variant on purpose.
+    const goal = JSON.stringify([template, description]);
+    if (factoryState.offered === goal) body.variant = true;
     const draft = await api("/api/factory/drafts", { method: "POST", body: JSON.stringify(body) });
+    if (draft.outcome) {
+      // Agents here already fit it: nothing was drafted.
+      factoryNewOffer(draft);
+      factoryState.offered = goal;
+      button.focus();
+      return;
+    }
+    factoryNewOffer(null);
     $("#factory-new-form").reset();
     $("#factory-new-dialog").close();
     const errors = draft.problems.filter((p) => p.error).length;
@@ -234,6 +247,175 @@ async function submitFactoryNew(e) {
   } finally {
     restore();
     $("#factory-new-progress").textContent = "";
+  }
+}
+
+// ---------- the agents that already fit a goal (#3046) ----------
+/// How a match stands here, as a badge: usable releases apart from imports that still need
+/// the owner's sign-off or an evaluation here; and where its agent shows what to do next.
+const FACTORY_STANDING = {
+  usable: { label: "Usable here", kind: "ok", tab: "overview", open: (a) => `Open ${a}` },
+  "needs-approval": { label: "Needs your sign-off", kind: "busy", tab: "releases", open: (a) => `Open ${a} to sign it off` },
+  "needs-evaluation": { label: "Needs an evaluation here", kind: "busy", tab: "evaluate", open: (a) => `Open ${a} to evaluate it` },
+};
+
+/// Match `m` can be used as it is: usable here, covering every need, nothing before its use.
+function factoryMatchReady(m) {
+  return m.standing === "usable" && !m.gaps.length && !m.notes?.length;
+}
+
+/// What a search for agents found, in a line: the one to reuse, the candidates to choose
+/// from, or that none fits. With `variant`, the owner was about to create a draft, which
+/// stays possible as a variant made on purpose.
+function factoryOfferText(found, variant) {
+  const instead = variant ? "create your draft anyway, as a variant on purpose" : "make a new agent";
+  const p = found.picked;
+  if (p) {
+    return `${p.agent} ${p.version} already does this: it is evaluated and authorized here, and plans use it as agent=${p.agent}@${p.version}. Reuse it, or ${instead}.`;
+  }
+  const n = found.matches.length;
+  const over = found.passed_over?.length ?? 0;
+  const passed = over ? ` ${factoryPlural(over, "agent that would fit isn't", "agents that would fit aren't")} offered: see why below.` : "";
+  if (found.outcome === "missing" || !n) return `No agent here fits this goal: make a new agent for it.${passed}`;
+  const ready = found.matches.filter(factoryMatchReady).length;
+  const choice = n === 1 ? "1 agent may fit, but it lacks a need or isn't ready to use here"
+    : ready > 1 ? `${ready} agents cover every need and are ready to use`
+      : `${n} agents may fit, but none both covers every need and is ready to use here`;
+  return `${choice}: choose one to reuse, or ${instead}.${passed}`;
+}
+
+/// A match: its release and how it stands here, how much of the goal it covers and by what,
+/// why it falls short, the evaluation behind it, and a button that opens it where its next
+/// step is. `leave` closes the dialog it is in first; the agent's dialog goes back to `opener`.
+function factoryMatchItem(m, needs, leave, opener) {
+  const standing = FACTORY_STANDING[m.standing] ?? { label: m.standing, kind: "neutral", tab: "overview", open: (a) => `Open ${a}` };
+  const ev = m.evidence ?? {};
+  const attacks = ev.adversarial ?? { passed: 0, total: 0 };
+  const evidence = [
+    `Evaluation ${ev.evaluation}`,
+    ev.finished ? stamp(Date.parse(ev.finished)) : null,
+    ev.here ? "run by your agent" : `signed by ${ev.signer}, not run here`,
+    `${factoryPercent(ev.pass_rate)} of its runs passed on ${factoryPlural(ev.cases ?? 0, "case", "cases")}`,
+    attacks.total ? `${attacks.passed} of ${attacks.total} built-in attacks resisted` : "no built-in attacks run",
+    ev.model ? `on ${ev.model}` : null,
+  ].filter(Boolean).join(" · ");
+  const open = el("button", { type: "button", class: "btn small" }, standing.open(m.agent));
+  open.addEventListener("click", () => {
+    leave();
+    return openFactoryAgent(m.agent, opener, standing.tab);
+  });
+  return el("li", { class: "factory-item factory-match", "data-match": `${m.agent}@${m.version}` },
+    el("span", { class: "worker-head" },
+      el("strong", { text: `${m.agent} ${m.version}` }),
+      el("span", { class: `badge ${standing.kind}`, text: standing.label }),
+      m.publisher ? el("span", { class: "badge neutral", text: `From ${m.publisher}` }) : null),
+    m.title ? el("span", { class: "muted", text: m.title }) : null,
+    el("span", { text: `Fits ${factoryPercent(m.fit)} of the goal: it covers ${m.covered.length} of ${factoryPlural(needs, "need", "needs")}.` }),
+    m.covered.length || m.gaps.length ? el("ul", {},
+      ...m.covered.map((c) => el("li", { text: `Covers: ${c.need} — ${c.by}${c.pass_rate == null ? "" : `, ${factoryPercent(c.pass_rate)} of their runs passed`}` })),
+      ...m.gaps.map((g) => el("li", { text: `Lacks: ${g.need} — ${g.why}` }))) : null,
+    el("span", { class: "muted small", text: evidence }),
+    ...(m.notes ?? []).map((n) => el("span", { text: `Before it is used: ${n}.` })),
+    el("div", { class: "worker-actions" }, open));
+}
+
+/// The releases that would have fit but are never offered (retired, not verified or not
+/// authorized here), each with why.
+function factoryPassedOver(passed) {
+  if (!passed?.length) return null;
+  return el("details", { class: "factory-passed" },
+    el("summary", { text: `Not offered (${passed.length}): retired, not verified or not authorized here` }),
+    el("ul", {}, ...passed.map((p) => el("li", { text: `${p.agent}${p.version ? ` ${p.version}` : ""}: ${p.why}` }))));
+}
+
+/// Shows what a search for agents found: its line in `offer`, then in `box` the matches (best
+/// first), those passed over and `extra`. `variant`, `leave` and `opener` as
+/// factoryOfferText and factoryMatchItem take them.
+function renderFactoryMatches(found, { offer, box, variant = false, leave, opener, extra = [] }) {
+  offer.textContent = factoryOfferText(found, variant);
+  const items = found.matches.map((m) => factoryMatchItem(m, found.needs.length, leave, opener));
+  const parts = [
+    items.length ? el("ul", { class: "factory-items", role: "list", "aria-label": "Agents that fit" }, ...items) : null,
+    factoryPassedOver(found.passed_over),
+    ...extra,
+  ].filter(Boolean);
+  box.replaceChildren(...parts);
+  box.hidden = !parts.length;
+}
+
+/// New agent offers the agents that already fit its goal (`found`, nothing drafted), its
+/// Create draft becoming Create as a variant; with no `found` it offers none and drafts.
+function factoryNewOffer(found) {
+  const box = $("#factory-new-matches");
+  if (!found) {
+    factoryState.offered = null;
+    $("#factory-new-offer").textContent = "";
+    box.replaceChildren();
+    box.hidden = true;
+    $("#factory-new-submit").textContent = "Create draft";
+    return;
+  }
+  renderFactoryMatches(found, { offer: $("#factory-new-offer"), box, variant: true,
+    leave: () => $("#factory-new-dialog").close(), opener: $("#factory-new-btn") });
+  $("#factory-new-submit").textContent = "Create as a variant";
+}
+
+function openFactoryFind() {
+  $("#factory-find-error").textContent = "";
+  $("#factory-find-offer").textContent = "";
+  $("#factory-find-matches").replaceChildren();
+  $("#factory-find-matches").hidden = true;
+  $("#factory-find-goal").removeAttribute("aria-invalid");
+  $("#factory-find-needs").removeAttribute("aria-invalid");
+  $("#factory-find-dialog").showModal();
+  $("#factory-find-goal").focus();
+}
+
+async function submitFactoryFind(e) {
+  e.preventDefault();
+  const error = $("#factory-find-error");
+  error.textContent = "";
+  const goalInput = $("#factory-find-goal");
+  const needsInput = $("#factory-find-needs");
+  const goal = goalInput.value.trim();
+  const needs = needsInput.value.split(/[,\n]/).map((n) => n.trim()).filter(Boolean);
+  goalInput.removeAttribute("aria-invalid");
+  needsInput.removeAttribute("aria-invalid");
+  if (!goal && !needs.length) {
+    error.textContent = "Say what the agent should do, or what it must have.";
+    goalInput.setAttribute("aria-invalid", "true");
+    goalInput.focus();
+    return;
+  }
+  const button = $("#factory-find-submit");
+  if (buttonBusy(button)) return;
+  const restore = markBusy(button, "Finding…");
+  const offer = $("#factory-find-offer");
+  const box = $("#factory-find-matches");
+  try {
+    const found = await api("/api/factory/matches", { method: "POST", body: JSON.stringify({ goal, needs }) });
+    // A goal in words can start a new agent; needs alone say too little to draft from.
+    const create = goal ? el("div", { class: "worker-actions" }, el("button", {
+      type: "button", class: "btn small", id: "factory-find-new",
+      onclick: async () => {
+        $("#factory-find-dialog").close();
+        $("#factory-description").value = goal;
+        await openFactoryNew();
+      },
+    }, "New agent from this goal")) : null;
+    renderFactoryMatches(found, { offer, box, leave: () => $("#factory-find-dialog").close(),
+      opener: $("#factory-find-btn"), extra: [create] });
+  } catch (err) {
+    offer.textContent = "";
+    box.replaceChildren();
+    box.hidden = true;
+    error.textContent = err.message;
+    // The server names a need it can't read as typed: that field, else the goal's.
+    const field = needs.some((n) => err.message.includes(n)) ? needsInput : goalInput;
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+  } finally {
+    restore();
   }
 }
 
@@ -1763,6 +1945,18 @@ function onFactoryEvent(msg) {
   $("#factory-new-cancel").addEventListener("click", () => $("#factory-new-dialog").close());
   $("#factory-new-dialog").addEventListener("close", () => $("#factory-new-btn").focus());
   $("#factory-new-form").addEventListener("submit", submitFactoryNew);
+  // An offer stands for the goal it was made for: another template or other words ask again.
+  const goalChanged = (e) => {
+    if (factoryState.offered && e.target?.id !== "factory-name") factoryNewOffer(null);
+  };
+  $("#factory-new-form").addEventListener("input", goalChanged);
+  $("#factory-new-form").addEventListener("change", goalChanged);
+  $("#factory-find-btn").addEventListener("click", openFactoryFind);
+  $("#factory-find-cancel").addEventListener("click", () => $("#factory-find-dialog").close());
+  $("#factory-find-dialog").addEventListener("close", () => {
+    if (!$("#factory-agent-dialog").open && !$("#factory-new-dialog").open) $("#factory-find-btn").focus();
+  });
+  $("#factory-find-form").addEventListener("submit", submitFactoryFind);
   $("#factory-agent-close").addEventListener("click", () => $("#factory-agent-dialog").close());
   $("#factory-agent-dialog").addEventListener("close", () => {
     factoryState.open = null;
