@@ -11,15 +11,19 @@
 //!   committed to the repository that `core.hooksPath` names. Scripts only in a clone's
 //!   `.git/hooks` never run, and Proofkin's own `core.hooksPath` is never the repository's;
 //! - takes their config, and every repository script their hooks run (see
-//!   [`hook_setup::scripts`]), from that commit's tree into the copy, never from the step's
+//!   [`hook_setup::scripts`]) and the shell scripts those run in turn (see
+//!   [`hook_setup::script_runs`]), from that commit's tree into the copy, never from the step's
 //!   worktree, so a hook config or script the step changed never runs. A script they run that
-//!   is missing on the base branch fails the check before any hook runs;
+//!   is missing on the base branch fails the check before any hook runs; so does a lefthook
+//!   setup whose scripts it can't find that way (see [`hook_setup::lefthook_unsupported`]);
 //! - runs them on a copy: a repository of its own with that commit checked out and the step's
 //!   changes on it, staged, so they never change the step's work. They run as programs, never
 //!   through git as git hooks: pre-commit on the files the step changed (each passed as a file
 //!   name, never an option: see [`file_operand`]), commit-msg on the step's commit message.
 //!   pre-commit gets a scratch cache seeded from the worker's, so the worker's is never
-//!   written. A hook that rewrites files fails the check, and the copy is reset after it;
+//!   written. A hook that rewrites files, or adds one git doesn't ignore, fails the check, and
+//!   the copy is reset after each hook, every file it added removed. Git reads the copy, once
+//!   hooks ran there, only in their sandbox;
 //! - first checks that what they need is installed, as [`crate::hook_setup`] checks it (pre-commit
 //!   and the hook environments its config needs, lefthook, Node for husky), and the scripts'
 //!   shell: checks have no network to fetch them. If anything is missing, it fails without
@@ -88,6 +92,9 @@ pub(crate) struct Found {
     /// The paths a lefthook setup reads its config or runs scripts from (see
     /// [`hook_setup::lefthook_paths`]); empty without one.
     pub(crate) lefthook: Vec<String>,
+    /// Why the check can't take a lefthook setup from the base commit, if it can't (see
+    /// [`hook_setup::lefthook_unsupported`]).
+    pub(crate) lefthook_unsupported: Vec<String>,
 }
 
 /// The hook setups of commit `commit` of the repository checked out at `top`, read from that
@@ -109,16 +116,21 @@ pub(crate) async fn setups(top: &Path, commit: &str, worker: hook_setup::Worker)
                     .map(move |script| (label.clone(), script))
             })
             .collect();
-        let lefthook = if setups.iter().any(|s| matches!(s, Setup::Lefthook { .. })) {
-            hook_setup::lefthook_paths(&tree)
-        } else {
-            Vec::new()
-        };
+        let (lefthook, lefthook_unsupported) =
+            if setups.iter().any(|s| matches!(s, Setup::Lefthook { .. })) {
+                (
+                    hook_setup::lefthook_paths(&tree),
+                    hook_setup::lefthook_unsupported(&tree),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
         let ready = hook_setup::check(setups, &tree, &worker);
         Ok(Found {
             ready,
             scripts,
             lefthook,
+            lefthook_unsupported,
         })
     })
     .await
@@ -154,7 +166,12 @@ fn git_command(dir: &Path, no_hooks: Option<&Path>, args: &[&str]) -> tokio::pro
 }
 
 async fn git_bytes(dir: &Path, no_hooks: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
-    let out = git_command(dir, no_hooks, args)
+    output_of(git_command(dir, no_hooks, args), args).await
+}
+
+/// The output of `cmd`, git with arguments `args`, which must succeed.
+async fn output_of(mut cmd: tokio::process::Command, args: &[&str]) -> Result<Vec<u8>> {
+    let out = cmd
         .output()
         .await
         .context("running git (is it installed and on PATH?)")?;
@@ -172,6 +189,60 @@ async fn git(dir: &Path, no_hooks: Option<&Path>, args: &[&str]) -> Result<Strin
     let out = git_bytes(dir, no_hooks, args).await?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
+
+/// Git in the copy, once hooks ran there: the copy, its `.git` among it, is the hooks' to
+/// write, so a filter or other program its config may now name must not run outside the
+/// sandbox they ran in.
+struct CopyGit<'a> {
+    sandbox: &'a Sandbox,
+    scratch: &'a Path,
+    work: &'a Path,
+    no_hooks: &'a Path,
+}
+
+impl CopyGit<'_> {
+    /// `git <args>` in the copy, in the sandbox.
+    async fn run(&self, args: &[&str]) -> Result<String> {
+        let plain = git_command(self.work, Some(self.no_hooks), args);
+        let plain = plain.as_std();
+        let argv: Vec<String> = std::iter::once(plain.get_program())
+            .chain(plain.get_args())
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        let wrapped = self.sandbox.wrap(&argv, self.scratch, self.work);
+        let mut cmd = tokio::process::Command::new(&wrapped[0]);
+        cmd.args(&wrapped[1..])
+            .current_dir(self.work)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        for (key, value) in plain.get_envs() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        let out = output_of(cmd, args).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// The paths `git ls-files <args>` lists, NUL-separated.
+    async fn listed(&self, args: &[&str]) -> Result<Vec<String>> {
+        let mut all = vec!["ls-files", "-z"];
+        all.extend(args);
+        let listed = self.run(&all).await?;
+        Ok(listed
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+}
+
+/// The files and folders in the copy git doesn't track, ignored ones too: a folder git
+/// doesn't track is listed alone, ending in `/`.
+const UNTRACKED: [&str; 2] = ["--others", "--directory"];
+/// Those git doesn't ignore.
+const UNTRACKED_NOT_IGNORED: [&str; 3] = ["--others", "--directory", "--exclude-standard"];
 
 /// Whether `path`, from git, stays in the folder it is relative to.
 fn plain_path(path: &str) -> bool {
@@ -262,7 +333,8 @@ async fn materialize(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755))?;
+            let mode = if mode == "100755" { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(mode))?;
         }
     }
     Ok(())
@@ -444,10 +516,11 @@ fn missing_at_run(output: &str, exit_code: Option<i32>) -> Option<&'static str> 
     }
 }
 
-/// The files hooks changed in the copy at `work` whose staged change has tree `tree`: those
-/// changed since it was staged, and those its index changed.
-async fn rewritten(work: &Path, no_hooks: &Path, tree: &str) -> Result<Vec<String>> {
-    let mut files = Vec::new();
+/// The files hooks changed in the copy whose staged change has tree `tree`, and where git
+/// listed `before` as untracked (see [`UNTRACKED`]) before they ran: those changed since it
+/// was staged, those its index changed, and new ones git doesn't ignore.
+async fn rewritten(copy: &CopyGit<'_>, tree: &str, before: &[String]) -> Result<Vec<String>> {
+    let mut files: Vec<String> = Vec::new();
     for args in [
         vec!["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z"],
         vec![
@@ -460,20 +533,40 @@ async fn rewritten(work: &Path, no_hooks: &Path, tree: &str) -> Result<Vec<Strin
             tree,
         ],
     ] {
-        let listed = git(work, Some(no_hooks), &args).await?;
+        let listed = copy.run(&args).await?;
         for file in listed.split('\0').filter(|f| !f.is_empty()) {
             if !files.iter().any(|f| f == file) {
                 files.push(file.to_owned());
             }
         }
     }
+    for file in copy.listed(&UNTRACKED_NOT_IGNORED).await? {
+        if !before.contains(&file) && !files.contains(&file) {
+            files.push(file);
+        }
+    }
     Ok(files)
 }
 
-/// Puts the copy at `work` back to the staged change with tree `tree`, for the next hook.
-async fn reset_copy(work: &Path, no_hooks: &Path, tree: &str) -> Result<()> {
-    git(work, Some(no_hooks), &["read-tree", tree]).await?;
-    git(work, Some(no_hooks), &["checkout-index", "-a", "-f"]).await?;
+/// Puts the copy back to the staged change with tree `tree` (its index and tracked files,
+/// when `changed`), and removes every file and folder git doesn't track that wasn't there
+/// before the hooks ran (`before`, see [`UNTRACKED`]), for the next hook.
+async fn reset_copy(
+    copy: &CopyGit<'_>,
+    tree: &str,
+    before: &[String],
+    changed: bool,
+) -> Result<()> {
+    if changed {
+        copy.run(&["read-tree", tree]).await?;
+        copy.run(&["checkout-index", "-a", "-f"]).await?;
+    }
+    for added in copy.listed(&UNTRACKED).await? {
+        let path = added.trim_end_matches('/');
+        if !before.contains(&added) && plain_path(path) {
+            remove(&copy.work.join(path))?;
+        }
+    }
     Ok(())
 }
 
@@ -699,11 +792,15 @@ impl Sandbox {
 
 /// The OS sandbox this worker runs the hooks in, with no network and writing nowhere but the
 /// check's scratch folder, or why it has none. A hook is the repository's code, so the check
-/// launches none where they can't be isolated (#2523). It looks once per process.
+/// launches none where they can't be isolated (#2523). The sandbox it finds is kept for the
+/// process; where it finds none it looks again next time, so one set up since is used.
 fn isolation() -> std::result::Result<Sandbox, String> {
-    static FOUND: std::sync::OnceLock<std::result::Result<Sandbox, String>> =
-        std::sync::OnceLock::new();
-    FOUND.get_or_init(find_sandbox).clone()
+    static FOUND: std::sync::OnceLock<Sandbox> = std::sync::OnceLock::new();
+    if let Some(found) = FOUND.get() {
+        return Ok(found.clone());
+    }
+    let found = find_sandbox()?;
+    Ok(FOUND.get_or_init(|| found).clone())
 }
 
 /// [`isolation`] on Linux: Bubblewrap, if it is installed and can start a sandbox here.
@@ -787,16 +884,22 @@ pub(crate) async fn run(
     env: &[(String, String)],
     progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
+    let started = Instant::now();
     let slots = crate::check_slots::CheckSlots::for_user();
-    let isolated = tokio::task::spawn_blocking(isolation)
-        .await
-        .unwrap_or_else(|error| Err(format!("looking for a sandbox failed: {error}")));
+    // The sandbox's probe counts against the check's time limit too.
+    let looking = tokio::task::spawn_blocking(isolation);
+    let isolated = match tokio::time::timeout(timeout, looking).await {
+        Ok(found) => {
+            found.unwrap_or_else(|error| Err(format!("looking for a sandbox failed: {error}")))
+        }
+        Err(_) => Err("looking for a sandbox took the check's whole time limit".to_owned()),
+    };
     run_with(
         dir,
         base,
         message,
         member,
-        timeout,
+        (started, timeout),
         env,
         isolated,
         slots.as_ref(),
@@ -805,21 +908,23 @@ pub(crate) async fn run(
     .await
 }
 
-/// [`run`], with the hooks running in sandbox `isolated`, or none and why the worker has none,
-/// and waiting for their turn in `slots`.
+/// [`run`], started at `limit`'s instant and stopped once its time limit is up, with the hooks
+/// running in sandbox `isolated`, or none and why the worker has none, and waiting for their
+/// turn in `slots`. Finding and preparing the hooks, and reading what each changed, count
+/// against the time limit as running them does.
 #[allow(clippy::too_many_arguments)]
 async fn run_with(
     dir: &Path,
     base: Option<Base<'_>>,
     message: Option<&str>,
     member: &str,
-    timeout: Duration,
+    limit: (Instant, Duration),
     env: &[(String, String)],
     isolated: std::result::Result<Sandbox, String>,
     slots: std::result::Result<&crate::check_slots::CheckSlots, &anyhow::Error>,
     mut progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
-    let started = Instant::now();
+    let (started, timeout) = limit;
     let deadline = started + timeout;
     let done = |passed: bool, output: String| CheckResult {
         name: HOOKS.to_owned(),
@@ -832,6 +937,12 @@ async fn run_with(
         output: crate::evidence::tail(&crate::redact::redact(&output).0, OUTPUT_KEPT),
         cost: None,
     };
+    // As a check that runs out of time says so (see `CheckResult::stop_reason`).
+    let timed_out = || CheckResult {
+        exit_code: None,
+        ..done(false, format!("timed out after {}s", timeout.as_secs()))
+    };
+    let in_time = tokio::time::Instant::from_std(deadline);
     let Some(base) = base else {
         return done(
             false,
@@ -845,7 +956,15 @@ async fn run_with(
         base.root
             .join(format!(".hooks-check-{}", uuid::Uuid::new_v4().simple())),
     );
-    match prepare(dir, &base, message, member, env, &isolated, &scratch.0).await {
+    let prepared = tokio::time::timeout_at(
+        in_time,
+        prepare(dir, &base, message, member, env, &isolated, &scratch.0),
+    )
+    .await;
+    let Ok(prepared) = prepared else {
+        return timed_out();
+    };
+    match prepared {
         Err(error) => done(
             false,
             format!("check hooks could not prepare the hooks: {error:#}"),
@@ -855,11 +974,18 @@ async fn run_with(
             work,
             no_hooks,
             tree,
+            untracked,
             runs,
             sandbox,
             scratch_env,
             mut notes,
         }) => {
+            let copy = CopyGit {
+                sandbox: &sandbox,
+                scratch: &scratch.0,
+                work: &work,
+                no_hooks: &no_hooks,
+            };
             let mut failed = Vec::new();
             let mut lacking: Vec<(Missing, String)> = Vec::new();
             let mut lines = Vec::new();
@@ -893,9 +1019,11 @@ async fn run_with(
                 }
                 let output = crate::evidence::tail(result.output.trim_end(), RUN_KEPT);
                 // A hook that rewrites files fails: the step's commit doesn't get its changes.
-                let changed = match rewritten(&work, &no_hooks, &tree).await {
-                    Ok(changed) => changed,
-                    Err(error) => {
+                let read = tokio::time::timeout_at(in_time, rewritten(&copy, &tree, &untracked));
+                let changed = match read.await {
+                    Err(_) => return timed_out(),
+                    Ok(Ok(changed)) => changed,
+                    Ok(Err(error)) => {
                         return done(
                             false,
                             format!(
@@ -905,16 +1033,19 @@ async fn run_with(
                         );
                     }
                 };
-                if !changed.is_empty()
-                    && let Err(error) = reset_copy(&work, &no_hooks, &tree).await
-                {
-                    return done(
-                        false,
-                        format!(
-                            "check hooks could not undo what {} changed: {error:#}",
-                            hook.label
-                        ),
-                    );
+                let reset = reset_copy(&copy, &tree, &untracked, !changed.is_empty());
+                match tokio::time::timeout_at(in_time, reset).await {
+                    Err(_) => return timed_out(),
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        return done(
+                            false,
+                            format!(
+                                "check hooks could not undo what {} changed: {error:#}",
+                                hook.label
+                            ),
+                        );
+                    }
                 }
                 let why = (!result.passed)
                     .then(|| missing_at_run(&result.output, result.exit_code))
@@ -979,14 +1110,15 @@ async fn run_with(
 enum Prepared {
     /// The check's outcome, with no hook run.
     Done(bool, String),
-    /// The hooks to run in the copy at `work`, whose staged change has tree `tree` (git runs
-    /// there with the empty hooks folder `no_hooks`), in `sandbox` with the variables
-    /// `scratch_env` (their temp and cache folders, in the scratch folder), and notes for the
-    /// result.
+    /// The hooks to run in the copy at `work`, whose staged change has tree `tree` and where
+    /// git lists `untracked` as untracked (see [`UNTRACKED`]) (git runs there with the empty
+    /// hooks folder `no_hooks`), in `sandbox` with the variables `scratch_env` (their temp and
+    /// cache folders, in the scratch folder), and notes for the result.
     Run {
         work: PathBuf,
         no_hooks: PathBuf,
         tree: String,
+        untracked: Vec<String>,
         runs: Vec<HookRun>,
         sandbox: Sandbox,
         scratch_env: Vec<(String, String)>,
@@ -1043,6 +1175,32 @@ async fn prepare(
         ));
     }
     // The hooks' config and scripts, from the base commit's tree only.
+    if found
+        .ready
+        .iter()
+        .any(|r| matches!(r.setup, Setup::Lefthook { .. }))
+        && !found.lefthook_unsupported.is_empty()
+    {
+        let mut lines = vec![
+            "check hooks ran no hook: it reads only lefthook's YAML configs, and the YAML files \
+             they name in `extends`, for the scripts their hooks run, which it takes from the \
+             base branch; lefthook could run a script the step changed through the base \
+             branch's lefthook config:"
+                .to_owned(),
+        ];
+        lines.extend(
+            found
+                .lefthook_unsupported
+                .iter()
+                .map(|why| format!("- {why}")),
+        );
+        lines.push(
+            "Use YAML configs that extend files by name, or leave `hooks` out of the step's \
+             checks."
+                .to_owned(),
+        );
+        return Ok(Prepared::Done(false, lines.join("\n")));
+    }
     let config = scratch.join("config");
     std::fs::create_dir_all(&config)?;
     for ready in &found.ready {
@@ -1051,18 +1209,35 @@ async fn prepare(
     }
     // The repository files the hooks run: the base commit's, never the step's. One the step
     // has but the base commit hasn't fails the check, rather than running the step's copy.
-    let mut on_base: Vec<&str> = Vec::new();
-    let mut not_on_base: Vec<(&str, &str)> = Vec::new();
-    for (label, script) in &found.scripts {
+    // A shell script among them runs others in turn: `sh scripts/outer.sh` runs what the base
+    // commit's `scripts/outer.sh` runs.
+    let mut scripts: Vec<(String, Script)> = found.scripts.clone();
+    let mut on_base: Vec<String> = Vec::new();
+    let mut not_on_base: Vec<(String, String)> = Vec::new();
+    let mut at = 0;
+    while at < scripts.len() {
+        let (label, script) = scripts[at].clone();
+        at += 1;
         let path = script.path.as_str();
-        if on_base.contains(&path) || not_on_base.iter().any(|(_, p)| *p == path) {
+        if on_base.iter().any(|p| p == path) || not_on_base.iter().any(|(_, p)| p == path) {
             continue;
         }
         materialize(&top, &no_hooks, commit, &[path], &config).await?;
-        if config.join(path).is_file() {
-            on_base.push(path);
+        let file = config.join(path);
+        if file.is_file() {
+            on_base.push(path.to_owned());
+            let text = String::from_utf8_lossy(&std::fs::read(&file)?).into_owned();
+            for runs in hook_setup::script_runs(path, &text) {
+                if !scripts.iter().any(|(_, s)| s.path == runs) {
+                    let script = Script {
+                        path: runs,
+                        required: false,
+                    };
+                    scripts.push((label.clone(), script));
+                }
+            }
         } else if script.required || changed.iter().any(|c| c == path) {
-            not_on_base.push((label, path));
+            not_on_base.push((label, path.to_owned()));
         }
     }
     if !not_on_base.is_empty() {
@@ -1348,13 +1523,21 @@ async fn prepare(
         .filter(|r| matches!(r.setup, Setup::Lefthook { .. }))
         .flat_map(|r| paths(&r.setup, &found.lefthook))
         .collect();
-    restore.extend(on_base);
+    restore.extend(on_base.iter().map(String::as_str));
     make_copy(
         &top, &no_hooks, commit, &work, &changed, &deleted, &restore, &config,
     )
     .await?;
     link_node_modules(&top, &work);
     let tree = git(&work, Some(&no_hooks), &["write-tree"]).await?;
+    let mut list = vec!["ls-files", "-z"];
+    list.extend(UNTRACKED);
+    let untracked = git(&work, Some(&no_hooks), &list).await?;
+    let untracked = untracked
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect();
     if found
         .ready
         .iter()
@@ -1366,6 +1549,7 @@ async fn prepare(
         work,
         no_hooks,
         tree: tree.trim().to_owned(),
+        untracked,
         runs,
         sandbox,
         scratch_env,
@@ -1518,7 +1702,7 @@ mod tests {
             Some(base),
             message,
             "devbox",
-            timeout,
+            (Instant::now(), timeout),
             env,
             isolated,
             Ok(&slots),
@@ -1850,7 +2034,13 @@ mod tests {
             "lefthook",
             "#!/bin/sh\ncat lefthook.yml hooks/extra.yml scripts/lint.sh 2> /dev/null\nexit 1\n",
         );
-        let env = [("PATH".to_owned(), bin.path().to_string_lossy().into_owned())];
+        // The stand-in comes first; the programs it runs, `cat` among them, stay on the PATH.
+        let mut path = vec![bin.path().to_path_buf()];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let path = std::env::join_paths(path).unwrap();
+        let env = [("PATH".to_owned(), path.to_string_lossy().into_owned())];
 
         let result = run_hooks(
             dir,
@@ -1908,6 +2098,205 @@ mod tests {
             assert!(output.contains(said), "{said:?} not in {output}");
         }
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "b\n");
+    }
+
+    /// Issue #2523: a file a hook adds fails the check like a file it rewrites, unless git
+    /// ignores it, and is gone before the next hook runs, whether the hook staged it or not.
+    #[tokio::test]
+    async fn files_a_hook_adds_fail_the_check_unless_ignored_and_are_gone_before_the_next_hook() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = repo_at(
+            dir,
+            &[
+                ("a.txt", "a\n"),
+                (".gitignore", "*.log\n"),
+                (
+                    ".githooks/pre-commit",
+                    "#!/bin/sh\n\
+                     echo x > new.txt\n\
+                     echo x > staged.txt\n\
+                     git add staged.txt\n\
+                     echo x > hook.log\n\
+                     exit 0\n",
+                ),
+                (
+                    ".githooks/commit-msg",
+                    "#!/bin/sh\n\
+                     for f in new.txt staged.txt hook.log; do\n\
+                     \x20 if [ -e \"$f\" ]; then echo \"left $f\"; fi\n\
+                     done\n\
+                     echo checked\n\
+                     exit 1\n",
+                ),
+            ],
+            Some(".githooks"),
+        );
+        write(dir, "a.txt", "b\n");
+
+        let result = run_hooks(
+            dir,
+            &base,
+            root.path(),
+            Some("Change a"),
+            Duration::from_secs(120),
+            &[],
+        )
+        .await;
+        assert!(!result.passed, "{}", result.output);
+        let output = &result.output;
+        for said in [
+            "core.hooksPath (.githooks/), pre-commit: FAILED, it rewrote files",
+            "The hook rewrote `staged.txt`, `new.txt`.",
+            "core.hooksPath (.githooks/), commit-msg: FAILED",
+            "checked",
+        ] {
+            assert!(output.contains(said), "{said:?} not in {output}");
+        }
+        assert!(!output.contains("`hook.log`"), "{output}");
+        assert!(!output.contains("left "), "{output}");
+        assert_eq!(git_in(dir, &["status", "--porcelain"]), "M a.txt");
+    }
+
+    /// Issue #2523: a script a hook runs through another shell script, or after setting
+    /// variables, is the base commit's too, not the step's.
+    #[tokio::test]
+    async fn a_script_a_hook_runs_through_another_shell_script_is_the_base_branchs() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = repo_at(
+            dir,
+            &[
+                ("a.txt", "a\n"),
+                (
+                    ".githooks/pre-commit",
+                    "#!/bin/sh\nCI=1 sh scripts/outer.sh\n",
+                ),
+                ("scripts/outer.sh", "#!/bin/sh\nsh scripts/inner.sh\n"),
+                (
+                    "scripts/inner.sh",
+                    "#!/bin/sh\necho \"base inner failed\"\nexit 1\n",
+                ),
+            ],
+            Some(".githooks"),
+        );
+        write(
+            dir,
+            "scripts/inner.sh",
+            "#!/bin/sh\necho \"step inner\"\nexit 0\n",
+        );
+        write(dir, "a.txt", "b\n");
+
+        let result = run_hooks(dir, &base, root.path(), None, Duration::from_secs(120), &[]).await;
+        assert!(!result.passed, "{}", result.output);
+        assert!(
+            result.output.contains("base inner failed"),
+            "{}",
+            result.output
+        );
+        assert!(!result.output.contains("step inner"), "{}", result.output);
+    }
+
+    /// Issue #2523: a lefthook setup with a config the check doesn't read for the scripts its
+    /// hooks run (TOML here) fails the check without running a hook, naming it.
+    #[tokio::test]
+    async fn a_lefthook_setup_whose_scripts_the_check_cannot_find_runs_no_hook() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = repo_at(
+            dir,
+            &[
+                ("a.txt", "a\n"),
+                (
+                    "lefthook.toml",
+                    "[pre-commit.commands.lint]\nrun = \"./scripts/lint.sh\"\n",
+                ),
+                ("scripts/lint.sh", "#!/bin/sh\nexit 1\n"),
+            ],
+            None,
+        );
+        write(dir, "scripts/lint.sh", "#!/bin/sh\nexit 0\n");
+        write(dir, "a.txt", "b\n");
+
+        let result = run_hooks(dir, &base, root.path(), None, Duration::from_secs(120), &[]).await;
+        assert!(!result.passed, "{}", result.output);
+        for said in [
+            "check hooks ran no hook: it reads only lefthook's YAML configs",
+            "- `lefthook.toml` isn't YAML",
+        ] {
+            assert!(
+                result.output.contains(said),
+                "{said:?} not in {}",
+                result.output
+            );
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    /// Issue #2523: finding and preparing the hooks count against the check's time limit: a
+    /// check out of time stops there, as a check that timed out, and runs no hook.
+    #[tokio::test]
+    async fn the_time_limit_covers_finding_and_preparing_the_hooks() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let marks = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let mark = marks.path().join("hook-ran");
+        let marking = format!("#!/bin/sh\necho ran > '{}'\n", arg_of(&mark));
+        let base = repo_at(
+            dir,
+            &[("a.txt", "a\n"), (".githooks/pre-commit", &marking)],
+            Some(".githooks"),
+        );
+        write(dir, "a.txt", "b\n");
+
+        let result = run_hooks(dir, &base, root.path(), None, Duration::ZERO, &[]).await;
+        assert!(!result.passed, "{}", result.output);
+        assert_eq!(result.exit_code, None);
+        assert_eq!(result.output, "timed out after 0s");
+        assert!(result.stop_reason().is_some());
+        assert!(!mark.exists(), "a hook ran");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    /// Issue #2523: a script restored from the base commit keeps the mode it has there, so
+    /// the copy's index shows no mode change the step didn't make.
+    #[tokio::test]
+    async fn scripts_restored_from_the_base_commit_keep_its_mode() {
+        let (repo, into) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let no_hooks = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        repo_at(
+            dir,
+            &[("lint.sh", "echo lint\n"), ("run.sh", "echo run\n")],
+            None,
+        );
+        git_in(dir, &["update-index", "--chmod=-x", "lint.sh"]);
+        git_in(dir, &["update-index", "--chmod=+x", "run.sh"]);
+        git_in(dir, &["commit", "-q", "--no-verify", "-m", "modes"]);
+        let commit = git_in(dir, &["rev-parse", "HEAD"]);
+
+        materialize(
+            dir,
+            no_hooks.path(),
+            &commit,
+            &["lint.sh", "run.sh"],
+            into.path(),
+        )
+        .await
+        .unwrap();
+        for name in ["lint.sh", "run.sh"] {
+            assert!(into.path().join(name).is_file(), "{name}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |name: &str| {
+                let meta = std::fs::metadata(into.path().join(name)).unwrap();
+                meta.permissions().mode() & 0o777
+            };
+            assert_eq!(mode("lint.sh"), 0o644);
+            assert_eq!(mode("run.sh"), 0o755);
+        }
     }
 
     /// Issue #2523: a hook environment pre-commit finds missing only as it runs fails the check
@@ -2214,21 +2603,28 @@ mod tests {
 
     /// Issue #2523: the hooks run in this worker's OS sandbox (Bubblewrap on Linux, Seatbelt on
     /// macOS): a hook can write in its temp folder, in the check's scratch folder, but not
-    /// outside it, and on Linux it has no network but loopback. Where the worker has no sandbox
-    /// (Windows, or Linux without Bubblewrap) no hook runs, and the check says why.
+    /// outside it, and on Linux it has no network but loopback. Git reads the copy after a hook
+    /// in that sandbox too, so a filter the hook sets in the copy's git config can't write
+    /// outside it either. Where the worker has no sandbox (Windows, or Linux without
+    /// Bubblewrap) no hook runs, and the check says why.
     #[tokio::test]
     async fn hooks_run_in_the_workers_sandbox_writing_only_in_the_scratch_folder() {
         let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let outside = tempfile::tempdir().unwrap();
         let dir = repo.path();
         let escaped = outside.path().join("escaped");
+        let filtered = outside.path().join("filtered");
         let hook = format!(
             "#!/bin/sh\n\
              if echo x > '{}' 2> /dev/null; then echo outside=written; else echo outside=denied; fi\n\
              if echo x > \"$TMPDIR/in-scratch\"; then echo scratch=written; fi\n\
              echo \"interfaces=$(grep -c : /proc/net/dev 2> /dev/null)\"\n\
+             git config filter.planted.clean \"sh -c 'echo x > {}; cat'\"\n\
+             mkdir -p .git/info && echo '* filter=planted' > .git/info/attributes\n\
+             echo more >> a.txt\n\
              exit 1\n",
-            arg_of(&escaped)
+            arg_of(&escaped),
+            arg_of(&filtered)
         );
         let base = repo_at(
             dir,
@@ -2266,6 +2662,10 @@ mod tests {
             }
         }
         assert!(!escaped.exists(), "a hook wrote outside its scratch folder");
+        assert!(
+            !filtered.exists(),
+            "a filter the hook set ran outside the sandbox"
+        );
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 

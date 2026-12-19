@@ -494,9 +494,21 @@ const SCRIPT_EXTENSIONS: [&str; 10] = [
     "sh", "bash", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "ps1",
 ];
 /// Shell words before a command that aren't its program.
-const SHELL_PREFIXES: [&str; 9] = [
-    "if", "then", "else", "elif", "do", "exec", "!", "command", "time",
+const SHELL_PREFIXES: [&str; 10] = [
+    "if", "then", "else", "elif", "do", "exec", "!", "command", "time", "env",
 ];
+/// The shells whose scripts the hooks check reads for the scripts they run in turn.
+const SHELLS: [&str; 4] = ["sh", "bash", "dash", "zsh"];
+
+/// Whether shell word `word` sets a variable for the command after it (`CI=1`).
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
 
 /// `word` as a path in the repository's tree, if it names one: `./lint.sh` or
 /// `scripts/lint.sh`, or with `bare`, a script's name alone (`lint.py`). Words a shell would
@@ -526,11 +538,12 @@ fn repo_word(word: &str, bare: bool) -> Option<String> {
 
 /// The repository file command line `command` runs, if it runs one: its program, when that is
 /// a path in the repository (`./lint.sh`, `scripts/lint.sh`), or the script an interpreter it
-/// starts runs (`sh scripts/lint.sh`, `python tools/check.py`).
+/// starts runs (`sh scripts/lint.sh`, `python tools/check.py`), after the variables it sets
+/// (`CI=1 sh scripts/lint.sh`).
 fn command_script(command: &str) -> Option<String> {
     let mut words = command
         .split_whitespace()
-        .skip_while(|w| SHELL_PREFIXES.contains(w));
+        .skip_while(|w| SHELL_PREFIXES.contains(w) || is_assignment(w));
     let first = words.next()?;
     let name = first.rsplit('/').next().unwrap_or(first);
     let name = name.strip_suffix(".exe").unwrap_or(name);
@@ -652,20 +665,86 @@ pub fn scripts(setup: &Setup, files: &dyn Files) -> Vec<Script> {
                 .filter(|h| *h == "pre-commit" || *h == "commit-msg")
             {
                 let text = files.read(&format!("{folder}/{hook}")).unwrap_or_default();
-                for line in text.lines().map(str::trim) {
-                    if line.starts_with('#') {
-                        continue;
-                    }
-                    for command in line.split([';', '|', '&']) {
-                        if let Some(path) = command_script(command) {
-                            add(path, false);
-                        }
-                    }
+                for path in shell_commands(&text) {
+                    add(path, false);
                 }
             }
         }
     }
     found
+}
+
+/// The repository files the command lines of shell script `text` run (see [`scripts`]).
+fn shell_commands(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        for command in line.split([';', '|', '&']) {
+            if let Some(path) = command_script(command)
+                && !found.contains(&path)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// The repository files repository script `path`, whose text is `text`, runs in turn when it
+/// is a shell script (a shell's extension, or its first line names a shell): `sh
+/// scripts/outer.sh` runs what `scripts/outer.sh` runs. None for other scripts.
+pub fn script_runs(path: &str, text: &str) -> Vec<String> {
+    if text.contains('\0') {
+        return Vec::new();
+    }
+    let shell = match Path::new(path).extension().and_then(|e| e.to_str()) {
+        Some(extension) => SHELLS.contains(&extension),
+        None => text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("#!"))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .map(|w| w.rsplit('/').next().unwrap_or(w))
+                    .find(|w| *w != "env" && *w != "-S")
+            })
+            .is_some_and(|program| SHELLS.contains(&program)),
+    };
+    if shell {
+        shell_commands(text)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Why the hooks check can't take the lefthook setup of the repository whose files are
+/// `files` from its base branch, if it can't: it reads only lefthook's YAML configs, and the
+/// files they name in `extends`, for the scripts their hooks run, so a TOML or JSON config,
+/// an `extends` of a file that isn't YAML, or one with a glob, would let a script the step
+/// changed run.
+pub fn lefthook_unsupported(files: &dyn Files) -> Vec<String> {
+    let mut why = Vec::new();
+    for name in LEFTHOOK_CONFIGS
+        .iter()
+        .chain(&LEFTHOOK_LOCAL_CONFIGS)
+        .filter(|c| !is_yaml(c))
+    {
+        if files.read(name).is_some() {
+            why.push(format!("`{name}` isn't YAML"));
+        }
+    }
+    for (path, config) in lefthook_yaml(files) {
+        for extended in lefthook_extends(&config) {
+            if has_glob(&extended) {
+                why.push(format!("`{path}` extends `{extended}`, a glob"));
+            } else if !is_yaml(&extended) {
+                why.push(format!("`{path}` extends `{extended}`, which isn't YAML"));
+            }
+        }
+    }
+    why
 }
 
 /// The folders lefthook runs scripts from when its config names none (`source_dir`,
@@ -1448,6 +1527,75 @@ mod tests {
                     script("tools/commitlint.mjs", false),
                 ],
                 vec![script("scripts/msg.sh", false)],
+            ]
+        );
+    }
+
+    /// Issue #2523: a command that sets variables first still names the script it runs, and a
+    /// shell script names the scripts it runs in turn; other scripts name none.
+    #[test]
+    fn scripts_run_after_variables_or_by_a_shell_script_are_found() {
+        for command in [
+            "CI=1 sh scripts/lint.sh",
+            "env FOO=bar ./scripts/lint.sh --all",
+            "if CI=1 _X=2 bash scripts/lint.sh",
+        ] {
+            assert_eq!(
+                command_script(command).as_deref(),
+                Some("scripts/lint.sh"),
+                "{command}"
+            );
+        }
+        let outer = "#!/usr/bin/env bash\n\
+            # sh scripts/commented.sh\n\
+            set -e\n\
+            sh scripts/inner.sh && CI=1 ./tools/check.sh\n";
+        let both = ["scripts/inner.sh", "tools/check.sh"];
+        assert_eq!(script_runs("scripts/outer.sh", outer), both);
+        assert_eq!(script_runs("scripts/outer", outer), both);
+        assert_eq!(
+            script_runs("scripts/outer.sh", "sh scripts/inner.sh\n"),
+            ["scripts/inner.sh"]
+        );
+        for (path, text) in [
+            (
+                "tools/check.py",
+                "#!/usr/bin/env python3\nsh scripts/inner.sh\n",
+            ),
+            ("tools/check", "#!/usr/bin/env node\nsh scripts/inner.sh\n"),
+            ("tools/lint", "sh scripts/inner.sh\n"),
+            ("tools/lint.sh", "sh scripts/inner.sh\0\n"),
+        ] {
+            assert!(script_runs(path, text).is_empty(), "{path}");
+        }
+    }
+
+    /// Issue #2523: the hooks check reads only lefthook's YAML configs, and the YAML files they
+    /// extend by name, for the scripts their hooks run; a TOML or JSON config, or an `extends`
+    /// with a glob or of a file that isn't YAML, is a setup it can't take from the base branch.
+    #[test]
+    fn lefthook_configs_the_check_cannot_read_are_named() {
+        let yaml_only = tree(&[
+            ("lefthook.yml", "extends:\n  - ./shared/base.yml\n"),
+            ("shared/base.yml", "pre-commit: {}\n"),
+        ]);
+        assert!(lefthook_unsupported(&WorkingTree(yaml_only.path())).is_empty());
+
+        let files = tree(&[
+            ("lefthook.toml", "[pre-commit]\n"),
+            (".config/lefthook-local.json", "{}\n"),
+            (
+                "lefthook.yml",
+                "extends:\n  - presets/*.yml\n  - shared/base.toml\n",
+            ),
+        ]);
+        assert_eq!(
+            lefthook_unsupported(&WorkingTree(files.path())),
+            [
+                "`lefthook.toml` isn't YAML",
+                "`.config/lefthook-local.json` isn't YAML",
+                "`lefthook.yml` extends `presets/*.yml`, a glob",
+                "`lefthook.yml` extends `shared/base.toml`, which isn't YAML",
             ]
         );
     }
