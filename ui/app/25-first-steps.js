@@ -359,7 +359,7 @@ function stepRetryWhileGoing(task) {
   const retry = task.retry;
   const run = stepRetryRun(task);
   const url = run ? `/api/runs/${encodeURIComponent(run)}/queued-resume` : undefined;
-  if (retry?.kind === "automatic") return { kind: retry.kind, retry };
+  if (retry?.kind === "automatic") return { kind: retry.kind, retry, run };
   if (retry?.kind === "queued") return { kind: retry.kind, retry, run, url };
   if (retry?.kind === "offer" && run) return { kind: "queue", retry, run, url };
   return { kind: "unavailable", reason: "The run is still going. You can try again once it stops." };
@@ -425,13 +425,18 @@ function stepRetryWhileGoingParts(choice) {
     : ["The run is stopping"];
 }
 
-/** The line and action of a failed step while its run goes on (#2961): an automatic resume
- * says when it follows, with no action; a queued one names the steps it waits for and what
- * runs then, with Cancel retry; else Try again when the run stops opens the Resume dialog to
- * queue one. */
+/** The line and actions of a failed step while its run goes on (#2961): an automatic resume
+ * says when it follows; a queued one names the steps it waits for and what runs then, with
+ * Cancel retry; else Try again when the run stops opens the Resume dialog to queue one. A step
+ * its timeout cancelled after it made progress also offers Try again now (#2962), as its
+ * `retry.now` says. */
 function stepRetryWhileGoingNode(t, choice) {
   const line = el("p", { class: "task-meta step-retry-line", role: "status" }, ...stepRetryWhileGoingParts(choice));
-  if (choice.kind === "automatic") return line;
+  const now = stepRetryNowButton(t, choice);
+  const error = el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(t.id) });
+  if (choice.kind === "automatic") {
+    return now ? el("div", { class: "step-retry-going" }, line, el("div", { class: "task-actions" }, now, error)) : line;
+  }
   const key = `queued:${choice.run}`;
   const busy = stepRetryRequests.has(key);
   const button = choice.kind === "queued"
@@ -448,8 +453,64 @@ function stepRetryWhileGoingNode(t, choice) {
       onclick: (e) => openQueuedResumeDialog(t, choice, e.currentTarget),
     }, "Try again when the run stops");
   return el("div", { class: "step-retry-going" }, line,
-    el("div", { class: "task-actions" }, button,
-      el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(t.id) })));
+    el("div", { class: "task-actions" }, button, now, error));
+}
+
+/** Failed step `t`'s Try again now (#2962), where its `retry.now` offers it: it runs the step
+ * again now, in its run going on, from its kept work, with twice its time. None otherwise, as
+ * for a step that failed its check. */
+function stepRetryNowButton(t, choice) {
+  if (choice.retry?.now !== true || !choice.run) return null;
+  const key = `now:${choice.run}:${t.step}`;
+  const busy = stepRetryRequests.has(key);
+  const before = Number(choice.retry.timeout_secs);
+  const more = before > 0
+    ? stepRetryMoreTime({ timeout_secs: before, next_timeout_secs: Math.min(before * 2, 7 * 86400) })
+    : ", with twice the time";
+  return el("button", {
+    type: "button", class: "btn small", "data-icon": "run", "data-step-retry": key, ...drawnBusy(busy),
+    "aria-label": busy ? `Trying again now, step ${t.step}` : `Try again now${more}, step ${t.step}`,
+    title: `Run this step again now, in its run, from the work it kept${more}: the steps skipped behind it wait again`,
+    onclick: () => retryStepNow(t, choice),
+  }, busy ? "Trying again…" : `Try again now${more}`);
+}
+
+/** Tries failed step `t` again now, in its run going on (#2962), with Try again now busy
+ * meanwhile; the agent's refusal, which says why, shows on the card. */
+async function retryStepNow(t, choice) {
+  const run = choice.run ?? stepRetryRun(t);
+  const key = `now:${run}:${t.step}`;
+  if (stepRetryRequests.has(key)) return;
+  const focused = document.activeElement?.getAttribute?.("data-step-retry") === key;
+  // The focus stays on the button, or on the card's other action once it is gone, or else
+  // on the card itself.
+  const refocus = () => {
+    if (!focused) return;
+    const card = document.getElementById(`task-${t.id}`);
+    (card?.querySelector(`[data-step-retry="${CSS.escape(key)}"]`)
+      ?? card?.querySelector("[data-step-retry]") ?? card)?.focus();
+  };
+  // The retry this asks about: a newer word from the agent on the step is kept as it is.
+  const asked = choice.retry;
+  stepRetryRequests.add(key);
+  stepRetryErrors.delete(t.id);
+  renderTasks();
+  refocus();
+  try {
+    const path = `/api/runs/${encodeURIComponent(run)}/steps/${encodeURIComponent(t.step)}/retry-now`;
+    const result = await api(path, { method: "POST" });
+    // Until the agent's next word on the step: it isn't offered again.
+    for (const s of state.tasks ?? []) {
+      if (s.id === t.id && s.retry && s.retry === asked) s.retry = { ...s.retry, now: false };
+    }
+    toast(result?.message ?? `Trying step ${t.step} again now, with twice its time.`);
+  } catch (err) {
+    stepRetryErrors.set(t.id, err.message);
+  } finally {
+    stepRetryRequests.delete(key);
+    renderTasks();
+    refocus();
+  }
 }
 
 /** Cancels the resume queued for failed step `t`'s run (#2961), with Cancel retry busy

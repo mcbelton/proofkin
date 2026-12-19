@@ -817,6 +817,8 @@ struct Shared {
     running: Mutex<HashMap<u64, TaskControl>>,
     /// How to pause and resume each running plan and its steps, by plan ID (#1035).
     plans: Mutex<HashMap<u64, PlanControl>>,
+    /// How to try a failed step of each run going here again now, by run ID (#2962).
+    run_retries: Mutex<HashMap<String, crate::plan::RunRetries>>,
     /// The plans whose run has ended, from before they leave `plans` until their record is
     /// saved (#1763): only `wait: plan N` checks see them (see [`plan_runs::leave_running`]).
     ending: crate::plan::waits::Ending,
@@ -1909,6 +1911,7 @@ async fn start_inner(
         squads: Mutex::new(squads),
         running: Mutex::new(HashMap::new()),
         plans: Mutex::default(),
+        run_retries: Mutex::default(),
         ending: crate::plan::waits::Ending::default(),
         starting: Mutex::default(),
         line: crate::plan::Line::default(),
@@ -2539,6 +2542,10 @@ async fn start_inner(
             get(queued_resume::get_queued_resume)
                 .post(queued_resume::queue_resume)
                 .delete(queued_resume::cancel_queued_resume),
+        )
+        .route(
+            "/api/runs/{id}/steps/{step}/retry-now",
+            post(queued_resume::retry_step_now),
         )
         .route("/api/plans/{id}/pause", post(pause_plan_route))
         .route("/api/plans/{id}/resume", post(resume_plan_route))
@@ -3706,6 +3713,10 @@ struct PlanProgress {
     /// ([`crate::fix_main::VIA`]). Its record carries it, and so does a run that resumes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     via: Option<String>,
+    /// What its steps' timeouts cut short, and the steps its owner tried again now (#2962):
+    /// they run so again after a restart.
+    #[serde(default, skip_serializing_if = "crate::plan::Retries::is_empty")]
+    retries: crate::plan::Retries,
 }
 
 /// The running steps of run `run_id`, if it is going (`dir` keeps the runs going, see
@@ -3872,6 +3883,17 @@ impl PlanProgress {
         self.finished.insert(step.to_owned(), state.clone());
     }
 
+    /// Its retries are `now`, and steps `again`, tried again now or taken back behind such a
+    /// step (#2962), wait again: they aren't finished, and are sent again after a restart.
+    fn retried(&mut self, now: &crate::plan::Retries, again: &[String]) {
+        self.retries = now.clone();
+        for step in again {
+            self.finished.remove(step);
+            self.patches.remove(step);
+            self.sent.remove(step);
+        }
+    }
+
     /// Where the run goes on from after a restart, or for a run that resumes a stopped one,
     /// from the start.
     fn resume(&self) -> crate::plan::Resume {
@@ -4034,6 +4056,76 @@ mod tests {
         assert!(kept.running("check", &StepState::Waiting));
         kept.save(dir.path());
         assert_eq!(running_steps(dir.path(), "run-1"), Some(Vec::new()));
+    }
+
+    /// Issue #2962: a step tried again now is kept so in the run's checkpoint at once, with the
+    /// steps skipped behind it: after a restart, the run sends them again, not as they ended,
+    /// and the step still runs with twice the timeout that cut it short.
+    #[test]
+    fn a_step_tried_again_now_stays_so_after_a_restart() {
+        use crate::plan::retry_now::{CutWork, retry};
+        use crate::plan::{NotEligible, Plan, Retries, RunRetries};
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let dir = profile.runs_in_progress_dir();
+        let text = "a @w:app timeout=1h Build it\nb @w:app Keep going\nc after a @w:app Then";
+        let failed = StepState::Failed {
+            peer: Some("w".into()),
+            error: "cancelled: it took longer than its timeout=1h".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: None,
+        };
+        let skipped = StepState::Skipped {
+            reason: "step a did not succeed".into(),
+        };
+        let kept = Arc::new(Mutex::new(PlanProgress {
+            run_id: "run-1".into(),
+            text: text.into(),
+            plan: 4,
+            ..PlanProgress::default()
+        }));
+        {
+            let mut kept = kept.lock().unwrap();
+            kept.step("a", &failed);
+            kept.step("c", &skipped);
+            kept.save(&dir);
+        }
+        let retries = RunRetries::new(Retries::default());
+        let keeping = (kept.clone(), dir.clone());
+        retries.set_keep(move |now, again| {
+            let mut kept = keeping.0.lock().unwrap();
+            kept.retried(now, again);
+            kept.save(&keeping.1);
+        });
+        let work = CutWork {
+            peer: "w".into(),
+            task_id: Some(7),
+            edits: 3,
+            files: vec!["src/lib.rs".into()],
+        };
+        retries.cut("a", work);
+        let plan = Plan::parse(text).unwrap();
+        let mut states = kept.lock().unwrap().resume().finished;
+        let retried = retry(&plan, &mut states, &retries.now(), "a").unwrap();
+        assert_eq!(retried.taken_back, ["c"]);
+        retries.retried("a", retried);
+
+        // The boss restarts: the run goes on from its checkpoint.
+        let bytes = std::fs::read(PlanProgress::path(&dir, 4)).unwrap();
+        let reloaded: PlanProgress = serde_json::from_slice(&bytes).unwrap();
+        assert!(reloaded.resume().finished.is_empty(), "a and c run again");
+        let again = RunRetries::new(reloaded.retries).of("a").unwrap();
+        assert_eq!((again.cut_at, again.timeout), (3600, 7200));
+        assert_eq!(again.work.task_id, Some(7));
+        assert!(again.work.files.iter().any(|file| file == "src/lib.rs"));
+        assert_eq!(
+            crate::resume::retries::retry_now(&profile, "run-1", "a").unwrap_err(),
+            NotEligible::NotTimedOut,
+            "it runs again: there is nothing to try again"
+        );
     }
 
     #[test]

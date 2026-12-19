@@ -266,11 +266,36 @@ card says what comes next:
   names the step it waits for. The queued resume replaces the automatic one, is kept across
   a restart of the boss, and can be cancelled on the card. A plan waiting on it isn't under
   **Needs you** either.
+- **Try again now** (#2962) is offered beside it for a step that timed out after making
+  progress (kept work or edits), only while the run goes on. It runs the step again now,
+  inside the running run, from its kept work and with twice its timeout, without waiting
+  for the run's other steps. The steps skipped behind it go back to waiting. A step that
+  failed for another reason, such as a check that found a problem, or timed out with no
+  progress, doesn't offer it, and the action refuses it and says why. The retry survives a
+  restart of the boss.
 - In the API, `POST /api/runs/{id}/queued-resume` queues it (the body of
   `POST /api/runs/{id}/resume`) and `DELETE /api/runs/{id}/queued-resume` cancels it. When
   the boss makes it, the feed says `Made the resume queued for run <id>: run <next>`; if it
   can't, `run <id> needs the owner: could not make its queued resume: <why>`. Cancelling the
   run drops the queued resume too.
+
+A step its timeout cancelled after its model made edits can also be tried again now, in the
+run that is still going (#2962). It runs again on the member that kept its unfinished work,
+going on from that work, with twice the timeout of its last attempt; its card says
+`tried again now with timeout=<new>: its timeout=<old> cut it short after <n> edits`. The
+steps skipped behind it, and those skipped behind them, wait again and start once it is done.
+A step that is also behind another failed step stays skipped. This survives a restart of the
+boss. A resume queued for the run no longer runs the step once the run stops, and is cancelled
+if it named only that step. The boss refuses other steps and says why:
+
+- `it didn't time out`: for example its checks failed. Resume the run once it stops.
+- `it made no progress before its timeout cancelled it`: there is no work to go on from.
+- `its run already ended`: resume the run instead.
+
+On the card, **Try again now, with twice the time** does it, next to **Try again when the run
+stops**; a refusal shows on the card in those words. In the API,
+`POST /api/runs/{id}/steps/{step}/retry-now` does it, and a failed step's `retry` in
+`GET /api/state` has `now: true` where it is offered.
 
 A run is resumed once. A second resume is refused:
 

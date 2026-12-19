@@ -1122,6 +1122,19 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
     cancelled before then, it is kept across a restart of the boss, and it replaces the
     automatic resume the run would have had. A plan waiting on a queued resume isn't under
     **Needs you** either.
+  - **Try again now, with twice the time** (#2962) is offered beside it, only in a running run
+    and only on a step that timed out after making progress (it left kept work or edits). It
+    doesn't wait for the run's other steps: it runs that step again now, inside the same run,
+    from its kept work and with twice the timeout that cancelled it (at most 7 days, when the
+    button names the timeout instead). The steps skipped behind it, which are otherwise final
+    in a running run, go back to waiting, and run once the step passes. The run ends when all
+    its steps are done, as before. The retry is saved with the run, so a restart of the boss
+    keeps the step running again (or waiting) and the steps behind it waiting. A resume queued
+    for the run no longer runs that step once the run stops; one that named only that step is
+    cancelled. A step that failed for another reason, such as a check that found a problem, or
+    one that timed out with nothing done, doesn't offer it, and the action refuses it with the
+    reason, which the card shows; use **Try again when the run stops** or resume it by hand for
+    those.
 - While a run goes on, a step of it that failed can't run again yet, but you can queue its
   resume (#2961): `POST /api/runs/{id}/queued-resume` takes the same body as
   `POST /api/runs/{id}/resume` and names at least one failed step. It is refused for a step
@@ -1141,7 +1154,18 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   (1 when it sends the work back or gives no timeout); else 2 for a step its timeout
   cancelled and 1 otherwise. Such a step also has `timeout_secs`, the timeout that cancelled
   it. It updates when a step ends, a resume is queued or
-  cancelled, or automatic resumes are turned on or off, and goes once the run ends.
+  cancelled, or automatic resumes are turned on or off, and goes once the run ends. A step
+  its timeout cancelled after it made progress also has `now: true` (#2962): **Try again
+  now** is offered for it (see below). Other failed steps have no `now`.
+- While a run goes on, `POST /api/runs/{id}/steps/{step}/retry-now` tries its failed step
+  again now, in the run (#2962): the step runs again from the work its member kept, with
+  twice the timeout that cancelled it, and the steps skipped behind it wait again. It
+  answers once the run has taken the step and kept that, with the `timeout_secs` that
+  cancelled it and the `next_timeout_secs` it runs with.
+  It is refused with an `error` that says why and a `reason`: `not_timed_out` or
+  `no_progress` (400) for a step that failed another way or made no progress first,
+  `run_ended` (409) once the run has stopped, or stops before it takes the step (resume it
+  then), and 404 for a run there isn't.
 - `GET /api/state` lists the automatic resumes still pending (`auto_resumes`: the `run`,
   when it is due as `due_unix`, `try_number` of `tries`, and the `reason` it stopped) and,
   for each run that resumes another or is resumed, saved or still going, what it
