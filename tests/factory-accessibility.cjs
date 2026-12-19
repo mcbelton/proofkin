@@ -29,7 +29,7 @@ function stops(root) {
   });
 }
 
-module.exports = async function accessibility({ $, document, fire, ui, F, NAME, AGENT, route, agentWith, open, release, sandbox }) {
+module.exports = async function accessibility({ $, document, fire, ui, F, NAME, AGENT, route, agentWith, open, release, sandbox, workMetrics }) {
   const contrast = contrastOf(fs.readFileSync(path.join(ui, "app.css"), "utf8"), desc);
   const ref = (n, attr) => (n.getAttribute(attr) ?? "").split(/\s+/).filter(Boolean).map((id) => {
     const target = document.getElementById(id);
@@ -43,7 +43,7 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
     if (label) return clean(label);
     const labels = document.querySelectorAll("label").filter((l) =>
       l.hasAttribute("for") ? l.getAttribute("for") === n.id : l.querySelector(controls) === n);
-    return labels.map(text).join(" ") || (n.matches("button, summary, a[href]") ? text(n) : "");
+    return labels.map(text).join(" ") || (n.matches("button, summary, a[href], h1, h2, h3, h4, h5, h6") ? text(n) : "");
   };
   const audit = (root) => {
     assert.ok(visible(root), `${desc(root)} should be shown`);
@@ -149,6 +149,8 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
     "GET /api/factory/evaluations/ev-2": report,
     [`GET ${AGENT}/metrics?since=7d`]: { agent: NAME, versions: [{ version: "1.0.0", tasks: 1, done: 1, failed: 0, refused: 0, attempts: 1, p50_secs: 1, p95_secs: 1 }] },
     [`GET ${AGENT}/releases/1.0.0`]: { manifest_sha256: "abcd", signer: "boss", signer_id: "test-key", previous: "0.9.0", diff: ["Changed instructions"] },
+    [`GET ${AGENT}/releases/1.0.0/work?since=7d`]: workMetrics("1.0.0"),
+    [`GET ${AGENT}/comparable`]: { tasks: [{ run: "h1", step: "a", skill: "review", duration_ms: 600000, ended_unix_ms: Date.parse(at) }], median_ms: 600000, omitted: 1, gaps: [] },
     [`POST /api/factory/drafts/${NAME}/check`]: { passed: false, grants: [{ folder: "reports", access: "read-only" }], problems: [problem] },
     [`PUT ${AGENT}/monitoring`]: { enabled: false, confirm_needed: true, estimate: { model_calls: 0, days: 30, failed_tasks: 1, drift_incidents: 1, observations_a_week: 1,
       runs_per_regression_case: 3, drift_tasks_a_day: 2, drift_tasks_per_case_a_day: 1, text: "It makes no model calls; 2 failures in 30 days." } },
@@ -278,7 +280,9 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
     blueprint: ['[role=radio][data-mode=form]', "#fcfg-title", "#fcfg-purpose", "#fcfg-add-req", "#fcfg-instructions", "#factory-form-save"],
     evaluate: ["#factory-last-open", "#factory-candidates input", "#factory-reps", "#factory-estimate-btn"],
     reports: ["#factory-report-pick", ".factory-matrix-wrap", ".factory-failing summary", ".factory-output"],
-    releases: ["#factory-rel-eval", "#factory-rel-version", "#factory-rel-note", "#factory-release-btn", ".factory-release-details summary"],
+    releases: ["#factory-rel-eval", "#factory-rel-version", "#factory-rel-note", "#factory-release-btn", ".factory-release-details summary",
+      "#factory-work-version", "#factory-work-window", '[aria-label="Production work"]', '[aria-label="Production work"] button',
+      "#factory-base-list button", "#factory-base-skill", 'input[name="factory-base-how"]', "#factory-base-minutes", "#factory-base-save"],
     deployments: ["#factory-dep-version", "#factory-dep-canary", "#factory-dep-start", "#factory-deploy-btn", "#factory-rb-version", "#factory-rb-reason", "#factory-rollback-btn", "#factory-bud-tasks", "#factory-budgets-clear", "#factory-budgets-btn"],
     metrics: ["#factory-met-since", "#factory-metrics .factory-matrix-wrap"],
     drift: ["#factory-watch-review", "#factory-monitoring-show", "#factory-watch-when", "#factory-watch-fail", "#factory-watch-pause", "#factory-watch-btn"],
@@ -308,9 +312,22 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
       await fire(details, "toggle");
       assert.match(details.textContent, /Changed instructions/);
       panel.querySelector(".factory-own-answer details").open = true;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.ok($("#factory-work-activity"), "the release's work is shown");
     }
     inOrder(dialog, "#factory-agent-close", selected, panel, ...fields[tab]);
     audit(dialog);
+    if (tab === "releases") {
+      // A count's records, shown under the counts, are audited too, and so is the measured picker.
+      await fire($('[aria-label="Production work"] button'), "click");
+      focusIs($("#factory-work-evidence-h"));
+      const [entered, measured] = $("#factory-base-form").querySelectorAll('input[name="factory-base-how"]');
+      entered.checked = false;
+      measured.checked = true;
+      await fire(measured, "change");
+      inOrder(dialog, "#factory-work-evidence li button", "#factory-base-skill", "#factory-base-pick input", "#factory-base-pick button", "#factory-base-save");
+      audit(dialog);
+    }
     if (tab === "overview") {
       await fire($("#factory-check-btn"), "click");
       assert.equal($("#factory-check-result").getAttribute("role"), "status");

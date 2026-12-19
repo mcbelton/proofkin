@@ -4,7 +4,8 @@
 // runs, live progress, and the report (the release gate, each model's results and the
 // failing runs). Then they run: signed releases and their sign-offs, deployments as
 // digital workers with a canary, rollback, budgets, metrics by release, deprecation and
-// retirement; drift watches, improvements and sharing with peers are in factory-share.js.
+// retirement; drift watches, improvements and sharing with peers are in factory-share.js,
+// and the work a release did, with its time-saved baselines, in factory-work.js.
 // Uses app.js helpers: $, el, api, toast, confirmDialog, stamp, providerLabel and
 // ACCESS_SHORT.
 "use strict";
@@ -27,6 +28,7 @@ const factoryState = {
   releaseOpen: new Set(), // releases whose details are open
   retiredOpen: false, // the list's Retired group is open
   metricsSince: "7d",
+  work: null, // Releases' Work it did (factory-work.js): its choices, kept for the agent shown
   rows: 0, // ids for the form's rows
   monitorEstimate: null, // { agent, estimate }: failure monitoring's budget impact, shown before it turns on
   observationsPicked: new Set(), // observations ticked under Improve, kept while they redraw
@@ -456,6 +458,7 @@ async function openFactoryAgent(name, opener, tab = "overview") {
   factoryState.report = null;
   factoryState.reportPicked = false;
   factoryState.releaseOpen = new Set();
+  factoryState.work = null;
   factoryState.monitorEstimate = null;
   factoryState.observationsPicked = new Set();
   factoryState.declining = null;
@@ -541,6 +544,7 @@ function factoryWatching(agent) {
 }
 
 function selectFactoryTab(name, focus = false) {
+  const entering = factoryState.tab !== name;
   factoryState.tab = name;
   for (const tab of document.querySelectorAll("#factory-agent-dialog [role=tab]")) {
     const on = tab.dataset.tab === name;
@@ -550,6 +554,8 @@ function selectFactoryTab(name, focus = false) {
     if (on && focus) tab.focus();
   }
   if (name === "metrics") return loadFactoryMetrics();
+  // Coming back to Releases shows its work as it is now; drawing it again doesn't ask again.
+  if (name === "releases") return loadFactoryWork(entering);
 }
 
 function factoryProblems(problems) {
@@ -1198,7 +1204,9 @@ function renderFactoryReleases() {
   parts.push(releases.length
     ? el("ul", { class: "factory-items", role: "list", id: "factory-release-list" }, ...releases.map((r) => factoryReleaseItem(agent, r)))
     : el("p", { class: "muted small", text: "None yet." }));
+  parts.push(factoryWorkSection(agent));
   panel.replaceChildren(...parts);
+  if (factoryState.tab === "releases") loadFactoryWork(false);
 }
 
 function factoryReleaseForm(agent, passed) {

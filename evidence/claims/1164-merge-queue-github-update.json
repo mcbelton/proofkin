@@ -12,9 +12,9 @@
     {
       "id": "PR-MERGE-QUEUE-UPDATE-CONFLICT-1164",
       "area": "pull-requests",
-      "claim": "When GitHub refuses to merge main into the first queued pull request's branch for a conflict, only that pull request steps aside: it leaves the merge queue, the next one becomes first, and the step's conflict round merges main into the branch. Once ready again on the new head it joins the queue at the end and merges after the ones before it, without being left to its owner.",
+      "claim": "When GitHub refuses to merge main into the first queued pull request's branch for a conflict, only that pull request steps aside: it stays in the merge queue but out of line, the next one becomes first, and the step's conflict round merges main into the branch. Once ready again on the new head it gets its place back, before the ones that went on meanwhile, and merges, without being left to its owner (#3041).",
       "tests": [
-        "pull_reviews::an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_round_and_the_next_one_goes_on"
+        "pull_reviews::an_update_github_refuses_for_a_conflict_steps_aside_for_the_conflict_round_and_gets_its_place_back"
       ]
     },
     {

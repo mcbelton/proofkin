@@ -1329,6 +1329,21 @@ textarea { resize: vertical; }
 .factory-matches[hidden] { display: none; }
 .factory-match .worker-actions { margin-top: 2px; }
 .factory-passed ul { margin: 4px 0 0; padding-left: 18px; font-size: 12.5px; }
+/* Releases' Work it did: counts with their evidence, time saved and baselines (factory-work.js). */
+.factory-work, .factory-work-baselines { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.factory-work h4 { margin: 10px 0 0; font-size: 12.5px; }
+.factory-work > p, .factory-work-baselines > p { margin: 0; }
+.factory-work .form-error:empty { display: none; }
+.factory-work-table { width: auto; min-width: 260px; }
+.factory-work-table td:last-child { text-align: right; }
+.factory-work .btn.link.small { padding: 0 2px; min-height: 24px; }
+.factory-work-refs, .factory-work-saved { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 12.5px; overflow-wrap: anywhere; }
+.factory-work-refs li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.factory-work-evidence { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.factory-work-how, .factory-work-pick { margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); min-width: 0; }
+.factory-work-how label { display: inline-flex; align-items: center; gap: 4px; margin-right: 14px; font-weight: 400; }
+.factory-work-pick { max-height: 260px; overflow-y: auto; overscroll-behavior: contain; }
+.factory-work-pick label { display: inline-flex; align-items: center; gap: 6px; font-weight: 400; }
 /* Drift, Improve, Share and Agents from peers (factory-share.js). */
 #factory-agent-dialog .tabs { flex-wrap: wrap; }
 .factory-catalog-part h3 { margin: 14px 0 0; font-size: 13px; }

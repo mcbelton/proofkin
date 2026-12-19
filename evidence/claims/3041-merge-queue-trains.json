@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-QUEUE-STEP-ASIDE-3041",
+      "area": "pull-requests",
+      "claim": "A queued pull request that waits for more than CI on its head (its update, a conflict round, a review) steps aside: it keeps its place in the merge queue but the ones after it go on, and neither takes a turn nor rides a batch. Once ready again at its head, it has its place back before the ones that went on meanwhile. However long its agent's round takes, it keeps its place: only CI on its merge counts toward the hour CI may run while it is first.",
+      "tests": [
+        "lib::plan::merge_queue::a_pull_request_waiting_for_more_than_ci_steps_aside_and_gets_its_place_back_once_ready",
+        "lib::plan::merge_queue::a_first_in_a_conflict_round_lets_the_ready_next_merge_first_then_goes_once_ready_again",
+        "lib::plan::merges::a_conflict_round_steps_aside_for_the_ready_next_then_its_pull_request_goes_once_ready",
+        "lib::plan::merges::a_conflict_round_keeps_its_place_however_long_and_only_ci_on_its_merge_is_timed",
+        "pull_reviews::an_update_github_refuses_for_a_conflict_steps_aside_for_the_conflict_round_and_gets_its_place_back"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-TRAIN-3041",
+      "area": "pull-requests",
+      "claim": "While CI runs on the first queued pull request's update, the next ready ones ride a train behind it on proofkin/queue/<n>: main, then the first one's head, then theirs. The train merges only once the first is ready at the head it tested and main is still where the train was built; then the next ones merge right after the first, with no CI run of their own. Nothing merges that wasn't tested on the latest main: a first that waits for more than CI or is ready at another head ends the train, and a first that conflicts with main goes alone, so the train isn't built again behind it.",
+      "tests": [
+        "lib::plan::merge_queue::the_next_ready_ones_ride_a_train_behind_a_first_whose_ci_runs_on_its_update",
+        "lib::plan::merges::the_next_merges_right_after_its_first_once_their_train_passed_on_main_with_both",
+        "lib::plan::merges::a_train_merges_nothing_unless_ci_tested_its_first_at_its_ready_head_on_main_as_it_is"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-TRAIN-SPLIT-3041",
+      "area": "pull-requests",
+      "claim": "A train or batch whose CI fails is split as batches are, and the suspect that then fails its own CI and leaves the queue for its CI-fix round is named as the pull request that breaks it, with the batch it broke, for an hour: its card says 'it broke train proofkin/queue/<n> for <repo>' (or batch).",
+      "tests": [
+        "lib::plan::merge_queue::a_failing_train_is_split_and_the_pull_request_that_breaks_it_is_named",
+        "lib::plan::merges::a_failing_train_names_the_pull_request_whose_ci_round_follows_as_the_one_that_breaks_it",
+        "pull_reviews::a_failing_batch_splits_so_the_others_merge_and_the_one_breaking_it_leaves_for_its_ci_fix"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-TRAIN-CARD-3041",
+      "area": "pull-requests",
+      "claim": "A queued pull request's card names its train's proofkin/queue/<n> branch and its place in it, and says what it waits for: the first its own CI on its merge of main and CI on the train; the others CI on the train and the first's own CI, then their merge right after the one before them with no CI run of their own. One that stepped aside says which pull request it lets go ahead of it and that it gets its place back once ready again; with none in line behind it, it keeps its place.",
+      "tests": [
+        "lib::plan::merges::a_trains_cards_name_its_branch_their_place_in_it_and_what_each_waits_for",
+        "lib::plan::merges::a_pull_request_that_stepped_aside_says_which_one_it_lets_go_ahead_of_it",
+        "pull_reviews::an_update_github_refuses_for_a_conflict_steps_aside_for_the_conflict_round_and_gets_its_place_back"
+      ]
+    }
+  ]
+}

@@ -1430,6 +1430,686 @@
         }
       }
     },
+    "/api/factory/agents/{name}/releases/{version}/work": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The agent's name",
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          }
+        },
+        {
+          "name": "version",
+          "in": "path",
+          "required": true,
+          "description": "One of its releases",
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getReleaseWork",
+        "summary": "Get the real work a release did in a time window, with the evidence of each count",
+        "description": "Its tasks in the profile's runs, production apart from retries, how they ended (timed out and lost contact apart from failed), their kinds, checks, times and usage, where people stepped in, its evaluations, canaries and drift watches apart, and the time it saved against the release's or a skill's baseline. A count its records can't tell is null, never 0, and each count names the records it counts. Never prompt text. With no window named, the last 7 days.",
+        "x-acceptance": [
+          "AC-22"
+        ],
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "The window: the time before now, such as 7d, 24h or 30m, or a date or RFC 3339 time (not with from or to)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "The window's start: a date or RFC 3339 time (with to, not with since)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "The window's end: a date or RFC 3339 time; now by default (needs from)",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The release's work in the window, and its baselines",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkMetrics"
+                },
+                "example": {
+                  "release": {
+                    "agent": "fin-analyst",
+                    "version": "1.2.0"
+                  },
+                  "window": {
+                    "start_unix_ms": 1763337600000,
+                    "end_unix_ms": 1763942400000
+                  },
+                  "activity": "used",
+                  "scanned": [
+                    {
+                      "ref": "run",
+                      "run": "20261124-091500-ef56"
+                    }
+                  ],
+                  "tasks": {
+                    "value": 2,
+                    "refs": [
+                      {
+                        "ref": "task",
+                        "run": "20261124-091500-ef56",
+                        "step": "triage",
+                        "task": 17
+                      },
+                      {
+                        "ref": "task",
+                        "run": "20261124-091500-ef56",
+                        "step": "triage-2"
+                      }
+                    ]
+                  },
+                  "purposes": {
+                    "production": {
+                      "value": 1,
+                      "refs": [
+                        {
+                          "ref": "task",
+                          "run": "20261124-091500-ef56",
+                          "step": "triage",
+                          "task": 17
+                        }
+                      ]
+                    },
+                    "automatic_retry": {
+                      "value": 1,
+                      "refs": [
+                        {
+                          "ref": "task",
+                          "run": "20261124-091500-ef56",
+                          "step": "triage-2"
+                        }
+                      ]
+                    },
+                    "manual_retry": {
+                      "value": 0,
+                      "refs": []
+                    }
+                  },
+                  "outcomes": {
+                    "passed": {
+                      "value": 1,
+                      "refs": [
+                        {
+                          "ref": "task",
+                          "run": "20261124-091500-ef56",
+                          "step": "triage",
+                          "task": 17
+                        }
+                      ]
+                    },
+                    "failed": {
+                      "value": 0,
+                      "refs": []
+                    },
+                    "timed_out": {
+                      "value": 1,
+                      "refs": [
+                        {
+                          "ref": "task",
+                          "run": "20261124-091500-ef56",
+                          "step": "triage-2"
+                        }
+                      ]
+                    },
+                    "lost_contact": {
+                      "value": null,
+                      "refs": []
+                    }
+                  },
+                  "kinds": [
+                    [
+                      {
+                        "skill": "triage"
+                      },
+                      {
+                        "value": 2,
+                        "refs": [
+                          {
+                            "ref": "task",
+                            "run": "20261124-091500-ef56",
+                            "step": "triage",
+                            "task": 17
+                          }
+                        ]
+                      }
+                    ]
+                  ],
+                  "plans": {
+                    "value": 1,
+                    "refs": [
+                      {
+                        "ref": "plan",
+                        "plan": 7
+                      }
+                    ]
+                  },
+                  "runs": {
+                    "value": 1,
+                    "refs": [
+                      {
+                        "ref": "run",
+                        "run": "20261124-091500-ef56"
+                      }
+                    ]
+                  },
+                  "repeated_use": false,
+                  "interventions": {
+                    "sign_offs": {
+                      "value": 0,
+                      "refs": []
+                    },
+                    "changes_asked": {
+                      "value": 0,
+                      "refs": []
+                    },
+                    "manual_retries": {
+                      "value": 0,
+                      "refs": []
+                    },
+                    "cancellations": {
+                      "value": 0,
+                      "refs": []
+                    },
+                    "pauses": {
+                      "value": 0,
+                      "refs": []
+                    },
+                    "takeovers": {
+                      "value": 0,
+                      "refs": []
+                    }
+                  },
+                  "checks": {
+                    "passed": {
+                      "value": 1,
+                      "refs": [
+                        {
+                          "ref": "check",
+                          "run": "20261124-091500-ef56",
+                          "step": "triage",
+                          "check": "test"
+                        }
+                      ]
+                    },
+                    "failed": {
+                      "value": 0,
+                      "refs": []
+                    }
+                  },
+                  "durations": {
+                    "total_ms": 900000,
+                    "median_ms": 450000,
+                    "refs": [
+                      {
+                        "ref": "task",
+                        "run": "20261124-091500-ef56",
+                        "step": "triage",
+                        "task": 17
+                      }
+                    ]
+                  },
+                  "usage": {
+                    "recorded": {
+                      "input_tokens": 41000,
+                      "output_tokens": 3900
+                    },
+                    "reported": {
+                      "value": 1,
+                      "refs": [
+                        {
+                          "ref": "task",
+                          "run": "20261124-091500-ef56",
+                          "step": "triage",
+                          "task": 17
+                        }
+                      ]
+                    },
+                    "unreported": {
+                      "value": 1,
+                      "refs": []
+                    }
+                  },
+                  "evaluations": {
+                    "evaluation": {
+                      "runs": {
+                        "value": 0,
+                        "refs": []
+                      }
+                    },
+                    "canary": {
+                      "runs": {
+                        "value": 0,
+                        "refs": []
+                      }
+                    },
+                    "drift": {
+                      "runs": {
+                        "value": 0,
+                        "refs": []
+                      }
+                    }
+                  },
+                  "time_saved": {
+                    "total_ms": 1350000,
+                    "tasks": [
+                      {
+                        "task": {
+                          "ref": "task",
+                          "run": "20261124-091500-ef56",
+                          "step": "triage",
+                          "task": 17
+                        },
+                        "baseline": {
+                          "scope": "release",
+                          "baseline": {
+                            "source": "entered",
+                            "duration_ms": 1800000,
+                            "by": "boss",
+                            "at": "2026-11-24T09:15:00Z"
+                          }
+                        },
+                        "saved_ms": 1350000
+                      }
+                    ]
+                  },
+                  "task_list": [
+                    {
+                      "ref": "task",
+                      "run": "20261124-091500-ef56",
+                      "step": "triage",
+                      "task": 17
+                    }
+                  ],
+                  "gaps": [
+                    {
+                      "kind": "ledger",
+                      "id": "20261123-080000-aa11",
+                      "why": "it couldn't be read"
+                    }
+                  ],
+                  "baselines": {
+                    "release": {
+                      "agent": "fin-analyst",
+                      "version": "1.2.0"
+                    },
+                    "baseline": {
+                      "source": "entered",
+                      "duration_ms": 1800000,
+                      "by": "boss",
+                      "at": "2026-11-24T09:15:00Z"
+                    },
+                    "skills": {}
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A window that can't be one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "give a window's start or its days"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/factory/agents/{name}/releases/{version}/baselines": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The agent's name",
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          }
+        },
+        {
+          "name": "version",
+          "in": "path",
+          "required": true,
+          "description": "One of its releases",
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getBaselines",
+        "summary": "The release's baselines: its own, and its skills'",
+        "description": "Who set each, when, and how: entered, or measured from the tasks named. Time saved is unknown for a release with neither.",
+        "x-acceptance": [
+          "AC-22"
+        ],
+        "responses": {
+          "200": {
+            "description": "The release's baselines",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseBaselines"
+                },
+                "example": {
+                  "release": {
+                    "agent": "fin-analyst",
+                    "version": "1.2.0"
+                  },
+                  "baseline": {
+                    "source": "entered",
+                    "duration_ms": 1800000,
+                    "by": "boss",
+                    "at": "2026-11-24T09:15:00Z"
+                  },
+                  "skills": {}
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "put": {
+        "operationId": "setBaseline",
+        "summary": "Set how long the release's work, or one of its skills', takes without the agent",
+        "description": "Entered as a duration, or measured as the median of finished steps done without the agent (see getComparable). Time saved is measured against it, and is unknown without one.",
+        "x-acceptance": [
+          "AC-22"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BaselineRequest"
+              },
+              "example": {
+                "skill": "review",
+                "tasks": [
+                  {
+                    "run": "20261120-101500-ab12",
+                    "step": "review"
+                  },
+                  {
+                    "run": "20261121-140000-cd34",
+                    "step": "review"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The release's baselines now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseBaselines"
+                },
+                "example": {
+                  "release": {
+                    "agent": "fin-analyst",
+                    "version": "1.2.0"
+                  },
+                  "baseline": {
+                    "source": "entered",
+                    "duration_ms": 1800000,
+                    "by": "boss",
+                    "at": "2026-11-24T09:15:00Z"
+                  },
+                  "skills": {
+                    "review": {
+                      "source": "measured",
+                      "median_ms": 2400000,
+                      "tasks": [
+                        {
+                          "run": "20261120-101500-ab12",
+                          "step": "review",
+                          "duration_ms": 2100000
+                        },
+                        {
+                          "run": "20261121-140000-cd34",
+                          "step": "review",
+                          "duration_ms": 2700000
+                        }
+                      ],
+                      "by": "boss",
+                      "at": "2026-11-24T09:20:00Z"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Neither or both of duration_ms and tasks, a zero, or a task done with the agent or without a recorded time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "a baseline is either entered (duration_ms) or measured (tasks), one of the two"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "clearBaseline",
+        "summary": "Clear the release's baseline, or one of its skills'",
+        "x-acceptance": [
+          "AC-22"
+        ],
+        "parameters": [
+          {
+            "name": "skill",
+            "in": "query",
+            "required": false,
+            "description": "A skill's name; none (or empty) for the release's own baseline",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The release's baselines now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseBaselines"
+                },
+                "example": {
+                  "release": {
+                    "agent": "fin-analyst",
+                    "version": "1.2.0"
+                  },
+                  "baseline": null,
+                  "skills": {
+                    "review": {
+                      "source": "measured",
+                      "median_ms": 2400000,
+                      "tasks": [
+                        {
+                          "run": "20261120-101500-ab12",
+                          "step": "review",
+                          "duration_ms": 2100000
+                        },
+                        {
+                          "run": "20261121-140000-cd34",
+                          "step": "review",
+                          "duration_ms": 2700000
+                        }
+                      ],
+                      "by": "boss",
+                      "at": "2026-11-24T09:20:00Z"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A skill name that can't be one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "'a b' isn't a skill name"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/factory/agents/{name}/comparable": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The agent's name",
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getComparable",
+        "summary": "List finished steps done without the agent, with their recorded times, that a measured baseline can come from",
+        "description": "The newest first, at most 100; never prompt text.",
+        "x-acceptance": [
+          "AC-22"
+        ],
+        "parameters": [
+          {
+            "name": "skill",
+            "in": "query",
+            "required": false,
+            "description": "Only steps of this skill",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The steps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Comparables"
+                },
+                "example": {
+                  "skill": "review",
+                  "tasks": [
+                    {
+                      "run": "20261121-140000-cd34",
+                      "step": "review",
+                      "skill": "review",
+                      "text": "Review the draft",
+                      "duration_ms": 2700000,
+                      "ended_unix_ms": 1763734000000
+                    }
+                  ],
+                  "median_ms": 2700000,
+                  "omitted": 0,
+                  "gaps": []
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A skill name that can't be one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "'a b' isn't a skill name"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/api/factory/agents/{name}/deployments": {
       "parameters": [
         {
@@ -4769,6 +5449,647 @@
               "evaluating",
               "active"
             ]
+          }
+        }
+      },
+      "Count": {
+        "type": "object",
+        "description": "A count and the records it counts. value is null when its records can't tell it.",
+        "required": [
+          "value",
+          "refs"
+        ],
+        "properties": {
+          "value": {
+            "type": "integer",
+            "nullable": true
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkRef"
+            }
+          }
+        }
+      },
+      "WorkRef": {
+        "type": "object",
+        "description": "A record a count counts: a run, plan, task (a step's run), check, event or evaluation run.",
+        "required": [
+          "ref"
+        ],
+        "properties": {
+          "ref": {
+            "type": "string",
+            "enum": [
+              "run",
+              "plan",
+              "task",
+              "check",
+              "event",
+              "eval_run"
+            ]
+          },
+          "run": {
+            "type": "string"
+          },
+          "plan": {
+            "type": "integer"
+          },
+          "step": {
+            "type": "string"
+          },
+          "task": {
+            "type": "integer"
+          },
+          "check": {
+            "type": "string"
+          },
+          "at_unix_ms": {
+            "type": "integer"
+          },
+          "evaluation": {
+            "type": "string"
+          },
+          "case": {
+            "type": "string"
+          },
+          "candidate": {
+            "type": "integer"
+          },
+          "repetition": {
+            "type": "integer"
+          }
+        }
+      },
+      "WorkMetrics": {
+        "type": "object",
+        "required": [
+          "release",
+          "window",
+          "activity",
+          "tasks",
+          "purposes",
+          "outcomes",
+          "kinds",
+          "plans",
+          "runs",
+          "interventions",
+          "checks",
+          "durations",
+          "usage",
+          "evaluations",
+          "time_saved",
+          "gaps",
+          "baselines"
+        ],
+        "properties": {
+          "release": {
+            "type": "object",
+            "required": [
+              "agent",
+              "version"
+            ],
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            }
+          },
+          "window": {
+            "type": "object",
+            "required": [
+              "start_unix_ms",
+              "end_unix_ms"
+            ],
+            "properties": {
+              "start_unix_ms": {
+                "type": "integer"
+              },
+              "end_unix_ms": {
+                "type": "integer"
+              }
+            }
+          },
+          "activity": {
+            "type": "string",
+            "enum": [
+              "used",
+              "unused",
+              "unknown"
+            ]
+          },
+          "scanned": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkRef"
+            }
+          },
+          "tasks": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "purposes": {
+            "type": "object",
+            "required": [
+              "production",
+              "automatic_retry",
+              "manual_retry"
+            ],
+            "properties": {
+              "production": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "automatic_retry": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "manual_retry": {
+                "$ref": "#/components/schemas/Count"
+              }
+            }
+          },
+          "outcomes": {
+            "type": "object",
+            "description": "A count for each way a task ended: passed, failed, timed_out, lost_contact, needs_you, cancelling, paused, running, waiting, cancelled and skipped.",
+            "properties": {
+              "passed": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "failed": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "timed_out": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "lost_contact": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "needs_you": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "cancelling": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "paused": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "running": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "waiting": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "cancelled": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "skipped": {
+                "$ref": "#/components/schemas/Count"
+              }
+            }
+          },
+          "kinds": {
+            "type": "array",
+            "description": "Each kind of work, a skill ({skill}) or a capability ({capability}), with its count.",
+            "items": {
+              "type": "array"
+            }
+          },
+          "plans": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "runs": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "repeated_use": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "interventions": {
+            "type": "object",
+            "properties": {
+              "sign_offs": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "changes_asked": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "manual_retries": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "cancellations": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "pauses": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "takeovers": {
+                "$ref": "#/components/schemas/Count"
+              }
+            }
+          },
+          "checks": {
+            "type": "object",
+            "properties": {
+              "passed": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "failed": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "fails_anyway": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "timed_out": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "stopped": {
+                "$ref": "#/components/schemas/Count"
+              }
+            }
+          },
+          "durations": {
+            "type": "object",
+            "properties": {
+              "total_ms": {
+                "type": "integer",
+                "nullable": true
+              },
+              "median_ms": {
+                "type": "integer",
+                "nullable": true
+              },
+              "refs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/WorkRef"
+                }
+              }
+            }
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "recorded": {
+                "type": "object"
+              },
+              "reported": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "unreported": {
+                "$ref": "#/components/schemas/Count"
+              }
+            }
+          },
+          "evaluations": {
+            "type": "object",
+            "required": [
+              "evaluation",
+              "canary",
+              "drift"
+            ],
+            "description": "Runs that test the release, apart from its work: each with runs, passed, failed and unfinished counts.",
+            "properties": {
+              "evaluation": {
+                "type": "object",
+                "properties": {
+                  "runs": {
+                    "$ref": "#/components/schemas/Count"
+                  },
+                  "passed": {
+                    "$ref": "#/components/schemas/Count"
+                  },
+                  "failed": {
+                    "$ref": "#/components/schemas/Count"
+                  },
+                  "unfinished": {
+                    "$ref": "#/components/schemas/Count"
+                  }
+                }
+              },
+              "canary": {
+                "type": "object",
+                "properties": {
+                  "runs": {
+                    "$ref": "#/components/schemas/Count"
+                  },
+                  "passed": {
+                    "$ref": "#/components/schemas/Count"
+                  },
+                  "failed": {
+                    "$ref": "#/components/schemas/Count"
+                  },
+                  "unfinished": {
+                    "$ref": "#/components/schemas/Count"
+                  }
+                }
+              },
+              "drift": {
+                "type": "object",
+                "properties": {
+                  "runs": {
+                    "$ref": "#/components/schemas/Count"
+                  },
+                  "passed": {
+                    "$ref": "#/components/schemas/Count"
+                  },
+                  "failed": {
+                    "$ref": "#/components/schemas/Count"
+                  },
+                  "unfinished": {
+                    "$ref": "#/components/schemas/Count"
+                  }
+                }
+              }
+            }
+          },
+          "time_saved": {
+            "type": "object",
+            "required": [
+              "tasks"
+            ],
+            "properties": {
+              "total_ms": {
+                "type": "integer",
+                "nullable": true
+              },
+              "tasks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "task"
+                  ],
+                  "properties": {
+                    "task": {
+                      "$ref": "#/components/schemas/WorkRef"
+                    },
+                    "baseline": {
+                      "type": "object",
+                      "nullable": true,
+                      "description": "The baseline it is measured against: scope release or skill (with skill), and the baseline; null with none, and its time saved unknown."
+                    },
+                    "saved_ms": {
+                      "type": "integer",
+                      "nullable": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "task_list": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "gaps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "why"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "baselines": {
+            "description": "Null when its baselines can't be read: a baselines gap says why.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReleaseBaselines"
+              },
+              {
+                "type": "object",
+                "nullable": true,
+                "enum": [
+                  null
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "Baseline": {
+        "type": "object",
+        "description": "How long the work takes without the agent: entered (duration_ms), or measured (median_ms of tasks done without it).",
+        "required": [
+          "source",
+          "by",
+          "at"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "entered",
+              "measured"
+            ]
+          },
+          "duration_ms": {
+            "type": "integer"
+          },
+          "median_ms": {
+            "type": "integer"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "run",
+                "step",
+                "duration_ms"
+              ],
+              "properties": {
+                "run": {
+                  "type": "string"
+                },
+                "step": {
+                  "type": "string"
+                },
+                "duration_ms": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "by": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ReleaseBaselines": {
+        "type": "object",
+        "description": "A release's baselines: its own, and its skills' by name. {} when none is set.",
+        "required": [
+          "release",
+          "baseline",
+          "skills"
+        ],
+        "properties": {
+          "release": {
+            "type": "object",
+            "required": [
+              "agent",
+              "version"
+            ],
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            }
+          },
+          "baseline": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Baseline"
+              },
+              {
+                "type": "object",
+                "nullable": true,
+                "enum": [
+                  null
+                ]
+              }
+            ]
+          },
+          "skills": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Baseline"
+            }
+          }
+        }
+      },
+      "BaselineRequest": {
+        "type": "object",
+        "description": "duration_ms or tasks, one of the two.",
+        "additionalProperties": false,
+        "properties": {
+          "skill": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "tasks": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "run",
+                "step"
+              ],
+              "properties": {
+                "run": {
+                  "type": "string"
+                },
+                "step": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Comparables": {
+        "type": "object",
+        "required": [
+          "tasks",
+          "omitted",
+          "gaps"
+        ],
+        "properties": {
+          "skill": {
+            "type": "string",
+            "nullable": true
+          },
+          "median_ms": {
+            "type": "integer",
+            "nullable": true
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "run",
+                "step",
+                "duration_ms",
+                "ended_unix_ms"
+              ],
+              "properties": {
+                "run": {
+                  "type": "string"
+                },
+                "step": {
+                  "type": "string"
+                },
+                "plan": {
+                  "type": "integer"
+                },
+                "skill": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "duration_ms": {
+                  "type": "integer"
+                },
+                "ended_unix_ms": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "omitted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gaps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "why"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }

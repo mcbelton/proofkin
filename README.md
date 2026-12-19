@@ -2400,7 +2400,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans auto-resume off --profile P` | Stop [automatic resumes](#what-the-boss-does-by-itself) for this profile; use `on` to turn them back on |
 | `proofkin plans model-refusal <minutes> --profile P` | For how long placement skips a peer for a model its provider refused when a step's session started there (30 minutes by default; [more](docs/troubleshooting.md#a-peer-whose-provider-refuses-the-model)) |
 | `proofkin plans fix-main-first off --profile P` | Stop the boss taking `P0` issues, triaging them and starting their plans ([Fix main first](docs/fix-main-first.md), on by default for an agent that runs plans, off for a worker); use `on` to turn it on, or neither to see whether it is on for that agent and why |
-| `proofkin plans merge-queue strict\|off [--batch N] --profile P` | With automatic merges on, merge ready pull requests in turn per repository, each tested on the latest main, up to `N` (4) tested together in one CI run on a `proofkin/queue/<n>` branch, `--batch 1` one at a time ([the merge queue](#the-merge-queue), the default), or as soon as each one's CI passed (`off`) |
+| `proofkin plans merge-queue strict\|off [--batch N] --profile P` | With automatic merges on, merge ready pull requests in turn per repository, each tested on the latest main, up to `N` (4) tested together in one CI run on a `proofkin/queue/<n>` branch, `--batch 1` one at a time ([the merge queue](#the-merge-queue), the default; a pull request waiting for more than CI lets the next go first, and the next ones ride a train behind a first whose CI runs on its main merge), or as soon as each one's CI passed (`off`) |
 | `proofkin plans merge freeze\|thaw --profile P` | [Hold every merge](#what-the-boss-does-by-itself) of the profile's plans until thawed; thawing keeps pull requests held one by one held |
 | `proofkin pr hold\|release <number\|url> --profile P` | Hold a running pull request step's merge (it stays ready; the boss doesn't merge it), or release the hold; needs the profile's web UI running |
 | `proofkin plans cancel-ci-on-conflict on\|off --profile P` | Cancel a plan pull request's queued and running CI while it [conflicts with its base](#pull-request-steps-opening-the-pull-request-from-the-plan) (`on`, the default), or leave it running (`off`) |
@@ -4120,7 +4120,20 @@ and the shared CI runs.
 - **A failing batch is split.** If CI fails on a batch, the boss tests its first half, then
   single pull requests, to find the one that breaks it: the others merge, and the one left
   takes its turn alone, with main merged in and CI on the merge. When CI fails there, it
-  leaves the queue for its CI-fix round, as below.
+  leaves the queue for its CI-fix round, as below. Its card names it as the one that breaks
+  the batch for up to an hour, for example **it broke batch proofkin/queue/3 for acme/app: it
+  left the merge queue for its CI-fix round, and joins it again at the end once ready**.
+- **Trains** (#3041). While the first pull request's CI runs on its main merge, the boss
+  builds a train on a `proofkin/queue/<n>` branch: main, the first one's head, then the next
+  ready ones in queue order, with one CI run. The first one keeps its place. When CI passes
+  on the train and the first one merges at the head that was tested, those after it merge on
+  the train's passing CI, in queue order, without a CI run of their own on the new main. If
+  the first one's head changes, it fails, or it waits for more than CI, or one after it is no
+  longer ready, the train no longer counts and the pull requests are tested again; a batch
+  or train made while one before it stepped aside stops once that one is back in line. A
+  failing train is split as a failing
+  batch is, and the card of the pull request that breaks it says **it broke train …**. A
+  train needs CI on the batch branches, as below.
 - **CI must run on batch branches.** The boss reads the repository's GitHub Actions
   workflows. When none runs on pushes to `proofkin/queue/**`, it keeps one at a time and the
   card says what to add, for example **2nd in the merge queue for acme/app, after #5 · one
@@ -4177,8 +4190,9 @@ and the shared CI runs.
   checked; on Azure Repos, a merge commit Azure DevOps makes,
   [likewise](docs/azure-devops.md#bringing-a-queued-pull-request-up-to-date)). Either way
   CI runs again, and the pull request keeps its first place while it
-  does, for up to an hour; the others wait. GitHub's **Ready to merge** isn't enough: it
-  doesn't know main moved since the pull request's CI ran.
+  does, for up to an hour; the next ready pull requests are tested on top of it in a train
+  (below) rather than waiting for a CI run of their own. GitHub's **Ready to merge** isn't
+  enough: it doesn't know main moved since the pull request's CI ran.
 - **Without its step's peer, and in a batch** (#3115). Under the strict queue, a pull request
   without its step's peer (a resumed run whose agent is gone) merges only in its turn and
   only when its head holds the latest base; otherwise it waits, unmerged, and says why, while
@@ -4187,9 +4201,14 @@ and the shared CI runs.
   stops and is made again. GitHub's merge API pins only the head, so only branch protection's
   **Require branches to be up to date before merging** makes the base check atomic on GitHub's
   side: turn it on for the base branch ([more](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)).
-- If merging main in hits a conflict, only that pull request steps aside: it leaves the
-  queue for the step's conflict round, the next one goes on, and it joins again at the end
-  once ready. If GitHub refuses the update for another reason, the merge is left to you.
+- **A pull request waiting for more than CI lets the next one go first** (#3041). One whose
+  agent resolves a conflict with main in a round, or that waits for anything but CI on its
+  head, steps aside: the next ready pull request that may merge takes its turn, and the one
+  that stepped aside gets its place back among the others once it is ready again, however
+  long its agent's round took, then merges when its CI passes on the new main. If merging
+  main in through GitHub hits a conflict, that pull request steps aside the same way for the
+  step's conflict round. If GitHub refuses the update for another reason, the merge is left
+  to you.
   The boss reads the pull request's state before and after the update, and when a merge
   fails: one its owner merged meanwhile leaves the queue as merged, with no note, and one
   that was closed says so (*the boss didn't merge it: the pull request was closed without
@@ -4210,11 +4229,16 @@ and the shared CI runs.
 - The plan card and `proofkin runs show` show the place, for example **2nd in the merge
   queue for mcbelton/proofkin, after #1082**, or the batch, for example **in batch 2 of 3
   with #1159 and #1170 · CI on the batch, 4 min so far** (before CI: **the boss is building
-  the batch**; after: **CI passed on the batch; the boss merges it in order**), and while
+  the batch**; after: **CI passed on the batch; the boss merges it in order**), or the train,
+  for example **in train proofkin/queue/4 for acme/app, 2nd of 3, on top of #5: waiting for
+  CI on the train, 4 min so far, and for #5's own CI; then it merges right after #5 with no
+  CI run of its own**, and while
   main is merged in, what the queue
   waits for and since when, for example **1st in the merge queue for acme/app: waiting for
   CI on the merge: the boss merged main in through GitHub (its agent runs v0.50.0); it
-  keeps its place**. The queue lives in the boss profile's
+  keeps its place**. One that stepped aside says which pull request it lets go ahead of it,
+  for example **… it lets #9 go ahead of it, and gets its place back once ready again**.
+  The queue lives in the boss profile's
   `merge-queue.json`, shared by its running plans; an entry whose plan stopped without
   taking it out is dropped after 5 minutes.
 - `off` keeps the earlier behavior: each ready pull request merges as soon as its CI
@@ -6654,7 +6678,10 @@ ship after ok pr @alice:shop
   doesn't count against its `timeout=` ([holding merges](#holding-merges)).
   With the merge queue on (the default), the boss merges ready pull requests in turn per
   repository. It tests up to 4 together on a `proofkin/queue/<n>` branch with one CI run
-  when the repository's CI runs on those branches (#1174). A pull request that takes its
+  when the repository's CI runs on those branches (#1174), and while the first one's CI runs
+  on its main merge, the next ready ones are tested on top of it in a train (#3041). One that
+  waits for a conflict round or for anything but CI lets the next one go first and gets its
+  place back once ready. A pull request that takes its
   turn alone is first checked with GitHub: the ready head must contain the base branch's
   current commit. If it doesn't, the boss asks the folder's agent to merge the base in (or,
   if the agent can't, merges it in through GitHub's update-branch API) and waits for CI on
@@ -8142,6 +8169,8 @@ proofkin factory diff fin-analyst 1.1.0 1.2.0 --profile alice # what changed: re
 proofkin factory deploy fin-analyst --start --profile alice   # a digital worker runs it; its canary first (--no-canary), --folders, --version
 proofkin factory rollback fin-analyst --reason "misses tables" --profile alice   # every deployment back to the release before (--to VERSION)
 proofkin factory metrics fin-analyst --since 7d --profile alice   # tasks by release: done, failed, refused, p50/p95, attempts, checks, models, usage
+proofkin factory work fin-analyst --since 30d --profile alice   # its active release's work from your runs: outcomes, checks, plans, interventions, time saved (--version, --from/--to, --json)
+proofkin factory baseline fin-analyst --skill summarize --duration 20m --profile alice   # time-saved baseline; --tasks RUN:STEP,... measures one, --comparable lists work to pick, --clear
 proofkin factory telemetry --endpoint http://127.0.0.1:4318 --profile alice   # opt in to OpenTelemetry export
 proofkin factory budget fin-analyst --tasks-per-day 50 --attempts 2 --timeout 20m --profile alice   # --clear: the release's
 proofkin factory deprecate fin-analyst --replacement fin-analyst-2 --profile alice   # reactivate NAME undoes it
@@ -8198,6 +8227,18 @@ proofkin factory retire fin-analyst --reason "replaced" --profile alice   # --pu
 - Its tasks' audit entries name the release (`fin-analyst@1.2.0`), the attempts and checks,
   and what refused them, never their text: `factory metrics` and the **Agents** section of
   `proofkin ops report` count them by release.
+- **Work and time saved** (`proofkin factory work`): what a release did in a time window, from
+  your own runs, their ledgers and its evaluations: tasks by outcome (timed out and lost
+  contact apart from failed), retries, the plans and runs that used it, the sign-offs,
+  changes, cancellations, pauses and takeovers people made, checks, durations, usage, and its
+  evaluations apart. Each count names the runs and tasks it counted; what couldn't be read
+  makes it unknown, never zero. Time saved is each passed task's baseline minus its duration,
+  against its skill's baseline or else the release's, and says which; with neither it is
+  unknown. Set baselines with `proofkin factory baseline`: a duration you enter, or the median
+  of tasks done without the agent that `--comparable` lists. The web UI's API has both under
+  `/api/factory/agents/{name}/releases/{version}/` (`work`, `baselines`), and the work to
+  measure one from at `/api/factory/agents/{name}/comparable`; see
+  [Agent factory](docs/agent-factory.md), section 11.
 - **OpenTelemetry export** is off by default. `proofkin factory telemetry` sends metrics by
   release and one span per task to the collector you name, never prompts, outputs, errors,
   or who asked. Use `--now` to send once or `--off` to stop. If the collector needs a header,
@@ -16613,7 +16654,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider, and the images sent with them by name, type, size and SHA-256; and each topic or skill of the owner's a plan step shared with a peer, by name, size and SHA-256
 - [src/images.rs](src/images.rs): the images sent with a message, their limits and checks, and the owner-only stores that keep them beside their message and remove them with it; [src/llm/images.rs](src/llm/images.rs): which providers, models and peers take images, and the files a runner writes them to in `.proofkin-tmp`; [src/ui/images.rs](src/ui/images.rs) and [src/ui/plan_images.rs](src/ui/plan_images.rs): the web UI's API for them; [ui/app/62-images.js](ui/app/62-images.js): a message box's images, their thumbnails and the full-size view (see [Attachments in a message](#attachments-in-a-message)); [src/attachments.rs](src/attachments.rs) and [src/attachments/](src/attachments): the documents, knowledge topics, links and Microsoft 365 files attached to a message, read into text, cut, redacted and given to its runner as external content, and saving one as a knowledge topic; [src/ui/attach.rs](src/ui/attach.rs) and [ui/app/63-attach.js](ui/app/63-attach.js): the **+** menu and its API
 - [src/audit_export.rs](src/audit_export.rs): sends the audit log, as it's written, to a file share, syslog or an HTTPS endpoint, with the agent's proven account and the requester's, keeping what a failing sink hasn't taken
-- [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), failure monitoring and its observations (`observe.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), matching a goal against the agents here (`reuse.rs`, #3046) and Lead's suggestions by those rules, with their prefilled drafts (`matching.rs`, #3047), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
+- [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), failure monitoring and its observations (`observe.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), matching a goal against the agents here (`reuse.rs`, #3046) and Lead's suggestions by those rules, with their prefilled drafts (`matching.rs`, #3047), a release's work in a time window and the baselines its time saved is measured against (`work.rs`, `baselines.rs`, `work_view.rs`, #3049), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [src/ui/factory_work.rs](src/ui/factory_work.rs), [ui/factory.js](ui/factory.js), [ui/factory-share.js](ui/factory-share.js) and [ui/factory-work.js](ui/factory-work.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)
 - [src/check_detect.rs](src/check_detect.rs): [proposed checks](#proposed-checks-and-try-checks): the checks a folder's build files and CI workflows propose, each with where it came from, and Try checks, which runs them once on the default branch
 - [src/check_tools.rs](src/check_tools.rs): [other stacks' tools](#other-stacks-tools): the tools besides Rust's that a folder's checks need (from each command's first words, wrappers and make targets), the versions its repository asks for, what doctor reports of each with its fix, and what peers learn
