@@ -309,6 +309,8 @@ function receiveEvent(msg) {
     if (msg.seq <= snapshotSeq) return;
   }
   applyEvent(msg);
+  // Get started, shown, reads its steps again on the events that change them (ui/start.js).
+  if (typeof startOnEvent === "function") startOnEvent(msg);
 }
 function releaseHeldEvents(seq) {
   const held = heldEvents;
@@ -532,6 +534,8 @@ function applyEvent(msg) {
   else if (msg.type === "repo-connect" && typeof onRepoConnectProgress === "function") onRepoConnectProgress(msg);
   else if (msg.type === "catalog" && typeof onFactoryCatalogEvent === "function") onFactoryCatalogEvent();
   else if (msg.type === "tunnel" && typeof onTunnelEvent === "function") onTunnelEvent();
+  else if (msg.type === "github") onGithubEvent();
+  else if (msg.type === "tracker") onTrackerEvent();
   else if (msg.type === "ideas" && typeof onIdeasEvent === "function") onIdeasEvent();
   else if (msg.type === "approvals") {
     const before = new Set((state.approvals ?? []).map((a) => a.id));

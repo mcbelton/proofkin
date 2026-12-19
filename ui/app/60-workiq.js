@@ -279,6 +279,12 @@ async function signOutWorkiq() {
 
 // ---------- tracker ----------
 let tracker = null;
+/// A `tracker` event: what the agent found on the trackers changed (#3180), so the card loads
+/// again.
+function onTrackerEvent() {
+  if (tracker) loadTracker().catch(() => {});
+}
+
 async function loadTracker() {
   tracker = await api("/api/tracker");
   // Messages link #N to the tracker's issues.
@@ -292,12 +298,18 @@ async function loadTracker() {
   box.replaceChildren();
   const btn = $("#tracker-btn");
   // Linking a GitHub repository needs a GitHub sign-in; an Azure DevOps project doesn't (#1891).
-  btn.hidden = false;
+  // Not before the agent read the trackers, so a link isn't made over one it hasn't shown.
+  btn.hidden = tracker.state_at_ms === null;
   // Plan › From an issue… lists the open issues of the tracker's GitHub repository to plan.
   $("#plan-from-issue").hidden = !tracker.linked || trackerInBoards(tracker.tracker);
   const linked = tracker.linked || Boolean(tracker.tasks);
   btn.textContent = linked ? "Change" : "Link";
   btn.setAttribute("aria-label", linked ? "Change the tracker" : "Link a tracker");
+  // The agent hasn't read the trackers yet: a tracker event loads the card once it has.
+  if (tracker.state_at_ms === null) {
+    box.append(el("p", { class: "muted small", role: "status", text: "Reading the trackers…" }));
+    return;
+  }
   if (!tracker.linked) {
     box.append(el("p", { class: "muted small", text: "Choose a repository in a plan, or link a tracker to use it by default: a GitHub repository, where a tracked run gets an issue with a sub-issue per step, or an Azure DevOps project, where it gets a work item in Azure Boards with a Task per step." }));
     if (!tracker.signed_in) box.append(el("p", { class: "muted small", text: "To track runs on GitHub, sign in to GitHub first (above)." }));

@@ -6,12 +6,25 @@
 "use strict";
 
 const START_KEY = "proofkin-start";
-const START_POLL_MS = 5000;
+/** How often the page, shown, reads the steps when no live event said they changed. */
+const START_POLL_MS = 30000;
+/** How soon the page load asks again when its first read of the steps failed. */
+const START_RETRY_MS = 5000;
+/** Live events that come together (a link sends several) make one read. */
+const START_EVENT_WAIT_MS = 300;
+/** How long, and how often, an action waits for the agent to work the steps out again. */
+const START_SETTLE_MS = 300;
+const START_SETTLE_TRIES = 50;
+/** The live events that may change the steps: a GitHub sign-in or a folder linked, shared or
+ * unlinked (start), folders changed (tools), the models or a folder's checks changed (me),
+ * and invites made or used (invites). The allowlist, in peers, is compared apart. */
+const START_EVENTS = new Set(["start", "tools", "me", "invites"]);
 /** Step 3's button, by what to work on. */
 const START_REPO_BUTTONS = { github: "Link repository", folder: "Share folder", new: "New repository…" };
 const startPage = {
-  data: null, key: "", open: false, timer: null, win: null, quiet: false,
-  kind: "github", searchSeq: 0, searchTimer: null,
+  data: null, key: "", open: false, timer: null, soon: null, reading: false, again: false,
+  allowlist: null, win: null, quiet: false,
+  kind: "github", searchSeq: 0, searchTimer: null, firstLoaded: false,
 };
 
 /** Whether the address opens the page. */
@@ -19,16 +32,122 @@ function startRoute(hash) {
   return hash === "#start";
 }
 
-/** Asks the agent for the steps again and shows them. */
+/** Asks the agent for the steps again and shows them. The agent answers from the steps as it
+ * last worked them out (#3180): with none yet (`state_at_ms` null) the page keeps what it has, and
+ * a `start` event says when they change. Returns what the agent answered, or null. */
 async function startLoad() {
+  // What the allowlist was as the agent read the steps: a peer joining since reads them again.
+  startPage.allowlist = startAllowlist(state.trusted);
+  let data;
+  let failed = null;
   try {
-    startPage.data = await api("/api/start");
+    data = await api("/api/start");
     $("#start-error").textContent = "";
   } catch (err) {
-    if (startPage.open) $("#start-error").textContent = err.message;
+    failed = err;
+  }
+  startPoll();
+  if (failed) {
+    if (startPage.open) $("#start-error").textContent = failed.message;
+    return null;
+  }
+  if (data.state_at_ms === null) return data;
+  startPage.data = data;
+  startRender();
+  return data;
+}
+
+/** After an action that changed the steps: shows them once the agent has worked them out again. */
+async function startSettle() {
+  for (let tries = 0; tries < START_SETTLE_TRIES; tries++) {
+    const data = await startLoad();
+    if (!data?.state_refreshing) return;
+    await new Promise((resolve) => setTimeout(resolve, START_SETTLE_MS));
+  }
+}
+
+/** The allowlisted peers, as a key that changes when one joins or leaves. */
+function startAllowlist(trusted) {
+  return JSON.stringify((trusted ?? []).map((p) => p.id).sort());
+}
+
+/** Whether the page reads the steps: it is shown, in a tab that is shown. */
+function startLive() {
+  return startPage.open && startPage.win?.document?.visibilityState !== "hidden";
+}
+
+/** Stops reading the steps: no read waits for a poll or a live event. */
+function startStop() {
+  const win = startPage.win;
+  if (startPage.timer !== null) win?.clearTimeout?.(startPage.timer);
+  if (startPage.soon !== null) win?.clearTimeout?.(startPage.soon);
+  startPage.timer = null;
+  startPage.soon = null;
+}
+
+/** Reads the steps again START_POLL_MS after the last read while the page is live, and stops
+ * reading them otherwise. */
+function startPoll() {
+  const win = startPage.win;
+  if (startPage.timer !== null) win?.clearTimeout?.(startPage.timer);
+  startPage.timer = null;
+  if (!startLive()) {
+    startStop();
     return;
   }
-  startRender();
+  if (win?.setTimeout) {
+    startPage.timer = win.setTimeout(() => {
+      startPage.timer = null;
+      startRead();
+    }, START_POLL_MS);
+  }
+}
+
+/** Reads the steps soon, once for the live events that come together, while the page is live. */
+function startSoon() {
+  const win = startPage.win;
+  if (!startLive() || startPage.soon !== null || !win?.setTimeout) return;
+  startPage.soon = win.setTimeout(() => {
+    startPage.soon = null;
+    startRead();
+  }, START_EVENT_WAIT_MS);
+}
+
+/** One read of the steps at a time for polls and live events: one asked during a read follows it. */
+async function startRead() {
+  if (!startLive()) return;
+  if (startPage.reading) {
+    startPage.again = true;
+    return;
+  }
+  startPage.reading = true;
+  try {
+    await startLoad();
+  } finally {
+    startPage.reading = false;
+  }
+  if (startPage.again) {
+    startPage.again = false;
+    startSoon();
+  }
+}
+
+/** A live event from the agent (ui/app/70-live.js): those that change the steps read them
+ * again while the page is live; a peers event does when the allowlist changed. */
+function startOnEvent(msg) {
+  if (msg?.type === "peers") {
+    if (startAllowlist(msg.trusted) === startPage.allowlist) return;
+  } else if (!START_EVENTS.has(msg?.type)) {
+    return;
+  }
+  startSoon();
+}
+
+/** Shown again, the page reads the steps at once (they may have changed while the tab was
+ * hidden); hidden, it stops reading them. */
+function startVisibility() {
+  if (startLive()) startSoon();
+  else startStop();
 }
 
 /** Shows Get started at the top while it shows by itself or was begun and has steps to do, and
@@ -205,7 +324,7 @@ async function startSignInCopilot(pick, button, error) {
   try {
     const res = await api("/api/sign-in/copilot", { method: "POST", body: JSON.stringify({ user, host }) });
     toast(`Signed in to Copilot as ${res.account}`);
-    await startLoad();
+    await startSettle();
     startFocusNext();
   } catch (err) {
     error.textContent = err.message;
@@ -238,7 +357,7 @@ function startGithubAction(data) {
 async function startOpenGithub(button) {
   await loadGithub().catch(() => {});
   $("#github-dialog").addEventListener("close", async () => {
-    await startLoad();
+    await startSettle();
     if (button.isConnected) button.focus();
     else startFocusNext();
   }, { once: true });
@@ -345,7 +464,7 @@ function startRepoAction(data) {
 function startNewRepo(button) {
   $("#repo-new-dialog").addEventListener("close", async () => {
     if (!startRoute(startPage.win.location.hash)) return;
-    await startLoad();
+    await startSettle();
     if (!startRoute(startPage.win.location.hash)) return;
     if (button.isConnected) button.focus();
     else startFocusNext();
@@ -408,7 +527,7 @@ async function startLink(button, error) {
       });
     toast(folder ? `Shared as folder ${res.name}` : `Linked as folder ${res.name} (${res.branch})`);
     loadGithub().catch(() => {});
-    await startLoad();
+    await startSettle();
     startFocusNext();
   } catch (err) {
     error.textContent = err.message;
@@ -468,7 +587,7 @@ async function startChooseHere(here, button, error) {
 /** Opens the existing invite (Settings › Workers), and comes back here once it closes. */
 function startInvite(button) {
   $("#invite-dialog").addEventListener("close", async () => {
-    await startLoad();
+    await startSettle();
     (button.isConnected ? button : $("#start-invite"))?.focus();
   }, { once: true });
   $("#invite-open").click();
@@ -950,13 +1069,8 @@ function startApply(hash, focus = true) {
   else if (was && main && !hash.startsWith("#settings")) main.hidden = false;
   if (open) opener.setAttribute("aria-current", "page");
   else opener.removeAttribute("aria-current");
-  const win = startPage.win;
-  if (open && startPage.timer === null && win?.setInterval) {
-    startPage.timer = win.setInterval(startLoad, START_POLL_MS);
-  } else if (!open && startPage.timer !== null) {
-    win?.clearInterval?.(startPage.timer);
-    startPage.timer = null;
-  }
+  // Only the page, shown, reads the steps (startLoad below, then its poll and live events).
+  if (!open) startStop();
   if (open) {
     // Back from a capability's guided steps: they close, and focus goes back to its button.
     const back = startGuide.id;
@@ -989,11 +1103,10 @@ function startMoreTick() {
 function initStart(win) {
   startPage.win = win;
   win.setInterval?.(startMoreTick, START_GUIDE_POLL_MS);
-  win.addEventListener("hashchange", () => {
-    startApply(win.location.hash);
-    // Settings may have linked a repository: Get started at the top follows.
-    if (!startPage.open) startLoad();
-  });
+  // A view change reads nothing from the agent: Get started at the top shows from the steps
+  // last read, and the page reads them again as it opens.
+  win.addEventListener("hashchange", () => startApply(win.location.hash));
+  win.document?.addEventListener?.("visibilitychange", startVisibility);
   startApply(win.location.hash, false);
   startFirstLoad(win);
 }
@@ -1001,11 +1114,15 @@ function initStart(win) {
 /** Loads the steps once the tab is signed in, and opens the page by itself for an agent with no
  * linked repository or shared folder when the address asks for nothing else. */
 async function startFirstLoad(win) {
-  await startLoad();
+  if (startPage.firstLoaded) return;
+  const answer = await startLoad();
+  if (startPage.firstLoaded) return;
   if (!startPage.data) {
-    if (!authLost) win.setTimeout(() => startFirstLoad(win), START_POLL_MS);
+    // No steps worked out yet: asked again soon. A failed request waits longer.
+    if (!authLost) win.setTimeout(() => startFirstLoad(win), answer ? START_SETTLE_MS : START_RETRY_MS);
     return;
   }
+  startPage.firstLoaded = true;
   if (startPage.data.show && !startPage.open && !win.location.hash) win.location.hash = "#start";
 }
 

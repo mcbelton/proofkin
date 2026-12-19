@@ -349,6 +349,7 @@ pub(super) async fn save_checks(
         })
         .map_err(err400)?;
     s.agent.set_shares(shares);
+    s.start.changed();
     s.broadcast_me();
     Ok(Json(json!({ "name": name, "checks": checks })))
 }

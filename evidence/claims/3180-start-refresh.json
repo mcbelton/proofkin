@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "START-REFRESH-3180",
+      "area": "web UI",
+      "claim": "Get started reads its steps (GET /api/start) only while it is shown and the tab is visible: as it opens, on the live events that change its steps (a sign-in, a folder linked or shared, a peer joining), and every 30 s otherwise; no view change reads them (issue #3180).",
+      "tests": [
+        "ui::get_started_reads_its_steps_only_while_shown_on_events_and_every_30_seconds",
+        "ui::sharing_a_folder_tells_open_pages_that_get_starteds_steps_changed"
+      ]
+    }
+  ]
+}

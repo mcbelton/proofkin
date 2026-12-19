@@ -454,8 +454,13 @@ export async function verify(agent) {
   need(archive.conversations.some((c) => c.id === agent.conversations.archived), "an archived conversation");
   const items = await call(agent, "GET", "/api/tracker/items");
   need((items.items ?? []).length >= 5, `the board's ${(items.items ?? []).length} items`);
-  const start = await call(agent, "GET", "/api/start");
-  need(start.steps.length >= 4, `Get started's ${start.steps.length} steps`);
+  // The agent answers Get started from its steps as last worked out (#3180): none yet at first.
+  let start = await call(agent, "GET", "/api/start");
+  for (let tries = 0; start.state_at_ms === null && tries < 120; tries++) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    start = await call(agent, "GET", "/api/start");
+  }
+  need(start.steps?.length >= 4, `Get started's ${start.steps?.length} steps`);
   const standin = await call(agent, "GET", "/api/standin");
   need(standin.topics.some((t) => t.name === "onboarding"), "the stand-in's topic");
   const listening = standin.listening;

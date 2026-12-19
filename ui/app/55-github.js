@@ -1,5 +1,11 @@
 // ---------- GitHub ----------
 let github = null;
+/// A `github` event: what the agent found of the GitHub CLI's accounts or the task branches
+/// changed (#3180), so the card loads again.
+function onGithubEvent() {
+  if (github) loadGithub().catch(() => {});
+}
+
 async function loadGithub() {
   github = await api("/api/github");
   // The Merging card lists each linked GitHub repository for its dependency bots (#2529).
@@ -36,6 +42,10 @@ async function loadGithub() {
     showGhFlow(github.flow);
   }
   if (!github.serving) box.append(el("p", { class: "muted small", text: "This agent doesn't run peers' tasks (start it with --serve) so linked repositories are for your own use." }));
+  // The agent hasn't read the task branches yet: a github event loads the card once it has.
+  if (github.state_at_ms === null && github.repos.length) {
+    box.append(el("p", { class: "muted small", role: "status", text: "Reading the task branches…" }));
+  }
   if (!github.repos.length) box.append(el("p", { class: "muted small", text: "No linked repositories yet." }));
   for (const r of github.repos) {
     const branches = r.branches.slice(0, 5).map((b) => el("li", { class: "branch", "data-branch": b.name },

@@ -50,8 +50,18 @@ your OK. Step 3 counts only this agent's own folders, so it stays open after tha
 
 Nothing is signed in, linked or chosen until you click. Leave the page whenever you like:
 **Get started** at the top brings it back until its steps are done. Its API is
-`GET /api/start` (the steps), `PUT /api/start/machine` (`{"here": true}`),
+`GET /api/start` (the steps, from their last state, with `state_at_ms` and
+`state_refreshing`: see [Slow endpoints](#slow-endpoints-answer-from-their-last-state)),
+`PUT /api/start/machine` (`{"here": true}`),
 `GET /api/start/repos?q=` and `POST /api/start/folder` (`{"name", "path", "checks"}`).
+The page opens at once with the steps as last worked out (for up to 5 seconds), and they are
+worked out again in the background, with the GitHub CLI's accounts (`gh auth status`). The page
+reads its steps only while it is shown and its tab is visible: as it opens, at once when a
+sign-in, a linked or shared folder or a peer joining changes them (the live `start` event), and
+every 30 s otherwise. Moving between other views doesn't read them, so **Get started** at the top
+reflects the steps as of the page's load or your last visit. `GET /api/start` says when the steps
+were worked out (`state_at_ms`, null until the first time) and whether a refresh runs now
+(`state_refreshing`); `?refresh=1` starts one at once (#3180).
 
 **Set up more**, Get started's second part, is a checklist of what the agent can do besides
 building: **Work IQ and Microsoft 365**, the **Stand-in**, **Digital workers**, **MCP
@@ -253,7 +263,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Open pull request…**. The card offers only **Delete branch** once nothing would be
   lost, **Review changes** and **Delete branch** once its pull request or its issues are
   closed, and **Open PR** only while there is work to merge (see
-  [task branches](lifecycle.md#when-a-task-branch-is-done-with)).
+  [task branches](lifecycle.md#when-a-task-branch-is-done-with)). The card opens at once with
+  the GitHub CLI's accounts and the task branches as they were last read (for up to 30
+  seconds), and reads them again in the background: it shows **Reading the task branches…**
+  until the first read ends, and loads again by itself when what it reads changes. A sign-in,
+  a grant and **Delete branch** read them again at once. `GET /api/github` says when they were
+  last read (`state_at_ms`) and whether a read runs now (`state_refreshing`) (#3180).
 - **Work IQ**: the [Work IQ](work-iq.md) account this agent uses for Microsoft 365 work
   context and how it connects ("ada@contoso.com through the Work IQ CLI"), and today's calls
   against its [budgets](commands.md#work-iq-audit-file-and-budgets) ("Today: 3 of 200 Work IQ calls (at
@@ -649,6 +664,13 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   last run. Each toolbar shows once its section holds more than five items, and the find
   bar's qualifiers match these sections' cards too (`is:incident`, `is:tsg`, `is:plugin`):
   see [Sorting and filtering the Tasks pane's sections](tasks-section-filters.md).
+  **Health** and **Knowledge** open at once from the health dashboard's state as last worked
+  out (for up to 15 seconds): `GET /api/ops` reads the monitors, incidents, runs, audit log and
+  knowledge base in the background, when that state is stale and a page asks, and as soon as
+  something in it changes (a monitor, a topic, its sharing). It says when that was
+  (`state_at_ms`, null until the first time) and whether a refresh runs now
+  (`state_refreshing`); `?refresh=1` starts one at once, and the pages load again by
+  themselves when the state changes (#3180).
 - **Plan** mode: write a [plan](plans.md#squads-and-plans) in the composer (Enter adds a line,
   Ctrl+Enter runs it), or press **Open editor** for the plan editor, a page of its own
   with four views of the same plan:
@@ -1123,6 +1145,41 @@ with `403 forbidden host` (DNS-rebinding defense). At an allowed host a tab sign
 GitHub instead of the link (see below). Pages use a strict
 Content-Security-Policy and render peer text as text, never HTML.
 Press Ctrl+C in the terminal to stop the agent.
+
+## Slow endpoints answer from their last state
+
+A few API endpoints need slow work: a CLI such as `devtunnel`, a network check or a scan of
+files. These answer from the state the agent last worked out, at once, so they and the
+requests beside them never wait for the slow work (#3180):
+
+| Endpoint | What it answers from |
+| --- | --- |
+| `GET /api/tunnel` | What `devtunnel user show` said last; `?refresh=1` asks the CLI at once. Until the CLI first answers, `ready` is `"checking"` |
+| `GET /api/tracker` | The tracker's state, as last worked out |
+| `GET /api/ops` | The operations view, as last worked out |
+| `GET /api/github` | The GitHub state, as last worked out |
+| `GET /api/start` | Get started's steps, as last worked out |
+
+Each answer keeps every field it had, and adds two:
+
+- `state_at_ms`: when the state was worked out, in milliseconds since the epoch. It is `null`
+  before the first refresh has ended: the answer then says there is no state yet, and doesn't
+  wait for one.
+- `state_refreshing`: `true` while a refresh runs.
+
+The refresh runs in the background, on a blocking thread, never on the server's async workers,
+and only one at a time per endpoint. It starts when the state has gone stale while a page asks
+for it, and on a change the agent knows of: it runs again after the one that is running
+if the change came during it. A state that an action worked out, such as Set up or Start on
+the Remote access card, replaces an older refresh's. An action that changes the tracker or
+GitHub state, such as linking a tracker or deleting a task branch, waits for a refresh that
+began after its change instead of running one beside it. When a refresh changes the state, open
+pages get an event and load it again, so a page shows what was last known first and the new
+state when it comes.
+
+Only the **Get started** page asks `GET /api/start`. It asks when a peer joins, a sign-in
+completes or a folder is linked, and otherwise at most every 30 seconds while the page is
+shown. Changing views (each `#settings/...` page, for example) doesn't ask for it.
 
 ## Settings history
 
@@ -2052,7 +2109,11 @@ proofkin ui tunnel start --profile boss      # hosts it and checks it; prints it
 - **Ready?** The card (and `proofkin ui tunnel status`) says whether the devtunnel CLI is
   installed and signed in (`devtunnel user show`), with the command that fixes it, and what
   the profile still needs first: a GitHub app (`proofkin ui github-app`) or an account that
-  may sign in (`proofkin ui github-users add`).
+  may sign in (`proofkin ui github-users add`). The card opens at once with what the CLI said
+  last (for up to a minute), and asks it again in the background: it shows **Checking the
+  devtunnel CLI…** until the CLI first answers, and loads again by itself when the answer
+  changes. **Check again** asks the CLI at once. `GET /api/tunnel` says when the CLI last
+  answered (`state_at_ms`) and whether it is being asked now (`state_refreshing`) (#3180).
 - **Set up** runs `devtunnel create` (never with `--allow-anonymous`: the tunnel is private)
   and `devtunnel port create <id> -p <port> --protocol http --host-header unchanged
   --origin-header unchanged` for the web UI's port, then allows the tunnel's host with the

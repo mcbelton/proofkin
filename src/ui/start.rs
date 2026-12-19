@@ -1,33 +1,88 @@
 //! Get started's page (ui/start.js): its steps (see [`crate::start`]), the GitHub account's
 //! repositories to pick one from, sharing a local folder, and choosing this machine.
 
+use std::time::Duration;
+
 use axum::Json;
 use axum::extract::{Query, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::cached::{Cached, Refresh};
 use super::{ApiError, AppState, bad_request, internal};
 use crate::Access;
+use crate::gh_auth::GhAccount;
+use crate::profile::Profile;
 
 fn invalid(error: anyhow::Error) -> ApiError {
     bad_request(format!("{error:#}"))
 }
 
+/// How long Get started's steps are answered before a request works them out again: the page
+/// asks every 30 s while it shows, and at once on the events that change them.
+const STEPS_MAX_AGE: Duration = Duration::from_secs(5);
+
+/// Get started's steps as last worked out: the GitHub CLI's accounts they were made from, and
+/// the answer `GET /api/start` gives.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Steps {
+    accounts: Vec<GhAccount>,
+    answer: Value,
+}
+
+/// Get started's steps, kept (#3180): the GitHub CLI's accounts (`gh auth status`) and the
+/// profile's files are read on a blocking thread, once they are stale while the page asks for
+/// them, and when the checklist changes (a peer joins, a sign-in, a linked repository or
+/// shared folder, see the callers of `start.changed()`).
+pub(super) fn kept(profile: Profile) -> Cached<Result<Steps, String>> {
+    Cached::new(STEPS_MAX_AGE, move || {
+        let profile = profile.reload().map_err(|e| e.to_string())?;
+        steps(&profile, crate::github::gh_accounts())
+    })
+}
+
+/// Tells the open pages to load Get started again when its steps changed.
+pub(super) fn wire(s: &AppState) {
+    let weak = std::sync::Arc::downgrade(s);
+    s.start.on_change(move || {
+        if let Some(s) = weak.upgrade() {
+            s.send(json!({ "type": "start" }));
+        }
+    });
+}
+
 /// Whether Get started shows (no linked repository or shared folder yet), its steps, and
 /// what they're made from, with the GitHub CLI's accounts to sign in with.
-pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(internal)?;
-    let accounts = tokio::task::spawn_blocking(crate::github::gh_accounts)
-        .await
-        .unwrap_or_default();
-    let facts = crate::start::facts(&profile, &accounts).map_err(internal)?;
-    Ok(Json(json!({
+fn steps(profile: &Profile, accounts: Vec<GhAccount>) -> Result<Steps, String> {
+    let facts = crate::start::facts(profile, &accounts).map_err(|e| e.to_string())?;
+    let answer = json!({
         "show": facts.show(),
         "steps": facts.steps(),
         "facts": facts,
         "accounts": accounts,
         "scopes": crate::start::SCOPES,
-    })))
+    });
+    Ok(Steps { accounts, answer })
+}
+
+/// Get started's steps (see [`steps`]) as last worked out (see [`kept`]), with when that was
+/// (`state_at_ms`, null while there is none yet) and whether a refresh runs
+/// (`state_refreshing`). `?refresh=1` works them out again now.
+pub(super) async fn state(
+    State(s): State<AppState>,
+    Query(query): Query<Refresh>,
+) -> Result<Json<Value>, ApiError> {
+    answer(s.start.read(&query))
+}
+
+fn answer(kept: super::cached::Snapshot<Result<Steps, String>>) -> Result<Json<Value>, ApiError> {
+    let mut answer = match &kept.value {
+        None => json!({}),
+        Some(Ok(steps)) => steps.answer.clone(),
+        Some(Err(e)) => return Err(internal(e)),
+    };
+    kept.stamp(&mut answer);
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]
@@ -35,14 +90,30 @@ pub(super) struct MachineBody {
     here: bool,
 }
 
-/// The owner chose this machine to run the work (or no longer does).
+/// The owner chose this machine to run the work (or no longer does). Answers the steps with
+/// the choice in them at once, made with the GitHub CLI's accounts as last read.
 pub(super) async fn machine(
     State(s): State<AppState>,
     Json(body): Json<MachineBody>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.info.profile.reload().map_err(internal)?;
     crate::start::set_here(&profile, body.here).map_err(internal)?;
-    state(State(s)).await
+    let accounts = match s.start.get().value {
+        Some(Ok(steps)) => Some(steps.accounts),
+        _ => None,
+    };
+    let steps = tokio::task::spawn_blocking(move || {
+        let profile = profile.reload().map_err(|e| e.to_string())?;
+        steps(
+            &profile,
+            accounts.unwrap_or_else(crate::github::gh_accounts),
+        )
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    s.start.set(Ok(steps));
+    answer(s.start.get())
 }
 
 #[derive(Deserialize)]
@@ -120,6 +191,7 @@ pub(super) async fn share_folder(
         format!("Shared {} as folder {name}", shared.display()),
     );
     s.broadcast_peers();
+    s.start_changed();
     Ok(Json(
         json!({ "name": name, "path": shared.display().to_string() }),
     ))

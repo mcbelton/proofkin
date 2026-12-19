@@ -1,13 +1,56 @@
+use super::cached::{Cached, Refresh};
 use super::*;
 
+/// How long the health dashboard's state is answered before a request works it out again: the
+/// page asks every 20 s while it shows.
+const OPS_MAX_AGE: Duration = Duration::from_secs(15);
+
+/// The health dashboard's state, kept (#3180): [`ops_json`] works it out on a blocking thread,
+/// once it is stale while pages ask for it, and when an `ops` event says it changed (see
+/// [`Shared::send`]).
+pub(super) fn kept(me: Weak<Shared>) -> Cached<Result<Value, String>> {
+    Cached::new(OPS_MAX_AGE, move || match me.upgrade() {
+        Some(s) => ops_json(&s),
+        None => Err("the web UI stopped".to_owned()),
+    })
+}
+
+/// Tells the open pages to load the health dashboard again when its state changed.
+pub(super) fn wire(s: &AppState) {
+    let weak = Arc::downgrade(s);
+    s.ops.on_change(move || {
+        if let Some(s) = weak.upgrade() {
+            s.publish(json!({ "type": "ops" }));
+        }
+    });
+}
+
+/// The health dashboard, from its state as last worked out (see [`kept`]), with when that was
+/// (`state_at_ms`, null while there is none yet) and whether a refresh runs
+/// (`state_refreshing`). `?refresh=1` works it out again now.
+pub(super) async fn ops_state(
+    State(s): State<AppState>,
+    Query(query): Query<Refresh>,
+) -> Result<Json<Value>, ApiError> {
+    let kept = s.ops.read(&query);
+    let mut answer = match &kept.value {
+        None => json!({}),
+        Some(Ok(ops)) => ops.clone(),
+        Some(Err(e)) => return Err(internal(e)),
+    };
+    kept.stamp(&mut answer);
+    Ok(Json(answer))
+}
+
 /// The health dashboard: monitors against their SLOs (last 24 hours), incident
-/// events, peer task statistics, evidence runs and the knowledge base topics.
-pub(super) async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// events, peer task statistics, evidence runs and the knowledge base topics. It reads files,
+/// so it runs on a blocking thread (see [`kept`]).
+fn ops_json(s: &Shared) -> Result<Value, String> {
     use crate::ops::{MonitorStore, monitor_stats, task_stats};
     let profile = &s.info.profile;
     let since = crate::runs::unix_now().saturating_sub(24 * 3600);
     let monitors = MonitorStore::load(&profile.monitors_path())
-        .map_err(internal)?
+        .map_err(|e| e.to_string())?
         .monitors;
     let store = profile.ops_store();
     let incidents = store.incidents(since);
@@ -65,8 +108,8 @@ pub(super) async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, 
         .into_values()
         .filter(|m| m.starts_with("factory:") || monitors.iter().any(|x| &x.name == m))
         .collect();
-    let fix_main = fix_main_health(&s);
-    Ok(Json(json!({
+    let fix_main = fix_main_health(s);
+    Ok(json!({
         "open_incidents": open.len(),
         "monitors": listed,
         "checks": checks,
@@ -85,7 +128,7 @@ pub(super) async fn ops_state(State(s): State<AppState>) -> Result<Json<Value>, 
         "unusual_delegation": s.agent.unusual_delegations(),
         // Fix main first (#1879): each repository whose main is failing, and the flaky issues.
         "fix_main": fix_main,
-    })))
+    }))
 }
 
 /// What the Health card says of the mains Fix main first watches (#1879, see

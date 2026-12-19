@@ -128,7 +128,7 @@ async function deleting(name, yes, says) {
 }
 
 async function run() {
-  await page.loadOps();
+  await page.loadOps({ refresh: true });
   assert.deepEqual(listed(), ["onboarding", "payments-release", "plan-lessons"].map((n) => `${n}Own peers${sandbox.state.knowledge.find((k) => k.name === n).chars} chars`));
 
   // The confirmation names the topic, its size and the stand-in topics answering from it;
@@ -173,7 +173,7 @@ async function run() {
 
   // plan-lessons keeps Delete lesson for each lesson, and gets Delete topic too, which counts
   // the lessons left.
-  await page.loadOps();
+  await page.loadOps({ refresh: true });
   await open("plan-lessons");
   const lessons = $("#run-report").querySelectorAll("button").filter((b) => b.textContent === "Delete lesson");
   assert.equal(lessons.length, 2, "Delete lesson for each lesson");
