@@ -4135,8 +4135,8 @@ pub(super) async fn watch_without_peer(
                 let updating = queue
                     .updating
                     .as_ref()
-                    .filter(|updating| queued && !updating.waited_too_long())
-                    .map(Updating::words);
+                    .filter(|updating| queued && !updating.waited_too_long(Instant::now()))
+                    .map(|updating| updating.words(KEEPS_PLACE));
                 // Else its host computes its mergeability again once the base moved, say: it
                 // keeps its place for a while (#3115).
                 let brief = queued && queue.joined && updating.is_none() && queue.brief_wait();
@@ -4234,7 +4234,7 @@ pub(super) async fn watch_without_peer(
                     // Its host took the boss's update, but doesn't show the new head yet: it
                     // waits for it, and the boss doesn't ask again (#3115).
                     let host_name = creds.host_name();
-                    if updating.waited_too_long() {
+                    if updating.waited_too_long(Instant::now()) {
                         let note = format!(
                             "the boss left the merge to you: {} moved since its CI ran, and \
                              {host_name} didn't show the merge the boss asked for in {}",
@@ -4248,7 +4248,7 @@ pub(super) async fn watch_without_peer(
                         keep_place = true;
                         let place = queue
                             .place()
-                            .map(|place| format!("{place}{}", updating.words()));
+                            .map(|place| format!("{place}{}", updating.words(KEEPS_PLACE)));
                         waiting(
                             format!(
                                 "{} moved since its CI ran: the boss merged it in through \
@@ -4393,9 +4393,9 @@ pub(super) async fn watch_without_peer(
                                             merged: Some(Instant::now()),
                                         },
                                     );
-                                    let place = queue
-                                        .place()
-                                        .map(|place| format!("{place}{}", updating.words()));
+                                    let place = queue.place().map(|place| {
+                                        format!("{place}{}", updating.words(KEEPS_PLACE))
+                                    });
                                     queue.updating = Some(updating);
                                     keep_place = true;
                                     waiting(
@@ -5113,12 +5113,14 @@ mod tests {
 
     /// A repository's host as a batch's lead finds it (see [`MergeHost`]): main at each head
     /// of `mains` in turn, then at the last; the other branches at `branches`; the batch's
-    /// pull request at `conflict` conflicting, if any. It notes what the lead asked of it.
+    /// pull request at `conflict` conflicting, if any. A merge of #N leaves main at its merge
+    /// commit `m#N`. It notes what the lead asked of it.
     #[derive(Default)]
     struct TrainHost {
         mains: std::sync::Mutex<std::collections::VecDeque<String>>,
         branches: HashMap<String, String>,
         conflict: Option<usize>,
+        made: std::sync::Mutex<HashMap<u64, String>>,
         asked: std::sync::Mutex<Vec<String>>,
     }
 
@@ -5185,6 +5187,14 @@ mod tests {
             Ok(PullState::Open)
         }
 
+        async fn pull_merge_commit(
+            &self,
+            _slug: &str,
+            ready: &ReadyPullRequest,
+        ) -> Result<Option<String>> {
+            Ok(self.made.lock().unwrap().get(&ready.number).cloned())
+        }
+
         async fn merge(
             &self,
             _slug: &str,
@@ -5192,6 +5202,9 @@ mod tests {
             ready: &ReadyPullRequest,
         ) -> Result<MergeStart> {
             self.ask(format!("merge #{} at {}", ready.number, ready.head));
+            let made = format!("m#{}", ready.number);
+            *self.mains.lock().unwrap() = std::iter::once(made.clone()).collect();
+            self.made.lock().unwrap().insert(ready.number, made);
             Ok(MergeStart::Merged)
         }
 
@@ -5226,6 +5239,14 @@ mod tests {
             _signed: &str,
             _seen: &mut UnattendedSeen,
         ) -> Result<UnattendedPull> {
+            bail!("not asked of a batch")
+        }
+
+        async fn behind_base(
+            &self,
+            _slug: &str,
+            _ready: &ReadyPullRequest,
+        ) -> Result<Option<String>> {
             bail!("not asked of a batch")
         }
 
@@ -5414,8 +5435,9 @@ mod tests {
     /// Issue #3041: while CI runs on #5's update, #9, ready, rides a train behind it. The boss
     /// tests main with #5 at the head CI runs on and #9 merged in, once. When CI passed on the
     /// train and #5 is ready at that head, the boss checks #5 as for its own merge, finds main
-    /// still at the head the train was built on, and merges #5, then #9 right after it, with no
-    /// check or CI run of #9's own. The queues say the train merged both.
+    /// still at the head the train was built on, and merges #5, then #9 right after it once
+    /// main is at #5's merge commit, with no check or CI run of #9's own. The queues say the
+    /// train merged both.
     #[tokio::test]
     async fn the_next_merges_right_after_its_first_once_their_train_passed_on_main_with_both() {
         let dir = tempfile::tempdir().unwrap();
@@ -5447,6 +5469,7 @@ mod tests {
                 "check #5 at a1",
                 "main at m1",
                 "merge #5 at a1",
+                "main at m#5",
                 "merge #9 at b0"
             ]
         );
