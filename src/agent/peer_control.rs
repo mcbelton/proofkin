@@ -137,7 +137,7 @@ pub(super) struct Controls {
     labels: Mutex<HashMap<u64, String>>,
     next_label: AtomicU64,
     draining: AtomicBool,
-    worker_stopping: watch::Sender<bool>,
+    pub(super) worker_stopping: watch::Sender<bool>,
     drain: Mutex<Option<Drain>>,
     asked: Mutex<HashMap<(EndpointId, u64), Asked>>,
     /// Limits requests waiting for their peer's answer.

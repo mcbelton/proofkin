@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "NET-RECONNECT-3219-1",
+      "area": "network",
+      "claim": "A member asked to upgrade when idle that restarts onto the new release before its plan step's result reached the boss, and comes back without the step, gets the step again, and the feed warns why: 'Plan run <run>: <member> restarted to upgrade to v<release> before step <step>'s result reached the boss' (issue #3219). The upgrade messages it reports again as it connects, from before its restart (installing, upgraded, restarting), don't count as another restart: the boss doesn't take it for restarting. A sending of the step lost with its connection before the member said anything of the step, such as the loser of the two connections both sides dial as it comes back, isn't a second time it came back without it: the step stays with it and isn't sent elsewhere, up to 3 such sendings.",
+      "tests": [
+        "lib::agent::connections::a_member_back_from_an_upgrade_restart_keeps_the_step_sent_to_it_again"
+      ]
+    }
+  ]
+}

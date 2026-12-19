@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "NET-RECONNECT-3219-2",
+      "area": "network",
+      "claim": "A member that comes back saying it still has the plan step sent to it again shows that sending reached it: coming back without the step after that is a second time, and the step isn't sent to it again (issue #3219). A member back on a newer release over a connection that replaces its old one, before the boss saw that one drop, restarted onto an upgrade: back without its step, the step is sent to it again and the feed says 'Plan run <run>: <member> restarted to upgrade to v<release> before step <step>'s result reached the boss'.",
+      "tests": [
+        "lib::agent::connections::a_member_back_holding_a_step_sent_again_then_back_without_it_lost_it_a_second_time",
+        "lib::agent::connections::a_member_back_on_a_newer_release_over_a_replacing_connection_lost_its_step"
+      ]
+    },
+    {
+      "id": "PEER-UPGRADE-WAITS-FOR-WRITTEN-RESULT-2",
+      "area": "network",
+      "claim": "A wait for a message a connection's writer writes ends once what was queued before it is written and flushed, however much is queued after it meanwhile (issue #3219). A connection's goodbye waits, up to 30 seconds, for its peer to have received all it was sent, such as a task's result, when the agent goes offline and stays up in standby, as when it stops to restart. A pull request step stopped between its looks holds its worker busy again while it answers, so an upgrade or a restart when idle waits for its answer, but doesn't wait for an upgrade that already holds its worker idle.",
+      "tests": [
+        "lib::agent::connections::a_write_wait_ends_once_what_was_queued_before_it_is_written",
+        "lib::agent::connections::a_goodbye_waits_for_what_was_sent_when_going_offline_as_when_restarting",
+        "lib::agent::peer_upgrade::a_task_stopped_with_its_work_aside_holds_the_agent_busy_while_it_answers"
+      ]
+    }
+  ]
+}

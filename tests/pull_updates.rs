@@ -181,7 +181,22 @@ enum Case {
     /// A CI fix's model runs while main moves on: the round merges it right before its push
     /// (#2804).
     CiMainMoves,
+    /// A review round's model runs while main moves on with a change that conflicts with its
+    /// fix: the round's model resolves the conflict before its one push (#2973).
+    ReviewMainConflicts,
+    /// As `ReviewMainConflicts`, but the round's model fails to resolve the conflict: the push
+    /// leaves main out, and the step's conflict round merges it next (#2973).
+    ReviewMainConflictsFails,
+    /// As `ReviewMainConflictsFails`, but the round's model resolves the conflict dropping the
+    /// review fix, so the step's check fails on its resolution (#2973).
+    ReviewMainConflictsUnchecked,
+    /// As `ReviewMainConflictsFails`, but the round's model's resolution also changes a file
+    /// main changed without a conflict (#2973).
+    ReviewMainConflictsOutside,
 }
+
+/// The README a model's resolution of the review fix's conflict with main writes (#2973).
+const REVIEW_AND_MAIN: &str = "review fixed and main moved";
 
 /// Main moves on, with a file no pull request changes: its new commit.
 fn move_main(seed: &Path, file: &str) -> String {
@@ -214,7 +229,24 @@ impl Case {
     fn reviews(self) -> bool {
         matches!(
             self,
-            Self::ReviewBaseline | Self::ReviewRegression | Self::ReviewMainMoves
+            Self::ReviewBaseline
+                | Self::ReviewRegression
+                | Self::ReviewMainMoves
+                | Self::ReviewMainConflicts
+                | Self::ReviewMainConflictsFails
+                | Self::ReviewMainConflictsUnchecked
+                | Self::ReviewMainConflictsOutside
+        )
+    }
+
+    /// Main moves on with a change that conflicts with the review fix (#2973).
+    fn review_conflicts(self) -> bool {
+        matches!(
+            self,
+            Self::ReviewMainConflicts
+                | Self::ReviewMainConflictsFails
+                | Self::ReviewMainConflictsUnchecked
+                | Self::ReviewMainConflictsOutside
         )
     }
 
@@ -318,6 +350,39 @@ impl Executor for Resolver {
         } else {
             assert_eq!(task.checks, [CHECK]);
         }
+        if self.case.review_conflicts()
+            && task
+                .prompt
+                .contains("## Merge conflicts with the repository")
+        {
+            // Main's conflicting commit, merged right before the review round's push: the
+            // round's model resolves it, or fails to, as a conflict round's would (#2973). The
+            // conflict round that follows a failed one resolves it.
+            assert!(task.prompt.contains("`README.md`"), "{}", task.prompt);
+            let readme = ctx.workspace.join("README.md");
+            let text = fs::read_to_string(&readme)?;
+            for want in ["<<<<<<<", "review fixed", "main moved"] {
+                assert!(text.contains(want), "missing {want:?} in {text}");
+            }
+            if self.case == Case::ReviewMainConflictsFails && n <= 2 {
+                anyhow::bail!("the model crashed");
+            }
+            // The late merge's resolution, its model's first run after the review fix's.
+            let late = n == 1;
+            let resolved = if self.case == Case::ReviewMainConflictsUnchecked && late {
+                "main moved"
+            } else {
+                REVIEW_AND_MAIN
+            };
+            fs::write(readme, readme_with(resolved, "last"))?;
+            if self.case == Case::ReviewMainConflictsOutside && late {
+                fs::write(ctx.workspace.join("from-main.txt"), "edited\n")?;
+            }
+            return Ok(Ran::new(
+                "Resolved the conflict with main",
+                Some("fake-model".into()),
+            ));
+        }
         if self.case.reviews() {
             assert_worker_check_guidance(&task.prompt);
             assert_round_tests(&task.prompt, self.case.checks_in_ci());
@@ -343,6 +408,19 @@ impl Executor for Resolver {
             )?;
             if self.case == Case::ReviewMainMoves {
                 move_main(self.main.as_ref().unwrap(), "from-main.txt");
+            }
+            if self.case.review_conflicts() {
+                let main = self.main.as_ref().unwrap();
+                if self.case == Case::ReviewMainConflictsOutside {
+                    move_main(main, "from-main.txt");
+                }
+                commit(
+                    main,
+                    "README.md",
+                    &readme_with("main moved", "last"),
+                    "Main moves",
+                );
+                git(main, &["push", "-q", "origin", "main"]);
             }
             return Ok(Ran::new(
                 r#"[{"thread_id":"review-1","answer":"fixed","reply":"Updated the README."}]"#,
@@ -3179,6 +3257,38 @@ fn a_ci_fix_merges_the_base_it_moved_to_right_before_its_push() {
 }
 
 #[test]
+fn review_round_resolves_a_base_that_conflicts_at_push_and_pushes_once() {
+    with_fake_gh(
+        "review_round_resolves_a_base_that_conflicts_at_push_and_pushes_once",
+        &[Case::ReviewMainConflicts],
+    );
+}
+
+#[test]
+fn a_base_conflict_the_round_cannot_resolve_is_left_out_and_the_conflict_round_follows() {
+    with_fake_gh(
+        "a_base_conflict_the_round_cannot_resolve_is_left_out_and_the_conflict_round_follows",
+        &[Case::ReviewMainConflictsFails],
+    );
+}
+
+#[test]
+fn a_base_conflict_resolution_that_fails_a_check_is_left_out_and_the_conflict_round_follows() {
+    with_fake_gh(
+        "a_base_conflict_resolution_that_fails_a_check_is_left_out_and_the_conflict_round_follows",
+        &[Case::ReviewMainConflictsUnchecked],
+    );
+}
+
+#[test]
+fn a_base_conflict_resolution_that_changes_another_file_is_left_out() {
+    with_fake_gh(
+        "a_base_conflict_resolution_that_changes_another_file_is_left_out",
+        &[Case::ReviewMainConflictsOutside],
+    );
+}
+
+#[test]
 fn a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it() {
     with_fake_gh_run(
         "a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it",
@@ -3693,6 +3803,10 @@ fn test_pulls(home: &Path, share: &Share, case: Case) -> (Arc<FastPulls>, PathBu
 async fn run_case(gh: &Path, case: Case) {
     let temp = tempfile::tempdir().unwrap();
     let (origin, seed, clone) = local_clones(temp.path());
+    if case.review_conflicts() {
+        // The branch's every push, to count them (#2973).
+        bare_git(&origin, &["config", "core.logAllRefUpdates", "always"]);
+    }
     if case == Case::Claims {
         fs::create_dir_all(seed.join("evidence")).unwrap();
         commit(
@@ -3751,8 +3865,20 @@ async fn run_case(gh: &Path, case: Case) {
         ),
         Case::ReviewRegression if cfg!(windows) => r#"findstr /c:"ours" README.md"#,
         Case::ReviewRegression => "grep -F 'ours' README.md",
-        Case::ReviewMainMoves if cfg!(windows) => r#"findstr /c:"review fixed" README.md"#,
-        Case::ReviewMainMoves => "grep -F 'review fixed' README.md",
+        Case::ReviewMainMoves
+        | Case::ReviewMainConflicts
+        | Case::ReviewMainConflictsFails
+        | Case::ReviewMainConflictsUnchecked
+        | Case::ReviewMainConflictsOutside
+            if cfg!(windows) =>
+        {
+            r#"findstr /c:"review fixed" README.md"#
+        }
+        Case::ReviewMainMoves
+        | Case::ReviewMainConflicts
+        | Case::ReviewMainConflictsFails
+        | Case::ReviewMainConflictsUnchecked
+        | Case::ReviewMainConflictsOutside => "grep -F 'review fixed' README.md",
         Case::CheckTimeout | Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
             concat!(
                 r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
@@ -3861,7 +3987,9 @@ async fn run_case(gh: &Path, case: Case) {
         gh: gh.to_owned(),
         calls: AtomicUsize::new(0),
         finish_ci: Notify::new(),
-        main: matches!(case, Case::ReviewMainMoves | Case::CiMainMoves).then(|| seed.clone()),
+        main: (matches!(case, Case::ReviewMainMoves | Case::CiMainMoves)
+            || case.review_conflicts())
+        .then(|| seed.clone()),
     });
     let mut worker = AgentConfig::new("worker", worker_key);
     worker.network = Network::Local;
@@ -4063,10 +4191,127 @@ async fn run_case(gh: &Path, case: Case) {
     let commented = || pulls.commented.load(Ordering::SeqCst);
     if case.reviews() {
         wait_for(case, "the review round's comment", || commented() > 0).await;
-        let head = bare_git(&origin, &["rev-parse", BRANCH]);
+        let mut head = bare_git(&origin, &["rev-parse", BRANCH]);
         let summary = comments(gh).join(" ");
         let calls = fs::read_to_string(gh.join("calls.jsonl")).unwrap();
-        if case == Case::ReviewMainMoves {
+        // The branch's pushes after the one that opened the pull request, newest first.
+        let pushes = || {
+            let log = bare_git(
+                &origin,
+                &[
+                    "reflog",
+                    "show",
+                    "--format=%H",
+                    &format!("refs/heads/{BRANCH}"),
+                ],
+            );
+            let mut pushes: Vec<String> = log.lines().map(str::to_owned).collect();
+            assert_eq!(pushes.pop().as_ref(), Some(&signed), "{log}");
+            pushes
+        };
+        if case == Case::ReviewMainConflicts {
+            // The fix, with main's conflicting commit merged in and resolved by the round's
+            // model right before the round's only push (#2973).
+            let main = git(&seed, &["rev-parse", "HEAD"]);
+            let parents = bare_git(&origin, &["show", "-s", "--format=%P", &head]);
+            let fix = parents.split(' ').next().unwrap().to_owned();
+            assert_eq!(parents, format!("{fix} {main}"), "{summary}");
+            assert_eq!(
+                bare_git(&origin, &["show", "-s", "--format=%P", &fix]),
+                signed
+            );
+            assert_eq!(
+                bare_git(&origin, &["show", &format!("{head}:README.md")]),
+                readme_with(REVIEW_AND_MAIN, "last").trim_end()
+            );
+            let short: String = main.chars().take(7).collect();
+            assert!(
+                summary.contains(&format!(
+                    "Merged main at `{short}` right before the push, after resolving its \
+                     conflicts in `README.md`."
+                )),
+                "{summary}"
+            );
+            assert!(summary.contains("1 fixed, 0 declined"), "{summary}");
+            assert_eq!(comments(gh).len(), 1, "{summary}");
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(pushes(), [head.clone()]);
+        } else if case.review_conflicts() {
+            // The fix alone: the push leaves main out and says why (#2973).
+            let main = git(&seed, &["rev-parse", "HEAD"]);
+            assert_eq!(
+                bare_git(&origin, &["show", "-s", "--format=%P", &head]),
+                signed,
+                "{summary}"
+            );
+            assert!(
+                bare_git(&origin, &["show", &format!("{head}:README.md")])
+                    .starts_with("review fixed")
+            );
+            let short: String = main.chars().take(7).collect();
+            // Why, and the model's runs by then: the late merge's, after the review fix's.
+            let (why, tried) = match case {
+                Case::ReviewMainConflictsUnchecked => (
+                    vec![format!(
+                        "With them resolved, `{CHECK}` failed on this worker."
+                    )],
+                    2,
+                ),
+                Case::ReviewMainConflictsOutside => (
+                    vec![
+                        "The model's resolution also changed `from-main.txt`, outside the \
+                         conflicts."
+                            .to_owned(),
+                    ],
+                    2,
+                ),
+                _ => (
+                    vec![
+                        "This round couldn't resolve them: ".to_owned(),
+                        "the model crashed".to_owned(),
+                    ],
+                    3,
+                ),
+            };
+            for want in [
+                vec![format!(
+                    "main moved on to `{short}`, and merging it conflicts in `README.md`."
+                )],
+                why,
+                vec![
+                    "The push leaves it out, and the step's conflict round merges it next."
+                        .to_owned(),
+                    "1 fixed, 0 declined".to_owned(),
+                ],
+            ]
+            .concat()
+            {
+                assert!(summary.contains(&want), "missing {want:?} in {summary}");
+            }
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), tried);
+            assert_eq!(pushes(), [head.clone()]);
+            // GitHub reports the conflict: the step's conflict round merges main next.
+            reply(gh, "OPEN", "CONFLICTING", &main, &head);
+            wait_for(case, "the conflict round's comment", || commented() > 1).await;
+            let merged = bare_git(&origin, &["rev-parse", BRANCH]);
+            assert_eq!(
+                bare_git(&origin, &["show", "-s", "--format=%P", &merged]),
+                format!("{head} {main}")
+            );
+            assert_eq!(
+                bare_git(&origin, &["show", &format!("{merged}:README.md")]),
+                readme_with(REVIEW_AND_MAIN, "last").trim_end()
+            );
+            let posted = comments(gh);
+            assert!(
+                posted[1].contains(&format!("main at `{main}`"))
+                    && posted[1].contains("after resolving `README.md`"),
+                "{posted:?}"
+            );
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), tried + 1);
+            assert_eq!(pushes(), [merged.clone(), head.clone()]);
+            head = merged;
+        } else if case == Case::ReviewMainMoves {
             // The fix, with main as it was once the model was done merged in right before the
             // push (#2804).
             let main = git(&seed, &["rev-parse", "HEAD"]);
@@ -4122,12 +4367,18 @@ async fn run_case(gh: &Path, case: Case) {
         reply(gh, "MERGED", "MERGEABLE", &initial, &head);
         let (done, progress) = timeout(wait(), task).await.unwrap().unwrap();
         assert!(done.ok, "{}", done.output);
-        let checked = if case == Case::ReviewMainMoves {
+        let checked = if case.review_conflicts() {
+            "before the push: resolving conflicts in `README.md`"
+        } else if case == Case::ReviewMainMoves {
             "before the push: checking the merge"
         } else {
             "checking whether both-intents fails without the change"
         };
         assert!(progress.iter().any(|p| p.text.contains(checked)));
+        if case == Case::ReviewMainConflicts {
+            // Its one push is the only one: CI ran once.
+            assert_eq!(pushes(), [head.clone()]);
+        }
         assert_eq!(git(&clone, &["worktree", "list"]).lines().count(), 1);
         boss.shutdown().await;
         worker.shutdown().await;
