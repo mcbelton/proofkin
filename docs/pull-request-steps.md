@@ -961,10 +961,16 @@ ship after ok pr @alice:shop
   checks ran. It checks the merge with the step's own checks, as an update round does
   (above): one that fails at main on the same agent too is reported as that machine's,
   not fixed. The round's comment says so (`Merged main at 1a2b3c4 right before the
-  push.`). The push leaves main out, and says why, when the merge conflicts (the step's
-  conflict round merges it next), when a check fails because of it (an update round
-  merges it and fixes that) or changes a tracked file, when CI failed on main's latest commit, or when main can't be
-  read or merged. Opening on Azure Repos pushes the signed work as it is.
+  push.`). A base that conflicts with a review round's, CI fix's or conflict or update
+  round's work is resolved in that round, before its one push (#2973): the round's model
+  resolves the conflict with a conflict round's scope rules and checks, and the comment
+  says `Merged main at 1a2b3c4 right before the push, after resolving its conflicts in
+  <files>.` The push leaves main out, and says why, when the merge conflicts as the step
+  opens its pull request, or the round can't resolve it, its scope rule refuses a file or
+  its checks fail (the step's conflict round merges it next), when a check fails because
+  of a clean merge (an update round merges it and fixes that) or changes a tracked file,
+  when CI failed on main's latest commit, or when main can't be read or merged. Opening on
+  Azure Repos pushes the signed work as it is.
 - While the step merges the base, fixes CI, or addresses review comments, GitHub shows
   a pending `proofkin` status on the pull request's head. It says what the step is
   doing, naming the conflicting files and planned checks when resolving conflicts.
