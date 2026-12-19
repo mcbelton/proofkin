@@ -362,7 +362,8 @@ function factoryBaselines(w, m) {
     const ok = await confirmDialog({
       title: skill ? `Clear skill ${skill}'s baseline?` : "Clear the release's baseline?",
       body: `Time saved by ${skill ? `its ${skill} tasks` : "its tasks"} is then measured against ${skill ? "the release's baseline, if it has one" : "their skill's baseline, if it has one"}, else unknown.`,
-      confirm: "Clear",
+      confirm: "Clear baseline",
+      irreversible: true,
     });
     if (!ok || buttonBusy(button)) return;
     listError.textContent = "";
