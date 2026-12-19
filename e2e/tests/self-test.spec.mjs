@@ -14,6 +14,7 @@ import { standinLayout } from "../ux/standin.mjs";
 import { boardItemsFlow } from "../ux/board-items.mjs";
 import { cspFailures, hiddenMarker, outboundFailures, watchOutbound } from "../ux/untrusted.mjs";
 import { PARTS, PAUSE_NAME, liveView, pauseFindings, staleFindings, waitingCount } from "../ux/live-data.mjs";
+import { PageErrors } from "../ux/page-errors.mjs";
 
 test.use({ viewport: { width: 1024, height: 768 } });
 
@@ -1119,6 +1120,47 @@ test.describe("Board items' label chips (#2812)", () => {
       check: "board-items", element: 'the label "bug" in the card of #105 Fix the flaky upload test on Window',
       measurement: 'says "bug", not what it is and its name ("priority P1", "label docs")',
     }]);
+  });
+});
+
+test.describe("page errors", () => {
+  /** Serves a page from a made-up host: `/` loads `scripts` in order, each answered by `served`
+   * (its body, or null for a 404); any other path is a 404. Returns the watcher on its context. */
+  async function servedPage(page, scripts, served) {
+    const errors = new PageErrors();
+    errors.watch(page.context());
+    await page.route("http://ux-self-test.invalid/**", (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === "/") {
+        const tags = scripts.map((name) => `<script src="/${name}?v=1"></script>`).join("");
+        return route.fulfill({ contentType: "text/html", body: `<!doctype html><html lang="en"><head><title>Page errors</title>${tags}</head><body><main>Page</main></body></html>` });
+      }
+      const body = served[pathname.slice(1)];
+      return body == null ? route.fulfill({ status: 404, body: "" }) : route.fulfill({ contentType: "text/javascript", body });
+    });
+    await page.goto("http://ux-self-test.invalid/");
+    return errors;
+  }
+
+  test("fails on an uncaught error and on a script that fails to load, naming each, and only lists console errors", async ({ page }, testInfo) => {
+    const errors = await servedPage(page, ["broken.js", "gone.js"], {
+      "broken.js": 'console.error("an expected failed request"); throw new Error("a bundle that breaks the page");',
+    });
+    await expect.poll(() => errors.failures.join("\n")).toContain("a bundle that breaks the page");
+    await expect.poll(() => errors.failures.join("\n")).toContain("the script http://ux-self-test.invalid/gone.js failed to load: HTTP 404");
+    expect(errors.failures).toHaveLength(2);
+    expect(errors.consoleLines().join("\n")).toContain("an expected failed request");
+    await expect(errors.report(testInfo)).rejects.toThrow(/^the page broke: 2 uncaught error\(s\) or script\(s\) that failed to load/);
+  });
+
+  test("passes a page whose scripts load and run, though it logs console errors", async ({ page }, testInfo) => {
+    const errors = await servedPage(page, ["fine.js"], {
+      "fine.js": 'console.error("an offline test peer"); fetch("/missing").catch(() => {}); document.body.dataset.ran = "yes";',
+    });
+    await expect(page.locator("body")).toHaveAttribute("data-ran", "yes");
+    await expect.poll(() => errors.consoleLines().join("\n")).toContain("an offline test peer");
+    expect(errors.failures).toEqual([]);
+    await errors.report(testInfo);
   });
 });
 

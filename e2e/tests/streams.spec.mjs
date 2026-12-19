@@ -110,10 +110,10 @@ async function saveSharing(page, agent, name) {
 }
 
 test.describe("connections to the agent", () => {
-  test("five tabs in one browser save in every tab, one shown or all shown, each with one stream at most", async ({ browser, agent }) => {
+  test("five tabs in one browser save in every tab, one shown or all shown, each with one stream at most", async ({ browser, agent, pageErrors }) => {
     const skill = "five-tabs-check";
     await addSkill(agent, skill);
-    const context = await browser.newContext();
+    const context = pageErrors.watch(await browser.newContext());
     await context.addInitScript(watchStreams);
     try {
       // One tab shown at a time, as in one window: each new tab is shown, the others hidden.
@@ -148,8 +148,8 @@ test.describe("connections to the agent", () => {
     }
   });
 
-  test("a hidden tab closes its stream, and shown again shows what changed meanwhile, in the open chat too", async ({ browser, agent }) => {
-    const context = await browser.newContext();
+  test("a hidden tab closes its stream, and shown again shows what changed meanwhile, in the open chat too", async ({ browser, agent, pageErrors }) => {
+    const context = pageErrors.watch(await browser.newContext());
     await context.addInitScript(watchStreams);
     try {
       const page = await openTab(context, agent);
@@ -186,10 +186,10 @@ test.describe("connections to the agent", () => {
     }
   });
 
-  test("a request held back past 15 s gives its button back and says why", async ({ browser, agent }) => {
+  test("a request held back past 15 s gives its button back and says why", async ({ browser, agent, pageErrors }) => {
     const skill = "held-back-check";
     await addSkill(agent, skill);
-    const context = await browser.newContext();
+    const context = pageErrors.watch(await browser.newContext());
     try {
       const page = await context.newPage();
       // The page's timers run on a clock the test moves on: 15 s pass at once.
