@@ -1072,6 +1072,19 @@ async fn a_plan_step_proves_an_agent_kept_as_code_with_the_built_in_checks() {
         }
     }
 }
+
+/// The release `notes` 1.0.0 a fixed deployment runs, as tasks pinned to it name it.
+fn notes_release() -> proofkin::plan::AgentRelease {
+    proofkin::plan::AgentRelease {
+        name: "notes".into(),
+        version: "1.0.0".into(),
+        manifest_sha256: "ab".repeat(32),
+        signer: "alice".into(),
+        signer_id: "11".repeat(32),
+        imported: None,
+    }
+}
+
 /// AC-19: a deployment's canary runs the release's smoke cases (only those) on the deployed
 /// worker through the eval runner, on the release's model. Its tasks carry no instructions:
 /// the worker gives each its release's. A smoke case that fails fails the canary, saying why.
@@ -1098,6 +1111,7 @@ async fn a_canary_runs_the_releases_smoke_cases_on_its_deployed_worker() {
             routes: Vec::new(),
             delegate: false,
             access: Access::ReadOnly,
+            release: notes_release(),
         };
         let pair = Pair::with(
             model.clone(),
@@ -1202,6 +1216,7 @@ async fn a_drift_watch_opens_an_incident_after_failed_runs_in_a_row_and_resolves
         routes: Vec::new(),
         delegate: false,
         access: Access::ReadOnly,
+        release: notes_release(),
     };
     let pair = Pair::with(
         model.clone(),

@@ -1054,7 +1054,9 @@ pub(crate) async fn run_plan_reporting(
     let plan = resolved.as_deref().unwrap_or(plan);
     // The factory releases its pinned steps run as (#3048), as the run starts: each is checked
     // again before its step is sent, and never swapped for another.
-    let skills = ctx.owner_profile.as_ref().map(|p| Box::new(p.skills()));
+    let skills = (ctx.owner_profile.as_ref().map(|p| p.skills()))
+        .or_else(|| ctx.skills.clone())
+        .map(Box::new);
     let planned_releases: HashMap<String, releases::AgentRelease> = match skills.as_deref() {
         Some(skills) => (plan.steps.iter())
             .filter_map(|s| Some((s.id.clone(), releases::resolve(skills, s).ok()??)))

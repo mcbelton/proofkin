@@ -3,7 +3,8 @@
 //! The plan check previews it and the run resolves it the same way
 //! ([`crate::skills::Skills::agent_release`]). Before the step's task is sent, the run checks
 //! again that the release is still released, verifies, isn't retired, is the one the run
-//! started with, and that the member doesn't run another release of its own: if not, the step
+//! started with, that the member doesn't run another release of its own, and that the folder
+//! the step runs in there still gives what the release needs: if not, the step
 //! fails, naming the release, and never runs on another one. The task carries the release,
 //! and its member's signed evidence records it ([`crate::evidence::Evidence::release`]).
 
@@ -122,8 +123,10 @@ pub(super) fn deployed_refusal(step: &Step, peer: &PeerInfo) -> Option<String> {
 }
 
 /// What a run checks again before it sends `step` to `peer`: the release it is pinned to,
-/// resolved now with `skills` (none for a team run, which has no owner's factory), must still
-/// be usable, be `planned` (the one the run started with), and `peer` must not run another.
+/// resolved now with `skills` (none for a run with no profile behind it), must still be
+/// usable, be `planned` (the one the run started with), `peer` must not run another, and the
+/// folder the step runs in on `peer` must still give what the release needs, as a
+/// recommendation of it requires ([`super::agent_picks`]).
 /// The release to send, or why the step fails: never another release.
 pub(super) fn recheck(
     skills: Option<&Skills>,
@@ -147,18 +150,31 @@ pub(super) fn recheck(
     let Some(skills) = skills else {
         return Ok(planned.cloned());
     };
-    let now = match skills.agent_release(label) {
-        Ok(Some(now)) => now,
+    let (now, needs) = match skills.agent_release_needs(label) {
+        Ok(Some(found)) => found,
         Ok(None) => return Err(unavailable("it names no release".to_owned())),
         Err(e) => return Err(unavailable(format!("{e:#}"))),
     };
-    match planned {
-        Some(planned) if *planned != now => Err(unavailable(format!(
+    if let Some(planned) = planned
+        && *planned != now
+    {
+        return Err(unavailable(format!(
             "it changed since the run started (then {}; now {})",
             planned.provenance(),
             now.provenance()
+        )));
+    }
+    let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+    match super::agent_picks::folder_on(step, peer) {
+        Some(found) if super::agent_picks::gives(&needs, &found).is_some() => Ok(Some(now)),
+        Some(_) => Err(unavailable(format!(
+            "its folder '{folder}' there doesn't give what it needs ({})",
+            crate::factory::release::capabilities_text(&needs)
         ))),
-        _ => Ok(Some(now)),
+        None => Err(unavailable(format!(
+            "{} shares no folder '{folder}' with you",
+            peer.name
+        ))),
     }
 }
 
@@ -376,5 +392,45 @@ mod tests {
         changed.manifest_sha256 = "0".repeat(64);
         let recorded = delivered(Some("fin-analyst@1.0.0"), Some(changed));
         assert!(substituted(step, Some(&sent), &recorded).is_some());
+    }
+
+    /// A pinned release whose member's folder no longer gives what it needs (an MCP server
+    /// it uses removed since, or the folder no longer shared) fails its step before it is
+    /// sent, as a recommendation of it there would be refused.
+    #[test]
+    fn a_pinned_release_whose_folder_no_longer_gives_what_it_needs_fails_its_step() {
+        let f = crate::factory::release::tests::Fixture::new();
+        let evaluated = f.evaluated(|v| v["approvers"] = serde_json::json!([]), false);
+        f.release(&evaluated.id, None).unwrap();
+        // Its owner signs off the MCP server it uses.
+        f.approve("1.0.0");
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills")).with_factory(f.store.clone());
+        let plan = Plan::parse("a @alice agent=fin-analyst@1.0.0 Analyze q3").unwrap();
+        let step = &plan.steps[0];
+        let planned = resolve(&skills, step).unwrap();
+        let mut alice = peer("alice", None);
+        alice.shares[0].mcp = vec!["pdf".into()];
+        assert_eq!(
+            recheck(Some(&skills), step, &alice, planned.as_ref()).unwrap(),
+            planned
+        );
+
+        alice.shares[0].mcp.clear();
+        let why = recheck(Some(&skills), step, &alice, planned.as_ref()).unwrap_err();
+        let data = crate::shares::DATA_SHARE;
+        assert!(
+            why.starts_with(&format!(
+                "agent release fin-analyst@1.0.0 is not available to alice: its folder '{data}' \
+                 there doesn't give what it needs (read-only access; MCP servers pdf"
+            )) && why.contains("doesn't run on another release"),
+            "{why}"
+        );
+        alice.shares.clear();
+        let why = recheck(Some(&skills), step, &alice, planned.as_ref()).unwrap_err();
+        assert!(
+            why.contains(&format!("alice shares no folder '{data}' with you")),
+            "{why}"
+        );
     }
 }

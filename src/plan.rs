@@ -1891,6 +1891,10 @@ pub struct RunContext {
     pub lessons: crate::repo_lessons::Trace,
     /// The boss's profile for its own runs, not team runs it leads for a peer.
     pub owner_profile: Option<crate::profile::Profile>,
+    /// The skills, with the factory, its pinned steps' releases are resolved with and checked
+    /// again with before each is sent (#3048), when it has no `owner_profile`: a team run's,
+    /// its leader's profile's, which prepared its plan.
+    pub skills: Option<crate::skills::Skills>,
     /// How the boss waits for CI on a ready head before it merges it (tests shorten it).
     #[doc(hidden)]
     pub merge_checks: crate::pulls::ChecksWait,

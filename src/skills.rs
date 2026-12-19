@@ -2002,13 +2002,30 @@ impl Skills {
     /// it (#3048): verified, released, and its agent not retired, with where it came from.
     /// `None`: `label` names no version. Fails, naming why, when the release can't be used.
     pub fn agent_release(&self, label: &str) -> Result<Option<crate::plan::AgentRelease>> {
+        Ok(self.agent_release_needs(label)?.map(|(release, _)| release))
+    }
+
+    /// [`Skills::agent_release`] with what the release needs where it works: the capabilities
+    /// its signed manifest asks for.
+    pub fn agent_release_needs(
+        &self,
+        label: &str,
+    ) -> Result<
+        Option<(
+            crate::plan::AgentRelease,
+            crate::factory::blueprint::Capabilities,
+        )>,
+    > {
         let Some((name, version)) = label.split_once('@') else {
             return Ok(None);
         };
         let (_, release) = self.factory_release(name, Some(version))?.ok_or_else(|| {
             anyhow::anyhow!("there is no factory agent '{name}' (see proofkin factory list)")
         })?;
-        Ok(Some(crate::plan::AgentRelease::of(&release)))
+        Ok(Some((
+            crate::plan::AgentRelease::of(&release),
+            release.manifest.capabilities,
+        )))
     }
 
     /// [`Skills::factory_agent`] with the verified release it is.

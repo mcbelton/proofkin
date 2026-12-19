@@ -8,7 +8,8 @@
 //! an agent only when it runs a model ([`super::Step::runs_model`]) and has no `agent=`: an
 //! `agent=` the owner wrote is theirs and is never replaced (it is listed in
 //! [`Picks::kept`]). Where the step names a connected peer, the folder it runs in must also
-//! give what the agent needs.
+//! give what the agent needs, and a peer that is a deployed agent is recommended only the
+//! release it runs.
 //!
 //! Accepting writes `agent=name@version` on the step, the exact release that was shown, and
 //! is refused if that is no longer what the step is recommended; changing writes another of the
@@ -241,15 +242,19 @@ pub fn recommend(
     picks
 }
 
-/// The agents that suit `step`, best first, leaving out those declined for its words.
+/// The agents that suit `step`, best first, leaving out those declined for its words and,
+/// when its peer is a deployed agent, every release but the one it runs.
 fn suits(step: &Step, agents: &[Candidate], peers: &[PeerInfo], declines: &Declines) -> Vec<Match> {
     if !step.runs_model() || step.agent.is_some() {
         return Vec::new();
     }
-    let folder = folder_of(step, peers);
+    let peer = peer_of(step, peers);
+    let folder = peer.and_then(|peer| folder_on(step, peer));
+    let deployed = peer.and_then(|peer| peer.agent.as_deref());
     matches(step.own_text(), folder.as_ref(), agents)
         .into_iter()
         .filter(|m| !declines.has(step, &m.agent))
+        .filter(|m| deployed.is_none_or(|deployed| m.pin == deployed))
         .collect()
 }
 
@@ -282,7 +287,7 @@ fn matches(text: &str, folder: Option<&Folder>, agents: &[Candidate]) -> Vec<Mat
 }
 
 /// What `folder` gives of what `caps` asks for, in words, if it gives all of it.
-fn gives(caps: &Capabilities, folder: &Folder) -> Option<String> {
+pub(super) fn gives(caps: &Capabilities, folder: &Folder) -> Option<String> {
     let gives_all = caps.access <= folder.access
         && caps.checks.iter().all(|c| folder.checks.contains(c))
         && caps.mcp.iter().all(|m| folder.mcp.contains(&m.server));
@@ -329,13 +334,17 @@ fn reasons(candidate: &Candidate, fit: &Fit, gives: Option<String>) -> Vec<Strin
     why
 }
 
-/// The folder `step` runs in, when it names a connected peer that has it.
-fn folder_of(step: &Step, peers: &[PeerInfo]) -> Option<Folder> {
+/// The connected peer `step` names, if any.
+fn peer_of<'a>(step: &Step, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
     let Target::Peer(name) = &step.target else {
         return None;
     };
+    peers.iter().find(|p| &p.name == name)
+}
+
+/// The folder `step` runs in on `peer`, when `peer` has it.
+pub(super) fn folder_on(step: &Step, peer: &PeerInfo) -> Option<Folder> {
     let share_name = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
-    let peer = peers.iter().find(|p| &p.name == name)?;
     let share = peer.shares.iter().find(|s| s.name == share_name)?;
     Some(Folder {
         name: share.name.clone(),
@@ -582,6 +591,47 @@ b after a @x Rename the build script
             "a folder without its MCP server doesn't suit it"
         );
         assert_eq!(matches(&text, None, &with_mcp).len(), 1, "not placed yet");
+    }
+
+    /// A step on a peer that is a deployed agent is recommended only the release it runs:
+    /// another, which that peer would refuse, is neither recommended nor accepted.
+    #[test]
+    fn a_step_on_a_deployed_peer_is_recommended_only_the_release_it_runs() {
+        let f = released();
+        let agents = candidates(&f.store);
+        let plan = Plan::parse(PLAN).unwrap();
+        let mut x = crate::plan::testing::any_peer(
+            "x",
+            vec![crate::llm::Provider::Copilot],
+            &[crate::shares::DATA_SHARE],
+        );
+        x.agent = Some("fin-analyst@0.9.0".into());
+        let peers = std::slice::from_ref(&x);
+        let picks = recommend(&plan, &agents, peers, &Declines::default());
+        assert!(picks.recommendations.is_empty(), "{picks:?}");
+        for choice in [Choice::Accept, Choice::Change] {
+            let refused = assign(
+                PLAN,
+                PLAN,
+                "a",
+                "fin-analyst@1.0.0",
+                choice,
+                &agents,
+                peers,
+                &Declines::default(),
+            )
+            .unwrap_err();
+            assert_eq!(refusal_kind(&refused), Some(RefusalKind::Conflict));
+        }
+        x.agent = Some("fin-analyst@1.0.0".into());
+        let picks = recommend(
+            &plan,
+            &agents,
+            std::slice::from_ref(&x),
+            &Declines::default(),
+        );
+        assert_eq!(picks.recommendations.len(), 1, "{picks:?}");
+        assert_eq!(picks.recommendations[0].pick.pin, "fin-analyst@1.0.0");
     }
 
     #[test]

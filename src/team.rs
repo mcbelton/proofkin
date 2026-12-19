@@ -598,6 +598,8 @@ impl TeamRunner {
             retro: crate::retro::Trace::new(&plan),
             // Where its steps' time, tokens and retries go, kept here only (#2267).
             ledger: crate::run_ledger::Ledger::open(&self.profile.runs_dir(), &run_id, None),
+            // Its pinned steps' releases, as its plan was prepared with them (#3048).
+            skills: Some(skills),
             ..RunContext::default()
         };
         let finals = crate::plan::run_plan_reporting(

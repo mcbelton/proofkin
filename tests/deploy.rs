@@ -59,6 +59,19 @@ fn pinned(state: DeployState, delegate: bool, budgets: Budgets) -> Pinned {
         routes: Vec::new(),
         delegate,
         access: Access::ReadOnly,
+        release: release("1.2.0"),
+    }
+}
+
+/// Release `version` of fin-analyst, as alice released it.
+fn release(version: &str) -> proofkin::plan::AgentRelease {
+    proofkin::plan::AgentRelease {
+        name: "fin-analyst".into(),
+        version: version.into(),
+        manifest_sha256: "ab".repeat(32),
+        signer: "alice".into(),
+        signer_id: "11".repeat(32),
+        imported: None,
     }
 }
 
@@ -295,14 +308,6 @@ async fn a_deployed_worker_signs_the_pinned_release_it_ran_and_refuses_another()
     )
     .await;
     let id = w.worker.id();
-    let release = |version: &str| proofkin::plan::AgentRelease {
-        name: "fin-analyst".into(),
-        version: version.into(),
-        manifest_sha256: "ab".repeat(32),
-        signer: "alice".into(),
-        signer_id: "11".repeat(32),
-        imported: None,
-    };
     let mut task =
         LlmTask::new(Provider::Copilot, "Extract the revenue from q3.md.").in_share("reports");
     task.agent = Some("fin-analyst@1.2.0".into());
@@ -314,8 +319,8 @@ async fn a_deployed_worker_signs_the_pinned_release_it_ran_and_refuses_another()
     assert_eq!(evidence.release, Some(release("1.2.0")), "signed with it");
 
     let mut other = task.clone();
-    other.agent = Some("fin-analyst@1.1.0".into());
     other.release = Some(release("1.1.0"));
+    other.agent = Some("fin-analyst@1.1.0".into());
     let why = refused(&w.bob, id, other).await;
     assert!(
         why.contains(
@@ -323,6 +328,24 @@ async fn a_deployed_worker_signs_the_pinned_release_it_ran_and_refuses_another()
         ),
         "{why}"
     );
+    // The same name and version from another manifest or signer is another release too: it
+    // isn't run, nor credited in the worker's evidence.
+    for change in [
+        (|r: &mut proofkin::plan::AgentRelease| r.manifest_sha256 = "cd".repeat(32))
+            as fn(&mut proofkin::plan::AgentRelease),
+        |r| r.signer_id = "22".repeat(32),
+    ] {
+        let mut forged = task.clone();
+        let mut asked = release("1.2.0");
+        change(&mut asked);
+        forged.release = Some(asked);
+        let why = refused(&w.bob, id, forged).await;
+        assert!(
+            why.contains("runs only its deployed release fin-analyst@1.2.0 (manifest abababababab")
+                && why.contains("not agent release fin-analyst@1.2.0 ("),
+            "{why}"
+        );
+    }
     // A release that isn't the agent the task acts as is refused too.
     let mut mismatched = task;
     mismatched.agent = Some("fin-analyst".into());

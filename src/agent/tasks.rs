@@ -603,6 +603,33 @@ impl Inner {
         )
     }
 
+    /// Refuses `task`, pinned to a factory release, on a deployed agent whose release now is
+    /// `pinned` (none: it can't run one) unless that is exactly the release it was pinned to
+    /// (#3048): it never runs on another release.
+    fn check_release(
+        &self,
+        task: &LlmTask,
+        pinned: Option<&crate::factory::deploy::Pinned>,
+    ) -> Result<()> {
+        let (Some(asked), Some(_)) = (&task.release, &self.deployed) else {
+            return Ok(());
+        };
+        let why = match pinned {
+            Some(pinned) => match pinned.refuses(asked) {
+                Some(why) => why,
+                None => return Ok(()),
+            },
+            None => format!(
+                "can't run its deployed release now, so not agent release {}",
+                asked.label()
+            ),
+        };
+        Err(anyhow::Error::new(crate::audit::Refusal {
+            by: "agent-release",
+            message: format!("{} {why}", self.name),
+        }))
+    }
+
     /// Checks and runs a peer's task; sets `granted` once it is admitted.
     async fn run_peer_task(
         self: &Arc<Self>,
@@ -644,18 +671,9 @@ impl Inner {
             if !release.well_formed(task.agent.as_deref()) {
                 bail!("the task's agent release doesn't match the agent it acts as");
             }
-            if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok())
-                && pinned.label() != release.label()
-            {
-                return Err(anyhow::Error::new(crate::audit::Refusal {
-                    by: "agent-release",
-                    message: format!(
-                        "{} runs only its deployed release {}, not agent release {}",
-                        self.name,
-                        pinned.label(),
-                        release.label()
-                    ),
-                }));
+            // Checked again on the release its prompt is made with, after its wait in line.
+            if let Some(pinned) = self.deployed.as_ref().and_then(|d| d.current().ok()) {
+                self.check_release(task, Some(&pinned))?;
             }
         }
         if task.check_run.is_some() {
@@ -1909,6 +1927,9 @@ Your task:
                 self.deployed.as_ref().and_then(|d| d.current().ok()),
             )
         };
+        // The release it is pinned to must be the one its prompt is made with, whatever its
+        // deployment changed to while it waited in line: before any model call.
+        self.check_release(task, pinned.as_deref())?;
         let asked = recall.prompt(&task_prompt);
         let asked = match &pinned {
             Some(pinned) => pinned.prompt(&asked),
@@ -2667,11 +2688,16 @@ Your task:
             .map(|p| p.label())
             .or_else(|| task.agent.clone().filter(|a| a.len() <= 140));
         // And the release it was pinned to, with where it came from, when it is the one it
-        // worked as.
-        evidence.release = task
-            .release
-            .clone()
-            .filter(|r| evidence.agent.as_deref() == Some(r.label().as_str()));
+        // worked as: on a deployed agent, its own verified release.
+        evidence.release = match &pinned {
+            Some(pinned) => (task.release.as_ref())
+                .filter(|asked| pinned.refuses(asked).is_none())
+                .map(|_| pinned.release.clone()),
+            None => task
+                .release
+                .clone()
+                .filter(|r| evidence.agent.as_deref() == Some(r.label().as_str())),
+        };
         let mut patch = None;
         if let Some(wt) = &worktree {
             self.send_progress(

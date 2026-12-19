@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PINNED-AGENT-RELEASE-FOLDER-STILL-GIVES",
+      "area": "agent-factory",
+      "claim": "Before a pinned step is sent, the run checks that the folder it runs in on its member still gives what the release needs (access, checks, MCP servers), as a recommendation of it there requires: a folder that no longer does, or is no longer shared, fails the step naming the release, and it never runs on another release.",
+      "tests": [
+        "lib::plan::releases::a_pinned_release_whose_folder_no_longer_gives_what_it_needs_fails_its_step"
+      ]
+    },
+    {
+      "id": "PLAN-AGENT-PICK-DEPLOYED-PEER-RELEASE",
+      "area": "agent-factory",
+      "claim": "A step on a peer that is a deployed agent is recommended only the release that peer runs: another release of the agent, which the peer would refuse, is neither recommended, offered to Change, nor accepted.",
+      "tests": [
+        "lib::plan::agent_picks::a_step_on_a_deployed_peer_is_recommended_only_the_release_it_runs"
+      ]
+    }
+  ]
+}
