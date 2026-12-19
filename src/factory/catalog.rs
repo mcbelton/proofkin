@@ -758,6 +758,43 @@ pub fn pending(store: &FactoryStore, name: &str) -> Result<Option<(String, Build
     Ok(Some((v.version.clone(), build)))
 }
 
+/// The version of imported agent `name` an evaluation here would evaluate, with its build:
+/// one not released here yet ([`pending`]), else one released on its publisher's report
+/// whose build hasn't passed an evaluation here since.
+pub fn to_evaluate(store: &FactoryStore, name: &str) -> Result<Option<(String, Build)>> {
+    if let Some(pending) = pending(store, name)? {
+        return Ok(Some(pending));
+    }
+    let Some(state) = store.state(name)? else {
+        return Ok(None);
+    };
+    let Some(origin) = &state.imported else {
+        return Ok(None);
+    };
+    let evaluations = store.evaluations(name)?;
+    let Some(v) = origin.versions.iter().find(|v| {
+        v.accepted_report
+            && state.versions.contains(&v.version)
+            && release::load(store, name, &v.version).is_ok_and(|r| {
+                !evaluations.iter().any(|e| {
+                    e.build == v.build
+                        && e.id != r.manifest.evaluation
+                        && e.state == EvalState::Passed
+                        && e.canary.is_none()
+                })
+            })
+    }) else {
+        return Ok(None);
+    };
+    let build = store.build(name, &v.build)?.ok_or_else(|| {
+        conflict(format!(
+            "the build of {name} {} isn't kept: import it again",
+            v.version
+        ))
+    })?;
+    Ok(Some((v.version.clone(), build)))
+}
+
 /// After evaluation `e` ended: if it passed for exactly the build of a version of an
 /// imported agent not released here yet, that version becomes active through a local
 /// release (signed with `key`; it may wait for its owner's sign-off). Returns it.

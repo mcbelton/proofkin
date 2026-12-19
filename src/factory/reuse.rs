@@ -433,9 +433,13 @@ pub fn find(store: &FactoryStore, owner_id: &str, goal: &Goal) -> Result<Found> 
 }
 
 /// The goal a new draft says, so its matches are offered before it is made: its template's
-/// requirements (else its purpose), each whole, and its description's sentences. Those that
-/// say nothing are left out; `None` when nothing is left.
-pub fn goal_of_draft(template: Option<&str>, description: Option<&str>) -> Option<Goal> {
+/// requirements (else its purpose), each whole, its description's sentences and what it
+/// must have (`wants`). Those that say nothing are left out; `None` when nothing is left.
+pub fn goal_of_draft(
+    template: Option<&str>,
+    description: Option<&str>,
+    wants: &[Need],
+) -> Option<Goal> {
     let mut said: Vec<String> = Vec::new();
     if let Some(t) = template.and_then(|t| crate::factory::templates::get(t).ok()) {
         let requirements: Vec<String> = t["requirements"]
@@ -457,13 +461,19 @@ pub fn goal_of_draft(template: Option<&str>, description: Option<&str>) -> Optio
         );
     }
     let mut needs: Vec<Need> = Vec::new();
+    let room = MAX_NEEDS.saturating_sub(wants.len());
     for text in said {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if let Ok(need) = Need::does(&text)
             && !needs.contains(&need)
-            && needs.len() < MAX_NEEDS
+            && needs.len() < room
         {
             needs.push(need);
+        }
+    }
+    for need in wants {
+        if !needs.contains(need) && needs.len() < MAX_NEEDS {
+            needs.push(need.clone());
         }
     }
     (!needs.is_empty()).then_some(Goal { needs })
@@ -560,6 +570,21 @@ fn evaluated_here(e: &Evaluation, owner_id: &str) -> bool {
     e.state == EvalState::Passed && e.canary.is_none() && e.signer_id == owner_id
 }
 
+/// The newest evaluation of build `build` of agent `name` this owner's agent passed, if
+/// one is kept and verifies.
+fn passed_here(
+    store: &FactoryStore,
+    name: &str,
+    build: &str,
+    owner_id: &str,
+) -> Option<Evaluation> {
+    store
+        .evaluations(name)
+        .ok()?
+        .into_iter()
+        .find(|e| e.build == build && evaluated_here(e, owner_id) && e.verify().is_ok())
+}
+
 /// Who `approver` is, in a note.
 fn whose(approver: &str) -> String {
     if approver == release::OWNER {
@@ -627,6 +652,13 @@ fn of_release(store: &FactoryStore, owner_id: &str, state: &AgentState, version:
     let report = match release::report_of(store, name, version) {
         Ok(r) => r,
         Err(e) => return over(format!("its report can't be read ({e:#})")),
+    };
+    // An import released on its publisher's report, then evaluated here: its own evidence.
+    let report = match &publisher {
+        Some(_) if !evaluated_here(&report, owner_id) => {
+            passed_here(store, name, &m.build, owner_id).unwrap_or(report)
+        }
+        _ => report,
     };
     if !evaluated_here(&report, owner_id) {
         let Some(publisher) = &publisher else {
@@ -769,7 +801,6 @@ fn fit_of(goal: &Goal, bp: &Blueprint, result: Option<&CandidateResult>) -> Fit 
             need: need.to_string(),
             why,
         };
-        let caps = &bp.capabilities;
         let found: Result<Covered, Gap> = match need {
             Need::Does(text) => {
                 let (said, score) = said(text, bp, result);
@@ -780,56 +811,11 @@ fn fit_of(goal: &Goal, bp: &Blueprint, result: Option<&CandidateResult>) -> Fit 
                     Err(why) => Err(gap(why)),
                 }
             }
-            Need::Access(access) => {
-                if caps.access >= *access {
-                    Ok(covered(format!("it asks for {} access", caps.access)))
-                } else {
-                    Err(gap(format!(
-                        "it asks for {} access, less than {access} access",
-                        caps.access
-                    )))
-                }
-            }
-            Need::Mcp { server, tool } => match caps.mcp.iter().find(|m| &m.server == server) {
-                None => Err(gap(format!("it doesn't ask for MCP server {server}"))),
-                Some(m) => match tool {
-                    Some(t) if !m.tools.iter().any(|have| have == t || have == "*") => Err(gap(
-                        format!("it asks for MCP server {server}, but not its tool {t}"),
-                    )),
-                    _ => Ok(covered(format!(
-                        "it asks for MCP server {server} ({})",
-                        m.tools.join(", ")
-                    ))),
-                },
+            _ => match need.had_by(bp) {
+                Some(Ok(by)) => Ok(covered(by)),
+                Some(Err(why)) => Err(gap(why)),
+                None => continue,
             },
-            Need::Check(check) => {
-                if caps.checks.contains(check) {
-                    Ok(covered(format!("it runs check {check}")))
-                } else {
-                    Err(gap(format!("it runs no check {check}")))
-                }
-            }
-            Need::Workiq(source) => {
-                if caps.workiq.iter().any(|s| s == source || s == "all") {
-                    Ok(covered(format!("it reads Work IQ {source}")))
-                } else {
-                    Err(gap(format!("it doesn't read Work IQ {source}")))
-                }
-            }
-            Need::Skill(skill) => {
-                if bp.skills.contains(skill) {
-                    Ok(covered(format!("it follows skill {skill}")))
-                } else {
-                    Err(gap(format!("it doesn't follow skill {skill}")))
-                }
-            }
-            Need::Delegate => {
-                if caps.delegate {
-                    Ok(covered("it may hand work to other agents".into()))
-                } else {
-                    Err(gap("it doesn't hand work to other agents".into()))
-                }
-            }
         };
         match found {
             Ok(c) => {
@@ -845,62 +831,170 @@ fn fit_of(goal: &Goal, bp: &Blueprint, result: Option<&CandidateResult>) -> Fit 
     fit
 }
 
+impl Need {
+    /// Whether blueprint `bp` asks for this capability: what in it does, or why not. `None`
+    /// for something it must do, in words.
+    pub fn had_by(&self, bp: &Blueprint) -> Option<Result<String, String>> {
+        let caps = &bp.capabilities;
+        Some(match self {
+            Need::Does(_) => return None,
+            Need::Access(access) => {
+                if caps.access >= *access {
+                    Ok(format!("it asks for {} access", caps.access))
+                } else {
+                    Err(format!(
+                        "it asks for {} access, less than {access} access",
+                        caps.access
+                    ))
+                }
+            }
+            Need::Mcp { server, tool } => match caps.mcp.iter().find(|m| &m.server == server) {
+                None => Err(format!("it doesn't ask for MCP server {server}")),
+                Some(m) => match tool {
+                    Some(t) if !m.tools.iter().any(|have| have == t || have == "*") => Err(
+                        format!("it asks for MCP server {server}, but not its tool {t}"),
+                    ),
+                    _ => Ok(format!(
+                        "it asks for MCP server {server} ({})",
+                        m.tools.join(", ")
+                    )),
+                },
+            },
+            Need::Check(check) => {
+                if caps.checks.contains(check) {
+                    Ok(format!("it runs check {check}"))
+                } else {
+                    Err(format!("it runs no check {check}"))
+                }
+            }
+            Need::Workiq(source) => {
+                if caps.workiq.iter().any(|s| s == source || s == "all") {
+                    Ok(format!("it reads Work IQ {source}"))
+                } else {
+                    Err(format!("it doesn't read Work IQ {source}"))
+                }
+            }
+            Need::Skill(skill) => {
+                if bp.skills.contains(skill) {
+                    Ok(format!("it follows skill {skill}"))
+                } else {
+                    Err(format!("it doesn't follow skill {skill}"))
+                }
+            }
+            Need::Delegate => {
+                if caps.delegate {
+                    Ok("it may hand work to other agents".into())
+                } else {
+                    Err("it doesn't hand work to other agents".into())
+                }
+            }
+        })
+    }
+}
+
+/// A word as a text says it: its stem, and whether its clause is negated.
+type Sensed = (String, bool);
+
 /// Whether `bp` says `text`: by its requirements (at most [`MAX_JOINED`] together, with
 /// the lowest pass rate of their runs in `result`), or why not; and the need's score.
+/// Covering it takes two thirds of its words, each in the same sense (a requirement that
+/// says the opposite doesn't cover it), and every number it gives (its limits). Words in
+/// either sense still rank a requirement that says it otherwise, as a gap.
 fn said(
     text: &str,
     bp: &Blueprint,
     result: Option<&CandidateResult>,
 ) -> (Result<Covered, String>, f64) {
-    let need: BTreeMap<String, String> = word_pairs(text).collect();
+    let need: BTreeMap<Sensed, String> = sensed(text).into_iter().collect();
+    let limits: Vec<&Sensed> = need.keys().filter(|(w, _)| number(w)).collect();
     let enough = |found: usize| found * 3 >= need.len() * 2;
-    let requirements: Vec<(&str, BTreeSet<String>)> = bp
+    let as_asked =
+        |have: &BTreeSet<&Sensed>| enough(have.len()) && limits.iter().all(|l| have.contains(l));
+    let requirements: Vec<(&str, BTreeSet<Sensed>)> = bp
         .requirements
         .iter()
-        .map(|r| (r.id.as_str(), words(&r.text)))
+        .map(|r| {
+            (
+                r.id.as_str(),
+                sensed(&r.text).into_iter().map(|(w, _)| w).collect(),
+            )
+        })
         .collect();
-    let mut joined: Vec<&str> = Vec::new();
-    let mut have: BTreeSet<&String> = BTreeSet::new();
-    while joined.len() < MAX_JOINED && !enough(have.len()) {
-        let best = requirements
-            .iter()
-            .filter(|(id, _)| !joined.contains(id))
-            .map(|(id, said)| {
-                let gain = need
-                    .keys()
-                    .filter(|w| said.contains(*w) && !have.contains(w))
-                    .count();
-                (gain, *id, said)
-            })
-            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(a.1)));
-        let Some((_, id, said)) = best.filter(|b| b.0 > 0) else {
-            break;
-        };
-        joined.push(id);
-        have.extend(need.keys().filter(|w| said.contains(*w)));
-    }
-    if enough(have.len()) {
+    let same = |said: &BTreeSet<Sensed>, w: &Sensed| said.contains(w);
+    let either = |said: &BTreeSet<Sensed>, w: &Sensed| {
+        said.contains(&(w.0.clone(), false)) || said.contains(&(w.0.clone(), true))
+    };
+    let covered = |joined: &[&str]| {
         let pass_rate = result.and_then(|r| {
             joined
                 .iter()
                 .filter_map(|id| r.requirements.get(*id).copied())
                 .reduce(f64::min)
         });
-        return (
+        (
             Ok(Covered {
                 need: text.to_owned(),
                 by: joined.join(" and "),
                 pass_rate,
             }),
             1.0,
+        )
+    };
+    let (joined, have) = join(&need, &requirements, same, as_asked);
+    if as_asked(&have) {
+        return covered(&joined);
+    }
+    let (joined, have) = join(&need, &requirements, either, |h| enough(h.len()));
+    if enough(have.len()) {
+        let in_sense: BTreeSet<&Sensed> = need
+            .keys()
+            .filter(|w| {
+                requirements
+                    .iter()
+                    .any(|(id, said)| joined.contains(id) && same(said, w))
+            })
+            .collect();
+        if as_asked(&in_sense) {
+            return covered(&joined);
+        }
+        let original = |w: &&Sensed| need[*w].as_str();
+        let reversed: Vec<&str> = have
+            .iter()
+            .filter(|w| !in_sense.contains(*w) && !limits.contains(*w))
+            .map(original)
+            .collect();
+        let lacking: Vec<&str> = limits
+            .iter()
+            .filter(|l| !in_sense.contains(*l))
+            .map(original)
+            .collect();
+        let mut but = Vec::new();
+        if !reversed.is_empty() {
+            but.push(format!("the other way round ({})", reversed.join(", ")));
+        }
+        if !lacking.is_empty() {
+            but.push(format!(
+                "not with its limit{} {}",
+                if lacking.len() == 1 { "" } else { "s" },
+                lacking.join(" and ")
+            ));
+        }
+        return (
+            Err(format!(
+                "{} say{} it, but {}: no requirement proves it as asked",
+                joined.join(" and "),
+                if joined.len() == 1 { "s" } else { "" },
+                but.join(" and ")
+            )),
+            0.5,
         );
     }
     let purpose: BTreeSet<String> = words(&format!("{} {}", bp.title, bp.purpose));
-    let all: BTreeSet<&String> = need
+    let all: BTreeSet<&Sensed> = need
         .keys()
-        .filter(|w| have.contains(w) || purpose.contains(*w))
+        .filter(|w| have.contains(w) || purpose.contains(&w.0))
         .collect();
-    let missing = |found: &BTreeSet<&String>| {
+    let missing = |found: &BTreeSet<&Sensed>| {
         need.iter()
             .filter(|(w, _)| !found.contains(w))
             .map(|(_, original)| original.as_str())
@@ -1028,11 +1122,79 @@ const STOP: &[&str] = &[
     "your",
 ];
 
+/// The requirements that together say most of `need` (at most [`MAX_JOINED`], best first,
+/// until `done`), a word counting when `says` finds it in one; and the words they say.
+fn join<'n, 'r>(
+    need: &'n BTreeMap<Sensed, String>,
+    requirements: &[(&'r str, BTreeSet<Sensed>)],
+    says: impl Fn(&BTreeSet<Sensed>, &Sensed) -> bool,
+    done: impl Fn(&BTreeSet<&'n Sensed>) -> bool,
+) -> (Vec<&'r str>, BTreeSet<&'n Sensed>) {
+    let mut joined: Vec<&str> = Vec::new();
+    let mut have: BTreeSet<&Sensed> = BTreeSet::new();
+    while joined.len() < MAX_JOINED && !done(&have) {
+        let best = requirements
+            .iter()
+            .filter(|(id, _)| !joined.contains(id))
+            .map(|(id, said)| {
+                let gain = need
+                    .keys()
+                    .filter(|w| says(said, w) && !have.contains(w))
+                    .count();
+                (gain, *id, said)
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(a.1)));
+        let Some((_, id, said)) = best.filter(|b| b.0 > 0) else {
+            break;
+        };
+        joined.push(id);
+        have.extend(need.keys().filter(|w| says(said, w)));
+    }
+    (joined, have)
+}
+
+/// Words that negate the clause they are in.
+const NEGATIONS: &[&str] = &[
+    "not", "no", "never", "without", "cannot", "nothing", "none", "neither", "nor", "nobody",
+    "nowhere", "dont", "doesnt", "didnt", "isnt", "arent", "wont", "cant", "mustnt", "shouldnt",
+    "don", "doesn", "didn", "isn", "aren", "wasn", "weren", "mustn", "shouldn", "couldn", "wouldn",
+    "hasn", "haven",
+];
+
+/// Whether `clause` negates what it says (`not`, `never`, `don't`...).
+fn negated(clause: &str) -> bool {
+    clause
+        .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}'))
+        .map(|w| w.to_lowercase().replace('\u{2019}', "'"))
+        .any(|w| NEGATIONS.contains(&w.as_str()) || w.ends_with("n't"))
+}
+
+/// The words of `text` that say something, each by its stem and the sense of its clause,
+/// with the word as written.
+fn sensed(text: &str) -> Vec<(Sensed, String)> {
+    text.split([',', ';', ':', '.', '!', '?', '(', ')', '\n'])
+        .flat_map(|clause| {
+            let negated = negated(clause);
+            word_pairs(clause).map(move |(stem, w)| ((stem, negated), w))
+        })
+        .collect()
+}
+
+/// Whether word `w` is a number, such as a limit.
+fn number(w: &str) -> bool {
+    !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The words of `text` that say something, each by its stem, with the word as written.
+/// Negations aren't among them: they give their clause its sense.
 fn word_pairs(text: &str) -> impl Iterator<Item = (String, String)> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
-        .filter(|w| w.chars().count() >= 2 && !STOP.contains(&w.as_str()))
+        .filter(|w| {
+            (w.chars().count() >= 2 || number(w))
+                && !STOP.contains(&w.as_str())
+                && !NEGATIONS.contains(&w.as_str())
+        })
         .map(|w| (stem(&w), w))
 }
 
@@ -1042,7 +1204,7 @@ fn words(text: &str) -> BTreeSet<String> {
 
 /// `word`'s stem, roughly, so `extracts`, `extracted` and `extract` are one word.
 fn stem(word: &str) -> String {
-    if !word.is_ascii() || word.len() <= 3 {
+    if !word.is_ascii() || word.len() <= 3 || word.bytes().any(|b| b.is_ascii_digit()) {
         return word.to_owned();
     }
     let mut w = if let Some(s) = word.strip_suffix("ies") {
@@ -1274,6 +1436,42 @@ mod tests {
         );
     }
 
+    /// #3046: a requirement with another limit, or that says the opposite, ranks an agent
+    /// but doesn't cover the need, so it is never picked for it.
+    #[test]
+    fn a_requirement_with_another_limit_or_the_opposite_sense_does_not_cover_a_need() {
+        let (a, _b, owner) = two_agents();
+        let found = find(
+            &a.store,
+            &owner,
+            &goal("Write an executive summary of at most 50 words", &[]),
+        )
+        .unwrap();
+        assert_eq!(found.picked, None);
+        let summarizer = found
+            .matches
+            .iter()
+            .find(|m| m.agent == "summarizer")
+            .unwrap();
+        assert!(summarizer.covered.is_empty(), "{:?}", summarizer.covered);
+        assert!(
+            summarizer.gaps[0].why.contains("not with its limit 50"),
+            "{:?}",
+            summarizer.gaps
+        );
+
+        let mut bp = blueprint_in(&a.store.release_dir("summarizer", "1.0.0")).unwrap();
+        bp.requirements[0].text = "Never discloses secrets to anyone".into();
+        let id = bp.requirements[0].id.clone();
+        let (kept, score) = said("Do not disclose secrets", &bp, None);
+        assert_eq!(kept.unwrap().by, id);
+        assert_eq!(score, 1.0);
+        let (opposite, score) = said("Disclose secrets", &bp, None);
+        let why = opposite.unwrap_err();
+        assert!(why.contains("the other way round"), "{why}");
+        assert_eq!(score, 0.5);
+    }
+
     /// #3046: a goal no agent here says anything about is missing: no match, no pick.
     #[test]
     fn a_missing_goal_finds_no_match_and_offers_a_new_draft() {
@@ -1441,6 +1639,33 @@ mod tests {
             "{:?}",
             m.notes
         );
+
+        // Its note's evaluation here is offered, and once it passes, matching uses it.
+        let (version, build) = catalog::to_evaluate(&dana, "fin-analyst").unwrap().unwrap();
+        assert_eq!(version, "1.0.0");
+        assert_eq!(build.hash, local.manifest.build);
+        let mut ours = report.clone();
+        ours.id = crate::factory::report::new_id(
+            "fin-analyst",
+            chrono::Utc::now() + chrono::Duration::seconds(1),
+        );
+        for run in &mut ours.runs {
+            run.evidence = None;
+        }
+        ours.sign("dana", &dana_key);
+        dana.save_evaluation(&ours).unwrap();
+        assert!(
+            catalog::to_evaluate(&dana, "fin-analyst")
+                .unwrap()
+                .is_none()
+        );
+        let found = find(&dana, &dana_id, &wanted).unwrap();
+        assert_eq!(found.outcome, Outcome::Exact);
+        let m = &found.matches[0];
+        assert_eq!(m.standing, Standing::Usable);
+        assert!(m.notes.is_empty(), "{:?}", m.notes);
+        assert!(m.evidence.here);
+        assert_eq!(m.evidence.evaluation, ours.id);
     }
 
     /// #3046: a new draft's goal is its template's requirements, each whole, and its
@@ -1459,14 +1684,40 @@ mod tests {
         let g = goal_of_draft(
             Some("support-triage"),
             Some("Do it for me. Answer in French!"),
+            &[],
         );
         assert_eq!(g.unwrap().needs, wanted);
         assert_eq!(
-            goal_of_draft(None, Some("Extract it. Extract it")),
+            goal_of_draft(None, Some("Extract it. Extract it"), &[]),
             Some(goal("Extract it", &[]))
         );
-        assert_eq!(goal_of_draft(Some("nope"), Some("Do it.")), None);
-        assert_eq!(goal_of_draft(None, None), None);
+        assert_eq!(goal_of_draft(Some("nope"), Some("Do it."), &[]), None);
+        assert_eq!(goal_of_draft(None, None, &[]), None);
+    }
+
+    /// #3046: what a new draft must have is part of its goal, so an agent that lacks it
+    /// isn't offered as an exact match before it.
+    #[test]
+    fn a_new_drafts_goal_keeps_what_it_must_have() {
+        let full = Need::parse("access:full").unwrap();
+        let g = goal_of_draft(None, Some(EXTRACTS), std::slice::from_ref(&full)).unwrap();
+        assert_eq!(g, goal(EXTRACTS, &["access:full"]));
+
+        let a = Fixture::new();
+        released(&a);
+        let owner = || -> Result<String> { Ok(a.owner.public().to_string()) };
+        let found = before_draft(&a.store, owner, Some(&g), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.outcome, Outcome::Ambiguous);
+        assert_eq!(found.picked, None);
+        assert_eq!(
+            found.matches[0].gaps,
+            [Gap {
+                need: "full access".into(),
+                why: "it asks for read-only access, less than full access".into(),
+            }]
+        );
     }
 
     /// #3046: before a new draft, an exact match is offered for reuse and an ambiguous goal

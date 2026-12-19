@@ -230,7 +230,7 @@ pub fn plan(
     // An import has no draft: its build is its publisher's, exactly, with its skills.
     let imported = match &draft {
         Some(_) => None,
-        None => crate::factory::catalog::pending(&store, name)
+        None => crate::factory::catalog::to_evaluate(&store, name)
             .map_err(|e| Refused::invalid(format!("{e:#}")))?,
     };
     if let Some((_, build)) = imported {

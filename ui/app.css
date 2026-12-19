@@ -1317,11 +1317,18 @@ textarea { resize: vertical; }
 /* Nothing to say yet: no gap of the panel's for an empty estimate or error line. */
 #factory-estimate:empty, .factory-panel > .form-error:empty { display: none; }
 .factory-history { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; display: grid; gap: 3px; }
-.factory-history-box summary, .factory-release-details summary, .factory-own-answer summary { cursor: pointer; font-size: 12.5px; color: var(--accent); width: fit-content; }
+.factory-history-box summary, .factory-release-details summary, .factory-own-answer summary, .factory-passed summary { cursor: pointer; font-size: 12.5px; color: var(--accent); width: fit-content; }
 .factory-own-answer { display: flex; flex-direction: column; gap: 6px; margin: 2px 0; padding: 8px 10px; border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--accent-soft); }
 .factory-own-answer .result { margin-top: 6px; max-height: 260px; overflow: auto; overscroll-behavior: contain; }
 .factory-own-answer .form-error:empty { display: none; }
 .factory-diff { margin: 4px 0 0; padding-left: 18px; }
+/* The agents that already fit a goal (Find an agent, and New agent before a draft, #3046). */
+.factory-offer { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.factory-offer:empty { display: none; }
+.factory-matches { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; overscroll-behavior: contain; padding: 2px; }
+.factory-matches[hidden] { display: none; }
+.factory-match .worker-actions { margin-top: 2px; }
+.factory-passed ul { margin: 4px 0 0; padding-left: 18px; font-size: 12.5px; }
 /* Drift, Improve, Share and Agents from peers (factory-share.js). */
 #factory-agent-dialog .tabs { flex-wrap: wrap; }
 .factory-catalog-part h3 { margin: 14px 0 0; font-size: 13px; }
