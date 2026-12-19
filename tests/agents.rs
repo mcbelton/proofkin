@@ -17035,10 +17035,11 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
     here.machine_home = Some(own.path().to_path_buf());
     mutual(&mut far, &mut boss);
     mutual(&mut here, &mut boss);
+    // Boxed: the three start futures together overflow the test thread's stack on Linux.
     let started = within(
         "the boss, far and here to start and connect",
         deadline,
-        async {
+        Box::pin(async {
             let (boss, be) = boss.start().await;
             let (far, fe) = far
                 .start_with(|config| config.pause_profile = Some(far_profile))
@@ -17049,7 +17050,7 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
             boss.connect(far.addr()).await.unwrap();
             boss.connect(here.addr()).await.unwrap();
             (boss, be, far, fe, here, he)
-        },
+        }),
     )
     .await;
     let (boss, _be, far, _fe, here, _he) = started.unwrap_or_else(|missed| panic!("{missed}"));
