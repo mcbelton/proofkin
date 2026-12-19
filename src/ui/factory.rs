@@ -99,6 +99,10 @@ pub(super) struct NewDraft {
     /// The provider whose model writes it (default: the first the profile is signed in to).
     #[serde(default)]
     pub provider: Option<Provider>,
+    /// What it must have, as a goal's needs say it (`access:full`, `mcp:pdf/read_pdf`): the
+    /// model's draft asks for each, and the agents offered first are matched against them.
+    #[serde(default)]
+    pub needs: Vec<String>,
     /// Draft it even when an agent here already fits its goal: a variant made on purpose.
     #[serde(default)]
     pub variant: bool,
@@ -222,8 +226,26 @@ pub(super) async fn new_draft(
             "describe what the agent should do, or start from a template",
         ));
     }
+    let needs = body
+        .needs
+        .iter()
+        .map(|n| reuse::Need::parse(n))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    if needs.len() > reuse::MAX_NEEDS {
+        return Err(bad_request(format!(
+            "a draft has at most {} needs",
+            reuse::MAX_NEEDS
+        )));
+    }
+    if !needs.is_empty() && description.is_none() {
+        return Err(bad_request(
+            "describe what the agent should do: what it must have goes to the model that \
+             writes it from your description",
+        ));
+    }
     let store = FactoryStore::of(&profile);
-    let goal = reuse::goal_of_draft(template, description);
+    let goal = reuse::goal_of_draft(template, description, &needs);
     let id = || Ok(owner_id(s));
     if let Some(found) =
         reuse::before_draft(&store, id, goal.as_ref(), body.variant).map_err(internal)?
@@ -253,6 +275,7 @@ pub(super) async fn new_draft(
                 name: &name,
                 description,
                 template,
+                needs: &needs,
                 provider,
             };
             let progress = |line: String| {
@@ -601,8 +624,8 @@ pub(super) async fn get_agent(
         agent["choices"] = choices(&catalog, &s.info.profile);
     }
     // An import has no draft: its blueprint is its bundle's, and it is evaluated here on the
-    // models of this profile's accounts.
-    if let Ok(Some((version, build))) = crate::factory::catalog::pending(&store, &name)
+    // models of this profile's accounts (again, when it was released on its publisher's report).
+    if let Ok(Some((version, build))) = crate::factory::catalog::to_evaluate(&store, &name)
         && let Ok(bp) = runner::blueprint_of(&build)
     {
         let offers = eval_peer(&s).map(|p| p.offers);
@@ -699,7 +722,7 @@ pub(super) async fn evaluate(
     let store = FactoryStore::of(&profile);
     let known = crate::profile::validate_name(name).is_ok()
         && (store.draft(name).ok().flatten().is_some()
-            || crate::factory::catalog::pending(&store, name)
+            || crate::factory::catalog::to_evaluate(&store, name)
                 .ok()
                 .flatten()
                 .is_some());

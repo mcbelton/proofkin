@@ -1116,7 +1116,7 @@ async fn new(name: &str, asked: NewAsk, profile: &str, bridge: Option<PathBuf>) 
         return new_from(&profile, &catalog, name, &from);
     }
     let store = FactoryStore::of(&profile);
-    let goal = reuse::goal_of_draft(template.as_deref(), describe.as_deref());
+    let goal = reuse::goal_of_draft(template.as_deref(), describe.as_deref(), &[]);
     // The agents that already fit what it is for come first, unless it is a variant.
     let offer_first = || -> Result<()> {
         let id = || Ok(profile.identity()?.public().to_string());
@@ -1131,6 +1131,11 @@ async fn new(name: &str, asked: NewAsk, profile: &str, bridge: Option<PathBuf>) 
     };
     let (draft, what) = match (describe, template) {
         (Some(words), template) => {
+            // No model is needed to offer an agent that already fits.
+            if let Some(problem) = name_problem(name, &catalog) {
+                bail!("{problem}");
+            }
+            offer_first()?;
             let provider = match using {
                 Some(provider) => provider,
                 None => *catalog.providers.first().ok_or_else(|| {
@@ -1147,10 +1152,6 @@ async fn new(name: &str, asked: NewAsk, profile: &str, bridge: Option<PathBuf>) 
                     profile.login_hint(provider)
                 );
             }
-            if let Some(problem) = name_problem(name, &catalog) {
-                bail!("{problem}");
-            }
-            offer_first()?;
             let bridge = crate::setup::resolve_bridge(
                 bridge.or_else(|| crate::profile::env_setting_os("BRIDGE").map(PathBuf::from)),
             );
@@ -1164,6 +1165,7 @@ async fn new(name: &str, asked: NewAsk, profile: &str, bridge: Option<PathBuf>) 
                 name,
                 description: &words,
                 template: template.as_deref(),
+                needs: &[],
                 provider,
             };
             let written = draft::write(executor.as_ref(), &request, &catalog, &|line: String| {

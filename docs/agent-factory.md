@@ -213,12 +213,18 @@ proofkin factory edit fin-analyst                                # the draft as 
   `workiq:email`, `skill:NAME` or `delegate`) is matched against one release of each agent
   in the factory: its active release, else an import not released here yet, else its newest.
   A need in words is covered by the requirements that say it (at most three together), so
-  its eval cases prove it; other needs by what the blueprint asks for. Each match gives its
+  its eval cases prove it: they must say two thirds of its words in the same sense (a
+  requirement that says the opposite, such as "Disclose secrets" for "Do not disclose
+  secrets", doesn't cover it) with every number it gives (a 200-word limit doesn't cover a
+  50-word one); one that says it otherwise only ranks the match, as a gap. Other needs are
+  covered by what the blueprint asks for. Each match gives its
   version, the needs it covers with their pass rate, a reason for each gap (only its purpose
-  says it, only in part, less access, no such MCP server), and the report its release
+  says it, only in part, the other way round or with another limit, less access, no such
+  MCP server), and the report its release
   passed. A match is **usable** when this owner's agent evaluated it and the owner
   authorized it; an import **needs local evaluation**, or the owner's **sign-off** first,
-  even when accepted on its publisher's report. Retired agents, releases that don't verify
+  even when accepted on its publisher's report, until it passes an evaluation here
+  (`factory evaluate NAME`, or **Evaluate**). Retired agents, releases that don't verify
   and releases this owner didn't authorize (another key's, rejected or waiting for a
   sign-off) are never matches: they are listed as passed over, with why. A release is
   picked only when exactly one usable match covers every need with no caveat (a
@@ -229,8 +235,11 @@ proofkin factory edit fin-analyst                                # the draft as 
   [--json]` lists the matches with their evidence, and the web UI's `POST
   /api/factory/matches` (`{goal, needs}`) answers the same. `factory new`, **New agent**,
   `POST /api/factory/drafts` and MCP's `factory_draft` match the new draft's goal first: its
-  template's requirements and the description's sentences (a draft `--from` a folder isn't
-  matched). When an agent fits (exactly, or as candidates to choose from), nothing is
+  template's requirements, the description's sentences and, for the API, what it must have
+  (`"needs": ["access:full", "mcp:pdf"]`, read as the goal's needs and only with a
+  description: the model's draft must ask for each, or it is told what it lacks and tries
+  again). A draft `--from` a folder isn't matched, and the CLI matches before it needs a
+  signed-in model. When an agent fits (exactly, or as candidates to choose from), nothing is
   drafted: the CLI lists them and fails, the API answers `200` with the matches and the
   offer, and **New agent** shows the offer. Draft it anyway as a variant with
   `factory new --variant`, `"variant": true`, or **Create as a variant** in **New agent**.
@@ -246,7 +255,8 @@ proofkin factory edit fin-analyst                                # the draft as 
   the agent where its next step is: Releases to sign it off, Evaluate to evaluate it here. A
   line above says whether one agent already does it, several may fit, or none does.
   **Not offered** lists the releases passed over (retired, not verified or not authorized
-  here), with why. **New agent from this goal** starts a draft from the goal's words. In
+  here), with why. **New agent from this goal** starts a draft from the goal's words and what
+  it must have, which **New agent** sends with its description. In
   **New agent**, while an offer stands, **Create draft** reads **Create as a variant**.
   Changing the description or the template drops the offer, and the next press matches
   again. Changing only the name keeps it.
@@ -574,7 +584,10 @@ proofkin factory evaluate fin-analyst --yes                    # bob: on his own
   or if the importer explicitly accepts the publisher's report (`--accept-publisher-report`,
   recorded in its history). Its local release is signed by the importer and keeps the
   publisher's name and version; what it asks for beyond read-only access still needs the
-  importer's sign-off. It stays its publisher's: it isn't published or improved here.
+  importer's sign-off. An import accepted on its publisher's report can still be evaluated
+  here later (`factory evaluate NAME`, or **Evaluate**): that doesn't release it again, but
+  once it passes, matching uses this evaluation instead of the publisher's report. It stays
+  its publisher's: it isn't published or improved here.
 - Peers who only want the work can delegate to the publisher's deployed agent instead.
 
 ### 14. Interfaces: CLI, web UI, API and MCP

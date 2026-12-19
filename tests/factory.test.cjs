@@ -853,6 +853,9 @@ async function reuseCases() {
   const templates = { templates: [{ name: "researcher", title: "Researcher", purpose: "Finds sources", access: "read-only", eval_cases: 3 }] };
   routes = { "GET /api/factory/agents": { agents }, "GET /api/factory/templates": templates, ...opened("ask"), ...opened("sum"), ...opened("cite") };
   await F.loadFactory();
+  const pick = (value) => {
+    for (const r of $("#factory-templates").querySelectorAll("input")) r.checked = r.value === value;
+  };
 
   // ---------- Find an agent ----------
   const find = $("#factory-find-dialog");
@@ -944,10 +947,11 @@ async function reuseCases() {
   assert.strictEqual(F.factoryState.tab, "evaluate");
   $("#factory-agent-dialog").close();
 
-  // Missing: it says no agent fits, and New agent from this goal starts one with its words.
+  // Missing: it says no agent fits, and New agent from this goal starts one with its words
+  // and what it must have.
   await fire($("#factory-find-btn"), "click");
   goal.value = "Triage support tickets by urgency";
-  needsField.value = "";
+  needsField.value = "access:full, mcp:pdf";
   routes["POST /api/factory/matches"] = missing;
   await fire($("#factory-find-form"), "submit");
   assert.strictEqual(findOffer.textContent, "No agent here fits this goal: make a new agent for it.");
@@ -957,9 +961,26 @@ async function reuseCases() {
   assert.ok(!find.open);
   assert.ok($("#factory-new-dialog").open);
   assert.strictEqual($("#factory-description").value, "Triage support tickets by urgency");
+  assert.strictEqual($("#factory-new-needs").value, "access:full, mcp:pdf");
   assert.strictEqual(document.activeElement, $("#factory-name"));
-  $("#factory-new-dialog").close();
+  $("#factory-name").value = "triage-full";
+  pick("");
+  routes["POST /api/factory/drafts"] = exact;
+  calls.length = 0;
+  await fire($("#factory-new-form"), "submit");
+  assert.deepStrictEqual(posts().map((c) => c.body),
+    [{ name: "triage-full", description: "Triage support tickets by urgency", needs: ["access:full", "mcp:pdf"] }]);
+  // What it must have goes to the model that writes the draft: not without words.
   $("#factory-description").value = "";
+  pick("researcher");
+  calls.length = 0;
+  await fire($("#factory-new-form"), "submit");
+  assert.deepStrictEqual(posts(), []);
+  assert.strictEqual($("#factory-new-error").textContent, "Say what the agent should do: your model's draft asks for what it must have.");
+  assert.strictEqual(document.activeElement, $("#factory-description"));
+  $("#factory-new-dialog").close();
+  $("#factory-new-needs").value = "";
+  needsField.value = "";
 
   // Refused: in the server's words, at the field it names, with no stale answer.
   await fire($("#factory-find-btn"), "click");
@@ -980,9 +1001,6 @@ async function reuseCases() {
   const dialog = $("#factory-new-dialog");
   const newBox = $("#factory-new-matches");
   const submit = $("#factory-new-submit");
-  const pick = (value) => {
-    for (const r of $("#factory-templates").querySelectorAll("input")) r.checked = r.value === value;
-  };
   await fire($("#factory-new-btn"), "click");
   $("#factory-name").value = "ask2";
   pick("researcher");

@@ -202,7 +202,10 @@ async function submitFactoryNew(e) {
   const name = nameInput.value.trim();
   const template = document.querySelector("#factory-templates input:checked")?.value ?? "";
   const description = $("#factory-description").value.trim();
+  const needsInput = $("#factory-new-needs");
+  const needs = needsInput.value.split(/[,\n]/).map((n) => n.trim()).filter(Boolean);
   nameInput.removeAttribute("aria-invalid");
+  needsInput.removeAttribute("aria-invalid");
   if (!FACTORY_NAME.test(name)) {
     error.textContent = name ? "A name may only use letters, digits, '-', '_' and '.' (not first)." : "Enter a name.";
     nameInput.setAttribute("aria-invalid", "true");
@@ -214,6 +217,11 @@ async function submitFactoryNew(e) {
     $("#factory-description").focus();
     return;
   }
+  if (needs.length && !description) {
+    error.textContent = "Say what the agent should do: your model's draft asks for what it must have.";
+    $("#factory-description").focus();
+    return;
+  }
   const button = $("#factory-new-submit");
   if (buttonBusy(button)) return;
   const restore = markBusy(button, description ? "Your model is drafting it…" : "Creating…");
@@ -222,8 +230,9 @@ async function submitFactoryNew(e) {
     const body = { name };
     if (template) body.template = template;
     if (description) body.description = description;
+    if (needs.length) body.needs = needs;
     // The offer stands for this goal: drafting it again as it is makes a variant on purpose.
-    const goal = JSON.stringify([template, description]);
+    const goal = JSON.stringify([template, description, needs]);
     if (factoryState.offered === goal) body.variant = true;
     const draft = await api("/api/factory/drafts", { method: "POST", body: JSON.stringify(body) });
     if (draft.outcome) {
@@ -242,7 +251,10 @@ async function submitFactoryNew(e) {
     openFactoryAgent(name, $("#factory-new-btn"));
   } catch (err) {
     error.textContent = err.message;
-    const field = /name|taken|already/.test(err.message) ? nameInput : /description/.test(err.message) ? $("#factory-description") : null;
+    const field = /name|taken|already/.test(err.message) ? nameInput
+      : needs.some((n) => err.message.includes(n)) ? needsInput
+        : /description/.test(err.message) ? $("#factory-description") : null;
+    if (field === needsInput) needsInput.setAttribute("aria-invalid", "true");
     (field ?? button).focus();
   } finally {
     restore();
@@ -400,6 +412,7 @@ async function submitFactoryFind(e) {
       onclick: async () => {
         $("#factory-find-dialog").close();
         $("#factory-description").value = goal;
+        $("#factory-new-needs").value = needs.join(", ");
         await openFactoryNew();
       },
     }, "New agent from this goal")) : null;

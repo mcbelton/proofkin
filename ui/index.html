@@ -3052,6 +3052,11 @@
         <textarea id="factory-description" rows="4" maxlength="4000" aria-describedby="factory-description-hint"></textarea>
         <span class="muted small" id="factory-description-hint">For example: Analyze quarterly reports, flag risks and write a summary. Your model writes the draft from your words, read-only in an empty folder. Without words, the template is the draft.</span>
       </div>
+      <div class="field">
+        <label for="factory-new-needs">What it must have <span class="muted">(optional, with what it should do)</span></label>
+        <input id="factory-new-needs" type="text" maxlength="4000" spellcheck="false" autocomplete="off" aria-describedby="factory-new-needs-hint">
+        <span class="muted small" id="factory-new-needs-hint">Separated by commas: access:full, mcp:SERVER or mcp:SERVER/TOOL, check:NAME, workiq:SOURCE, skill:NAME or delegate. Your model's draft asks for each.</span>
+      </div>
       <p class="factory-offer" id="factory-new-offer" role="status"></p>
       <div class="factory-matches" id="factory-new-matches" hidden></div>
       <div class="dialog-footer">

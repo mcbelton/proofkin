@@ -931,6 +931,7 @@ async fn factory_draft(s: &AppState, args: &Value) -> Result<Value, String> {
         template: opt_text(args, "template"),
         name: opt_text(args, "name"),
         provider,
+        needs: Vec::new(),
         variant: args
             .get("variant")
             .and_then(Value::as_bool)
