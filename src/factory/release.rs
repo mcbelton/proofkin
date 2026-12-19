@@ -587,6 +587,7 @@ fn origin_text(origin: &Origin) -> String {
                 "from template {}",
                 p.template.as_deref().unwrap_or("unknown")
             ),
+            "lead" => "drafted in Lead from the owner's goal".into(),
             other => format!("from {other}"),
         },
         None => "as code".into(),

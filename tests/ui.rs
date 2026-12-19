@@ -17874,6 +17874,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/settings-history.js",
         "/settings.js",
         "/develop.js",
+        "/develop-factory.js",
         "/docs.js",
         "/idea.js",
         "/repo-skill.js",
@@ -18306,6 +18307,28 @@ fn develop_lead_settings_fold_into_a_summary_once_a_session_starts_and_change_op
         .arg(&cases)
         .output()
         .expect("node must be installed to run the Develop settings summary tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #3047: in a Lead session, Suggest an agent for this work shows the release the
+/// Factory's reuse rules (#3046) pick (name, release, what it covers, why) with Use…, which asks
+/// first and then shows the plan step with a link to the agent in the Factory; when several may
+/// fit, each with its gaps and a Use… on those usable now, which names the agent; or, with none
+/// that fits, a draft prefilled from the goal that Create draft… creates by the name typed only
+/// once sent, keeping the name when the agent refuses it; Dismiss answers it, the focus staying
+/// on it; refusals show inline in the agent's words; and the conversation's messages stay as
+/// they were (tests/develop_factory.test.cjs, run in node).
+#[test]
+fn develop_suggests_a_factory_agent_or_a_draft_and_asks_before_using_or_creating_it() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/develop_factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Lead's agent suggestion tests");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");

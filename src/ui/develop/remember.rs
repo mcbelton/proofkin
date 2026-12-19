@@ -1039,6 +1039,7 @@ mod tests {
             archived_ms: None,
             deleted_ms: None,
             watch: None,
+            factory: Default::default(),
         };
         let found = |quoted: &str| {
             owners_words(&session, quoted, "decision").map(|words| (words.text, words.said_ms))
