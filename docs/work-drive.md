@@ -143,7 +143,7 @@ one to use `--to`.
 
 The Dev Drive holds the worktrees, so the agent's disk floor, and the free disk space its
 machine line shows, count its free space too: the worktrees' volume, beside the Proofkin
-home's ([limits per agent](../README.md#limits-per-agent)).
+home's ([limits per agent](accounts-and-profiles.md#limits-per-agent)).
 
 ## WSL
 
@@ -261,7 +261,7 @@ capacity check has no move to look at.
 Once 3 of the profile's checks ran in the new place, the machine's report says what antivirus
 kept busy for each check running, before the move and since, for a day, and its boss's capacity
 check looks at it once, while the machine stays within its limits
-([capacity](../README.md#capacity)):
+([capacity](accounts-and-profiles.md#capacity)):
 
 - When the processors the move freed at the machine's task budget (what antivirus keeps busy
   for each check running, less than before, times that budget) make room for more tasks, each

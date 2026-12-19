@@ -3,7 +3,7 @@
 A running plan's graph (issue [#1399](https://github.com/mcbelton/proofkin/issues/1399)) has a
 **Timeline** view beside **Graph** and **Table**. It shows when each step ran, how long it took,
 and how much of that it spent waiting. It is in [ui/plan-timeline.js](../ui/plan-timeline.js).
-The [plan graph](../README.md#the-plan-graph) ([ui/plan-graph.js](../ui/plan-graph.js)) draws it
+The [plan graph](plans.md#the-plan-graph) ([ui/plan-graph.js](../ui/plan-graph.js)) draws it
 from what the steps' tasks say ([plan-view-data.md](plan-view-data.md)). The node tests in
 [tests/plan_timeline.test.cjs](../tests/plan_timeline.test.cjs), run by `tests/ui.rs`, cover it.
 

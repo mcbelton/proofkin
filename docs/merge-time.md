@@ -5,7 +5,7 @@ step can spend most of its `timeout=` bringing main in and resolving the conflic
 brings, through no fault of its own. On 2026-12-10 a review used its 2 h `timeout=` that
 way: its plan failed, and a plan waiting for it waited for a person. So the time a step
 merges counts apart from its timeout, as the time it waits in a queue does
-([#1629](../README.md#squads-and-plans)).
+([#1629](plans.md#squads-and-plans)).
 
 ## What counts apart
 
@@ -55,7 +55,7 @@ on (above). If the step's timeout cancels it while what its member said last sho
 result say so: *run again with timeout=4h: its timeout=2h cancelled it while it merged its
 base branch*.
 
-Its timeout cancelling it a second time fails it, as any timeout does; [Resume…](../README.md#run-resume)
+Its timeout cancelling it a second time fails it, as any timeout does; [Resume…](plans.md#run-resume)
 can then give it a new timeout. A step its timeout cancels while it runs its checks runs
 again the same way ([check time and timeouts](check-time.md)), once in all; while it does
 anything else, it fails as before.

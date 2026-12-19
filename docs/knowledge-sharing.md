@@ -14,7 +14,7 @@ grants still apply on top of every scope.
 | Scope | On the Knowledge page | Who a plan step may give it to |
 | --- | --- | --- |
 | `private` | **Private** | Nobody. No step's prompt has it, not even the prompt of a step on your own peer. |
-| `own` | **Own peers** | [Your own peers](../README.md#your-own-peers): your digital workers, the peers you marked as yours, and those that proved one of your GitHub accounts. |
+| `own` | **Own peers** | [Your own peers](internet-p2p.md#your-own-peers): your digital workers, the peers you marked as yours, and those that proved one of your GitHub accounts. |
 | `peers` | **Named peers** | Your own peers, and the peers and the members of the squads it names (`@bob`, `#devboxes`). |
 | `any` | **Any peer** | Any peer a step goes to, as every topic and skill went before scopes. |
 
@@ -267,19 +267,19 @@ SHA-256, never its text:
 2026-12-08 10:15:02  Shared topic architecture (2304 characters, SHA-256 7c6b5a493827…, scope any) with bob for step build of run 20261208-101500-48213: within its scope
 ```
 
-An [audit export](../README.md#sending-the-audit-log-to-one-place) sends each line with you, the
+An [audit export](commands.md#sending-the-audit-log-to-one-place) sends each line with you, the
 owner, as its requester.
 
 ## 8. What scopes don't cover
 
 Scopes decide what a plan step's prompt takes to a peer. They don't apply to:
 
-- a [digital worker's memory](../README.md#digital-workers)
+- a [digital worker's memory](accounts-and-profiles.md#digital-workers)
   (`proofkin worker memory --context`): the topics you copy to it go in front of the tasks it
   serves, within their Microsoft 365 labels. It refuses [your decisions](owner-decisions.md)
   while they are private;
 - the [stand-in](stand-in.md)'s topics, which follow the stand-in's own settings and labels;
-- what a [team step](../README.md#team-steps-handing-work-down-a-level)'s lead does with its
+- what a [team step](plans.md#team-steps-handing-work-down-a-level)'s lead does with its
   task: the lead gets your knowledge within its scope, or approved beyond it, as any step's peer
   does, then hands the task, with your knowledge in it, to the peers of its team plan, whose
   prompts aren't held to your scopes (the task's Microsoft 365 labels do go down with it). The

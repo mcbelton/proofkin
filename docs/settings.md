@@ -64,7 +64,7 @@ What the history records and shows is listed in
 
 **Settings** › **Remote access** › **Signed-in devices** lists each device signed in to this
 agent's web UI, on this computer or from another place (see
-[Reach the web UI through a Dev Tunnel](../README.md#reach-the-web-ui-through-a-dev-tunnel)).
+[Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)).
 Each browser tab signs in on its own, so a browser with two tabs open shows two rows. Each row
 shows:
 

@@ -10,6 +10,14 @@
         "ui::the_documents_reader_sizes_table_columns_to_their_words_and_scrolls_wide_tables",
         "ui::a_relative_link_opens_the_other_document_in_the_reader_at_its_heading"
       ]
+    },
+    {
+      "id": "DOCS-README-SMALL-LINKS-RESOLVE-3205",
+      "area": "docs",
+      "claim": "README.md stays a short front page, at most 50 KiB (51,200 bytes), so GitHub's repository page, which cuts a README at 500 KiB, shows all of it (issue #3205). Every relative link and #anchor in README.md and docs/**/*.md resolves: a linked file or folder is tracked by git with its exact case, and an anchor is a heading's, worked out as GitHub does (lowercase, punctuation dropped, spaces to hyphens, -1, -2 for repeated headings), or an explicit <a id> or <a name>. The app's links into the docs (src/repo_fit.rs, and the A2A agent card's documentationUrl in src/ui/connect.rs), as https://github.com/mcbelton/proofkin#… or …/blob/main/<path>#…, resolve the same way. Fenced code blocks, comments and code spans, including those that wrap lines, are skipped, and each broken link is named with its file, line and link.",
+      "tests": [
+        "ui::docs_links_resolve_and_the_readme_stays_small"
+      ]
     }
   ]
 }

@@ -5,7 +5,7 @@ profile's tracker by their status on the board, so you can plan from it: take th
 order, and start a plan on each with **Plan it** or **Draft with a model…**. This page covers
 what each row shows, the order of the rows, the filter, **Close…**, **Suggest next**, and the
 API behind them (#2812). How an item's sub-issues and needs are read, and what **Plan it**
-makes of them, are in the [README](../README.md#the-lifecycle-from-a-fresh-project-to-operations).
+makes of them, are in [The lifecycle](lifecycle.md).
 
 ## Labels on every row
 

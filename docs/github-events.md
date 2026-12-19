@@ -30,7 +30,7 @@ The agent keeps one event subscription for each linked github.com repository
 
 | Part | Events | What it does |
 | --- | --- | --- |
-| [Plan pull request steps](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan) | `check_suite`, `check_run` and `workflow_run` completed; `pull_request` (synchronize, closed, reopened, ready for review, base edited); `pull_request_review`; `pull_request_review_comment`; `pull_request_review_thread` | The step that owns the pull request reads it at once: its state, checks and threads. Events for other pull requests don't wake it. |
+| [Plan pull request steps](pull-request-steps.md) | `check_suite`, `check_run` and `workflow_run` completed; `pull_request` (synchronize, closed, reopened, ready for review, base edited); `pull_request_review`; `pull_request_review_comment`; `pull_request_review_thread` | The step that owns the pull request reads it at once: its state, checks and threads. Events for other pull requests don't wake it. |
 | [Fix main first](fix-main-first.md) | `workflow_run` completed on the default branch; issues labeled `P0` | The boss looks at the repository's `P0` issues and main's runs at once. |
 | The tracker and the steps that read issues | `issue_comment` on a plan's issues ([#2460](https://github.com/mcbelton/proofkin/issues/2460)) | The plan's tracker and the steps that name the issue read its comments again. |
 | [Merge rules](merge-rules.md) | `repository_ruleset`, `branch_protection_rule` and `merge_group` ([#2496](https://github.com/mcbelton/proofkin/issues/2496)) | The steps that wait on the repository's base branch read its rules and merge queue again. |

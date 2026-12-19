@@ -11,7 +11,7 @@ A plan's steps may read them; a step changes the file only when it names
 its pull request to you, even with automatic merges on
 ([changing them with a plan](#changing-them-with-a-plan)).
 
-When the profile's model [drafts a plan](../README.md#drafting-a-plan-with-a-model), the
+When the profile's model [drafts a plan](plans.md#drafting-a-plan-with-a-model), the
 drafter applies them to every plan for the repository's folders. Your goal needs no
 conventions note, and drafting from an issue works the same way.
 
@@ -42,8 +42,8 @@ models: docs claude-sonnet-5.5 high, design max
 | Key | What it does | Plan text it gives |
 |---|---|---|
 | `squad: name` | Steps in the folder run on this squad (`#name` also works). A step pinned to a peer whose peer stays away moves to it, when the plan's other steps in the folder use no squad ([Steps that need their machine](#steps-that-need-their-machine)) | `#name:folder` as who runs the step |
-| `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change, and a CI fix runs the failing tests CI named, by name, leaving the whole suite to CI ([details](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)). With `ci` and a `verify:` that names neither `test` nor `claims`, the whole suite is left to CI: drafts give no model step `verify=test` or `verify=claims` ([The whole suite in CI](#the-whole-suite-in-ci)) | A `checks:` line |
-| `verify: a, b` | The checks each model step in the folder runs. `hooks` runs the repository's own pre-commit and commit-msg hooks from the base branch ([the `hooks` check](../README.md#the-hooks-check)) | `verify=a,b` on each model step |
+| `checks: local\|ci\|auto` | Where checks run (see `checks:` in the plan format). With `ci`, the review rounds and CI fixes of the repository's pull requests also run only the tests they add or change, and a CI fix runs the failing tests CI named, by name, leaving the whole suite to CI ([details](pull-request-steps.md)). With `ci` and a `verify:` that names neither `test` nor `claims`, the whole suite is left to CI: drafts give no model step `verify=test` or `verify=claims` ([The whole suite in CI](#the-whole-suite-in-ci)) | A `checks:` line |
+| `verify: a, b` | The checks each model step in the folder runs. `hooks` runs the repository's own pre-commit and commit-msg hooks from the base branch ([the `hooks` check](evidence-driven-development.md#the-hooks-check)) | `verify=a,b` on each model step |
 | `wait: overlapping` (or `off`) | The plan waits for the running plans that have started and the open pull requests that change the same files, but not for an overlap only in the shared docs ([Overlaps that make no plan wait](#overlaps-that-make-no-plan-wait)) | A `wait: plan N` or `wait: #N` line for each one, added to the draft and again when the plan starts (**Run without waiting** starts it without them); for a running plan that shares the files only through its open pull requests, a `wait: #N` line for each of them |
 | `shared: a, b` | The shared docs, as `CODEOWNERS` patterns: with `wait: overlapping`, an overlap only in them makes no plan wait. Without the line, README.md and CHANGELOG.md; `shared: []` names none | None |
 | `steps: N` or `steps: M-N` | How many steps a change gets: at most N, or M to N | None: the model is told it, and the plan check warns |
@@ -126,7 +126,7 @@ Reading an old copy of folder 'shop' (acme/shop): its clone in /home/alice/.proo
 
 It is a warning: the plan still runs, and the plan check compares it with the conventions of
 the clone as it is. See
-[the boss's linked clones](../README.md#linked-clones).
+[the boss's linked clones](lifecycle.md#linked-clones).
 
 ## How the drafter applies them
 
@@ -259,7 +259,7 @@ It waits a grace period, `move-after=N` minutes on the step (1 to 1440, 10 by de
 then moves to a squad it can run in: the squad most of the plan's other steps in its folder
 run on or fall back to, else the folder's `squad:` convention, else `#any`, the peers that
 share the folder with the access the step needs. Its card says where it moved and why
-([a pinned step follows its squad](../README.md#plan-move)). When the step makes the branch
+([a pinned step follows its squad](plans.md#plan-move)). When the step makes the branch
 of a pull request step on a squad, the plan check counts the members of the squad it would
 move to as able to make the branch, so the plan passes while its peer is asleep, and the
 pull request opens from the member that made the branch
@@ -276,7 +276,7 @@ gpu @w1:app pin=strict Run the benchmarks on the GPU
 ```
 
 It never moves to a squad by itself. It fails as before when its peer isn't connected, and
-the boss's [automatic resume](../README.md#what-the-boss-does-by-itself) gives that peer up
+the boss's [automatic resume](plans.md#what-the-boss-does-by-itself) gives that peer up
 to an hour to come back. `pin=strict` takes neither `or #squad` nor `move-after=`, and the
 plan check refuses it on a squad step, a sign-off, a pull request step and a team step.
 
@@ -289,17 +289,17 @@ and the model follows it.
 
 ## A member at its hourly limit
 
-Each member runs at most its owner's [hourly limit](../README.md#hourly-limit) of the boss's
+Each member runs at most its owner's [hourly limit](internet-p2p.md#hourly-limit) of the boss's
 tasks in any hour: by default 60 when the member's owner allowed the boss as one of their own
 peers (`proofkin peers allow <boss> --delegate --own`), 5 when the boss is another person's
 peer, and 20 otherwise. A pull request step's CI-fix, review and conflict rounds on its branch
 count once, as the step's task. The member's owner changes the limit with
 `--tasks-per-hour N`, and a running agent applies it from the boss's next task
-([while the agent runs](../README.md#hourly-limit)).
+([while the agent runs](internet-p2p.md#hourly-limit)).
 
 The boss keeps where each member's limit stands, from the member's reports and the tasks it
 sent since, and sends no member a step the member would refuse for it
-([members' hourly limits](../README.md#plan-hourly-limit)):
+([members' hourly limits](plans.md#plan-hourly-limit)):
 
 - A step on a squad, such as the `squad:` convention's or `#any`, goes to a member with room.
   Its card names the member it skipped and when that member frees a task (*on w2: w1 skipped:
@@ -327,7 +327,7 @@ lists them, as notes that say why, with no fix to wait for them.
 every overlap there would run a repository's plans one at a time. When the only files a plan
 shares with a running plan or an open pull request are shared docs, it doesn't wait for it.
 If their pull requests then conflict there, the later one's
-[pull request step](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)
+[pull request step](pull-request-steps.md)
 updates its branch and resolves the conflict. An overlap in any other file still adds its
 wait, even with shared docs beside it: its warning counts the files it shares and how many of
 them are shared docs, for example *Shares 2 files with plan 1381 (Track runs in Azure Boards),
@@ -366,7 +366,7 @@ that scripts/evidence.py reads* or *as src/x.rs does*, or says not to change, su
 change src/x.rs*, makes no overlap at all, so no wait. Once a step has a commit, the files
 that commit's diff changed replace the guess, and a step with an open pull request counts
 that pull request's diff
-([which paths count](../README.md#plans-that-wait-and-plans-that-touch-the-same-files)).
+([which paths count](plans.md#plans-that-wait-and-plans-that-touch-the-same-files)).
 
 **With a plan that hasn't started.** A plan running here none of whose steps has started,
 because its `wait:` lines still hold it, makes no plan wait: a plan that waited for it would
@@ -374,7 +374,7 @@ also wait for everything it waits for. Instead, when a plan that hasn't started 
 start (its `wait:` lines are met, or it has none), the same check runs again before its first
 step is sent, against the plans that have started by then, and the plan waits for each one it
 overlaps. Plans that reach their start at once go in order: the higher
-[priority](../README.md#plan-priority) first, then the order their owner set by hand in the
+[priority](plans.md#plan-priority) first, then the order their owner set by hand in the
 Plans view, then the one run first; the check makes the plan wait as well for each
 overlapping plan ahead of it. Those waits hold it as its `wait:` lines do: its card says what
 it waits for and the files that make it wait (*Waiting for plan 1381 (Track runs in Azure
@@ -388,7 +388,7 @@ tell a real overlap from a path a step only cites; **Not a real overlap** on one
 real clears it alone, and the check doesn't make the plan wait for the same again unless they
 share another file by then
 ([#2346](https://github.com/mcbelton/proofkin/issues/2346),
-[clearing a wait](../README.md#plans-that-wait-and-plans-that-touch-the-same-files)). So
+[clearing a wait](plans.md#plans-that-wait-and-plans-that-touch-the-same-files)). So
 whichever of two overlapping plans starts first goes first, and the other waits for it: they
 never run at once. The plan check's note says so, for example: *Shares 1 file with plan 668
 (Attach images): plan 668 hasn't started, so it makes no plan wait: whichever of the two
@@ -403,7 +403,7 @@ writes it: it closes only after this plan's pull request merges, so a plan that 
 would wait for ever. The plan check refuses a `wait:` line for one. Its overlap with the plan
 isn't listed as a wait. The plan's pull request names the superseded ones, and the boss
 closes each that is still open when ours merges
-([pull requests a plan supersedes](../README.md#pull-requests-a-plan-supersedes)). The
+([pull requests a plan supersedes](pull-request-steps.md#pull-requests-a-plan-supersedes)). The
 drafter writes the line when the goal says the plan takes over pull requests, naming each one
 the goal names.
 
@@ -411,7 +411,7 @@ the goal names.
 
 Issue [#2577](https://github.com/mcbelton/proofkin/issues/2577). The conventions add the
 overlap waits when the plan starts, so deleting a drafted plan's `wait:` lines doesn't stop
-them, and neither does its [priority](../README.md#plan-priority): an urgent plan waits for
+them, and neither does its [priority](plans.md#plan-priority): an urgent plan waits for
 overlapping work too. A plan with the line `wait: off` waits for nothing: drafting adds no
 `wait:` line to it, and the check at its start makes it wait for nothing, so it runs beside
 the overlapping work, and their pull requests may conflict. `wait: off` can't go with
@@ -457,7 +457,7 @@ pull requests: turn it on per repository in Settings › Merging or with
 model gets the pull request's failing jobs and the ends of their logs in its text. A major
 version update waits for its owner. One whose CI passes needs no plan: the boss merges it
 once its diff changes only the packages it names. See
-[Dependency bots' pull requests](../README.md#dependency-bots-pull-requests).
+[Dependency bots' pull requests](pull-request-steps.md#dependency-bots-pull-requests).
 
 ## Labels for pull requests
 
@@ -479,8 +479,8 @@ another check run of it to appear, for up to 5 minutes after its last one finish
 adds the check run of a job that needs others only once they finished: for `windows`, it
 waits for every part of the Windows tests and then for `test-windows`, which checks the
 claims on their results (#2059). A check run from them that failed gets a CI-fix round with
-its job's log, like any failed check ([Labels](../README.md#pull-request-labels) and
-[the checks a label starts](../README.md#labeled-checks)).
+its job's log, like any failed check ([Labels](pull-request-steps.md#pull-request-labels) and
+[the checks a label starts](pull-request-steps.md#labeled-checks)).
 
 The line names at most 10 labels, each at most 50 characters, with no comma. On Azure Repos,
 they are the pull request's tags, and start no pipeline
@@ -548,7 +548,7 @@ its squad has. The flags say which of them cost a run most. People write the con
 ### They go to the retrospective as facts
 
 When a plan finishes without being cancelled, the boss gives its
-[retrospective](../README.md#plans-learn-from-their-runs) the run's flags with the other facts
+[retrospective](plans.md#plans-learn-from-their-runs) the run's flags with the other facts
 about the run: `bottlenecks`, each flag with its evidence, `says` and `fix`, or `null` for a run
 that kept no ledger. A flag keeps only names, counts and times, and words of the boss's own:
 never a prompt, an output or what a person said. The model is asked to learn from the flags the
@@ -670,7 +670,7 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
 - **A step names each file it changes.** A task may read the conventions and the skills
   there. Its model may change a file there only when its step's own words name the file as
   one it changes (`Add a rule to .proofkin/plan-conventions.md`), counted as for the plan's
-  [overlap warnings](../README.md#squads-and-plans): in a sentence that says the step changes
+  [overlap warnings](plans.md#squads-and-plans): in a sentence that says the step changes
   it, so a path after *Read first*, *Follow* or *see* is only read, and one a sentence only
   cites (*as .proofkin/plan-conventions.md asks*) or says not to change (*don't change X*,
   *never touch X*, *leave X as it is*) doesn't count
@@ -690,7 +690,7 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
   the file ([#2795](https://github.com/mcbelton/proofkin/issues/2795)). Other
   tasks, such as a pull request step's review and CI-fix rounds, change nothing there, and a
   credential file there stays refused even when named
-  ([What tasks may do](../README.md#what-tasks-may-do)).
+  ([What tasks may do](security-model.md#what-tasks-may-do)).
 - **The plan check and the drafter know it.** The plan check refuses a model step that asks
   to change a path no task may change, with the reason its task would be given, with or
   without an extension (`.env`, `.git/hooks/pre-commit`), and passes one that names the
@@ -698,7 +698,7 @@ purpose ([#2300](https://github.com/mcbelton/proofkin/issues/2300)):
   The drafter is told those paths too, and that a step changes `.proofkin/` files only by
   naming each one.
 - **A person merges the pull request.** The boss leaves it to you, with automatic merges on
-  too ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+  too ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)).
   Only [lessons pull requests](skills.md#the-boss-merges-lessons) that change nothing but the
   development skill's lessons does the boss merge itself.
 
@@ -727,7 +727,7 @@ wait: overlapping
 
 The drafter lays out steps that need nothing of each other's work, such as areas that don't
 depend on each other, in parallel, and joins their work in a
-[fan-in step](../README.md#fan-in-steps) before the review; steps that build on each other's
+[fan-in step](evidence-driven-development.md#fan-in-steps) before the review; steps that build on each other's
 work stay in order. The pull request after the review opens one pull request with all of it.
 The fan-in keeps, with the run, which version of each earlier step's work each step started
 from, so after a sign-off asks for changes and the boss restarts, is upgraded or resumes the

@@ -2,7 +2,7 @@
 
 Phase 3 of the chat memory ([#2065](https://github.com/mcbelton/proofkin/issues/2065), from
 [#2062](https://github.com/mcbelton/proofkin/issues/2062)) gives each kept
-[chat conversation](../README.md#chat-conversations) a working memory: short, typed items drawn
+[chat conversation](web-ui.md#chat-conversations) a working memory: short, typed items drawn
 from its turn log, each naming the messages it comes from. The module is
 `src/chats/memory.rs`. It keeps the memory, checks what goes in it, goes in each question's
 context filtered for its responder, and is updated after each answer by a light model on this

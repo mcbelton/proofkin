@@ -5,7 +5,7 @@ For trust, privacy and compliance in one page, see [Trust, privacy and complianc
 Issue [#2269](https://github.com/mcbelton/proofkin/issues/2269). A plan's steps mostly ran on
 one model and effort, the plan's `model:` and `effort:`: docs steps, a two-line version
 bump's check and claims-only fixes ran on the strongest model like code steps, at 15 premium
-requests a session. The [plan drafter](../README.md#drafting-a-plan-with-a-model) now gives
+requests a session. The [plan drafter](plans.md#drafting-a-plan-with-a-model) now gives
 each model step the model, reasoning effort and context window its kind of work needs,
 picked from what the members of its target offer. A repository's plan conventions can give
 kinds of work the owner's own model and effort (`models:`), which hold over the picks

@@ -66,7 +66,7 @@ neither does another cancelled one.
 
 It neither passed nor failed. It gets no CI-fix round, and it holds the merge as a failed
 check does, whether the check is required, is one of
-[the checks a label starts](../README.md#labeled-checks), or neither:
+[the checks a label starts](pull-request-steps.md#labeled-checks), or neither:
 
 - The step doesn't call the head ready, whether GitHub calls it `CLEAN`, `UNSTABLE` or
   `BLOCKED`, and re-runs the check's job (below). The plan view shows the head's CI as

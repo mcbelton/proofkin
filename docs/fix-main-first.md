@@ -294,7 +294,7 @@ and holds merges while main is failing; a revert still asks you first.
 ## Priority from labels
 
 A repository's priority labels set how soon a plan for one of its issues runs, in the
-priorities of [plan priority](../README.md#plan-priority):
+priorities of [plan priority](plans.md#plan-priority):
 
 | Label | Priority |
 | --- | --- |

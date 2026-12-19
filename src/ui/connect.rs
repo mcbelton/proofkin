@@ -1729,7 +1729,7 @@ pub(super) async fn agent_card(State(s): State<AppState>, headers: HeaderMap) ->
         }],
         "provider": { "organization": "Proofkin", "url": "https://github.com/mcbelton/proofkin" },
         "version": env!("CARGO_PKG_VERSION"),
-        "documentationUrl": "https://github.com/mcbelton/proofkin#connect-other-agents-mcp-and-a2a",
+        "documentationUrl": "https://github.com/mcbelton/proofkin/blob/main/docs/connect-other-agents.md#connect-other-agents-mcp-and-a2a",
         "capabilities": { "streaming": true, "pushNotifications": false, "extendedAgentCard": false },
         "securitySchemes": {
             "bearer": { "httpAuthSecurityScheme": {

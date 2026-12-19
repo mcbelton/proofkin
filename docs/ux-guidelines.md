@@ -945,7 +945,7 @@ acts in the owner's name, so each says what it changes and how to take it back.
   you yesterday, 09:00 · web UI") and **Restore previous value**, refused with why once the
   setting changed again since: Settings shows the last change on each Inbox handler, the
   stand-in and each allowlisted peer, with **History…** to list and restore
-  ([Settings history](../README.md#settings-history)).
+  ([Settings history](web-ui.md#settings-history)).
   Why: "who turned this on?" is the first question after a surprise. *Followed* (5.7,
   #2622): the last 20 changes per setting are kept ([The change history](settings.md#the-change-history)).
 - **Remote access is visible and revocable.** Settings › Remote access › **Signed-in

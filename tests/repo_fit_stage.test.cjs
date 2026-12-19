@@ -68,7 +68,7 @@ const report = {
       why: "GitHub (github.com): pull requests, checks, reviews and merges all work", fix: null },
     { area: "tracker", title: "Tracker", status: "missing", status_label: "Missing",
       why: "No tracker is linked: plans aren't tracked as issues",
-      fix: { text: "Link a GitHub repository as the tracker", link: `${DOCS}README.md#tracked-work` } },
+      fix: { text: "Link a GitHub repository as the tracker", link: `${DOCS}docs/lifecycle.md#tracked-work` } },
     { area: "ci", title: "CI", status: "works_partly", status_label: "Works partly",
       why: "Buildkite's commit status gates the merge; Proofkin can't read its logs",
       fix: { text: "Fix its failures by hand", link: `${DOCS}docs/ci-fix-logs.md` } },
@@ -143,7 +143,7 @@ async function connect() {
   });
   assert.deepEqual(fixes, [
     ["Fix: Link a GitHub repository as the tracker Read how",
-      [`${DOCS}README.md#tracked-work`, "_blank", "noopener", "Read how for Tracker (opens a new tab)"]],
+      [`${DOCS}docs/lifecycle.md#tracked-work`, "_blank", "noopener", "Read how for Tracker (opens a new tab)"]],
     ["Fix: Fix its failures by hand Read how",
       [`${DOCS}docs/ci-fix-logs.md`, "_blank", "noopener", "Read how for CI (opens a new tab)"]],
     ["Fix: Ask people to review Proofkin's pull requests, or change the main branch's rules Open the setting",

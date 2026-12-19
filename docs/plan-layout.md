@@ -2,7 +2,7 @@
 
 The plan view (issue [#1399](https://github.com/mcbelton/proofkin/issues/1399)) shows a
 plan's steps so that each one reads at full size, however many steps the plan has. The
-[plan graph](../README.md#the-plan-graph) used to put every step in one row and shrink it to
+[plan graph](plans.md#the-plan-graph) used to put every step in one row and shrink it to
 fit: plan 698's 19 steps ended up at about 0.13×. It also drew every dependency a step lists.
 
 The view's layout is in [ui/plan-layout.js](../ui/plan-layout.js), kept apart from any drawing.
@@ -78,7 +78,7 @@ draws what it gives, and nothing else. The node tests in
     done step keeps, with the run, the SHA-256 of each earlier patch it started from, so a
     boss restart, an upgrade or a resume decides as before; a run saved before it was kept
     merges that step's earlier work in full
-    ([more](../README.md#fan-in-steps)).
+    ([more](evidence-driven-development.md#fan-in-steps)).
   - `pr`: true for a pull request step. Kind `pr` counts too.
   - `status`: where a running step is: one of the [closed set](ux-guidelines.md#components)
     (`failed`, `timed_out`, `lost_contact`, `needs_you`, `cancelling`, `paused`, `running`,

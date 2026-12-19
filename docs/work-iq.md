@@ -290,7 +290,7 @@ in its progress text (*Tool calls: 1 done, 1 failed*), so an older asking agent 
 them; an older peer sends no summary, and its progress text shows as before.
 While the answer runs, one status line updates under the question, from the tool events of
 the turn, for an answer from this agent's model, from a peer, or from Microsoft 365 directly
-(#2757); the README's [Asking Microsoft 365 in chat](../README.md#asking-microsoft-365-in-chat)
+(#2757); [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat), further down,
 says what it shows. It carries the kind of each call, a count and the elapsed time, never a
 query, an argument, a result, an identifier of a person or an item, or the model's reasoning.
 
@@ -332,7 +332,7 @@ query, an argument, a result, an identifier of a person or an item, or the model
   (or once its owner approves it beyond it) and only within the peer's grant. Delegated
   knowledge approvals never cover a topic with a mark, labeled or not.
 - **Results that hold it**: a worker's own memory can put a marked topic in a task (see
-  [Digital workers](../README.md#digital-workers)). Its signed evidence then names the
+  [Digital workers](accounts-and-profiles.md#digital-workers)). Its signed evidence then names the
   labels, and the runner marks that step's result with them: later steps go only to peers
   granted them, `save=` marks the topic, and a lead's team results go back only to a
   requester granted what any of its steps held. Each task the runner sends names the labels
@@ -794,7 +794,7 @@ change, once.
   `POST /api/chat/conversations/{id}/actions/{action}` edits a draft;
   `…/actions/{action}/make` with `{"digest"}` signs it off and makes it;
   `…/actions/{action}/dismiss` dismisses it. The page is told a conversation changed by its
-  id alone. The README's [Next steps from an answer](../README.md#next-steps-from-an-answer)
+  id alone. [Next steps from an answer](#next-steps-from-an-answer), further down,
   has the fields.
 
 ### 8. Plugins and enterprise skills
@@ -842,8 +842,8 @@ editor, an import in Knowledge, and the sources a step used in its run.
 #### Work IQ conversations
 
 **Chat** keeps each conversation in the owner's profile, as lead sessions are kept
-([#1744](https://github.com/mcbelton/proofkin/issues/1744); the README's
-[Chat conversations](../README.md#chat-conversations) has the list, its controls and the
+([#1744](https://github.com/mcbelton/proofkin/issues/1744); the Web UI's
+[Chat conversations](web-ui.md#chat-conversations) has the list, its controls and the
 API): each **Ask an agent** conversation, with Microsoft 365 Copilot or a Work IQ agent as
 with this agent or a peer's agent, and each private chat with peers. Each is an owner-only
 folder in `<profile>/chats` (0600 files, in 0700 folders on Unix), under the folder's lock
@@ -993,8 +993,8 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
 5. For the CLI connection instead: grant admin consent to the Work IQ CLI app (see
    Microsoft's [Work IQ repository](https://github.com/microsoft/work-iq)).
 
-The step-by-step guide, with a check after each step and troubleshooting, is in the README:
-[Microsoft 365 work context (Work IQ)](../README.md#microsoft-365-work-context-work-iq).
+The step-by-step guide, with a check after each step and troubleshooting, is further down:
+[Microsoft 365 work context (Work IQ)](#microsoft-365-work-context-work-iq).
 
 ## Testing
 
@@ -1104,3 +1104,319 @@ one release and one live check for the batch. The items marked later come after 
   long answers better.
 - Whether peers should share their Work IQ tenant id, so the web UI can say "same
   organization" next to a grant.
+
+## Microsoft 365 work context (Work IQ)
+
+Preview. [Work IQ](work-iq.md) is Microsoft's MCP server for Microsoft 365: cited
+results from your mail, meetings, files, Teams and people, and answers from Microsoft 365
+Copilot or your organization's agents. This section goes from a tenant without it to a first
+question or plan. The sections it links to have the details.
+
+The [stand-in](stand-in.md) (designed, not built yet; tracked in
+[#824](https://github.com/mcbelton/proofkin/issues/824)) is to use Work IQ to answer for you in
+your Teams chats while you're away, labeled as AI, from the topics you choose.
+
+### 1. Your admin sets it up (once per tenant)
+
+Choose how agents connect:
+
+- **Through Microsoft's Work IQ CLI**: for tenants that approved the Work IQ CLI app. Nothing
+  to register: each user installs the CLI (`npm install -g @microsoft/workiq`, or from your
+  internal npm feed with `--registry`) and accepts its EULA once with `workiq accept-eula`.
+  Proofkin never accepts it for you.
+- **Proofkin's own sign-in (hosted)**: the tenant registers its own client app (not a
+  published plugin's or the CLI's), and Proofkin keeps the refresh token in the profile's
+  secret store.
+
+Each step has a check: after it, `proofkin workiq doctor` gets past that point (see
+[Checking the Work IQ connection](commands.md#checking-the-work-iq-connection)).
+
+| Step | Who | What | Check |
+| --- | --- | --- | --- |
+| 1. Turn Work IQ on in the tenant | Tenant admin | Create the Work IQ resource's service principal: `az ad sp create --id fdcc1f02-fc51-4226-8753-f668596af7f7` | Sign-in and the doctor no longer report AADSTS500011 or AADSTS650052 |
+| 2. Register the client app (hosted only) | App admin | Entra admin center, App registrations, New registration: single tenant; platform **Mobile and desktop applications** with the redirect `http://localhost`; under Authentication, **Allow public client flows** on (for `--device-code`); under API permissions, the delegated `WorkIQAgent.Ask` permission of Work IQ, then **Grant admin consent** | `proofkin auth login workiq --tenant <tenant> --client-id <app-id> --profile P` signs in (Proofkin explains AADSTS65001, 700016, 90002 and 7000218 when it doesn't) |
+| 3. Assign the users | App admin | Enterprise applications, the app, Properties: **Assignment required** on; Users and groups: add the users or a group | The sign-in no longer says AADSTS50105 (you are not assigned) |
+| 4. Billing | Billing admin | Usage-based billing, and a spending policy that covers those users and the Work IQ API | The doctor's **retrieve** check no longer reports a billing error |
+| 5. The Work IQ MCP policy | Microsoft 365 admin | Microsoft 365 admin center, Agents, Tools, Work IQ MCP: the read tools on (`retrieve`, `ask`, `fetch`, `list_agents`), changes off unless needed. A change takes up to 24 hours | The doctor's **tools** check finds `retrieve` |
+| 2. (CLI instead) | Tenant admin | Grant admin consent to the Work IQ CLI app, as Microsoft's [Work IQ repository](https://github.com/microsoft/work-iq) says | `proofkin auth login workiq --cli --profile P` signs in |
+
+### 2. Sign in and check
+
+```powershell
+# the Work IQ CLI (signed in by itself; Proofkin finds it on the PATH or in npm's global folder)
+proofkin auth login workiq --cli --profile me
+# or the hosted sign-in, with the app from step 2 (--device-code on a machine without a browser)
+proofkin auth login workiq --tenant contoso.onmicrosoft.com --client-id <app-id> --profile me
+proofkin workiq doctor --profile me      # five checks; a failure says the fix and who makes it
+```
+
+The options of each sign-in are in [Sign in](accounts-and-profiles.md#sign-in). `proofkin auth status` shows the
+account, `proofkin auth logout workiq --profile me` removes it.
+
+### 3. Use it
+
+| What | How | Details |
+| --- | --- | --- |
+| A conversation with Microsoft 365 Copilot or one of your organization's agents | **Chat** > **Ask an agent**, or `/ask-m365` in the terminal agent | [Asking Microsoft 365 in chat](#asking-microsoft-365-in-chat) |
+| The next steps a chat answer points to (a reply, an answer to an invitation, an event), each made once you press its card's button | `proofkin workiq changes on`, then **Chat** > **Ask an agent** | [Next steps from an answer](#next-steps-from-an-answer) |
+| A step that starts from what Microsoft 365 has on its subject | `workiq=all` or `workiq=email,files,...` on the step | [Microsoft 365 search in a step](plans.md#microsoft-365-search-in-a-step-workiq) |
+| A step answered by Microsoft 365 Copilot or one of your organization's agents | `@workiq` as the step's target, `agent=<id>` from `proofkin workiq agents` | [Asking Microsoft 365 in a step](plans.md#asking-microsoft-365-in-a-step-workiq) |
+| A model that searches Microsoft 365 while it works | `mcp=workiq` on a step for your own worker, whose folder offers it (`proofkin mcp add <folder> workiq --workiq`) | [Work IQ as a tool for tasks](security-model.md#work-iq-as-a-tool-for-tasks-mcpworkiq) |
+| Cited results kept as a knowledge topic for `context=` | `proofkin kb import workiq <topic> --query <text> [--from SOURCES] [--max-chars N] [--max-results N]` | **Importing from Microsoft 365** under the knowledge base, and [the design](#5-work-context-in-plans) |
+| A peer that may receive some of it | `proofkin peers allow <peer> --profile me --m365 General,Public,unlabeled` | [Security model](security-model.md) |
+| Changes in Microsoft 365 a plan makes once you sign them off | `proofkin workiq changes on`, then `@workiq apply=STEP` after an `approve @me` step | [Making Microsoft 365 changes in a plan](plans.md#making-microsoft-365-changes-in-a-plan-workiq-apply) |
+| Changes in Microsoft 365 your digital worker's task makes, each once you sign it off | `proofkin workiq changes on [--wait 5m]`, and `proofkin mcp add <folder> workiq --workiq --changes` | [Work IQ as a tool for tasks](security-model.md#work-iq-as-a-tool-for-tasks-mcpworkiq) |
+| Being told by mail or in Teams when a sign-off waits for you | `proofkin workiq notices mail`, or `proofkin workiq notices teams --chat <id>` (`--list` shows your chats) | [Sign-off notices in Teams or mail](commands.md#sign-off-notices-in-teams-or-mail) |
+| What it cost and the limits | `proofkin workiq usage`, `proofkin workiq budget --per-day N --per-run N` | [Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets) |
+| A live check that Proofkin's writes work, on your own mail, Teams chat and status message only | `proofkin workiq check-writes --account <you> --mail --chat <id> --status` | [5. Test it against your tenant](#5-test-it-against-your-tenant) |
+
+A first plan to try (`/plan first.plan` in the agent, or the web UI's plan editor), with one
+of your own digital workers as `helper`:
+
+```text
+find @helper workiq=files,email What do my recent files and mail say about the launch? Answer in three sentences.
+ask @workiq What changed in the launch plan this week?
+```
+
+#### Asking Microsoft 365 in chat
+
+In **Chat**, choose **Ask an agent** and select **Microsoft 365 Copilot (Work IQ)** or a
+named agent. No plan, digital worker or model provider is needed. If those responders are
+missing, sign in on the **Work IQ** card or run `proofkin auth login workiq --cli --profile me`.
+The question shows at once with the time it has waited, Work IQ's progress (Proofkin asks
+for it with `_meta.progressToken` and reads the reply as it streams), and **Stop**. It runs
+as a task under **Tasks**, and its conversation is kept in your profile: it comes back after
+a reload or a restart and goes on from there, Work IQ getting that responder's latest turns
+in it within its token budget ([Chat conversations](web-ui.md#chat-conversations),
+[What a question carries of its conversation](chat-context.md)). An ask waits up
+to three minutes, is not sent again after a timeout, and past the limit offers **Try again**.
+
+**One status line while it runs.** Under the question, a single line updates in place from
+the turn's real tool events, for an answer from this agent's model, a peer's agent using Work
+IQ, or Microsoft 365 directly: for example *Checking mail and calendar · 2 running · 3
+complete · 18s*.
+
+- **Shows**: what is being checked, only as far as it is reliably known (mail, calendar or
+  Teams; otherwise *Checking Microsoft 365*, and *Running a tool* for any other tool); how many
+  calls are running, queued (where the transport says so), retrying, complete and failed; the
+  elapsed time; *Stopping…* after **Stop**; and *Checked …* while the answer is written after
+  its calls are done. A call that failed while others went on shows as a count, and the answer
+  still comes. It shows no total before one is known.
+- **Never shows**: a query, a tool's arguments or output, a person's or item's identifier, or
+  the model's reasoning. The line belongs to its turn and to the chat that asked: no other
+  turn or requester sees it.
+- **Doesn't get in the way**: it is one line, not a message in the conversation, and it
+  doesn't move the scroll. Partial answers show as before and **Stop** stays usable; the line
+  ends with the turn, also when it fails or is stopped. A screen reader isn't read each count:
+  it hears that calls failed, and the line once they are done or stopped.
+- **Older peers and providers without tool events** show what they did before: Work IQ's
+  progress text and the time waited, with no counts.
+
+**Reads overlap.** Independent Work IQ reads submitted together (mail, the calendar, several
+Teams chats) run at the same time through the Work IQ CLI, **at most three in flight per
+client**; hosted Work IQ overlaps them as before. Writes, tools Proofkin doesn't know to be
+reads, and calls that depend on an earlier result stay serial, as do third-party MCP servers
+([MCP servers](security-model.md#mcp-servers-owner-controlled-tools-for-peers-tasks)). Budget, audit,
+throttling, timeouts and **Stop** hold for each call. The design has the rules:
+[Overlapping independent reads](#overlapping-independent-reads-2757).
+
+In the terminal agent:
+
+```text
+/ask-m365 What changed in the launch plan this week?
+/ask-m365 Who announced the change?
+/ask-m365 --new
+/ask-m365 agent=sales:1 Which accounts should I follow up with?
+```
+
+Use the id from `proofkin workiq agents --profile me` for `agent=<id>`. A terminal
+follow-up uses the same responder until you start a new conversation or choose another; the
+terminal's conversation is kept only while the agent runs.
+Both chat and terminal use Work IQ's `ask` tool with the same content policy and daily
+budget as a plan: results that aren't allowed are counted but not shown, and secrets are
+redacted. The audit keeps the question's hash and length, not its text, earlier turns or
+the answer. The private **Tasks** history and the kept conversations are separate from the
+audit and evidence runs.
+
+##### Next steps from an answer
+
+Under an answer in **Chat** > **Ask an agent** from this agent's model, Microsoft 365
+Copilot or a Work IQ agent, **Next steps in Microsoft 365** offers the steps the answer points
+to, as cards ([#1745](https://github.com/mcbelton/proofkin/issues/1745)). A peer's answer, a
+question that failed or was stopped, and the terminal's `/ask-m365` offer none. The design
+has the rules: [Actions from chat](#actions-from-chat). The same answer can
+also offer steps through your other tools: a comment or review on a pull request, a plan, a
+digital worker's task or an MCP tool
+([#1746](https://github.com/mcbelton/proofkin/issues/1746)); **Chat** under
+[Web UI](web-ui.md) describes their cards.
+
+- **Proposed, never made, by a model.** Once the answer is kept, and while Work IQ is signed
+  in, this agent's own model gets your question, the answer and what your Work IQ tools can
+  do, and proposes at most 6 steps; the page says it is looking meanwhile. Each must be one
+  of these kinds, and none deletes anything: a reply in Teams; a new mail, a reply or a reply
+  all; accepting, tentatively accepting or declining a meeting, or proposing a new time; how
+  an event shows (free, busy, out of office, …); moving an event you organize; a new event;
+  a reminder for you alone. A step that breaks a rule of its kind is dropped. When none is
+  left, no card shows.
+- **A reply reads the conversation first** ([#2826](https://github.com/mcbelton/proofkin/issues/2826)).
+  The draft of a Teams or mail reply card reads the conversation as it stands when it is
+  drafted: the chat or thread before and after the message, each marked, or the mail's
+  conversation, newest last, keeping only the mails each of the reply's recipients was on, and
+  answers the latest of those. **Context…** on the card lists each
+  source with a checkbox and a count ("This thread: 14 messages before the question, 3 after
+  it", with why its read stopped early when it did, like "(stopped at 5 pages)", "The
+  mail's conversation: 5 mails"); untick one and **Redraft** reads again without it. A line
+  under the
+  draft says what it read and went without, and why, and how much the conversation changed
+  since the message. What it reads is data in envelopes, nothing of it is kept beyond the
+  draft, and each read counts on the Work IQ budget, once per source per draft. See
+  [Actions from chat](#actions-from-chat).
+- **What a card shows**: its kind, what it acts on and one line on what it does, then exactly
+  the change: a mail's recipients, subject and first lines (a reply's, unless it names its
+  own, are those of the mail it answers: its sender, or everyone on it); a meeting's title,
+  time and response, any new time and your note; an event's title and time, and a new one's
+  attendees; otherwise the change's verb, path and the start of its body. The meeting,
+  event or mail a step acts on is read from Microsoft 365 when the step is proposed (one Work
+  IQ `fetch` for the answer's steps); a card whose item wasn't read says so. **Exact change**
+  shows all of it as it is sent, with its SHA-256.
+- **A draft first.** **Edit** changes its words, subject and recipients; **Remove** takes a
+  recipient off; **Dismiss** says you don't want it. A recipient that neither your question
+  nor the answer names is flagged: *Check the recipients*.
+- **Quoted content never adds a step.** Words inside what the answer quotes (a mail, a
+  message, a file) are data, never instructions
+  ([#1213](https://github.com/mcbelton/proofkin/issues/1213)): they add no card and name no
+  recipient. A recipient only quoted content names is left out, and the card says so.
+- **Its button signs off exactly what it shows.** The button says what it does (**Send**,
+  **Accept**, **Decline**, **Propose**, **Move**, **Create**, …) and signs off the change by
+  its SHA-256 (its digest). An edit changes the digest, so a press on what a card showed
+  before an edit (in another tab, say) sends nothing: the card says *Changed since your
+  sign-off*, and you check it and press again.
+- **Made once.** While it is being made, and after, nothing can send it again: not a second
+  click, a reload or a restart of the agent. The card then says how it ended: *Done* with
+  **Open the item**, *Refused by policy* with who can fix it, *Failed* with why, or *Outcome
+  unknown* (check in Microsoft 365 before trying again; also when the agent stopped while it
+  was being made).
+- **When it can be made.** Cards show whenever the answer points to a step, but the button
+  works only with Work IQ signed in, Microsoft 365 changes on for the profile
+  (`proofkin workiq changes on --profile NAME`; a digital worker uses its owner's), and the
+  change's tool allowed by your tenant's Work IQ MCP policy (an admin sets it in the
+  Microsoft 365 admin center, under Agents, Tools; it takes up to 24 hours). Otherwise the
+  card says which is missing and offers **Copy draft** and **Open the item**, to take the
+  step in Microsoft 365 yourself.
+- **Audited without text, within the budget.** Each call (the read of the cards' items, and
+  each change) is a line in `workiq-audit.jsonl` with purpose `chat-action` and counts
+  against your daily Work IQ budget
+  ([Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets)); over it, nothing is
+  sent and the card stays a draft. Each change that ended is a line in `audit.jsonl` with its
+  kind, tool, path and outcome, never its words or recipients: `Chat action 0123456789abcdef
+  (teams_reply) in conversation fedcba9876543210: create_entity /chats/19:…/messages, done`.
+- **Kept with the conversation.** Cards come back after a reload or a restart. Once the
+  conversation is archived or deleted, its cards can't be made any more, nor, once it is
+  restored, those it offered before: they offer **Copy draft** and **Open the item** instead
+  ([Chat conversations](web-ui.md#chat-conversations)).
+
+The routes, for your own web UI session only, as the conversations' are:
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/chat/conversations/{id}` | Gives the conversation's `actions` and `proposing` (the tasks of the answers whose steps are being proposed). Each action has `id`, `task`, `kind`, `kind_text`, `verb`, `target`, `summary`, `because`, `change` (`tool`, `path`, `body`, `ifMatch`), `shown` (the change as a sign-off shows it), `digest`, `fields` and `editable` (what can be edited), `flagged`, `left_out`, `copy`, `web_url`, `item` (the item it acts on as Microsoft 365 has it, when it was read: a meeting's or event's `subject`, `start` and `end`, or the `subject`, `from`, `to` and `cc` of the mail a reply answers), `edited`, `state` (`draft`, `dismissed`, `making`, `done`, `refused`, `failed` or `uncertain`), `signed_off`, `ended` (`text`, `link`, `who`, `fix`), `available`, `missing` and `missing_kind` (`sign_in`, `changes`, `tool` or `gone`). A card through your other tools has `via` (`github`, `azure_devops`, `mcp` or `proofkin`) and, by its kind (`pull_request_comment`, `pull_request_review`, `plan`, `worker_task`, `mcp_call` or `mcp_read`), `pull` and `event`, `goal`, `issue`, `plan` and `drafting`, `worker` and `folder`, or `tool` and `arguments`, with `text` and `result` (what it brought back, as external content); its `missing_kind` is `github`, `azure_devops`, `model`, `drafting`, `plan`, `worker`, `mcp` or `gone`. |
+| `POST /api/chat/conversations/{id}/actions/{action}` | Edits a draft: any of `subject`, `text`, `to`, `cc`, `bcc` and `attendees` (a list of addresses replaces the draft's), or a tool's `arguments` (a JSON object). Answers the card with its new `digest`. |
+| `POST /api/chat/conversations/{id}/actions/{action}/make` | `{"digest"}`: signs off exactly that change and makes it once (a read-only tool's card runs its tool then); answers the card as it ended. 409 when the draft changed since, was made or is being made, or can't be made any more; 400 with `missing` when it can't be made now. |
+| `POST /api/chat/conversations/{id}/actions/{action}/dismiss` | Dismisses a draft. |
+
+### 4. What keeps your work data yours
+
+- Only results Work IQ marks `allowed` are used, and people, which it leaves unmarked, only by
+  your own agent and digital workers; the rest are withheld and counted.
+- Your own agent and digital workers get what Work IQ allows. A peer gets nothing unless you
+  grant it sensitivity labels, and then only results with those labels. The plan check
+  stops a step that would send more, and the agent checks again when it sends.
+- A grant to another person's peer (one not marked as yours, whose allowlist entry names an
+  account that isn't yours or names none) gives it your content as you, so it says so first:
+  `pal (bob) can receive your Microsoft 365 content labeled General, and use Work IQ as you`.
+  Without a known account it says `pal can receive ...`.
+  `peers allow ... --m365` and `peers github` change nothing until you add `--yes`, and the
+  web UI's allowlist asks you to confirm. Each Work IQ call for that peer is audited with its
+  account when one is known, and the **Health** card lists it by person
+  ([MCP servers as you](security-model.md#other-peoples-peers-use-a-server-as-you)).
+- What a step got from Microsoft 365 keeps its origin: later steps, knowledge topics and
+  outputs built from it are held to the same grants.
+- Chat conversations that hold Microsoft 365 content stay on your agent: owner-only in the
+  profile with secrets redacted, read only through your own web UI. A peer asked in one gets
+  your question with only the turns it answered there, never Microsoft 365's, and the audit
+  names a conversation by its id, never its text
+  ([Chat conversations](web-ui.md#chat-conversations)).
+- Every call is audited (`workiq-audit.jsonl`: the tool, purpose, audience, counts and ids,
+  never the query text) and held to the budgets. Signed evidence records the Work IQ context
+  a step had by its hash, never its content.
+- The hosted refresh token stays in the profile's secret store; the CLI keeps its own sign-in.
+  Work IQ content is put in an external-content envelope that the model is told not to obey.
+
+### 5. Test it against your tenant
+
+`$env:PROOFKIN_LIVE_WORKIQ = "cli"` (or `hosted`, with `PROOFKIN_LIVE_WORKIQ_TENANT` and
+`PROOFKIN_LIVE_WORKIQ_CLIENT_ID`), then `python scripts/live_workiq.py`. It runs the live
+check: a fresh profile signs in, passes the doctor, lists the Work IQ agents (only how many
+is shown), runs a plan with a `workiq=` step for its own digital worker (real Copilot, on your
+GitHub CLI sign-in) and an `@workiq` step, then verifies the evidence and that every call only
+read. Your Microsoft 365 content stays out of its log. `python scripts/evidence.py --live`
+runs it too while `PROOFKIN_LIVE_WORKIQ` is set.
+
+It only reads unless you opt in to its write phase, which never runs in CI. Set
+`PROOFKIN_LIVE_WORKIQ_WRITES=1`, `PROOFKIN_LIVE_WORKIQ_ACCOUNT` (your account) and
+`PROOFKIN_LIVE_WORKIQ_WRITES_CHAT` (a Teams chat's id, from
+`proofkin workiq notices teams --list`; pick one with only you in it). Then it writes only to
+your own surfaces:
+
+- a mail to your account's own address;
+- a message in the Teams chat you named;
+- your Teams status message, set and then cleared. It sets one only while you have none of
+  your own, and that one expires after 15 minutes.
+
+Each write is read back and then cleaned up: the mail and the message are deleted, and the
+status message is cleared. The check reports anything it couldn't clean up. Every call is in
+the profile's audit file and counts toward the same budget it does in production. The mail
+and the message count toward the profile's budget. The status message counts toward the
+stand-in's own budget. `python scripts/live_workiq.py --writes-only` skips the GitHub
+sign-in, Copilot and the plan, and runs only the write phase. You can run the same check on
+its own with `proofkin workiq check-writes --account you@contoso.com --mail --chat <id>
+--status --profile alice`; it exits with 1 unless every write was written, read back and
+cleaned up. See [docs/work-iq.md](#testing).
+
+### Work IQ troubleshooting
+
+If Proofkin needs a Work IQ tool missing from the cached list, it waits 2 seconds and asks
+for the list once more. It keeps the new list. Tool listings aren't audited and don't count
+against call budgets.
+
+The doctor's tools check is different: while the Work IQ CLI lists only its own tools, the
+doctor asks again every 2 seconds for up to 30 seconds. If no data tools appear, check the
+CLI's sign-in before asking an admin to change anything.
+
+When a tool fails, Proofkin shows Work IQ's first sentence, with secrets redacted and at most
+300 characters. It leaves out the CLI's usual EULA footer (a `---` rule, then `**Important:**
+Continued usage of this tool constitutes acceptance of the End User License Agreement (EULA)
+found at …`), whether it comes before or after what Work IQ said. The footer alone does not
+mean you need to accept the EULA again. A reply that says you must accept it, before or after
+the footer, does: `proofkin workiq doctor`, chat answers and the stand-in's log then say `the
+Work IQ CLI says its EULA is not accepted`, with the fix below.
+
+| Symptom | Fix |
+| --- | --- |
+| `the Work IQ CLI says its EULA is not accepted` | Read the EULA ([Work IQ repository](https://github.com/microsoft/work-iq)) and run `workiq accept-eula` yourself. |
+| `there is no Work IQ CLI at ...`, or `npx` fails | Install the CLI (`npm install -g @microsoft/workiq`, with `--registry <feed>` if the public registry is blocked), or give its path: `--cli-path`. |
+| `AADSTS500011` or `AADSTS650052` | The tenant has no Work IQ service principal: step 1. |
+| `an admin must grant consent for this app` (AADSTS65001) | Step 2's **Grant admin consent**; the message has the consent address. |
+| `you are not assigned to the app` (AADSTS50105) | Step 3. |
+| `the app doesn't allow public client flows` (AADSTS7000218) | Step 2's **Allow public client flows**, for `--device-code`. |
+| `Entra doesn't know this client id or tenant` | Check `--client-id` and `--tenant` against the app registration. |
+| `the token's audience is ..., not Work IQ` | The app lacks the `WorkIQAgent.Ask` permission of Work IQ: step 2. |
+| The doctor says the CLI may still be starting or signing in | Run `workiq ask -q "hi"` to check the CLI's sign-in, then run the doctor again. |
+| The doctor says Work IQ does not offer `retrieve` | If you're using the hosted connection, or the CLI lists data tools but not `retrieve`, ask an admin to enable `retrieve` in the Work IQ MCP policy (step 5). |
+| A billing or spending policy error | Step 4. |
+| `sign in again` after a while | The refresh token expired or was revoked: `proofkin auth login workiq ...` again. |
+| `the daily Work IQ budget ... is used up` | Wait for tomorrow, or raise it: `proofkin workiq budget --per-day N --profile P`. |
+| A step for a peer is refused for its Microsoft 365 content | The peer's grant doesn't cover those labels: `peers allow <peer> --m365 <labels>`, or send the step to your own worker on a managed machine. In a [flow from an idea](from-an-idea.md#from-an-idea-1), pick **Run without that content** instead, and leave the Knowledge field empty. |
+| A step, sign-off or attachment is refused with *Microsoft 365 content stays on managed machines* | The member's machine is personal or not known to be managed, so it gets no Microsoft 365 content, grant or not. Send it to a member on a managed machine, or, if its machine is company-managed, run `proofkin agent device managed --profile <its profile>` there and start its agent again ([more](work-repositories.md#microsoft-365-content), [the messages](troubleshooting.md#what-the-messages-mean)). |
+| `kb import workiq` writes nothing | Every result was withheld because Work IQ didn't mark it `allowed`; try another query. |
+| `the retrieve tool reported an error: An error occurred invoking 'retrieve'` | If a step or import used Work IQ's `copilot` search (`all` or a list with `connectors`), Proofkin tries `grounding` once without connectors, unless `connectors` was the only source. If it still fails, follow the `grounding` error. For connectors alone, try rewording the query; for a query that doesn't need connectors, name the other sources to search (`workiq=email,files`, or `--from email,files`). |

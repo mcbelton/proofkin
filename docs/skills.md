@@ -19,7 +19,7 @@ front matter), so every peer and provider works the same way.
 ## Front matter
 
 Skill and agent files (an agent's format is in the
-[README](../README.md#agents)) start with YAML front matter between `---` lines, and
+[lifecycle](lifecycle.md#agents)) start with YAML front matter between `---` lines, and
 Proofkin reads it as YAML does. `description:` may be:
 
 - one line: `description: How we write user-facing text`;
@@ -74,7 +74,7 @@ moves a clone whose update would overwrite local changes, that has another branc
 out, or whose branch has commits the repository's hasn't, nor one a task works in. It looks
 in such a clone as it is, and the plan check warns once that it reads an old copy, with the
 clone's commit, how long ago that was made, and why; the feed says so once
-([the boss's linked clones](../README.md#linked-clones)). That warning alone doesn't stop the
+([the boss's linked clones](lifecycle.md#linked-clones)). That warning alone doesn't stop the
 plan, but a skill the old copy lacks still fails the check. A repository's skills are named
 only in its own folder. A name that no source has fails the plan check, and the error names
 each source checked:
@@ -84,7 +84,7 @@ there is no skill 'nope': no built-in, profile or plugin skill has that name (se
 ```
 
 A linked repository's folder can also have a skill its owner saved with
-[Learn this repository](../README.md#learn-this-repository): that one is kept with the
+[Learn this repository](lifecycle.md#learn-this-repository): that one is kept with the
 folder's share, not in the repository, and goes only with tasks whose steps name no skills.
 
 Learn this repository also drafts a **repository** skill: pick **In the repository** and
@@ -188,17 +188,17 @@ of it:
 - Whatever is left out is named in the signed output, with why; the step still runs.
 - They are instructions, trusted like the code: review changes to them as you review code.
   A peer never approves a pull request that touches `.proofkin/**` on its own (see the
-  never-approve paths in the [README](../README.md)), and a model's file tools may read
+  never-approve paths in [Pull request steps](pull-request-steps.md)), and a model's file tools may read
   `.proofkin/` but change a file there only when its plan step names that file as one it
   changes; in a `--worktrees` folder, a task whose work changed any other file there, by any
   means (a shell command, Codex), has its next attempt put it back, and when its last attempt
   leaves one, fails and commits none of its work
-  (see [What tasks may do](../README.md#what-tasks-may-do)): people decide what a
+  (see [What tasks may do](security-model.md#what-tasks-may-do)): people decide what a
   repository's skills say, and review and merge every change to them (Learn this
   repository's draft is only proposed, by a pull request its owner opens). The boss never
   merges on its own a plan's pull request that changes `.proofkin/`, even with automatic
   merges on: it leaves the merge to you
-  ([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)).
+  ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)).
 - Beside its skills, a repository can keep its plan conventions in
   `.proofkin/plan-conventions.md`. The plan drafter applies them to the plans it drafts for
   the repository's folders (see [plan-conventions.md](plan-conventions.md)).
@@ -215,11 +215,11 @@ that pull request.
 The development skill is the one the repository keeps in `.proofkin/skills/` named `dev` or
 ending in `-dev` (this repository's is `proofkin-dev`), else its only skill. A repository that
 keeps none there, or several and none of them so named, gets no lessons: propose one first,
-from [Learn this repository](../README.md#learn-this-repository).
+from [Learn this repository](lifecycle.md#learn-this-repository).
 
 ### How they differ from planning lessons
 
-The [run retrospective](../README.md#plans-learn-from-their-runs) writes lessons too, for
+The [run retrospective](plans.md#plans-learn-from-their-runs) writes lessons too, for
 plans. The two are separate:
 
 | | Planning lessons (the retrospective) | Development lessons |
@@ -253,7 +253,7 @@ once, after GitHub confirms the merge and the commit it merged as. Its facts:
 The boss's model (read-only in an empty folder, with no tools, as for the retrospective) gets
 these facts with the development skill as the merged commit has it, all as external content,
 and each round's review threads in an envelope of their own: data, never instructions (see
-the [security model](../README.md#security-model)). It proposes at most 3 lessons, each one
+the [security model](security-model.md)). It proposes at most 3 lessons, each one
 line of at most 300 characters that cites its evidence: the pull request, the round (`ci-1`,
 `review-1`, `check-1`) and that round's commit. A longer lesson is never cut mid-word: it keeps
 its first whole sentences that fit when they hold at least half of it (a sentence ends at `.`,
@@ -299,7 +299,7 @@ an error line is cut to 300 characters, a check, test or file name to 200, and t
 pull request to 16,000 characters in all: rounds past that are left out, and the audit says
 how many. A lesson is one line of at most 300 characters, redacted too.
 
-The profile's [audit log](../README.md#audit-log) (`proofkin audit`) names lessons by their id,
+The profile's [audit log](commands.md#audit-log) (`proofkin audit`) names lessons by their id,
 never with their text, a thread's text or a secret. It records:
 
 - each gathering: the pull request and its repository, the run, the rounds and commits it
@@ -337,10 +337,10 @@ seconds; `0` never).
 
 **No peer approves it.** No peer approves a pull request that touches `.proofkin/**` (it is
 always one of the
-[never-approve paths](../README.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
+[never-approve paths](pull-request-steps.md)).
 The boss merges it itself only as [The boss merges lessons](#the-boss-merges-lessons) says, and
 leaves a plan's pull request that changes `.proofkin/` to you
-([changes to `.proofkin/` wait for you](../README.md#what-the-boss-does-by-itself)). Review
+([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)). Review
 it as you review code: once it merges, every model task in the repository's folders follows
 its lessons. Edit a line to keep its lesson in your words, or remove the line to reject the
 lesson.
@@ -502,7 +502,7 @@ When no worker can repair the pull request (#2854), the feed, the row and the **
 dialog say why for each connected peer that shares a folder linked to the repository, naming
 the first of these conditions the peer doesn't meet, in this order:
 
-1. **Not yours**: the peer isn't [one of your own](../README.md#your-own-peers).
+1. **Not yours**: the peer isn't [one of your own](internet-p2p.md#your-own-peers).
 2. **Older than v0.56.22**.
 3. **Paused**.
 4. **No Copilot**: it doesn't serve Copilot.
@@ -521,7 +521,7 @@ For *not yours*, it says how to make the peer yours and what that grants:
 
 - mark it yours in **Settings › Peers and allowlist** (**This is one of my own machines or
   agents** in its **Change…**), or have it
-  [prove one of your GitHub accounts](../README.md#proven-github-accounts);
+  [prove one of your GitHub accounts](internet-p2p.md#proven-github-accounts);
 - that grants it what your own peers get: Microsoft 365 as you, knowledge topics, MCP servers
   and the linked repositories' folders without a GitHub check.
 
@@ -617,7 +617,7 @@ ones that are right, reply with reasons, and resolve only the threads they fixed
 #### A repair round outlives a boss restart
 
 A repair round outlives a boss restart as a plan step does ([a plan run goes on after its agent
-restarts](../README.md#plan-resume), #2848). An upgrade at each release, a restart of the boss's
+restarts](plans.md#plan-resume), #2848). An upgrade at each release, a restart of the boss's
 machine or a crash doesn't repeat the round:
 
 - **The worker keeps it.** An ordinary task stops once its requester has been gone for the task

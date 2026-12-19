@@ -139,8 +139,8 @@ and only that button changes it. **Skip: change nothing** goes on without it.
 | --- | --- | --- |
 | 1. Clone it on each worker | That the account reaches the repository, and which workers have it already | **Clone it**: each worker clones it with the account and shares it as a folder, with full access for you and pull request steps. A worker that has it keeps its folder. A running worker needs a restart before it lets you use the folder, and the stage says so. |
 | 2. Find how to build, test and lint it | The checks its build files propose, then a model task, following the `build-run-discovery` skill, that reads its docs, build and CI files read-only and proposes checks of its own, each with why | **Save the checks**: you keep, edit or drop each check, and only those you keep are saved on each worker's folder. A step's work counts only once its checks pass. |
-| 3. Draft its skill | [Learn this repository](../README.md#learn-this-repository)'s draft of the folder's skill | **Save the skill**, as you edited it, for every model task in the folder. |
-| 4. Find its CI | On GitHub, its GitHub Actions workflows, and whether each runs on pull requests. On Azure DevOps, its Azure Pipelines: the pipeline YAML in it (`azure-pipelines.yml`, and the YAML in `.azure-pipelines/`), and the pipelines az lists for it, each with the file it runs, a classic pipeline, or one whose file isn't on its default branch | Without a workflow on GitHub, **Open the pull request**: [Add CI](../README.md#repositories-without-ci)'s pull request, opened with the repository's account. On Azure DevOps, its branch policies' build validations are its pull requests' CI ([Azure Pipelines as CI](azure-devops.md#azure-pipelines-as-ci)). Without one on its default branch, **Add the pipeline**: a [starter pipeline](azure-devops.md#a-starter-pipeline-for-a-branch-without-build-validation) that runs its checks, committed to the branch and made its blocking build validation, with the repository's account, when that account may. |
+| 3. Draft its skill | [Learn this repository](lifecycle.md#learn-this-repository)'s draft of the folder's skill | **Save the skill**, as you edited it, for every model task in the folder. |
+| 4. Find its CI | On GitHub, its GitHub Actions workflows, and whether each runs on pull requests. On Azure DevOps, its Azure Pipelines: the pipeline YAML in it (`azure-pipelines.yml`, and the YAML in `.azure-pipelines/`), and the pipelines az lists for it, each with the file it runs, a classic pipeline, or one whose file isn't on its default branch | Without a workflow on GitHub, **Open the pull request**: [Add CI](lifecycle.md#repositories-without-ci)'s pull request, opened with the repository's account. On Azure DevOps, its branch policies' build validations are its pull requests' CI ([Azure Pipelines as CI](azure-devops.md#azure-pipelines-as-ci)). Without one on its default branch, **Add the pipeline**: a [starter pipeline](azure-devops.md#a-starter-pipeline-for-a-branch-without-build-validation) that runs its checks, committed to the branch and made its blocking build validation, with the repository's account, when that account may. |
 | 5. A first plan | The `discover` playbook on the first worker's folder | **Save the plan**, as your playbook `connect-<folder>`. A folder without checks gets no plan. |
 
 A stage with nothing to change offers **Next** (**Finish** at the end). A stage that fails
@@ -199,7 +199,7 @@ confirm.
   started's **Link a repository** step) makes it and links it on this agent, or, with
   **Link it on**, on one of your digital workers. In a terminal:
   `proofkin repo create NAME --starter node --profile me` (add `--worker builder` for a
-  worker). See [New repository](../README.md#new-repository-starting-an-app).
+  worker). See [New repository](lifecycle.md#new-repository-starting-an-app).
 - **New from an idea** (the **From an idea** panel above Tasks) takes an idea from its spec
   to its implementation. Pick the peer that does the work, then **A new repository** with
   its starter, visibility and owner. The peer can be any connected worker, not only one of
@@ -231,8 +231,8 @@ confirm.
 
   In a terminal, `proofkin idea new --new-repo NAME --peer builder` does the same on any
   worker or squad. [From an idea](from-an-idea.md) walks through the whole flow, from the
-  problem to each stage's pull request and approval; see also
-  [From an idea](../README.md#from-an-idea) in the README.
+  problem to each stage's pull request and approval, and has every detail further down
+  ([From an idea](from-an-idea.md#from-an-idea-1)).
 
 ## Other ways to start
 
@@ -264,9 +264,9 @@ These still help where Connect a repository doesn't fit:
 - [Connect a repository](connect-repository.md): each stage, and the agent's API.
 - [Azure DevOps](azure-devops.md): the account of a repository on Azure DevOps, its
   permissions, and the branch policies Proofkin waits for.
-- [Lead sessions](../README.md#lead-sessions): how the lead drafts,
+- [Lead sessions](lead-sessions.md): how the lead drafts,
   revises and runs plans.
-- [Add a worker on another machine](../README.md#add-a-worker-on-another-machine), with its
+- [Add a worker on another machine](internet-p2p.md#add-a-worker-on-another-machine), with its
   checks and limits.
 - [Where a worker's builds run](doctor-work-folders.md): what `proofkin doctor` says about its
   work folders, and `proofkin setup work-drive`, which moves them where builds run fast.

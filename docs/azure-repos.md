@@ -115,7 +115,7 @@ queue, are its CI (issue #1396, part 3), as GitHub's checks are a GitHub pull re
   workflows, the boss merges it only on the checks the folder's agent ran on the head merged
   with its base, when the folder lets it
   (`proofkin share pull-requests <folder> --merge-without-ci`,
-  [Repositories without CI](../README.md#repositories-without-ci), #1153).
+  [Repositories without CI](lifecycle.md#repositories-without-ci), #1153).
 - Once the pull request merged, the step reads its blocking build validations' builds
   (`az repos pr policy list`, then `az pipelines build show` for each) and records them in its
   signed evidence as the merged head's CI checks
