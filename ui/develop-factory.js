@@ -315,6 +315,7 @@ async function developFactoryAnswer(suggestion, action, fit = null) {
       title: `Use ${fit.agent} ${fit.version} for this work?`,
       body: `This records that you chose release ${fit.version} of ${fit.agent} for this session's work, and gives you the plan step that runs it. It grants no access, and releases or deploys nothing.`,
       confirm: `Use ${fit.agent} ${fit.version}`,
+      irreversible: true,
     });
     if (!yes) return;
   }
