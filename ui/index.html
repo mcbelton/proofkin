@@ -650,6 +650,7 @@
       <div class="pane-head">
         <span class="pane-title">Tasks</span>
         <span class="pane-counts" id="tasks-pane-counts"></span>
+        <button type="button" class="pane-needs-you" id="tasks-pane-needs-you" aria-expanded="false" aria-controls="tasks-pane" title="Expand the tasks pane at what needs you" hidden><span id="tasks-pane-needs-you-count"></span><span class="visually-hidden">: show them</span></button>
         <span class="pane-actions">
           <button type="button" class="pane-btn" id="tasks-pane-max" aria-expanded="false" aria-controls="tasks-pane" aria-label="Maximize the tasks pane">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path></svg>
@@ -671,11 +672,10 @@
         </nav>
       </div>
       <section id="needs-you" class="needs-you-strip" aria-labelledby="needs-you-h" hidden>
-        <h2 id="needs-you-h" class="needs-you-head">Needs you</h2>
+        <h2 id="needs-you-h" class="needs-you-head" tabindex="-1">Needs you</h2>
         <ol class="needs-you-list" id="needs-you-list"></ol>
         <div id="needs-you-fold"></div>
       </section>
-      <p class="visually-hidden" id="needs-you-status" role="status"></p>
       <section id="approvals-panel" class="approvals-panel" aria-labelledby="approvals-h" hidden>
         <div class="card-head panel-head">
           <h2 id="approvals-h">Waiting for your approval</h2>
@@ -4713,6 +4713,7 @@
   </dialog>
 
   <p class="visually-hidden" id="undo-status" role="status"></p>
+  <p class="visually-hidden" id="needs-you-status" role="status"></p>
   <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

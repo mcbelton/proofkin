@@ -192,9 +192,11 @@ async function pageCases() {
   assert.ok($("#tasks-card-body").contains($("#task-list")));
 
   // Every control is a button that says what it controls and whether that's open, with a
-  // name; the borders are separators a keyboard reaches, with their size.
+  // name; the borders are separators a keyboard reaches, with their size. (The tasks pane's
+  // head also has the count of what needs you, which expands the pane: it shows only while the
+  // pane is collapsed.)
   const buttons = [...document.querySelectorAll(".pane-head button"), $("#main-max"), $("#composer-toggle"), ...cardToggles];
-  assert.equal(buttons.length, 6 + cardToggles.length);
+  assert.equal(buttons.length, 7 + cardToggles.length);
   for (const b of buttons) {
     const what = b.id;
     assert.equal(b.localName, "button", what);

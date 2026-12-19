@@ -1,5 +1,6 @@
 // Cases for the Needs you strip (ui/app/27-needs-you.js, #2619), run by tests/ui.rs one section
-// at a time in node: the strip, the approvals panel and the Inbox panel load from ui/index.html
+// at a time in node: the tasks pane, with the strip, the approvals panel and the Inbox panel, and
+// the strip's status line load from ui/index.html
 // on the small fake page of tests/fake-page.cjs, with app.js's own functions
 // (tests/app-loader.cjs), ui/layout.js and ui/inbox.js. Each prints "ok: <section>".
 // - `items`: what the strip lists: approvals waiting for you, merge holds, merges left to you or
@@ -12,7 +13,21 @@
 //   the Needs you chip only and no dismiss; past five the rest fold under "N more"; its status
 //   line says what entered and left it; a row stays until it is resolved, and the strip hides
 //   with the last; each row's button goes to its step, approval or request, a request shown and
-//   selected though it waited for "N new – show" or the filters hid it.
+//   selected though it waited for "N new – show" or the filters hid it;
+// - `announce` (#3142): after a reload, nothing is said until tasks, approvals and the Inbox are
+//   read, so 116 requests read after the tasks aren't announced; one new sign-off is; an
+//   announcement names at most three items, then "and N more", for what enters and what leaves;
+// - `unread` (#3142): with the Inbox unreadable at load, the tasks' first draw sets the baseline,
+//   and the Inbox's requests read later join it unsaid;
+// - `unavailable` (#3142): on an agent with no Inbox, the first draw once the tasks are read sets
+//   the baseline unsaid, and what enters after it is said;
+// - `paused` (#3142): with live updates paused before the first state, the tasks held for Resume
+//   join the baseline unsaid once drawn, and what enters after them is said;
+// - `runs` (#3142): with the Inbox read but its handlers' runs not, the sign-offs and drafts the
+//   runs bring join the baseline unsaid once read, and a new one after them is said;
+// - `collapsed`: with the tasks pane collapsed, the status line, outside the panes, still says
+//   what entered and left the strip, and the pane's head shows how many need you, a button that
+//   expands the pane at the strip (#3142).
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -25,10 +40,8 @@ const ui = path.join(__dirname, "..", "ui");
 const read = (file) => fs.readFileSync(path.join(ui, file), "utf8");
 const index = read("index.html");
 
-mount(index, "section", 'id="needs-you"');
+mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
 mount(index, "p", 'class="visually-hidden" id="needs-you-status"');
-mount(index, "section", 'id="approvals-panel"');
-mount(index, "section", 'id="inbox-panel"');
 
 const sandbox = Object.assign(loadApp({}, statement("const state"), statement("const dayWords")), {
   document, Node, HTMLElement: Element, console,
@@ -178,6 +191,8 @@ const sections = {
       run("renderNeedsYou()");
     };
     assert.ok(strip.hidden, "hidden until something waits on you");
+    // The Inbox has been read, with nothing waiting: this draw sets what the strip had.
+    run("inboxState").info = { on: true, requests: [] };
     draw(tasks, []);
     assert.ok(!strip.hidden);
     assert.equal(words($("#needs-you-h")), "4 need you");
@@ -261,6 +276,225 @@ const sections = {
     assert.match(status.textContent, /^No longer needs you: /);
     assert.ok(!status.closest("[hidden]"), "the status line is outside the hidden strip, so it is heard");
   },
+
+  async announce() {
+    const status = $("#needs-you-status");
+    const answers = {};
+    // The approvals' cards' note boxes (ui/md-preview.js) aren't what is tested here.
+    sandbox.mdPreview = { attach: (note) => ({ box: note }) };
+    sandbox.api = async (url) => {
+      if (!(url in answers)) throw new Error(`unexpected request ${url}`);
+      return answers[url];
+    };
+    // A reload: the tasks and approvals are read first, the Inbox not yet. Nothing is said.
+    run("state").tasks = [tasks[0]];
+    run("state").approvals = [];
+    run("renderNeedsYou()");
+    assert.equal(words($("#needs-you-h")), "1 needs you");
+    assert.equal(status.textContent, "", "nothing is said before the Inbox is read");
+    // The Inbox is read after the tasks: its 116 requests waited already, so none is said.
+    const waiting = Array.from({ length: 116 }, (_, i) => ({
+      id: `w${i}`, state: "waiting", ask: "review_request", headline: `Review ${i}`, asked_ms: 1000 + i,
+    }));
+    Object.assign(answers, {
+      "/api/inbox": { on: true, requests: waiting },
+      "/api/inbox/runs": { runs: [] },
+      "/api/inbox/follows": { follows: [] },
+    });
+    await run("loadInbox({ live: true })");
+    assert.equal(words($("#needs-you-h")), "117 need you");
+    assert.equal(status.textContent, "", "what waited when the page loaded isn't announced");
+    // One new sign-off is said alone.
+    const signOff = { id: 50, from: "ada", title: "Sign off plan 21", text: "", plan_signoff: true, asked_ms: 5000 };
+    run("state").approvals = [signOff];
+    run("renderApprovals()");
+    assert.equal(status.textContent, "Needs you now: Sign off plan 21.");
+    // Ten arriving together: three named, the rest counted.
+    const ten = Array.from({ length: 10 }, (_, i) => ({
+      id: 60 + i, from: "bob", title: `Approve ${i}`, text: "", asked_ms: 6000 + i,
+    }));
+    run("state").approvals = [signOff, ...ten];
+    run("renderApprovals()");
+    assert.equal(status.textContent, "Needs you now: Approve 0; Approve 1; Approve 2; and 7 more.");
+    // The same for what leaves.
+    run("state").approvals = [];
+    run("renderApprovals()");
+    assert.equal(status.textContent, "No longer needs you: Sign off plan 21; Approve 0; Approve 1; and 8 more.");
+    // Four entering and four leaving at once: each names three and counts one.
+    run("state").approvals = ten.slice(0, 4);
+    run("renderApprovals()");
+    run("state").approvals = ten.slice(4, 8);
+    run("renderApprovals()");
+    assert.equal(status.textContent,
+      "Needs you now: Approve 4; Approve 5; Approve 6; and 1 more. No longer needs you: Approve 0; Approve 1; Approve 2; and 1 more.");
+  },
+
+  async unread() {
+    const status = $("#needs-you-status");
+    let inboxFails = true;
+    const waiting = Array.from({ length: 4 }, (_, i) => ({
+      id: `w${i}`, state: "waiting", ask: "mention", headline: `Mention ${i}`, asked_ms: 1000 + i,
+    }));
+    sandbox.api = async (url) => {
+      if (inboxFails) throw Object.assign(new Error("agent busy"), { status: 500 });
+      if (url === "/api/inbox") return { on: true, requests: waiting };
+      if (url === "/api/inbox/runs") return { runs: [] };
+      return { follows: [] };
+    };
+    // Before GET /api/state, nothing is read: no baseline, though the Inbox failed.
+    await run("loadInbox({ live: true })");
+    assert.equal(status.textContent, "");
+    // The tasks and approvals read while the Inbox can't be: that draw sets the baseline.
+    run("state").tasks = [tasks[0]];
+    run("state").approvals = [];
+    run("renderNeedsYou()");
+    assert.equal(status.textContent, "", "the first draw with everything readable read says nothing");
+    // From then on, what enters is said...
+    run("state").tasks = [tasks[0], tasks[1]];
+    run("renderNeedsYou()");
+    assert.equal(status.textContent, "Needs you now: Step ship of plan 7.");
+    // ...but the Inbox read at last joins it unsaid: its requests waited already.
+    inboxFails = false;
+    await run("loadInbox({ live: true })");
+    assert.equal(words($("#needs-you-h")), "6 need you");
+    assert.equal(status.textContent, "", "the Inbox's requests read late aren't announced");
+    // And a new request after it is.
+    waiting.push({ id: "w9", state: "waiting", ask: "mention", headline: "Mention 9", asked_ms: 2000 });
+    await run("loadInbox({ live: true })");
+    assert.equal(status.textContent, "Needs you now: Mention 9.");
+  },
+
+  async unavailable() {
+    const status = $("#needs-you-status");
+    sandbox.api = async () => {
+      throw Object.assign(new Error("no Inbox here"), { status: 403 });
+    };
+    // A digital worker's agent has no Inbox: once it says so and the tasks are read, that draw
+    // sets the baseline and says nothing.
+    await run("loadInbox({ live: true })");
+    assert.equal(run("inboxState").available, false);
+    run("state").tasks = [tasks[0]];
+    run("state").approvals = [];
+    run("renderNeedsYou()");
+    assert.equal(status.textContent, "", "the first draw says nothing");
+    run("state").tasks = [tasks[0], tasks[1]];
+    run("renderNeedsYou()");
+    assert.equal(status.textContent, "Needs you now: Step ship of plan 7.");
+  },
+
+  async paused() {
+    const status = $("#needs-you-status");
+    // Tasks' own drawing draws the strip; the rest of it isn't what is tested here.
+    Object.assign(sandbox, { renderTasks: () => run("renderNeedsYou()"), syncAskTurns: () => {} });
+    sandbox.mdPreview = { attach: (note) => ({ box: note }) };
+    run("inboxState").info = { on: true, requests: [] };
+    run("inboxState").runsRead = true;
+    // Live updates paused before GET /api/state answers: as loadState takes it, its tasks wait
+    // for Resume and its approvals are drawn. Nothing is said, and the Inbox read sets nothing.
+    run("setLivePaused(true)");
+    run("liveHold({ part: 'tasks', snapshot: true, tasks: [fixtures.tasks[0], fixtures.tasks[1]], count: 2 })");
+    run("state").approvals = [];
+    run("renderApprovals()");
+    run("renderNeedsYou()");
+    assert.equal(status.textContent, "");
+    // Resumed, the tasks that waited when the page loaded are drawn, not announced.
+    run("setLivePaused(false)");
+    assert.equal(words($("#needs-you-h")), "2 need you");
+    assert.equal(status.textContent, "", "what waited before Resume isn't announced as new");
+    // What enters after it is.
+    run("state").tasks = [tasks[0], tasks[1], tasks[3]];
+    run("renderNeedsYou()");
+    assert.equal(status.textContent, "Needs you now: Task 4.");
+  },
+
+  async runs() {
+    const status = $("#needs-you-status");
+    let runsFail = true;
+    const requests = [{ id: "s1", state: "triaged", headline: "Approve the release", asked_ms: 600 }];
+    const runs = [{ request: "s1", proposals: [{ acted: { status: "asking", at: 1 } }] }];
+    sandbox.api = async (url) => {
+      if (url === "/api/inbox") return { on: true, requests };
+      if (url === "/api/inbox/runs") {
+        if (runsFail) throw Object.assign(new Error("agent busy"), { status: 500 });
+        return { runs };
+      }
+      return { follows: [] };
+    };
+    // The Inbox is read but its handlers' runs aren't: the request's sign-off isn't known yet.
+    run("state").tasks = [tasks[0]];
+    run("state").approvals = [];
+    await run("loadInbox({ live: true })");
+    assert.equal(words($("#needs-you-h")), "1 needs you");
+    assert.equal(status.textContent, "");
+    // The runs read at last: the sign-off waited already, so it joins unsaid.
+    runsFail = false;
+    await run("loadInbox({ live: true })");
+    assert.equal(words($("#needs-you-h")), "2 need you");
+    assert.equal(status.textContent, "", "a sign-off read late with its runs isn't announced");
+    // A practice draft new after it is.
+    requests.push({ id: "s2", state: "triaged", headline: "Draft a reply", asked_ms: 700 });
+    runs.push({ request: "s2", proposals: [{ acted: { status: "practice", at: 2 } }] });
+    await run("loadInbox({ live: true })");
+    assert.equal(status.textContent, "Needs you now: Draft a reply.");
+  },
+
+  collapsed() {
+    const strip = $("#needs-you");
+    const status = $("#needs-you-status");
+    const count = $("#tasks-pane-needs-you");
+    const draw = (t, a) => {
+      run("state").tasks = t;
+      run("state").approvals = a;
+      run("renderNeedsYou()");
+    };
+    // Whether `node` shows and is heard as ui/app.css lays the page out: nothing that holds it
+    // is hidden, and of a collapsed pane only its head shows.
+    const shows = (node) => {
+      for (let n = node; n instanceof Element; n = n.parentNode) {
+        if (n.hasAttribute("hidden")) return false;
+        const pane = n.parentNode;
+        if (pane instanceof Element && pane.hasAttribute("data-collapsed") && pane.matches(".pane") && !n.matches(".pane-head")) return false;
+      }
+      return true;
+    };
+    // The tasks pane collapsed, as ui/layout.js's applyLayout marks it, and its count's button
+    // wired as init() wires it.
+    run(`paneLayout = layoutToggle(paneLayout, "right")`);
+    $("#tasks-pane").setAttribute("data-collapsed", "");
+    count.addEventListener("click", sandbox.needsYouShowPane);
+    assert.ok(count.hidden, "no count while nothing waits on you");
+
+    run("inboxState").info = { on: true, requests: [] };
+    draw(tasks, []);
+    assert.equal(status.textContent, "", "the first draw announces nothing");
+    assert.ok(!shows(strip), "the strip is hidden with the pane's content");
+    assert.ok(count.closest(".pane-head") && shows(count), "the pane's head shows the count");
+    assert.equal(words($("#tasks-pane-needs-you-count")), "4 need you");
+
+    // A new item, the pane still collapsed: its status line says so, and is heard.
+    draw(tasks, [approvals[1]]);
+    assert.equal(status.textContent, "Needs you now: Approve acme/app#7 for bob?.");
+    assert.ok(shows(status), "the status line isn't hidden with the collapsed pane");
+    assert.equal(status.closest(".pane"), null, "it is outside the panes, heard whichever pane's tab shows");
+    assert.equal(status.getAttribute("role"), "status");
+    assert.equal(words($("#tasks-pane-needs-you-count")), "5 need you");
+
+    // The count is a button the keyboard reaches, named by all it says and what it does.
+    assert.equal(count.localName, "button");
+    assert.equal(count.getAttribute("type"), "button");
+    assert.equal(count.getAttribute("tabindex"), null);
+    assert.equal(count.getAttribute("aria-label"), null, "its name is its words");
+    assert.equal(words(count), "5 need you: show them");
+    count.click();
+    assert.ok(!run("paneLayout").right.collapsed, "it expands the pane");
+    assert.equal(sandbox.document.activeElement, $("#needs-you-h"), "the strip's heading is focused");
+    assert.equal($("#needs-you-h").getAttribute("tabindex"), "-1");
+
+    // With the last resolved, the count goes too, and its leaving is said.
+    draw([], []);
+    assert.ok(count.hidden);
+    assert.match(status.textContent, /^No longer needs you: /);
+  },
 };
 
 const section = process.argv[2];
@@ -268,5 +502,7 @@ if (!sections[section]) {
   console.error(`unknown section ${section}: one of ${Object.keys(sections).join(", ")}`);
   process.exit(2);
 }
-sections[section]();
-console.log(`ok: ${section}`);
+Promise.resolve(sections[section]()).then(() => console.log(`ok: ${section}`), (err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -11,7 +11,7 @@
     {
       "id": "LESSONS-REPAIR-REFUSED-REVIEW-READDRESSED-3032",
       "area": "repo-lessons",
-      "claim": "After a lessons repair's review round is refused and its tried marker posted, the next repair assignment, carrying that refusal, addresses the same unchanged review threads again: its model runs, told the earlier refusal, and the round pushes and answers its thread.",
+      "claim": "After a lessons repair's review round is refused, its comment says so but marks no thread as tried (#3188), and the next repair assignment, carrying that refusal, addresses the same unchanged review threads again: its model runs, told the earlier refusal, and the round pushes and answers its thread.",
       "tests": [
         "pull_reviews::lessons_round_after_refused_review_round_addresses_its_threads"
       ]
