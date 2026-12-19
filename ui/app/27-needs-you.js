@@ -204,13 +204,16 @@ function needsYouChanges(before, now) {
 }
 
 /** What the page has read of what the strip lists (#3142): `state`, the tasks and approvals
- * (GET /api/state brings both); `inbox`, the Inbox, or that this profile has none; `settled`,
- * the Inbox read or failed to be. */
+ * (GET /api/state brings both; tasks whose state live updates' pause holds for Resume aren't
+ * read yet); `inbox`, the Inbox with its handlers' runs (their sign-offs and drafts), or that
+ * this profile has none; `settled`, the Inbox answered or failed to. */
 function needsYouRead() {
-  const tasks = Array.isArray(state.approvals);
+  const held = typeof live === "function" && live().held.some((op) => op.part === "tasks" && op.snapshot);
+  const tasks = Array.isArray(state.approvals) && !held;
   if (typeof inboxState !== "object" || !inboxState) return { state: tasks, inbox: true, settled: true };
-  const inbox = inboxState.available === false || inboxState.info != null;
-  return { state: tasks, inbox, settled: inbox || Boolean(inboxState.error) };
+  const answered = inboxState.info != null;
+  const inbox = inboxState.available === false || (answered && Boolean(inboxState.runsRead));
+  return { state: tasks, inbox, settled: inbox || answered || Boolean(inboxState.error) };
 }
 
 /** The collapsed tasks pane head's count (#tasks-pane-needs-you, wired by init()): expands the
@@ -227,7 +230,8 @@ function needsYouShowPane() {
  * while nothing waits on the owner, and the tasks pane head's count of it (shown while the pane
  * is collapsed). Its status line, outside the panes, says what entered or left it once the first
  * draw with tasks, approvals and the Inbox read has set what it had (#3142): that draw says
- * nothing. An Inbox that couldn't be read then joins it unsaid once it is. A button that had
+ * nothing, and waits for Resume while live updates' pause holds the tasks. An Inbox, or its
+ * handlers' runs, that couldn't be read then join it unsaid once they are. A button that had
  * focus keeps it when the strip is drawn again. */
 function renderNeedsYou() {
   const strip = $("#needs-you");

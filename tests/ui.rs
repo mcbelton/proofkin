@@ -18903,6 +18903,22 @@ fn the_needs_you_status_takes_its_baseline_when_there_is_no_inbox() {
     needs_you_cases("unavailable");
 }
 
+/// With live updates paused before GET /api/state answers, the Needs you strip takes what it
+/// had once Resume draws the tasks that waited, so they aren't announced as new; what enters
+/// after it is (#3142).
+#[test]
+fn the_needs_you_status_does_not_announce_tasks_held_by_pause_before_the_first_state() {
+    needs_you_cases("paused");
+}
+
+/// When GET /api/inbox answers but GET /api/inbox/runs fails, the sign-offs and drafts the runs
+/// bring join the Needs you strip unsaid once they are read; only one new after them is
+/// announced (#3142).
+#[test]
+fn the_needs_you_status_adds_inbox_runs_read_late_without_announcing_them() {
+    needs_you_cases("runs");
+}
+
 /// With the tasks pane collapsed, the Needs you strip's status line, a live region outside the
 /// panes, still says what entered the strip, and the pane's head shows how many need you: a
 /// button named by its words that expands the pane and focuses the strip (#3142).

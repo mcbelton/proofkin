@@ -21,6 +21,10 @@
 //   and the Inbox's requests read later join it unsaid;
 // - `unavailable` (#3142): on an agent with no Inbox, the first draw once the tasks are read sets
 //   the baseline unsaid, and what enters after it is said;
+// - `paused` (#3142): with live updates paused before the first state, the tasks held for Resume
+//   join the baseline unsaid once drawn, and what enters after them is said;
+// - `runs` (#3142): with the Inbox read but its handlers' runs not, the sign-offs and drafts the
+//   runs bring join the baseline unsaid once read, and a new one after them is said;
 // - `collapsed`: with the tasks pane collapsed, the status line, outside the panes, still says
 //   what entered and left the strip, and the pane's head shows how many need you, a button that
 //   expands the pane at the strip (#3142).
@@ -376,6 +380,62 @@ const sections = {
     run("state").tasks = [tasks[0], tasks[1]];
     run("renderNeedsYou()");
     assert.equal(status.textContent, "Needs you now: Step ship of plan 7.");
+  },
+
+  async paused() {
+    const status = $("#needs-you-status");
+    // Tasks' own drawing draws the strip; the rest of it isn't what is tested here.
+    Object.assign(sandbox, { renderTasks: () => run("renderNeedsYou()"), syncAskTurns: () => {} });
+    sandbox.mdPreview = { attach: (note) => ({ box: note }) };
+    run("inboxState").info = { on: true, requests: [] };
+    run("inboxState").runsRead = true;
+    // Live updates paused before GET /api/state answers: as loadState takes it, its tasks wait
+    // for Resume and its approvals are drawn. Nothing is said, and the Inbox read sets nothing.
+    run("setLivePaused(true)");
+    run("liveHold({ part: 'tasks', snapshot: true, tasks: [fixtures.tasks[0], fixtures.tasks[1]], count: 2 })");
+    run("state").approvals = [];
+    run("renderApprovals()");
+    run("renderNeedsYou()");
+    assert.equal(status.textContent, "");
+    // Resumed, the tasks that waited when the page loaded are drawn, not announced.
+    run("setLivePaused(false)");
+    assert.equal(words($("#needs-you-h")), "2 need you");
+    assert.equal(status.textContent, "", "what waited before Resume isn't announced as new");
+    // What enters after it is.
+    run("state").tasks = [tasks[0], tasks[1], tasks[3]];
+    run("renderNeedsYou()");
+    assert.equal(status.textContent, "Needs you now: Task 4.");
+  },
+
+  async runs() {
+    const status = $("#needs-you-status");
+    let runsFail = true;
+    const requests = [{ id: "s1", state: "triaged", headline: "Approve the release", asked_ms: 600 }];
+    const runs = [{ request: "s1", proposals: [{ acted: { status: "asking", at: 1 } }] }];
+    sandbox.api = async (url) => {
+      if (url === "/api/inbox") return { on: true, requests };
+      if (url === "/api/inbox/runs") {
+        if (runsFail) throw Object.assign(new Error("agent busy"), { status: 500 });
+        return { runs };
+      }
+      return { follows: [] };
+    };
+    // The Inbox is read but its handlers' runs aren't: the request's sign-off isn't known yet.
+    run("state").tasks = [tasks[0]];
+    run("state").approvals = [];
+    await run("loadInbox({ live: true })");
+    assert.equal(words($("#needs-you-h")), "1 needs you");
+    assert.equal(status.textContent, "");
+    // The runs read at last: the sign-off waited already, so it joins unsaid.
+    runsFail = false;
+    await run("loadInbox({ live: true })");
+    assert.equal(words($("#needs-you-h")), "2 need you");
+    assert.equal(status.textContent, "", "a sign-off read late with its runs isn't announced");
+    // A practice draft new after it is.
+    requests.push({ id: "s2", state: "triaged", headline: "Draft a reply", asked_ms: 700 });
+    runs.push({ request: "s2", proposals: [{ acted: { status: "practice", at: 2 } }] });
+    await run("loadInbox({ live: true })");
+    assert.equal(status.textContent, "Needs you now: Draft a reply.");
   },
 
   collapsed() {
