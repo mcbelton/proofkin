@@ -17010,12 +17010,9 @@ async fn with_work_off_no_step_goes_to_an_agent_on_the_boss_machine() {
 #[tokio::test]
 async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_can_start_it() {
     use proofkin::agent::MAX_CONCURRENT_TASKS;
-    const STARTED: Duration = Duration::from_secs(20);
-    const CONNECTED: Duration = Duration::from_secs(10);
-    const FILLED: Duration = Duration::from_secs(10);
-    const QUEUED: Duration = Duration::from_secs(10);
-    // The step moves once it waited SHIFT_LOOK (5 s) at far, at the run's next look.
-    const MOVED: Duration = Duration::from_secs(25);
+    // Each of the five waits gets a fifth of the shared budget (60 s by default), so a slow
+    // runner isn't a failure but a missed wait still fails well inside nextest's 5 minutes.
+    let deadline = wait() / 5;
     let own = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     let no_floors = |home: &Path, name: &str| {
@@ -17040,7 +17037,7 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
     mutual(&mut here, &mut boss);
     let started = within(
         "the boss, far and here to start and connect",
-        STARTED,
+        deadline,
         async {
             let (boss, be) = boss.start().await;
             let (far, fe) = far
@@ -17058,7 +17055,7 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
     let (boss, _be, far, _fe, here, _he) = started.unwrap_or_else(|missed| panic!("{missed}"));
     until_within(
         "the boss to have far and here as peers",
-        CONNECTED,
+        deadline,
         || boss.peers().len() == 2,
         || peer_loads(&boss),
     )
@@ -17075,7 +17072,7 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
     let here_busy = fill(&here);
     until_within(
         "far and here to report their machines without floors and every slot taken",
-        FILLED,
+        deadline,
         || {
             let peers = boss.peers();
             peers.len() == 2
@@ -17109,7 +17106,7 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
         }
     });
     let mut seen = Vec::new();
-    let queued = within("the step to wait for a free slot on far", QUEUED, async {
+    let queued = within("the step to wait for a free slot on far", deadline, async {
         while let Some(card) = cards.recv().await {
             let queued = card.0 == "far" && card.1.starts_with("waiting for a free slot on far");
             seen.push(card);
@@ -17128,7 +17125,7 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
     drop(here_busy);
     let ended = within(
         "the step to move from far to here, the boss's machine, and end there",
-        MOVED,
+        deadline,
         run,
     )
     .await;
