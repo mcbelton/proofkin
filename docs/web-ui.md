@@ -1066,7 +1066,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the UI answers at, GitHub sign-in), **Tools and MCP servers** (with Connect other agents)
   and **Data and retention**. Each section links to its own address, such as
   `#settings/github` or `#settings/workiq`, which you can bookmark or share with your other
-  tabs. The cards this README names (the GitHub card, the Tracker card, the Work IQ card,
+  tabs. The cards this page names (the GitHub card, the Tracker card, the Work IQ card,
   the Stand-in card and the others) are now in these sections. They keep their controls and
   dialogs, which save through the same API as before. Each setting shows its name, its
   current value and a line on what it does. **Search settings** filters them by name or by

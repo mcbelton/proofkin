@@ -222,7 +222,7 @@ See [Internet P2P](internet-p2p.md) for how peers find each other, [Web UI](web-
 its profile's work folders, and `proofkin doctor` says what a bad place for them costs on your
 OS and how to fix it ([what doctor says](doctor-work-folders.md)); `proofkin setup
 work-drive --profile <name>` moves them where builds run fast ([work drive](work-drive.md)).
-Building from source is described in the rest of this README.
+Building from source is described in the [development guide](develop.md).
 
 > **Renamed from p2pagents.** The program is now `proofkin`, and the repository moved from
 > `mcbelton/p2pagents` to `mcbelton/proofkin` (old links, clones and installers are
