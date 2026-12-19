@@ -4124,10 +4124,11 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 .await;
             queue_other(&profile, 9, "third");
             unqueue_others(&profile, &["first"]);
+            // It steps aside while its agent merges main in, and says so (#3041).
             run.queue_says(
                 "1st in the merge queue for acme/app: waiting for its agent to merge main in, and \
-                 for CI on the merge; it keeps its place. GitHub's Ready to merge isn't enough: \
-                 main moved since its CI ran",
+                 for CI on the merge; it lets #9 go ahead of it, and gets its place back once \
+                 ready again. GitHub's Ready to merge isn't enough: main moved since its CI ran",
             )
             .await;
             assert_eq!(
@@ -4465,11 +4466,14 @@ fn a_pull_request_whose_agent_runs_an_older_release_gets_main_merged_in_through_
     );
 }
 
+/// Issue #3041: GitHub refuses to merge main in for a conflict. The pull request steps aside
+/// while its step's conflict round merges main in, and the next one is first meanwhile; once
+/// ready on the merge, it has its place back and merges before it.
 #[test]
-fn an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_round_and_the_next_one_goes_on()
+fn an_update_github_refuses_for_a_conflict_steps_aside_for_the_conflict_round_and_gets_its_place_back()
  {
     with_fake_gh(
-        "an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_round_and_the_next_one_goes_on",
+        "an_update_github_refuses_for_a_conflict_steps_aside_for_the_conflict_round_and_gets_its_place_back",
         async |gh| {
             let mut f = Fixture::with_worker_version(gh, Mode::Off, "0.50.0").await;
             // GitHub refuses to merge main in for a conflict.
@@ -4482,18 +4486,27 @@ fn an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_rou
                 .await;
             queue_other(&profile, 9, "third");
             unqueue_others(&profile, &["first"]);
-            // It steps aside, and the next one goes on.
-            wait_for("the pull request to leave the queue", || {
-                queued(&profile) == [9]
+            // It steps aside once GitHub refused, keeping its place, and the next one goes on.
+            wait_for("GitHub's refusal", || {
+                !f.calls("BossUpdateBranch").is_empty()
             })
+            .await;
+            wait_for("the pull request to step aside", || {
+                place_of(&profile, "third").as_deref()
+                    == Some("1st in the merge queue for acme/app")
+            })
+            .await;
+            assert_eq!(queued(&profile), [7, 9], "it keeps its place");
+            run.queue_says(
+                "1st in the merge queue for acme/app: waiting for its agent to resolve its \
+                 conflict with main, and for CI on the merge; GitHub couldn't merge main in; it \
+                 lets #9 go ahead of it, and gets its place back once ready again. GitHub's Ready \
+                 to merge isn't enough: main moved since its CI ran",
+            )
             .await;
             assert_eq!(
                 f.calls("BossUpdateBranch"),
                 [json!({"head": f.signed, "base": main, "conflict": true})]
-            );
-            assert_eq!(
-                place_of(&profile, "third").as_deref(),
-                Some("1st in the merge queue for acme/app")
             );
             assert!(f.calls("MergeAttempt").is_empty());
             // The step's conflict round merges main in and pushes.
@@ -4503,17 +4516,13 @@ fn an_update_github_refuses_for_a_conflict_leaves_the_queue_for_the_conflict_rou
                 bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &merged]),
                 format!("{} {main}", f.signed)
             );
-            // Ready again: at the end of the queue, after the one that went on.
-            run.queue_says("2nd in the merge queue for acme/app, after #9")
-                .await;
-            assert!(f.calls("MergeAttempt").is_empty());
-            unqueue_others(&profile, &["third"]);
+            // Ready again: its place is back, before the one that went on meanwhile.
             assert!(
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": merged})]);
             assert_eq!(f.calls("BossUpdateBranch").len(), 1);
-            assert!(queued(&profile).is_empty());
+            assert_eq!(queued(&profile), [9]);
             f.shutdown().await;
         },
     );
@@ -5056,8 +5065,16 @@ fn a_failing_batch_splits_so_the_others_merge_and_the_one_breaking_it_leaves_for
                 queued(&profile).is_empty()
             })
             .await;
+            // It leaves under suspicion, for its CI-fix round: the queue names it as the one
+            // that broke batch 1 (#3041), and so does its card.
+            let queues = merge_queue::read_all(&profile.merge_queue_path());
+            let broke = queues.broke.last().expect("named");
+            assert_eq!((broke.number, broke.n, broke.train), (7, 1, false));
+            let named = "it broke batch proofkin/queue/1 for acme/app: it left the merge queue for \
+                         its CI-fix round, and joins it again at the end once ready";
+            run.queue_says(named).await;
             wait_for("the CI fix's push", || f.head() != merge).await;
-            assert_eq!(run.queue_shown(), None);
+            assert_eq!(run.queue_shown().as_deref(), Some(named));
             assert_eq!(
                 f.calls("MergeAttempt").len(),
                 2,

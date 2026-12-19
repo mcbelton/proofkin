@@ -12,6 +12,14 @@
 //! find the pull request that breaks it. A pull request takes its turn alone, as before,
 //! when there is no other to test it with, or while CI doesn't run on batch branches (see
 //! [`Trigger`]).
+//!
+//! A queued pull request that waits for anything but CI on its head, such as its agent
+//! merging the base branch in and resolving the conflict that brought, steps aside (#3041):
+//! the next ones take their turns, and it gets its place back once it is ready again (see
+//! [`Waits`]). One whose CI runs on its head after its base branch was merged in keeps its
+//! place, and the next ready ones are tested on top of it in a train: a [`Batch`] whose first
+//! member is that pull request at the head CI runs on. The train merges once CI passed on it,
+//! and its first member passed its own CI at that head and was found ready there.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,6 +42,23 @@ pub const TRIGGER_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// How long the others wait for a plan that checks a repository's workflow triggers.
 const CHECKING_FOR: Duration = Duration::from_secs(2 * 60);
+
+/// How long the queues keep the pull request found to break a batch or train (see [`Broke`]).
+const BROKE_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// What a queued pull request waits for besides its turn (#3041), as its plan last saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Waits {
+    /// Its base branch merged in, by its agent, which may resolve a conflict in a round, or by
+    /// its repository's host. It steps aside meanwhile.
+    Update,
+    /// CI on its head, after its base branch was merged in. It keeps its place, and the next
+    /// ready ones may be tested on top of it in a train.
+    Ci,
+    /// Something else, such as a round of its agent's: it steps aside meanwhile.
+    Other,
+}
 
 /// A ready pull request waiting for its turn to merge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,10 +83,17 @@ pub struct Entry {
     /// itself, as with a batch size of 1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone: bool,
+    /// It is alone only for the turn it took alone (see [`Turn::Alone`]): once that turn
+    /// passes to one before it, it may be tested with others again (#3041).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone_turn: bool,
     /// Held while its repository's main is failing (#1879): it keeps its place, and the pull
     /// requests after it take their turns, until it is released.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// What it waits for besides its turn, if anything (#3041); see [`Waits`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<Waits>,
 }
 
 impl Entry {
@@ -78,7 +110,9 @@ impl Entry {
             head: None,
             branch: None,
             alone: false,
+            alone_turn: false,
             held: false,
+            waits: None,
         }
     }
 
@@ -99,8 +133,19 @@ impl Entry {
         self.run == run && self.step == step
     }
 
+    /// Whether it is in line for its turn: not held while main is failing (#1879), nor
+    /// stepped aside while it waits for anything but CI on its head (#3041). The others go
+    /// before those that aren't.
+    pub fn in_line(&self) -> bool {
+        !self.held && !matches!(self.waits, Some(Waits::Update | Waits::Other))
+    }
+
+    fn has_head(&self) -> bool {
+        self.head.is_some() && self.branch.is_some()
+    }
+
     fn batchable(&self) -> bool {
-        self.head.is_some() && self.branch.is_some() && !self.alone
+        self.has_head() && !self.alone && self.waits.is_none()
     }
 
     fn member(&self) -> Member {
@@ -164,6 +209,14 @@ pub struct Batch {
     /// since the Unix epoch).
     pub since: u64,
     pub seen: u64,
+    /// It is a train (#3041): its first member is the queue's first, whose CI runs on its head
+    /// after its base branch was merged in, tested at that head. The train merges once CI
+    /// passed on it and its first member is ready at that head.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub train: bool,
+    /// CI passed on the train: it waits for its first member's CI to pass too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed: bool,
 }
 
 impl Batch {
@@ -249,6 +302,30 @@ pub struct Split {
     /// Their plan runs and steps, in queue order.
     pub suspects: Vec<(String, String)>,
     pub size: usize,
+    /// The batch that failed: its number, and whether it was a train (#3041).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub n: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub train: bool,
+}
+
+/// The pull request found to break a batch or train that failed CI (#3041): a suspect of its
+/// [`Split`] that failed its own CI and left the queue for its agent to fix it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Broke {
+    pub repo: String,
+    pub slug: String,
+    /// The batch that failed, and whether it was a train.
+    pub n: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub train: bool,
+    /// The pull request, and its plan run and step.
+    pub number: u64,
+    pub url: String,
+    pub run: String,
+    pub step: String,
+    /// When it was found (milliseconds since the Unix epoch).
+    pub at: u64,
 }
 
 /// What a plan found about whether CI runs on a repository's batch branches (see
@@ -279,6 +356,9 @@ pub struct Queues {
     pub splits: Vec<Split>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checked: Vec<Checked>,
+    /// The pull requests found to break batches lately, newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broke: Vec<Broke>,
     /// How many batches the profile's plans made: the next one's number follows.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub batches_made: u64,
@@ -304,7 +384,7 @@ pub enum Trigger {
 /// What a queued pull request does now (see [`turn`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Turn {
-    /// It waits: another goes first, or a batch it isn't in is tested.
+    /// It waits: another goes first, a batch it isn't in is tested, or it stepped aside.
     Wait,
     /// It is first, with none to test it with: it goes alone, and stays alone.
     Alone,
@@ -439,12 +519,13 @@ pub fn is_first(entries: &[Entry], run: &str, step: &str) -> bool {
 }
 
 /// The step's place in its repository's queue, in words: "2nd in the merge queue for
-/// acme/app, after #5". Held pull requests ahead of it don't count: it goes before them.
+/// acme/app, after #5". Pull requests ahead of it that are held or stepped aside don't count:
+/// it goes before them (see [`Entry::in_line`]).
 pub fn place(entries: &[Entry], run: &str, step: &str) -> Option<String> {
     let me = entries.iter().find(|entry| entry.is(run, step))?;
     let queue: Vec<&Entry> = entries
         .iter()
-        .filter(|e| e.repo == me.repo && (!e.held || e.is(run, step)))
+        .filter(|e| e.repo == me.repo && (e.in_line() || e.is(run, step)))
         .collect();
     let index = queue.iter().position(|entry| entry.is(run, step))?;
     let mut text = format!("{} in the merge queue for {}", ordinal(index + 1), me.slug);
@@ -467,36 +548,120 @@ pub fn places_for_run(path: &Path, run: &str) -> Vec<(String, String)> {
 }
 
 /// The step's batch in words, as its card shows it: "in batch 2 of 3 with #1159 and #1170
-/// · CI on the batch, 4 min so far".
+/// · CI on the batch, 4 min so far". A train's in [`train_words`].
 pub fn batch_words(batch: &Batch, run: &str, step: &str, now: u64) -> Option<String> {
+    if batch.train {
+        return train_words(batch, run, step, "waiting for CI on its head", now);
+    }
     let index = batch
         .members
         .iter()
         .position(|member| member.is(run, step))?;
-    let others: Vec<String> = batch
+    let others: Vec<&Member> = batch
         .members
         .iter()
         .filter(|member| !member.is(run, step))
-        .map(|member| format!("#{}", member.number))
         .collect();
-    let with = match others.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => String::new(),
-    };
     let doing = match batch.stage {
         Stage::Building => "the boss is building the batch".to_owned(),
-        Stage::Testing => match now.saturating_sub(batch.since) / 60_000 {
-            0 => "CI on the batch, under a minute so far".to_owned(),
-            minutes => format!("CI on the batch, {minutes} min so far"),
-        },
+        Stage::Testing => ci_so_far("batch", batch, now),
         Stage::Merging => "CI passed on the batch; the boss merges it in order".to_owned(),
     };
     Some(format!(
-        "in batch {} of {} with {with} · {doing}",
+        "in batch {} of {} with {} · {doing}",
         index + 1,
-        batch.members.len()
+        batch.members.len(),
+        numbers(&others)
     ))
+}
+
+/// The step's train in words (#3041), as its card shows it: its branch, its place in it, and
+/// what it waits for, such as "in train proofkin/queue/4 for acme/app, 2nd of 3, on top of #5:
+/// waiting for CI on the train, 4 min so far, and for #5's own CI; then it merges right after
+/// #5 with no CI run of its own". `own` is what the train's first waits for itself, such as
+/// "waiting for CI on its head".
+pub fn train_words(batch: &Batch, run: &str, step: &str, own: &str, now: u64) -> Option<String> {
+    let index = batch
+        .members
+        .iter()
+        .position(|member| member.is(run, step))?;
+    let place = format!(
+        "in train {} for {}, {} of {}",
+        batch.branch(),
+        batch.slug,
+        ordinal(index + 1),
+        batch.members.len()
+    );
+    let first = batch.members.first()?.number;
+    let ci = ci_so_far("train", batch, now);
+    if index == 0 {
+        let doing = match (batch.stage, batch.passed) {
+            (Stage::Building, _) => format!("{own}; the boss is building the train"),
+            (Stage::Testing, false) => format!("{own}; {ci}"),
+            (Stage::Testing, true) => format!("{own}; CI passed on the train"),
+            (Stage::Merging, _) => {
+                "CI passed on it and on the train; the boss merges them in order".to_owned()
+            }
+        };
+        let after: Vec<&Member> = batch.members.iter().skip(1).collect();
+        return Some(if after.is_empty() {
+            format!("{place}: {doing}")
+        } else {
+            format!(
+                "{place}, with {} tested on top of it: {doing}",
+                numbers(&after)
+            )
+        });
+    }
+    let before: Vec<&Member> = batch.members.iter().take(index).collect();
+    let then = format!(
+        "then it merges right after #{} with no CI run of its own",
+        batch.members[index - 1].number
+    );
+    let doing = match (batch.stage, batch.passed) {
+        (Stage::Building, _) => "the boss is building the train".to_owned(),
+        (Stage::Testing, false) => format!("waiting for {ci}, and for #{first}'s own CI; {then}"),
+        (Stage::Testing, true) => {
+            format!("CI passed on the train; waiting for #{first}'s own CI, {then}")
+        }
+        (Stage::Merging, _) => {
+            format!("CI passed on the train and on #{first}; the boss merges it in order")
+        }
+    };
+    Some(format!("{place}, on top of {}: {doing}", numbers(&before)))
+}
+
+/// How long CI has run on the batch or train (`what`): "CI on the batch, 4 min so far".
+fn ci_so_far(what: &str, batch: &Batch, now: u64) -> String {
+    match now.saturating_sub(batch.since) / 60_000 {
+        0 => format!("CI on the {what}, under a minute so far"),
+        minutes => format!("CI on the {what}, {minutes} min so far"),
+    }
+}
+
+/// What the card of the pull request found to break a batch or train says (#3041): "it broke
+/// train proofkin/queue/4 for acme/app: it left the merge queue for its CI-fix round, and joins
+/// it again at the end once ready".
+pub fn broke_words(broke: &Broke) -> String {
+    let what = if broke.train { "train" } else { "batch" };
+    format!(
+        "it broke {what} {BATCH_BRANCHES}{} for {}: it left the merge queue for its CI-fix \
+         round, and joins it again at the end once ready",
+        broke.n, broke.slug
+    )
+}
+
+/// The members' numbers in words: "#5, #9 and #7".
+fn numbers(members: &[&Member]) -> String {
+    let numbers: Vec<String> = members
+        .iter()
+        .map(|member| format!("#{}", member.number))
+        .collect();
+    match numbers.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
 }
 
 /// Whose turn it is in the step's repository (see [`Turn`]), for a batch of up to `size`
@@ -524,9 +689,10 @@ pub fn set_trigger(path: &Path, repo: &str, missing: Option<String>) -> Result<Q
     .map(|(queues, ())| queues)
 }
 
-/// Marks the batch seen and in `stage` (since now, when that changes). `Err` says why it
-/// can't go on: it ended, or a member that didn't merge yet left its queue or has another
-/// head.
+/// Marks the batch seen and in `stage` (since now, when that changes), with what its lead
+/// found: a train's first member at the head CI runs on, and whether CI passed on the train.
+/// `Err` says why it can't go on: it ended, or a member that didn't merge yet left its queue or
+/// has another head, or the first of a train waits for more than CI on its head.
 pub fn keep_batch(
     path: &Path,
     batch: &Batch,
@@ -534,6 +700,20 @@ pub fn keep_batch(
 ) -> Result<std::result::Result<Batch, String>> {
     let now = now_ms();
     update_all(path, |queues| queues.keep_batch(batch, stage, now)).map(|(_, kept)| kept)
+}
+
+/// Whether the first member of the train `batch` is ready at the head the train tested (#3041):
+/// its plan found it ready there, as it joined again at that head, and it waits for nothing
+/// else.
+pub fn train_first_ready(path: &Path, batch: &Batch) -> bool {
+    let Some(first) = batch.members.first().filter(|_| batch.train) else {
+        return false;
+    };
+    read_all(path)
+        .entry(&first.run, &first.step)
+        .is_some_and(|entry| {
+            entry.waits.is_none() && entry.in_line() && entry.head.as_ref() == Some(&first.head)
+        })
 }
 
 /// Records that the batch's `member` merged (or was merged by someone else, see [`Done`]):
@@ -580,8 +760,13 @@ impl Queues {
             .find(|queued| queued.is(&entry.run, &entry.step))
         {
             Some(queued) => {
-                let alone = queued.alone;
+                let (alone, alone_turn) = (queued.alone, queued.alone_turn);
                 *queued = entry;
+                queued.alone_turn = if queued.alone {
+                    queued.alone_turn
+                } else {
+                    alone_turn
+                };
                 queued.alone |= alone;
             }
             None => self.entries.push(entry),
@@ -592,6 +777,67 @@ impl Queues {
     pub fn leave(&mut self, run: &str, steps: &[&str]) {
         self.entries
             .retain(|entry| !(entry.run == run && steps.contains(&entry.step.as_str())));
+    }
+
+    /// Records what the step's pull request waits for besides its turn (see [`Waits`]).
+    pub fn set_waits(&mut self, run: &str, step: &str, waits: Option<Waits>) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.is(run, step)) {
+            entry.waits = waits;
+        }
+    }
+
+    /// The step's pull request lost the turn it took alone to one before it in its queue
+    /// (#3041): unless something else made it go alone, it may be tested with others again,
+    /// such as in a train behind the one that took its place back.
+    pub fn turn_lost(&mut self, run: &str, step: &str) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.is(run, step) && entry.alone_turn)
+        {
+            entry.alone = false;
+            entry.alone_turn = false;
+        }
+    }
+
+    /// Takes the step's pull request out of its queue for its agent to fix its failing CI at
+    /// `now`. One under suspicion of breaking a batch or train that failed is the one that
+    /// breaks it (#3041): the queues name it for a while (see [`Broke`]), and its split ends.
+    pub fn leave_for_fix(&mut self, run: &str, step: &str, now: u64) {
+        if let Some(entry) = self.entry(run, step)
+            && let Some(split) = self.splits.iter().find(|split| {
+                split.repo == entry.repo
+                    && split.suspects.iter().any(|(r, s)| r == run && s == step)
+            })
+        {
+            let broke = Broke {
+                repo: entry.repo.clone(),
+                slug: entry.slug.clone(),
+                n: split.n,
+                train: split.train,
+                number: entry.number,
+                url: entry.url.clone(),
+                run: run.to_owned(),
+                step: step.to_owned(),
+                at: now,
+            };
+            self.broke.retain(|old| old.repo != broke.repo);
+            self.broke.push(broke);
+        }
+        self.leave(run, &[step]);
+    }
+
+    /// The pull request found lately to break a batch or train of `repo` (its queue key).
+    pub fn broke(&self, repo: &str) -> Option<&Broke> {
+        self.broke.iter().rev().find(|broke| broke.repo == repo)
+    }
+
+    /// The batch or train the step's pull request was found lately to break, if it was.
+    pub fn broke_by(&self, run: &str, step: &str) -> Option<&Broke> {
+        self.broke
+            .iter()
+            .rev()
+            .find(|broke| broke.run == run && broke.step == step)
     }
 
     /// Takes the step's pull request out of its queue once it merged. In a split batch, it
@@ -661,8 +907,8 @@ impl Queues {
     }
 
     /// Whether the step's pull request still has its turn alone in its repository's queue
-    /// (#3042): it is queued, no batch is tested there, and only held pull requests are before
-    /// it.
+    /// (#3042): it is queued, no batch is tested there, and only pull requests that are held or
+    /// stepped aside are before it (#3041).
     pub fn has_turn(&self, run: &str, step: &str) -> bool {
         let Some(me) = self.entry(run, step) else {
             return false;
@@ -673,7 +919,7 @@ impl Queues {
                 .iter()
                 .filter(|entry| entry.repo == me.repo)
                 .take_while(|entry| !entry.is(run, step))
-                .all(|entry| entry.held)
+                .all(|entry| !entry.in_line())
     }
 
     /// The batch the step's pull request is in, if it is.
@@ -704,6 +950,7 @@ impl Queues {
         self.entries.retain(|entry| fresh(entry.seen, now));
         self.batches.retain(|batch| fresh(batch.seen, now));
         self.outcomes.retain(|outcome| fresh(outcome.seen, now));
+        self.broke.retain(|broke| within(broke.at, now, BROKE_FOR));
         self.checked.retain(|checked| {
             let holds = if checked.checking {
                 CHECKING_FOR
@@ -725,7 +972,7 @@ impl Queues {
     fn turn(&mut self, run: &str, step: &str, size: usize, now: u64) -> Turn {
         let Some((repo, slug)) = self
             .entry(run, step)
-            .filter(|me| !me.held)
+            .filter(|me| me.in_line())
             .map(|me| (me.repo.clone(), me.slug.clone()))
         else {
             return Turn::Wait;
@@ -742,15 +989,33 @@ impl Queues {
             .iter()
             .find(|split| split.repo == repo)
             .map_or(size, |split| split.size.min(size));
-        // Held pull requests keep their places, and the others go before them (#1879).
-        let members: Vec<Member> = self
+        // Held pull requests keep their places, and the others go before them (#1879); so do
+        // those that stepped aside (#3041).
+        let line: Vec<&Entry> = self
             .entries
             .iter()
-            .filter(|entry| entry.repo == repo && !entry.held)
-            .take_while(|entry| entry.batchable())
-            .take(limit)
-            .map(Entry::member)
+            .filter(|entry| entry.repo == repo && entry.in_line())
             .collect();
+        // While CI runs on the first's head after its base was merged in, the next ready ones
+        // are tested on top of it in a train (#3041). One that goes alone for another reason
+        // than its turn doesn't lead a train.
+        let train = line.first().is_some_and(|first| {
+            first.waits == Some(Waits::Ci) && first.has_head() && (!first.alone || first.alone_turn)
+        });
+        let members: Vec<Member> = if train {
+            line.iter()
+                .take(1)
+                .chain(line.iter().skip(1).take_while(|entry| entry.batchable()))
+                .take(limit)
+                .map(|entry| entry.member())
+                .collect()
+        } else {
+            line.iter()
+                .take_while(|entry| entry.batchable())
+                .take(limit)
+                .map(|entry| entry.member())
+                .collect()
+        };
         if members.len() >= 2 {
             match self.trigger(&repo) {
                 Trigger::Covered => {
@@ -765,6 +1030,8 @@ impl Queues {
                         stage: Stage::Building,
                         since: now,
                         seen: now,
+                        train,
+                        passed: false,
                     };
                     self.batches.push(batch.clone());
                     return Turn::Lead(batch);
@@ -782,13 +1049,17 @@ impl Queues {
                 Trigger::Missing(_) => {}
             }
         }
+        // The first goes alone once it is ready; until then, the others wait behind it.
         match self
             .entries
             .iter_mut()
-            .find(|entry| entry.repo == repo && !entry.held)
+            .find(|entry| entry.repo == repo && entry.in_line())
         {
-            Some(first) if first.is(run, step) => {
-                first.alone = true;
+            Some(first) if first.is(run, step) && first.waits.is_none() => {
+                if !first.alone {
+                    first.alone = true;
+                    first.alone_turn = true;
+                }
                 Turn::Alone
             }
             _ => Turn::Wait,
@@ -805,10 +1076,32 @@ impl Queues {
         let Some(kept) = self.batches.iter_mut().find(|kept| kept.is(batch)) else {
             return Err("it left the merge queue".to_owned());
         };
-        for member in kept.unmerged() {
-            match entries.iter().find(|e| e.is(&member.run, &member.step)) {
+        // What its lead found: a train's first at the head CI runs on, and CI passed on it.
+        if kept.train
+            && let (Some(first), Some(found)) = (kept.members.first_mut(), batch.members.first())
+        {
+            first.head.clone_from(&found.head);
+        }
+        kept.passed |= batch.passed;
+        for (index, member) in kept.members.iter().enumerate().skip(kept.merged) {
+            let entry = entries.iter().find(|e| e.is(&member.run, &member.step));
+            // A train's first is tested at the head CI runs on; it may merge once it is ready
+            // there, and waits for nothing else.
+            let first = kept.train && index == 0;
+            let ci = entry.is_some_and(|entry| entry.waits == Some(Waits::Ci));
+            match entry {
                 Some(entry) if entry.held => {
                     return Err(format!("#{} is held: main is failing", member.number));
+                }
+                Some(_) if first && ci && stage != Stage::Merging => {}
+                Some(_) if first && ci => {
+                    return Err(format!("#{} waits for CI on its head", member.number));
+                }
+                Some(entry) if first && entry.waits.is_some() => {
+                    return Err(format!(
+                        "#{} waits for more than CI on its head",
+                        member.number
+                    ));
                 }
                 Some(entry) if entry.head.as_deref() == Some(member.head.as_str()) => {}
                 Some(_) => return Err(format!("#{} has a new head", member.number)),
@@ -856,6 +1149,8 @@ impl Queues {
                     .map(|member| (member.run.clone(), member.step.clone()))
                     .collect(),
                 size: batch.members.len().div_ceil(2),
+                n: batch.n,
+                train: batch.train,
             });
         }
         for member in &end.alone {
@@ -865,6 +1160,7 @@ impl Queues {
                 .find(|entry| entry.is(&member.run, &member.step))
             {
                 entry.alone = true;
+                entry.alone_turn = false;
             }
         }
     }
@@ -1163,6 +1459,195 @@ mod tests {
         assert_eq!(ended("b"), Ended::Merging);
     }
 
+    fn set_waits(path: &Path, step: &str, waits: Option<Waits>) {
+        update_all(path, |queues| queues.set_waits("r1", step, waits)).unwrap();
+    }
+
+    /// Issue #3041: the first steps aside while its base is merged in, and the next one takes
+    /// its turn; once CI runs on its update, it has its place back, and the one that took its
+    /// turn may be tested with others again.
+    #[test]
+    fn a_pull_request_waiting_for_more_than_ci_steps_aside_and_gets_its_place_back_once_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        join(&path, ready(5, "a")).unwrap();
+        join(&path, ready(9, "b")).unwrap();
+        set_trigger(&path, APP, Some("no trigger".into())).unwrap();
+        assert_eq!(turn(&path, "r1", "a", 4).unwrap().1, Turn::Alone);
+        // Behind main: its agent merges main in, and resolves a conflict.
+        set_waits(&path, "a", Some(Waits::Update));
+        let queues = read_all(&path);
+        assert!(queues.has_turn("r1", "b"), "#5 stepped aside");
+        assert_eq!(
+            place(&queues.entries, "r1", "b").as_deref(),
+            Some("1st in the merge queue for acme/app")
+        );
+        assert_eq!(turn(&path, "r1", "b", 4).unwrap().1, Turn::Alone);
+        assert_eq!(turn(&path, "r1", "a", 4).unwrap().1, Turn::Wait);
+        // CI runs on its merge: its place is back, and #9 lost its turn alone.
+        set_waits(&path, "a", Some(Waits::Ci));
+        let queues = read_all(&path);
+        assert!(!queues.has_turn("r1", "b"));
+        assert_eq!(
+            place(&queues.entries, "r1", "b").as_deref(),
+            Some("2nd in the merge queue for acme/app, after #5")
+        );
+        update_all(&path, |queues| queues.turn_lost("r1", "b")).unwrap();
+        assert!(!read_all(&path).entry("r1", "b").unwrap().alone);
+        assert_eq!(turn(&path, "r1", "b", 4).unwrap().1, Turn::Wait);
+        // Ready at its new head: it goes, still alone.
+        join(&path, ready(5, "a").with_head(&"e".repeat(40), "p2p/a")).unwrap();
+        let (queues, first) = turn(&path, "r1", "a", 4).unwrap();
+        assert_eq!(first, Turn::Alone);
+        assert_eq!(queues.entries[0].waits, None);
+        assert!(queues.entries[0].alone);
+        // One that goes alone for another reason than its turn stays alone.
+        let end = BatchEnd {
+            alone: vec![queues.entries[1].member()],
+            ..BatchEnd::default()
+        };
+        let batch = Batch {
+            repo: APP.into(),
+            slug: "acme/app".into(),
+            n: 0,
+            run: "r1".into(),
+            members: Vec::new(),
+            merged: 0,
+            stage: Stage::Building,
+            since: 0,
+            seen: 0,
+            train: false,
+            passed: false,
+        };
+        end_batch(&path, &batch, &end).unwrap();
+        update_all(&path, |queues| queues.turn_lost("r1", "b")).unwrap();
+        assert!(read_all(&path).entry("r1", "b").unwrap().alone);
+    }
+
+    /// Issue #3041: while CI runs on the first's update, the next ready ones are tested on top
+    /// of it in a train, at the head CI runs on. It merges once its first is ready at that
+    /// head, and stops if its first gets another head or waits for more than CI.
+    #[test]
+    fn the_next_ready_ones_ride_a_train_behind_a_first_whose_ci_runs_on_its_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        for (number, step) in [(5, "a"), (9, "b"), (7, "c")] {
+            join(&path, ready(number, step)).unwrap();
+        }
+        set_trigger(&path, APP, None).unwrap();
+        assert_eq!(turn(&path, "r1", "a", 1).unwrap().1, Turn::Alone);
+        set_waits(&path, "a", Some(Waits::Ci));
+        let mut train = led(&path, "c", 4);
+        assert!(train.train);
+        assert_eq!(numbers(&train), [5, 9, 7]);
+        assert_eq!(turn(&path, "r1", "a", 4).unwrap().1, Turn::InBatch);
+        // Its lead tests #5 at the head CI runs on now.
+        let tested = "f".repeat(40);
+        train.members[0].head.clone_from(&tested);
+        let kept = keep_batch(&path, &train, Stage::Testing).unwrap().unwrap();
+        assert_eq!(kept.members[0].head, tested);
+        train.passed = true;
+        assert!(keep_batch(&path, &train, Stage::Testing).unwrap().is_ok());
+        assert!(read_all(&path).batches[0].passed);
+        assert!(!train_first_ready(&path, &train), "#5's CI still runs");
+        assert_eq!(
+            keep_batch(&path, &train, Stage::Merging).unwrap(),
+            Err("#5 waits for CI on its head".to_owned())
+        );
+        // Ready at the head the train tested: it merges first.
+        join(&path, ready(5, "a").with_head(&tested, "p2p/a")).unwrap();
+        assert!(train_first_ready(&path, &train));
+        assert!(keep_batch(&path, &train, Stage::Merging).unwrap().is_ok());
+        // Ready at another head, or waiting for more than CI: the train stops.
+        join(&path, ready(5, "a").with_head(&"e".repeat(40), "p2p/a")).unwrap();
+        assert!(!train_first_ready(&path, &train));
+        assert_eq!(
+            keep_batch(&path, &train, Stage::Merging).unwrap(),
+            Err("#5 has a new head".to_owned())
+        );
+        set_waits(&path, "a", Some(Waits::Other));
+        assert_eq!(
+            keep_batch(&path, &train, Stage::Testing).unwrap(),
+            Err("#5 waits for more than CI on its head".to_owned())
+        );
+    }
+
+    /// Issue #3041: a train that fails CI is split as a batch is; the pull request that leaves
+    /// for its CI-fix round while under suspicion is named as the one that breaks it, and the
+    /// others are tested together again.
+    #[test]
+    fn a_failing_train_is_split_and_the_pull_request_that_breaks_it_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        for (number, step) in [(5, "a"), (9, "b"), (7, "c"), (3, "d")] {
+            join(&path, ready(number, step)).unwrap();
+        }
+        set_trigger(&path, APP, None).unwrap();
+        assert_eq!(turn(&path, "r1", "a", 1).unwrap().1, Turn::Alone);
+        set_waits(&path, "a", Some(Waits::Ci));
+        let train = led(&path, "b", 4);
+        assert_eq!(numbers(&train), [5, 9, 7, 3]);
+        let failed = BatchEnd {
+            failed: true,
+            ..BatchEnd::default()
+        };
+        let queues = end_batch(&path, &train, &failed).unwrap();
+        assert_eq!(queues.entries.len(), 4, "a failed train keeps their places");
+        let split = &queues.splits[0];
+        assert_eq!((split.size, split.n, split.train), (2, train.n, true));
+        // Its first half, while #5's CI still runs on its update.
+        let half = led(&path, "b", 4);
+        assert!(half.train);
+        assert_eq!(numbers(&half), [5, 9]);
+        end_batch(&path, &half, &BatchEnd::default()).unwrap();
+        // One that wasn't in the train names nothing when it leaves to fix its CI.
+        join(&path, ready(13, "e")).unwrap();
+        update_all(&path, |queues| queues.leave_for_fix("r1", "e", now_ms())).unwrap();
+        assert_eq!(read_all(&path).broke(APP), None);
+        // #5's own CI fails: it leaves for its fix round, named as the one that broke the train.
+        update_all(&path, |queues| queues.leave_for_fix("r1", "a", now_ms())).unwrap();
+        let queues = read_all(&path);
+        let broke = queues.broke(APP).unwrap();
+        assert_eq!((broke.number, broke.n, broke.train), (5, train.n, true));
+        assert!(queues.splits.is_empty());
+        let batch = led(&path, "d", 4);
+        assert!(!batch.train);
+        assert_eq!(numbers(&batch), [9, 7, 3]);
+    }
+
+    /// Issue #3041: the first needs a conflict round while the next is ready. The first steps
+    /// aside and the next merges alone before it. While CI runs on the first's round, nothing
+    /// merges on it, and with no one behind it no train forms; once ready at its new head, it
+    /// takes its turn alone, where its merge checks it against main as it is then, with the
+    /// next merged in.
+    #[test]
+    fn a_first_in_a_conflict_round_lets_the_ready_next_merge_first_then_goes_once_ready_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        join(&path, ready(5, "a")).unwrap();
+        set_trigger(&path, APP, None).unwrap();
+        assert_eq!(turn(&path, "r1", "a", 4).unwrap().1, Turn::Alone);
+        join(&path, ready(9, "b")).unwrap();
+        // Its host can't merge main in for a conflict: its agent's round does.
+        set_waits(&path, "a", Some(Waits::Update));
+        assert_eq!(turn(&path, "r1", "a", 4).unwrap().1, Turn::Wait);
+        assert_eq!(turn(&path, "r1", "b", 4).unwrap().1, Turn::Alone);
+        update_all(&path, |queues| queues.merged("r1", "b")).unwrap();
+        // CI runs on its round's merge: nothing merges on it.
+        set_waits(&path, "a", Some(Waits::Ci));
+        let (queues, first) = turn(&path, "r1", "a", 4).unwrap();
+        assert_eq!(first, Turn::Wait);
+        assert!(queues.batches.is_empty(), "no train without the others");
+        // Ready at its new head, it goes alone.
+        let new_head = "e".repeat(40);
+        join(&path, ready(5, "a").with_head(&new_head, "p2p/a")).unwrap();
+        let (queues, first) = turn(&path, "r1", "a", 4).unwrap();
+        assert_eq!(first, Turn::Alone);
+        assert_eq!(queues.entries.len(), 1);
+        assert_eq!(queues.entries[0].head.as_deref(), Some(new_head.as_str()));
+        assert_eq!(queues.entries[0].waits, None);
+    }
+
     #[test]
     fn the_card_shows_the_batch_its_place_and_how_long_ci_ran_on_it() {
         let now = now_ms();
@@ -1184,6 +1669,8 @@ mod tests {
             stage: Stage::Testing,
             since: now - 4 * 60_000 - 5_000,
             seen: now,
+            train: false,
+            passed: false,
         };
         assert_eq!(
             batch_words(&batch, "r1", "b", now).as_deref(),
