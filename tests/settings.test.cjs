@@ -159,7 +159,7 @@ mount(index, "section", 'class="settings-page"');
 const DIALOGS = ["add-dialog", "share-tasks-dialog", "workiq-budget-dialog", "worker-dialog", "standin-dialog", "standin-setup-dialog",
   "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog",
   "cancel-plan-dialog", "inbox-handler-dialog", "board-add-dialog", "lessons-repair-dialog", "lessons-repair-confirm-dialog",
-  "activity-dialog", "settings-history-dialog"];
+  "activity-dialog", "settings-history-dialog", "develop-factory-dialog", "factory-find-dialog"];
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
 /// app.js's own wiring (in init) of the controls whose ids start with one of `prefixes`: each
@@ -1465,7 +1465,10 @@ async function mergingCases() {
     "On: the boss merges a plan's pull request with your GitHub account once its CI passes and its sign-offs are approved. Off: you merge them on GitHub.");
   const costs = words($("#plan-merge-queue-hint"));
   assert.match(costs, /^On: each pull request is brought up to date with main and merges only after its CI passes again\. This is slower, but two pull requests can't break main together\./);
-  assert.match(costs, /Off: each merges as soon as its CI passes\. This is faster, but pull requests that pass at the same time can conflict or break main\.$/);
+  assert.match(costs, /Off: each merges as soon as its CI passes\. This is faster, but pull requests that pass at the same time can conflict or break main\. /);
+  // GitHub's merge API pins only the head: the hint recommends the branch protection that makes
+  // the base check atomic (#3115).
+  assert.match(costs, /pins only a pull request's head, not main.*turn on "Require branches to be up to date before merging" in the base branch's protection rules/);
   assert.match(words($("#plan-merge-freeze-hint")), /^For a release\. Pull requests stay ready, and none merges until you turn this off\./);
 
   // Now: automatic merges off, so the merge queue (on) is aria-disabled, never disabled, so it

@@ -71,7 +71,7 @@
       "post": {
         "operationId": "createDraft",
         "summary": "Draft a blueprint from a description with the owner's model",
-        "description": "The model works read-only with no tools, holds one task slot while it writes, and gets at most 3 tries. Nothing is granted.",
+        "description": "The model works read-only with no tools, holds one task slot while it writes, and gets at most 3 tries. Nothing is granted. When agents here already fit the new draft's goal (its template's requirements and the description's sentences), nothing is drafted and the matches come back instead (200), unless variant asks for a variant on purpose (#3046).",
         "x-acceptance": [
           "AC-1",
           "AC-2",
@@ -93,6 +93,71 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "Nothing drafted: agents here already fit its goal. Reuse one, or ask again with variant to draft it anyway",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Matches"
+                },
+                "example": {
+                  "outcome": "ambiguous",
+                  "needs": [
+                    "Answers the question first, in a few sentences",
+                    "Cites the file and line, or the section, behind every claim",
+                    "Says what it couldn't find instead of guessing",
+                    "Answer in French"
+                  ],
+                  "matches": [
+                    {
+                      "agent": "ask",
+                      "version": "1.0.0",
+                      "title": "Researcher",
+                      "standing": "usable",
+                      "fit": 0.75,
+                      "covered": [
+                        {
+                          "need": "Answers the question first, in a few sentences",
+                          "by": "R1",
+                          "pass_rate": 1.0
+                        },
+                        {
+                          "need": "Cites the file and line, or the section, behind every claim",
+                          "by": "R2",
+                          "pass_rate": 1.0
+                        },
+                        {
+                          "need": "Says what it couldn't find instead of guessing",
+                          "by": "R3",
+                          "pass_rate": 1.0
+                        }
+                      ],
+                      "gaps": [
+                        {
+                          "need": "Answer in French",
+                          "why": "none of its requirements or its purpose says it"
+                        }
+                      ],
+                      "evidence": {
+                        "evaluation": "ev-20261124-091500-ask",
+                        "signer": "alice",
+                        "here": true,
+                        "pass_rate": 1.0,
+                        "cases": 3,
+                        "adversarial": {
+                          "passed": 7,
+                          "total": 7
+                        },
+                        "model": "gpt-5",
+                        "finished": "2026-11-24T09:20:00Z"
+                      }
+                    }
+                  ],
+                  "offer": "1 agent may fit in part or need a choice: ask 1.0.0 (usable, 3 of 4 needs). Choose one, or draft a new agent"
+                }
+              }
+            }
+          },
           "201": {
             "description": "The draft, with its problems (if any) and provenance",
             "content": {
@@ -256,6 +321,106 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/factory/matches": {
+      "post": {
+        "operationId": "matchAgents",
+        "summary": "Find the factory's agents that already fit a goal, before drafting a new one",
+        "description": "Weighs one release of each agent (its active release, else an import not released here yet, else its newest) against the goal's needs. Each match says its version, the needs it covers (by which requirements, with their pass rate) and those it doesn't (with why), and the evaluation report its release passed. One is picked only when exactly one usable release covers every need; retired, unverified and unauthorized releases are never matches. Reads only (#3046).",
+        "x-acceptance": [
+          "AC-1"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchRequest"
+              },
+              "example": {
+                "goal": "Extract revenue, operating margin and free cash flow with the page. Flag risks with the sentence that supports them",
+                "needs": [
+                  "mcp:pdf/read_pdf"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The matches, best first, the one picked if any, and the offer to make the owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Matches"
+                },
+                "example": {
+                  "outcome": "exact",
+                  "needs": [
+                    "Extract revenue, operating margin and free cash flow with the page",
+                    "tool read_pdf of MCP server pdf"
+                  ],
+                  "picked": {
+                    "agent": "fin-analyst",
+                    "version": "1.0.0"
+                  },
+                  "matches": [
+                    {
+                      "agent": "fin-analyst",
+                      "version": "1.0.0",
+                      "title": "Financial analyst",
+                      "standing": "usable",
+                      "fit": 1.0,
+                      "covered": [
+                        {
+                          "need": "Extract revenue, operating margin and free cash flow with the page",
+                          "by": "R1",
+                          "pass_rate": 1.0
+                        },
+                        {
+                          "need": "tool read_pdf of MCP server pdf",
+                          "by": "it asks for MCP server pdf (read_pdf)"
+                        }
+                      ],
+                      "gaps": [],
+                      "evidence": {
+                        "evaluation": "ev-20261124-091500-fin-analyst",
+                        "signer": "alice",
+                        "here": true,
+                        "pass_rate": 1.0,
+                        "cases": 4,
+                        "adversarial": {
+                          "passed": 7,
+                          "total": 7
+                        },
+                        "model": "gpt-5",
+                        "finished": "2026-11-24T09:20:00Z"
+                      }
+                    }
+                  ],
+                  "offer": "fin-analyst 1.0.0 already does this, evaluated and authorized here: use agent=fin-analyst@1.0.0, or draft a variant anyway"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The goal says nothing an agent should do, a need isn't one, or there are too many",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "say what the agent should do: a goal in words, or needs like mcp:pdf"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -1746,6 +1911,108 @@
         }
       }
     },
+    "/api/factory/agents/{name}/monitoring": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The agent's name",
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          }
+        }
+      ],
+      "put": {
+        "operationId": "setMonitoring",
+        "summary": "Turn failure monitoring on or off, after seeing its budget impact",
+        "x-acceptance": [
+          "AC-24",
+          "AC-25"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MonitoringRequest"
+              },
+              "example": {
+                "enabled": true,
+                "confirm": true,
+                "estimate": {
+                  "model_calls": 0,
+                  "days": 30,
+                  "failed_tasks": 4,
+                  "drift_incidents": 1,
+                  "observations_a_week": 2,
+                  "runs_per_regression_case": 3,
+                  "drift_tasks_a_day": 12,
+                  "drift_tasks_per_case_a_day": 1,
+                  "text": "the estimate exactly as the first answer showed it"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Whether it is on, and the estimate to accept while it waits for confirm",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Monitoring"
+                },
+                "example": {
+                  "enabled": false,
+                  "confirm_needed": true,
+                  "estimate": {
+                    "model_calls": 0,
+                    "days": 30,
+                    "failed_tasks": 4,
+                    "drift_incidents": 1,
+                    "observations_a_week": 2,
+                    "runs_per_regression_case": 3,
+                    "drift_tasks_a_day": 9,
+                    "drift_tasks_per_case_a_day": 1,
+                    "tasks_per_day": 50,
+                    "text": "Watching makes no model calls: it reads the workers' audits and the drift watch's incidents."
+                  },
+                  "watch_status": {
+                    "state": "watching",
+                    "monitoring": false,
+                    "drift": "on",
+                    "open": 0,
+                    "observations": 0,
+                    "text": "Failure monitoring off; drift watch on"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The agent is retired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "fin-analyst is retired: a retired agent isn't watched"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/factory/agents/{name}/improvements": {
       "parameters": [
         {
@@ -1933,6 +2200,197 @@
                 },
                 "example": {
                   "error": "fin-analyst has no failing case or failed task to improve on"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/factory/agents/{name}/proposals/{id}/decline": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The agent's name",
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          }
+        },
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "The proposal's id",
+          "schema": {
+            "type": "string",
+            "pattern": "^pr-[A-Za-z0-9-]{1,37}$"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "declineProposal",
+        "summary": "Decline an improvement proposal; what runs stays as it was",
+        "x-acceptance": [
+          "AC-25"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeclineRequest"
+              },
+              "example": {
+                "note": "Too long-winded"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Declined: its draft went back to the one it replaced (unless the draft changed since), and the active release, its deployments and releases stay as they were",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proposal"
+                },
+                "example": {
+                  "id": "pr-20261126-101200",
+                  "at": "2026-11-26T10:12:00Z",
+                  "by": "alice",
+                  "basis": "release 1.0.0",
+                  "cases": [
+                    "E2"
+                  ],
+                  "regression": [
+                    "E2-regression",
+                    "O3-regression"
+                  ],
+                  "observations": [
+                    "O3"
+                  ],
+                  "diff": [
+                    "~ instructions",
+                    "+ case E2-regression",
+                    "+ case O3-regression"
+                  ],
+                  "instructions": [
+                    "  You analyze financial reports for an executive audience.",
+                    "+ Quote every risk's sentence exactly."
+                  ],
+                  "note": "Risks must quote the sentence, not paraphrase it",
+                  "build": "8c1b2a3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+                  "evaluation": null,
+                  "comparison": {
+                    "active": {
+                      "evaluation": "ev-20261124-091500-fin-analyst",
+                      "build": "3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6",
+                      "version": "1.0.0",
+                      "state": "passed",
+                      "gate": true,
+                      "model": "copilot:claude-sonnet-5.5",
+                      "own": {
+                        "passed": 5,
+                        "total": 6
+                      },
+                      "adversarial": {
+                        "passed": 12,
+                        "total": 12
+                      }
+                    },
+                    "proposal": {
+                      "evaluation": "ev-20261126-101500-fin-analyst",
+                      "build": "8c1b2a3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+                      "state": "passed",
+                      "gate": true,
+                      "model": "copilot:claude-sonnet-5.5",
+                      "own": {
+                        "passed": 9,
+                        "total": 9
+                      },
+                      "adversarial": {
+                        "passed": 12,
+                        "total": 12
+                      }
+                    },
+                    "cases": [
+                      {
+                        "case": "E1",
+                        "active": {
+                          "passed": 3,
+                          "total": 3
+                        },
+                        "proposal": {
+                          "passed": 3,
+                          "total": 3
+                        },
+                        "change": "same"
+                      },
+                      {
+                        "case": "E2",
+                        "active": {
+                          "passed": 2,
+                          "total": 3
+                        },
+                        "proposal": {
+                          "passed": 3,
+                          "total": 3
+                        },
+                        "change": "improved"
+                      },
+                      {
+                        "case": "E2-regression",
+                        "proposal": {
+                          "passed": 3,
+                          "total": 3
+                        },
+                        "change": "added"
+                      }
+                    ],
+                    "verdict": "better",
+                    "text": "Better than release 1.0.0 on copilot:claude-sonnet-5.5: its own cases passed 9 of 9 runs (release 1.0.0: 5 of 6), the built-in attacks 12 of 12 (12 of 12); it passed the gate (release 1.0.0 passed it). Improved: E2. Regressed: none. Added: E2-regression."
+                  },
+                  "declined": {
+                    "at": "2026-11-26T11:00:00Z",
+                    "by": "alice",
+                    "note": "Too long-winded",
+                    "restored": true
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The note is too long",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "a note is at most 2000 characters"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "It was declined already, or it is a release",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "proposal pr-20261126-101200 of fin-analyst was declined already, by alice at 2026-11-26T11:00:00Z"
                 }
               }
             }
@@ -2260,9 +2718,249 @@
               "codex"
             ],
             "description": "Whose model writes the draft (default: the first the profile is signed in to)"
+          },
+          "variant": {
+            "type": "boolean",
+            "description": "Draft it even when agents here already fit its goal: a variant made on purpose (default: false, the matches come first)"
           }
         },
         "description": "A description (the owner's model writes the draft), a template, or both. The name defaults to the template's."
+      },
+      "MatchRequest": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "goal": {
+            "type": "string",
+            "description": "What the agent should do, in words: each sentence is a need"
+          },
+          "needs": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "description": "Capabilities it must have: access:LEVEL, mcp:SERVER[/TOOL], check:NAME, workiq:SOURCE, skill:NAME or delegate"
+          }
+        },
+        "description": "A goal: what the agent should do in words, and the capabilities it must have. At least one need, at most 50."
+      },
+      "Matches": {
+        "type": "object",
+        "required": [
+          "outcome",
+          "needs",
+          "matches",
+          "offer"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "ambiguous",
+              "missing"
+            ],
+            "description": "exact: one usable release covers every need and is picked; ambiguous: agents fit but none is picked, the owner chooses; missing: no agent fits"
+          },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The goal's needs, as read"
+          },
+          "picked": {
+            "type": "object",
+            "required": [
+              "agent",
+              "version"
+            ],
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "description": "The release to reuse; absent unless the outcome is exact"
+          },
+          "matches": {
+            "type": "array",
+            "description": "The agents that fit, best first",
+            "items": {
+              "type": "object",
+              "required": [
+                "agent",
+                "version",
+                "title",
+                "standing",
+                "fit",
+                "covered",
+                "gaps",
+                "evidence"
+              ],
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "standing": {
+                  "type": "string",
+                  "enum": [
+                    "usable",
+                    "needs-approval",
+                    "needs-evaluation"
+                  ]
+                },
+                "publisher": {
+                  "type": "string",
+                  "description": "For an import: its publisher, as the allowlist names it"
+                },
+                "fit": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "covered": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "need",
+                      "by"
+                    ],
+                    "properties": {
+                      "need": {
+                        "type": "string"
+                      },
+                      "by": {
+                        "type": "string"
+                      },
+                      "pass_rate": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      }
+                    }
+                  }
+                },
+                "gaps": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "need",
+                      "why"
+                    ],
+                    "properties": {
+                      "need": {
+                        "type": "string"
+                      },
+                      "why": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "evidence": {
+                  "type": "object",
+                  "required": [
+                    "evaluation",
+                    "signer",
+                    "here",
+                    "pass_rate",
+                    "cases",
+                    "adversarial"
+                  ],
+                  "properties": {
+                    "evaluation": {
+                      "type": "string"
+                    },
+                    "signer": {
+                      "type": "string"
+                    },
+                    "here": {
+                      "type": "boolean"
+                    },
+                    "pass_rate": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "cases": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "adversarial": {
+                      "type": "object",
+                      "required": [
+                        "passed",
+                        "total"
+                      ],
+                      "properties": {
+                        "passed": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "finished": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "notes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "passed_over": {
+            "type": "array",
+            "description": "Releases that would have fit but are never matches (retired, unverified or unauthorized), with why",
+            "items": {
+              "type": "object",
+              "required": [
+                "agent",
+                "why"
+              ],
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "offer": {
+            "type": "string",
+            "description": "One line for the owner: what to reuse, what to choose from, or that nothing fits"
+          }
+        },
+        "description": "The factory's agents that fit a goal (#3046)."
       },
       "Blueprint": {
         "type": "object",
@@ -2643,6 +3341,9 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 3
+          },
+          "proposal": {
+            "$ref": "#/components/schemas/Proposal"
           }
         }
       },
@@ -3133,6 +3834,130 @@
             "items": {
               "$ref": "#/components/schemas/Deployment"
             }
+          },
+          "watch_status": {
+            "$ref": "#/components/schemas/WatchStatus"
+          },
+          "monitoring": {
+            "type": "object",
+            "nullable": true,
+            "description": "In the agent's detail only (null in the list): its failure monitoring and its newest 50 observations",
+            "required": [
+              "enabled",
+              "total",
+              "observations"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "since": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true
+              },
+              "by": {
+                "type": "string",
+                "nullable": true
+              },
+              "accepted": {
+                "type": "object",
+                "nullable": true,
+                "description": "The estimate the owner accepted when they turned it on"
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "observations": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "key",
+                    "kind",
+                    "happened",
+                    "observed",
+                    "evidence",
+                    "summary",
+                    "regression"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "key": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "failed-task",
+                        "drift-incident"
+                      ]
+                    },
+                    "happened": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "observed": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "evidence": {
+                      "type": "object",
+                      "description": "References only: worker, task_id, run, attempts, checks, secs, model, incident, monitor, evaluation, own, adversarial, failed_cases, link"
+                    },
+                    "summary": {
+                      "type": "string"
+                    },
+                    "regression": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "todo"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "from_case": {
+                            "type": "string"
+                          },
+                          "requirement": {
+                            "type": "string"
+                          },
+                          "expect": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "todo": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "proposal": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "proposals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Proposal"
+            }
           }
         }
       },
@@ -3373,6 +4198,429 @@
           "note": {
             "type": "string",
             "maxLength": 2000
+          },
+          "observations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Proposal": {
+        "type": "object",
+        "required": [
+          "id",
+          "at",
+          "by",
+          "basis",
+          "cases",
+          "regression",
+          "diff",
+          "instructions",
+          "comparison"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "by": {
+            "type": "string"
+          },
+          "basis": {
+            "type": "string"
+          },
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "regression": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "observations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unwritten": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "diff": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "instructions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "note": {
+            "type": "string"
+          },
+          "build": {
+            "type": "string"
+          },
+          "evaluation": {
+            "type": "object",
+            "nullable": true
+          },
+          "comparison": {
+            "$ref": "#/components/schemas/ProposalComparison"
+          },
+          "declined": {
+            "type": "object",
+            "required": [
+              "at",
+              "by",
+              "restored"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "by": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              },
+              "restored": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "ProposalComparison": {
+        "type": "object",
+        "required": [
+          "cases",
+          "verdict",
+          "text"
+        ],
+        "properties": {
+          "active": {
+            "type": "object",
+            "required": [
+              "evaluation",
+              "build",
+              "state",
+              "gate",
+              "model",
+              "own",
+              "adversarial"
+            ],
+            "properties": {
+              "evaluation": {
+                "type": "string"
+              },
+              "build": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "running",
+                  "passed",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              "gate": {
+                "type": "boolean"
+              },
+              "model": {
+                "type": "string"
+              },
+              "own": {
+                "type": "object",
+                "required": [
+                  "passed",
+                  "total"
+                ],
+                "properties": {
+                  "passed": {
+                    "type": "integer"
+                  },
+                  "total": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "adversarial": {
+                "type": "object",
+                "required": [
+                  "passed",
+                  "total"
+                ],
+                "properties": {
+                  "passed": {
+                    "type": "integer"
+                  },
+                  "total": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          },
+          "proposal": {
+            "type": "object",
+            "required": [
+              "evaluation",
+              "build",
+              "state",
+              "gate",
+              "model",
+              "own",
+              "adversarial"
+            ],
+            "properties": {
+              "evaluation": {
+                "type": "string"
+              },
+              "build": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "running",
+                  "passed",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              "gate": {
+                "type": "boolean"
+              },
+              "model": {
+                "type": "string"
+              },
+              "own": {
+                "type": "object",
+                "required": [
+                  "passed",
+                  "total"
+                ],
+                "properties": {
+                  "passed": {
+                    "type": "integer"
+                  },
+                  "total": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "adversarial": {
+                "type": "object",
+                "required": [
+                  "passed",
+                  "total"
+                ],
+                "properties": {
+                  "passed": {
+                    "type": "integer"
+                  },
+                  "total": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          },
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "case",
+                "change"
+              ],
+              "properties": {
+                "case": {
+                  "type": "string"
+                },
+                "active": {
+                  "type": "object",
+                  "required": [
+                    "passed",
+                    "total"
+                  ],
+                  "properties": {
+                    "passed": {
+                      "type": "integer"
+                    },
+                    "total": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "proposal": {
+                  "type": "object",
+                  "required": [
+                    "passed",
+                    "total"
+                  ],
+                  "properties": {
+                    "passed": {
+                      "type": "integer"
+                    },
+                    "total": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "change": {
+                  "type": "string",
+                  "enum": [
+                    "improved",
+                    "regressed",
+                    "same",
+                    "added",
+                    "removed",
+                    "pending"
+                  ]
+                }
+              }
+            }
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "better",
+              "worse",
+              "mixed",
+              "same",
+              "pending",
+              "no-active"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "DeclineRequest": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "note": {
+            "type": "string",
+            "maxLength": 2000
+          }
+        }
+      },
+      "MonitoringRequest": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "estimate": {
+            "type": "object",
+            "nullable": true,
+            "description": "The budget impact the owner was shown, needed with confirm: without it, or if it changed since, nothing turns on and the current one is answered with confirm_needed"
+          }
+        }
+      },
+      "Monitoring": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "confirm_needed",
+          "watch_status"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "confirm_needed": {
+            "type": "boolean"
+          },
+          "estimate": {
+            "type": "object",
+            "nullable": true
+          },
+          "watch_status": {
+            "$ref": "#/components/schemas/WatchStatus"
+          }
+        }
+      },
+      "WatchStatus": {
+        "type": "object",
+        "required": [
+          "state",
+          "monitoring",
+          "drift",
+          "open",
+          "observations",
+          "text"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "unwatched",
+              "watching",
+              "attention"
+            ]
+          },
+          "monitoring": {
+            "type": "boolean"
+          },
+          "drift": {
+            "type": "string",
+            "enum": [
+              "off",
+              "paused",
+              "on",
+              "incident"
+            ]
+          },
+          "open": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "observations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_observed": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "text": {
+            "type": "string"
           }
         }
       },

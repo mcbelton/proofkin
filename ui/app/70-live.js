@@ -949,7 +949,7 @@ function init() {
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog",
-    "#factory-new-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
+    "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog",
     "#activity-dialog", "#settings-history-dialog"]) guardDialog($(id));

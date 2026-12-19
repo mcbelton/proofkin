@@ -47,6 +47,8 @@ pub use crate::shelves::{Kept, is_id, new_id};
 use crate::shelves::{Kind, Shelved, Shelves};
 use crate::store::{FileLock, write_atomic_private};
 
+pub mod factory;
+
 /// The most sessions a profile keeps at hand; starting one past it archives the one least
 /// recently active that isn't pinned.
 pub const MAX_SESSIONS: usize = 20;
@@ -172,6 +174,10 @@ pub struct Session {
     /// While it keeps watch over everything the boss runs, or once it did (#1814).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<Watch>,
+    /// The agent the factory suggests for the owner's work, and the ones they dismissed
+    /// (#3047): the owner's only, never told to the lead.
+    #[serde(default, skip_serializing_if = "factory::Suggestions::is_empty")]
+    pub factory: factory::Suggestions,
 }
 
 /// What a session wakes on (#1814).
@@ -1826,6 +1832,7 @@ impl Sessions {
             archived_ms: None,
             deleted_ms: None,
             watch: None,
+            factory: factory::Suggestions::default(),
         };
         self.shelves.start(make, now_ms, busy)
     }
@@ -2352,6 +2359,7 @@ mod tests {
             archived_ms: None,
             deleted_ms: None,
             watch: None,
+            factory: Default::default(),
         };
         let prompt = prompt(
             &session,

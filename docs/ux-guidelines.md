@@ -1293,6 +1293,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Discard changes (closing a changed form dialog) | Unrecoverable | What was typed is lost; see principle 4 |
 | Close New from an idea | Unrecoverable | What was typed is lost if the tab is reloaded or closed |
 | Create repository and start (from an idea) | Unrecoverable | It is published |
+| Use a Factory agent's release for a session's work | Unrecoverable | The choice is recorded for the session; no restore path |
 | Reload Proofkin | Unrecoverable | Unsaved text in the tab is lost |
 
 A forgotten memory item and a deleted conversation have no confirm: they already have their

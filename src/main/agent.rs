@@ -653,7 +653,8 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             }
         },
     );
-    // The agent factory's releases waiting for sign-offs, and deployments for their canary.
+    // The agent factory's releases waiting for sign-offs, deployments for their canary, and
+    // watched agents for their failures.
     if profile.config.owner.is_none() {
         let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|name: &str| {
             println!("agent factory: {name} changed (proofkin factory show {name})")
@@ -663,6 +664,11 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             agent.clone(),
             changed.clone(),
         );
+        // Failure observation reads records only: it needs no worker supervisor.
+        tokio::spawn(proofkin::factory::observe::drive(
+            profile.clone(),
+            changed.clone(),
+        ));
         if let Some(workers) = &workers {
             let host = Arc::new(proofkin::factory::deploy::Host {
                 owner: profile.clone(),

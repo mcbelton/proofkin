@@ -279,6 +279,7 @@ const SETTINGS_JS: &str = include_str!("../ui/settings.js");
 const SETTINGS_HISTORY_JS: &str = include_str!("../ui/settings-history.js");
 const START_JS: &str = include_str!("../ui/start.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
+const DEVELOP_FACTORY_JS: &str = include_str!("../ui/develop-factory.js");
 const FACTORY_JS: &str = include_str!("../ui/factory.js");
 const FACTORY_SHARE_JS: &str = include_str!("../ui/factory-share.js");
 const TUNNEL_JS: &str = include_str!("../ui/tunnel.js");
@@ -2995,6 +2996,7 @@ async fn start_inner(
         .route("/api/invites/{name}", delete(invites::revoke))
         .route("/api/factory/templates", get(factory::list_templates))
         .route("/api/factory/drafts", post(factory::create_draft))
+        .route("/api/factory/matches", post(factory::match_agents))
         .route(
             "/api/factory/drafts/{name}",
             get(factory::get_draft).put(factory::save_draft),
@@ -3039,8 +3041,16 @@ async fn start_inner(
         )
         .route("/api/factory/agents/{name}/watch", put(releases::set_watch))
         .route(
+            "/api/factory/agents/{name}/monitoring",
+            put(releases::set_monitoring),
+        )
+        .route(
             "/api/factory/agents/{name}/improvements",
             post(factory::propose_improvement),
+        )
+        .route(
+            "/api/factory/agents/{name}/proposals/{id}/decline",
+            post(factory::decline_proposal),
         )
         .route(
             "/api/factory/agents/{name}/publication",
@@ -3089,6 +3099,22 @@ async fn start_inner(
         .route(
             "/api/develop/sessions/{id}/scope",
             post(develop::watch::set_scope),
+        )
+        .route(
+            "/api/develop/sessions/{id}/factory",
+            post(develop::factory::suggest),
+        )
+        .route(
+            "/api/develop/sessions/{id}/factory/use",
+            post(develop::factory::use_agent),
+        )
+        .route(
+            "/api/develop/sessions/{id}/factory/dismiss",
+            post(develop::factory::dismiss),
+        )
+        .route(
+            "/api/develop/sessions/{id}/factory/draft",
+            post(develop::factory::create_draft),
         )
         .route("/api/develop/approvals/{id}", post(develop::approve))
         .route("/api/develop/waiting", get(develop::after::list))
@@ -3318,6 +3344,10 @@ async fn start_inner(
         .route(
             "/develop.js",
             get(|| async { asset("text/javascript; charset=utf-8", DEVELOP_JS) }),
+        )
+        .route(
+            "/develop-factory.js",
+            get(|| async { asset("text/javascript; charset=utf-8", DEVELOP_FACTORY_JS) }),
         )
         .route(
             "/factory.js",

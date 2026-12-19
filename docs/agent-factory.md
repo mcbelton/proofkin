@@ -208,6 +208,81 @@ proofkin factory edit fin-analyst                                # the draft as 
 - The draft records its **provenance**: provider, model, effort, template, the SHA-256 of the
   description (not its text), the time and the number of tries. Nothing is granted, offered
   or changed by drafting.
+- **Reuse before a duplicate** (#3046, `factory::reuse`). An owner's goal (each sentence a
+  need, with capabilities such as `mcp:pdf/read_pdf`, `access:full`, `check:test`,
+  `workiq:email`, `skill:NAME` or `delegate`) is matched against one release of each agent
+  in the factory: its active release, else an import not released here yet, else its newest.
+  A need in words is covered by the requirements that say it (at most three together), so
+  its eval cases prove it: they must say two thirds of its words in the same sense (a
+  requirement that says the opposite, such as "Disclose secrets" for "Do not disclose
+  secrets", doesn't cover it) with every number it gives (a 200-word limit doesn't cover a
+  50-word one); one that says it otherwise only ranks the match, as a gap. Other needs are
+  covered by what the blueprint asks for. Each match gives its
+  version, the needs it covers with their pass rate, a reason for each gap (only its purpose
+  says it, only in part, the other way round or with another limit, less access, no such
+  MCP server), and the report its release
+  passed. A match is **usable** when this owner's agent evaluated it and the owner
+  authorized it; an import **needs local evaluation**, or the owner's **sign-off** first,
+  even when accepted on its publisher's report, until it passes an evaluation here
+  (`factory evaluate NAME`, or **Evaluate**). Retired agents, releases that don't verify
+  and releases this owner didn't authorize (another key's, rejected or waiting for a
+  sign-off) are never matches: they are listed as passed over, with why. A release is
+  picked only when exactly one usable match covers every need with no caveat (a
+  deprecation is one); otherwise the matches are ranked and none is picked, or nothing fits
+  and the owner drafts a new agent. Matching only offers: a variant made on purpose stays
+  the owner's call.
+- **Matches before a new draft.** `proofkin factory match "GOAL" [--need mcp:pdf/read_pdf]
+  [--json]` lists the matches with their evidence, and the web UI's `POST
+  /api/factory/matches` (`{goal, needs}`) answers the same. `factory new`, **New agent**,
+  `POST /api/factory/drafts` and MCP's `factory_draft` match the new draft's goal first: its
+  template's requirements, the description's sentences and, for the API, what it must have
+  (`"needs": ["access:full", "mcp:pdf"]`, read as the goal's needs and only with a
+  description: the model's draft must ask for each, or it is told what it lacks and tries
+  again). A draft `--from` a folder isn't matched, and the CLI matches before it needs a
+  signed-in model. When an agent fits (exactly, or as candidates to choose from), nothing is
+  drafted: the CLI lists them and fails, the API answers `200` with the matches and the
+  offer, and **New agent** shows the offer. Draft it anyway as a variant with
+  `factory new --variant`, `"variant": true`, or **Create as a variant** in **New agent**.
+  When nothing fits, the draft is made at once (`201`).
+- **In the web UI**, **Find an agent** on the Agent factory card takes a goal in words and,
+  optionally, capabilities it must have (comma-separated, such as `access:full,
+  mcp:pdf/read_pdf`). It and **New agent**'s offer show the same list, best first. Each
+  release shows its version and how it stands here: **Usable here**, **Needs your sign-off**
+  or **Needs an evaluation here** (with **From** its publisher for an import). It also shows
+  how much of the goal it fits, what covers each need (**Covers**) and what it lacks and why
+  (**Lacks**). Under that are the evaluation behind it (where it ran, pass rate, cases,
+  built-in attacks resisted, model) and what must happen before it is used. Its button opens
+  the agent where its next step is: Releases to sign it off, Evaluate to evaluate it here. A
+  line above says whether one agent already does it, several may fit, or none does.
+  **Not offered** lists the releases passed over (retired, not verified or not authorized
+  here), with why. **New agent from this goal** starts a draft from the goal's words and what
+  it must have, which **New agent** sends with its description. In
+  **New agent**, while an offer stands, **Create draft** reads **Create as a variant**.
+  Changing the description or the template drops the offer, and the next press matches
+  again. Changing only the name keeps it.
+
+```powershell
+proofkin factory match "Extract revenue and operating margin with the page. Flag risks" --need mcp:pdf/read_pdf
+proofkin factory new reviewer-strict --template code-reviewer --variant   # a variant, on purpose
+```
+
+#### Reuse before creating
+
+([#3046](https://github.com/mcbelton/proofkin/issues/3046)) The factory checks the agents it
+already has before it drafts a similar one. Each match shows its version, capability fit,
+evaluation evidence and gaps, as described above. Matches are ranked by how much of the goal
+they cover, then usable releases before imports, then by their pass rate. Retired, unverified
+and unauthorized releases are never selected.
+
+- **Exact match:** one usable match that covers every need is offered as the reuse, with the
+  command to use it (`agent=fin-analyst@1.2.0`).
+- **Ambiguous:** agents that cover only part of the goal, need a sign-off or an evaluation
+  here, or several that each cover all of it, are listed with none chosen.
+- **Missing:** with no match, the draft goes on as before.
+- **The offer never blocks.** To draft anyway, pass `--variant` (a plain flag, as in the
+  example above), send `"variant": true` to the API, or press **Create as a variant** in
+  **New agent**. The draft is then made as an intentional variant.
+- Searching changes nothing: nothing is imported, granted, released or deployed by it.
 
 ### 3. Builds
 
@@ -438,13 +513,52 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
 
 - **In plans**: `agent=fin-analyst` uses the active release, `agent=fin-analyst@1.1.0` that
   release; the plan check refuses unknown versions and retired agents and warns about
-  deprecated ones. Signed evidence names the agent and version.
+  deprecated ones. Signed evidence names the agent and version. A retired, unverified or
+  unauthorized release is never selected, by a plan or by
+  [the search for an agent to reuse](#reuse-before-creating).
 - **By peers**: a deployed agent is a worker; peers delegate to it as to any worker, within
   their grants, the folder's access and the agent's budgets.
 - **As a team lead**: an agent whose blueprint brings a team plan can take team steps in the
   folders it is deployed to.
 - **By other agents**: a deployed agent is a peer, so editor agents hand it work with MCP
   `delegate` or A2A `SendMessage` naming it as the peer, like any other.
+- **From Lead**: a lead session's **Suggest an agent for this work** matches the work the
+  owner describes by the reuse rules of #3046: the one release that covers it, with what it
+  covers; the candidates to choose from, with their gaps, when not exactly one does; or a new
+  agent prefilled from the goal when none fits. The owner uses one (its plan step), creates the
+  draft or dismisses it, confirming the first two; none of it grants, releases or deploys
+  anything (see [An agent for the work](develop-sessions.md#an-agent-for-the-work)).
+
+#### From Lead
+
+([#3047](https://github.com/mcbelton/proofkin/issues/3047))
+
+In the Lead tab, **Suggest an agent for this work** checks the factory for the work you
+described ([the Lead page](develop-sessions.md#factory-agents-a-lead-recommends)):
+
+- **The matching rules** are those of
+  [#3046](https://github.com/mcbelton/proofkin/issues/3046) (`factory::reuse`). Each sentence
+  of the goal is a need. A need is covered by the requirements of a release that say it (at
+  most three together), so its eval cases prove it; only its purpose saying it, or saying it in
+  part, is a gap. One release of each agent is weighed: its active release, else an import not
+  released here yet, else its newest. A release is **usable** when this owner's agent evaluated
+  it and the owner authorized it; an import needs an evaluation here, or the owner's sign-off,
+  first. Retired agents, releases that don't verify and releases this owner didn't authorize
+  (another key's, rejected or waiting for a sign-off) are never offered.
+- **Reuse.** When exactly one usable release covers every need with no caveat (a deprecation is
+  one), it is recommended with what it covers and the evaluation its release passed.
+- **A choice.** When several cover the goal, or none wholly, none is picked: the candidates are
+  ranked by how much they cover, each with its gaps and what stands before its use. The owner
+  uses one that may be used now, or drafts a new agent.
+- **A gap.** If none fits, it offers a draft prefilled from the goal, made as in
+  [templates and drafts](#2-templates-and-drafts), so you needn't start over.
+- **Your choice.** You can use an agent, dismiss the suggestion or confirm the draft.
+  Dismissing changes nothing but the suggestion, and the conversation goes on.
+- **Confirmation first.** It creates no draft and assigns no work without your confirmation.
+  Using an agent checks its release again by the same rules first. It never grants access,
+  releases or deploys by itself; those stay yours, as in
+  [releases and approvals](#8-releases-and-approvals) and
+  [deployments](#9-deployments-canary-and-rollback).
 
 ### 11. Observability, budgets and drift
 
@@ -468,6 +582,51 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
   that alerts the owner with the failing cases, and a run that passes closes it. A run its
   worker can't take (busy, stopped, nothing deployed) is tried again for an hour, then
   skipped: it counts neither way.
+- **Failure monitoring** is off until the owner turns it on for an agent
+  (`PUT /api/factory/agents/{name}/monitoring` with `{"enabled": true}`). The first call
+  only answers `confirm_needed` with its **budget impact**: it makes no model calls; what it
+  would have observed over the last 30 days (failed tasks, drift incidents, about how many a
+  week); and what each regression case drafted from them adds to every evaluation and to the
+  drift watch's tasks a day, against the deployments' budget. The owner's agent watches only
+  once the owner sends it again with `"confirm": true` and the `estimate` it was shown
+    (recorded in the agent's history, with the estimate it accepted). The confirm turns it
+    on only if that is still the estimate; without one, or if it changed, nothing turns on
+    and the current one is answered with `confirm_needed`, so the estimate kept as
+    accepted is the one the owner saw. Every minute, each task a deployment of the agent failed (from
+  its worker's audit, counted when it ended; an evaluation's own runs, by their worker,
+  requester and task id, left out) and each incident its drift watch
+  opened becomes an **observation** (`factory/agents/<name>/monitoring.json`, the newest
+  500; a failure older than those isn't observed). An observation refers to its evidence: the worker, task id, plan run, attempts,
+    check tally, duration and model, with a `link` to the plan run when the task was a step of
+    one; or the incident, the drift evaluation that opened it (the newest that finished just
+    before it; its `link`), its tallies and
+    failing case ids. It keeps no prompt, output, error, incident text, requester
+  or account, and its one-line summary is redacted. It drafts a **regression case**: from a
+  drift incident, `<case>-regression` for each failing case of the agent's own suite; from a
+  failed task, or a drift incident none of the suite's own cases failed (only built-in
+  attacks or the gate did, or its evaluation isn't kept), `O<n>-regression`, a case whose
+  input is still to write, since the failure's text isn't kept.
+  Turning monitoring off stops it and keeps the observations.
+- **Watch status**: each agent in the API has a `watch_status`: `unwatched` (neither
+  failure monitoring nor a drift watch is on), `watching`, or `attention` (a drift incident
+  is open, or an observation has no improvement proposed from it yet), with the drift
+  watch's state and the observation counts. The agent's detail adds `monitoring`: whether
+  it is on, the estimate the owner accepted, and the newest 50 observations.
+- **Drift watch status** (`proofkin factory watch fin-analyst` with no options, and the
+  agent's page in the web UI) shows whether the watch is **on, paused or not set up**, when
+  it runs next, the last run's pass rate and time, the failed runs in a row against
+  `fail_after`, and any open incident with its failing cases. Each run is a full evaluation
+  of the active release that counts against the deployment's budgets; a run that would
+  exceed one is refused before any model call.
+- **In the web UI**: the agent list marks an agent whose failures wait to be reviewed (and
+  a released one nothing watches). The agent's **Drift** tab shows its watch status and
+  failure monitoring: **Show its budget impact** asks for the estimate and shows it, and
+  only **Turn on monitoring** sends the confirmation with that estimate (Cancel sends
+  nothing more; an estimate that changed meanwhile is shown again to accept). Its
+  **Improve** tab lists the observed failures, each with its evidence (a drift incident's
+  evaluation opens under Evaluations; a failed task is named by its worker, task id and
+  run, and a plan step's evidence run opens from it), its drafted regression cases and the
+  proposal made from it.
 
 ### 12. Improvement
 
@@ -480,7 +639,75 @@ capabilities, model, memory, budgets, deployment, approvers, and every requireme
 and each failing case gets a regression case. The proposal keeps the draft it replaced and is
 shown as a diff next to the active release; `--evaluate` evaluates it on the model the active
 release runs on. Only a release changes what runs. An imported agent is its publisher's to
-improve.
+improve. An improvement asked for through the API can name `observations`: the cases their
+regression drafts come from are added to the cases asked for (to every failing case when
+none is named), the model is shown each observation's
+summary (references and counts, never a task's text) and asked to write the regression case
+an observation without a failing case drafts (`O3-regression`), and the observations are marked with the proposal.
+Those it didn't write are listed in the proposal's `unwritten`, for the owner to write. The
+owner's note is kept redacted, and the proposal keeps no prompt, error, origin, requester
+or account of a failed task.
+
+Each proposal, in the agent's `proposals` and in the answer to an improvement, has its
+`comparison`: its build's newest full evaluation next to the active release's (the newest
+full evaluation of the release's build that passed or failed on the model it runs on, a
+cancelled one being no baseline, else the one it was released from), both
+counted on the model the release runs on and each judged by that model's gate, case by case (`improved`, `regressed`, `same`,
+`added`, `removed`, `pending`), with a verdict (`better`, `worse`, `mixed`, `same`,
+`pending`, or `no-active` when no release runs) and a sentence. A proposal whose evaluation
+didn't run on that model, or whose release has no such evaluation, is `pending`: evaluate it
+on that model to compare. A proposal that fails the
+gate the active release passed is `worse`.
+
+Nothing promotes a proposal by itself: a release of its build waits for the owner's own
+signed sign-off (`me`), whoever else its blueprint names as approvers, and the owner may
+decline it instead (`POST /api/factory/agents/{name}/proposals/{id}/decline`, with an
+optional `note`). Declining puts back the draft it replaced (unless the draft changed
+since: then it stays as the owner left it), records who declined it, when and why in the
+proposal and the agent's history, and refuses any later release of its build; the active
+release, versions, deployments and releases stay exactly as they were. A proposal already
+released, or waiting as a release, isn't declined: the owner rejects that release, or rolls
+back.
+
+In the web UI's **Improve** tab, the owner ticks the observed failures to improve on, next
+to the cases and a note, and each proposal shows its diff, the regression cases still theirs
+to write, and its comparison: the verdict, both evaluations, and each case side by side.
+**Decline…** asks for an optional note, then declines it; what runs stays as it was, and
+its evaluation is no longer offered for release. A proposal whose evaluation passed the gate
+has **Release it for sign-off…**, which only picks its evaluation in the Releases form: the
+owner still sends that form, the release waits for its sign-offs, and a deployment of it
+runs its canary first and can be rolled back. Nothing on the page releases or deploys a
+proposal by itself.
+
+**From observed failures and drift to a proposal**
+([#3050](https://github.com/mcbelton/proofkin/issues/3050), on the workflow of
+[#175](https://github.com/mcbelton/proofkin/issues/175)):
+
+- **What the owner sees.** Once the owner turns on failure monitoring, a failed task of a
+  deployment, and a drift incident the [watch](#11-observability-budgets-and-drift) opened,
+  each show in the agent's page with its evidence: the worker, task id and counts of the
+  task, with a link to the plan run it was a step of; or the drift evaluation with its
+  failing cases. It shows outcomes, counts and case ids, never the task's text. Next to it
+  is a **proposed regression case** for the failure.
+- **Turning it into a proposal.** The owner ticks the failures or incidents and asks for an
+  improvement. This is the same as `improve` with the failing cases: the model gets the
+  failing cases with their redacted outputs, the failed tasks' outcomes and each
+  observation's summary, and the answer is a new draft version with a regression case for
+  each failing case and observation. Nothing is sent to the model, or saved in the draft or
+  the proposal, from a task's own text, so no sensitive content is copied into a proposal;
+  a regression case the model couldn't write without it stays the owner's to write.
+- **Reviewing it.** The proposal shows its **draft diff** next to the active release: the
+  changed instructions, skills, requirements and cases. **Evaluate** runs the draft on the
+  model the active release runs on, and its comparison sets its pass rates beside the
+  active version's, case by case and for the regression cases, so the owner sees whether it
+  fixes the failure and breaks nothing else. Each evaluation is estimated first, as always.
+- **Declining.** **Decline** puts back the draft the proposal replaced and records why; the
+  proposal stays, declined, and its build is never released. The running agent, its active
+  release and its deployments are unchanged.
+- **Nothing is promoted by itself.** A proposal is a draft. To change what runs it goes
+  through the same [release](#8-releases-and-approvals), sign-offs,
+  [evaluation gate, canary and rollback](#9-deployments-canary-and-rollback) as any other
+  version, and the owner decides each step.
 
 ### 13. Sharing agents between peers
 
@@ -507,7 +734,10 @@ proofkin factory evaluate fin-analyst --yes                    # bob: on his own
   or if the importer explicitly accepts the publisher's report (`--accept-publisher-report`,
   recorded in its history). Its local release is signed by the importer and keeps the
   publisher's name and version; what it asks for beyond read-only access still needs the
-  importer's sign-off. It stays its publisher's: it isn't published or improved here.
+  importer's sign-off. An import accepted on its publisher's report can still be evaluated
+  here later (`factory evaluate NAME`, or **Evaluate**): that doesn't release it again, but
+  once it passes, matching uses this evaluation instead of the publisher's report. It stays
+  its publisher's: it isn't published or improved here.
 - Peers who only want the work can delegate to the publisher's deployed agent instead.
 
 ### 14. Interfaces: CLI, web UI, API and MCP
@@ -516,8 +746,10 @@ proofkin factory evaluate fin-analyst --yes                    # bob: on his own
 - **Web UI**: an **Agent factory** card: describe or start from a template, the blueprint
   as a form with its problems and capability increases, evaluations with their estimate,
   matrix and failing cases, releases with their sign-offs, deployments with canary and
-  rollback, metrics, budgets, the drift watch with its trend and incidents, improvement
-  proposals with their diff, publishing, and **Agents from peers** (**From peers**): what peers
+  rollback, metrics, budgets, the drift watch with its trend and incidents, each agent's
+  watch status, failure monitoring (its budget impact shown before it turns on) and observed
+  failures, improvement proposals with their diff and comparison with the active release, to
+  decline or send to release sign-off, publishing, and **Agents from peers** (**From peers**): what peers
   publish to you, to import from, and what you share, and with whom. It follows
   [docs/ux-guidelines.md](ux-guidelines.md).
 - **API**: `/api/factory/*`, as in the [contract](agent-factory/spec/openapi.json), behind the

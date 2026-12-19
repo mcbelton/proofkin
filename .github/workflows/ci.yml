@@ -24,8 +24,50 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # scripts/ci_machine.py posts the machine's latest sample as the `ci / machine` status.
+      statuses: write
     steps:
       - uses: actions/checkout@v7
+      # The runner froze or shut down in the evidence step about one run in ten from 12-17
+      # (#3190): no log at all, or "The runner has received a shutdown signal". It came with
+      # ubuntu-26.04's image 20261214 (actions/runner-images#15179: a VM out of memory loses
+      # its runner, with no out-of-memory line in the log). The library's unit-test build
+      # (`proofkin` lib test) takes up to 10 GB while the library itself takes 6 GB, and the
+      # runner has 15.7 GB of memory and 3 GB of swap. So: give it 16 GB more swap, on /mnt,
+      # the runner's temporary disk, where swapping doesn't hold up the build and the runner's
+      # log on / (on / where /mnt isn't a disk of its own); remove toolchains this job doesn't
+      # use (about 25 GB, in the background); and sample the machine all along
+      # (scripts/ci_machine.py). It posts its latest sample as the `ci / machine` status, every
+      # 15 s while memory is short, so a run that still loses its runner leaves it on the
+      # commit. The evidence step itself runs in a cgroup capped below the machine's memory.
+      - name: Make room and watch the machine
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MACHINE_STATUS_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          df -h / /mnt "$GITHUB_WORKSPACE" 2> /dev/null || df -h /
+          echo "cgroup controllers: $(cat /sys/fs/cgroup/cgroup.subtree_control 2> /dev/null)"
+          swap=/ci-swap
+          avail=$(df --output=avail -B1G /mnt 2> /dev/null | tail -n 1 | tr -d ' ')
+          if [ "$(stat -c %d /mnt 2> /dev/null)" != "$(stat -c %d /)" ] \
+            && [ -n "$avail" ] && [ "$avail" -ge 18 ]; then
+            swap=/mnt/ci-swap
+          fi
+          if sudo fallocate -l 16G "$swap" && sudo chmod 600 "$swap" \
+            && sudo mkswap "$swap" > /dev/null && sudo swapon "$swap"; then
+            echo "Added 16 GB of swap at $swap."
+          else
+            echo "::warning::couldn't add swap: the test build may run out of memory (#3190)"
+          fi
+          free -m
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
+          # The watcher spawns nothing, so its protection isn't inherited by any build or test.
+          nohup python3 scripts/ci_machine.py watch --log "$RUNNER_TEMP/machine.log" \
+            > /dev/null 2>&1 &
+          echo -1000 | sudo tee "/proc/$!/oom_score_adj" > /dev/null || true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -83,14 +125,53 @@ jobs:
           done
           show_sources
           exit 1
+      # When memory and half the swap run out, earlyoom ends the biggest build or test process
+      # (rustc, the linker, a test binary), so the run fails with a log rather than the machine
+      # stopping (#3190). It leaves the runner's own processes alone by name, and the runner
+      # gives its steps' processes a higher OOM score (500) than its own, so the kernel, too,
+      # ends a build or test first. Without earlyoom the job runs on, unguarded.
+      - name: Guard memory
+        run: |
+          if ! sudo apt-get install -y earlyoom > /dev/null 2>&1; then
+            echo "::warning::earlyoom didn't install: the job runs without its memory guard"
+            exit 0
+          fi
+          sudo systemctl stop earlyoom || true
+          sudo nohup earlyoom -m 4 -s 50 -r 60 \
+            --prefer '^(rustc|cc|cc1|ld|ld\.lld|rust-lld|mold|.+-[0-9a-f]{6,})$' \
+            --avoid '^(Runner\.Listener|Runner\.Worker|python3|earlyoom|systemd.*|sshd|hosted-compute.*)$' \
+            > "$RUNNER_TEMP/earlyoom.log" 2>&1 &
       # fmt, clippy and tests, each result matched to a claim in evidence/claims.json.
       # It took 14.6 to 18.8 minutes on main on 2026-12-12, and #2407's run hit the old 20.
+      # In a cgroup of its own (#3190, scripts/ci_capped.sh), capped at 13 GB of the machine's
+      # 15.7: past that it swaps, and when memory and swap are both used up, the kernel ends one
+      # of its processes (the test or the compiler that the log then names) while the runner and
+      # the system keep the memory they need to answer GitHub. Where the memory controller isn't
+      # there, it runs unconfined.
       - name: Evidence (gates, tests, claims)
         timeout-minutes: 35
+        shell: bash scripts/ci_capped.sh {0}
         run: python3 scripts/evidence.py
       - name: Show test failures
         if: failure() || cancelled()
         run: tail -n 120 target/evidence/logs/test.log || true
+      # The least memory and disk the job left, and any process ended for memory (#3190).
+      - name: Machine report
+        if: always()
+        run: |
+          mkdir -p target/evidence
+          python3 scripts/ci_machine.py sample --log "$RUNNER_TEMP/machine.log" || true
+          python3 scripts/ci_machine.py report --log "$RUNNER_TEMP/machine.log" \
+            | tee target/evidence/machine.md
+          cp "$RUNNER_TEMP/machine.log" target/evidence/machine.log 2> /dev/null || true
+          grep -h 'sending SIG[A-Z]* to process' "$RUNNER_TEMP/earlyoom.log" 2> /dev/null \
+            || echo "earlyoom ended no process."
+          cg=/sys/fs/cgroup/proofkin-evidence
+          if [ -r "$cg/memory.events" ]; then
+            echo "The evidence step's cgroup: peak $(cat "$cg/memory.peak" 2> /dev/null || echo '?') bytes; $(tr '\n' ' ' < "$cg/memory.events")"
+          fi
+          sudo dmesg | grep -iE 'out of memory|oom-kill|killed process' \
+            || echo "The kernel ended no process for lack of memory."
       - name: Upload evidence report
         if: always()
         uses: actions/upload-artifact@v7

@@ -4087,7 +4087,15 @@ default; change it with
 `proofkin plans merge-queue strict|off --profile boss`. On, each pull request is brought up
 to date with main and merges only after its CI passes again: slower, but two pull requests
 can't break main together. Off, each merges as soon as its CI passes: faster, but pull
-requests that pass at the same time can conflict or break main.
+requests that pass at the same time can conflict or break main. The boss reads main again
+right before each merge, but GitHub's merge API pins only the pull request's head, not main,
+so a merge made by hand in that moment can still slip in. Turn on **Require branches to be up
+to date before merging** in the base branch's protection rules: GitHub then refuses a merge
+whose head doesn't hold the latest main, which makes the check atomic (#3115). It costs the
+batches' savings: a batch merges each pull request at its own head, which doesn't hold the
+batch's earlier merges, so GitHub refuses every member after the first, and the boss brings
+each pull request up to date and runs CI on it alone, one at a time. Choose between the safety
+and the shared CI runs.
 
 - A ready pull request (the sign-offs that hold it approved, its CI passed, and none of the
   files it changes in `.proofkin/`: [those wait for you](#what-the-boss-does-by-itself))
@@ -4105,7 +4113,10 @@ requests that pass at the same time can conflict or break main.
   at a time. A pull request that conflicts with main or with those before it in the batch
   takes its turn alone (below), and so does one GitHub refuses to merge, with those after
   it; if a member's head changes or it leaves the queue, the batch stops and the others are
-  tested again.
+  tested again. The boss reads main again before each member's merge and each retry, and
+  compares it with the commit the batch's own last merge made: if someone else moved it, for
+  example a merge by hand right after one member's merge, the batch stops without merging
+  the next one and is made again on the new main (#3115).
 - **A failing batch is split.** If CI fails on a batch, the boss tests its first half, then
   single pull requests, to find the one that breaks it: the others merge, and the one left
   takes its turn alone, with main merged in and CI on the merge. When CI fails there, it
@@ -4180,6 +4191,14 @@ requests that pass at the same time can conflict or break main.
   does, for up to an hour; the next ready pull requests are tested on top of it in a train
   (below) rather than waiting for a CI run of their own. GitHub's **Ready to merge** isn't
   enough: it doesn't know main moved since the pull request's CI ran.
+- **Without its step's peer, and in a batch** (#3115). Under the strict queue, a pull request
+  without its step's peer (a resumed run whose agent is gone) merges only in its turn and
+  only when its head holds the latest base; otherwise it waits, unmerged, and says why, while
+  the boss updates its branch through GitHub and its CI runs again. A batch reads the base
+  again before each member's merge and each retry; when someone else moved it, the batch
+  stops and is made again. GitHub's merge API pins only the head, so only branch protection's
+  **Require branches to be up to date before merging** makes the base check atomic on GitHub's
+  side: turn it on for the base branch ([more](docs/troubleshooting.md#why-is-my-pull-request-waiting-in-the-merge-queue)).
 - **A pull request waiting for more than CI lets the next one go first** (#3041). One whose
   agent resolves a conflict with main in a round, or that waits for anything but CI on its
   head, steps aside: the next ready pull request that may merge takes its turn, and the one
@@ -4197,6 +4216,14 @@ requests that pass at the same time can conflict or break main.
   a person (an unresolved thread, a person-only update, a conflict nobody could resolve)
   leaves so the others go on. Each joins again at the end once ready. A step with
   `update=off` that is behind main is left to you.
+- A pull request the boss watches without its peer (its folder's agent is gone, for example
+  in a resumed run) takes its place in the queue like the others: it merges only in its
+  turn, and only when its head contains main as read again right before the merge, and
+  meanwhile says **ready to merge; waiting for its turn: 2nd in the merge queue for
+  acme/app, after #5**. If main moved, the boss merges main in through GitHub's **Update
+  branch** (on Azure Repos, a merge commit Azure DevOps makes), keeps its place, and merges
+  once CI passes on the new head
+  ([#3115](https://github.com/mcbelton/proofkin/issues/3115)).
 - The plan card and `proofkin runs show` show the place, for example **2nd in the merge
   queue for mcbelton/proofkin, after #1082**, or the batch, for example **in batch 2 of 3
   with #1159 and #1170 · CI on the batch, 4 min so far** (before CI: **the boss is building
@@ -7992,6 +8019,7 @@ offers and your grants decide what its tasks get.
 proofkin factory templates                                              # code-reviewer, implementer, researcher...: purpose, most access, eval cases, what its evaluation needs
 proofkin factory new reviewer --template code-reviewer --profile alice  # a draft from a template, with no model
 proofkin factory new fin-analyst --describe "Analyze quarterly reports, extract key metrics, flag risks, write an executive summary" --profile alice
+proofkin factory match "Extract revenue with the page. Flag risks" --need mcp:pdf/read_pdf --profile alice   # the agents here that already fit a goal, with their evidence
 proofkin factory show fin-analyst --profile alice    # what it asks for, the models it is evaluated on, its builds, problems, who wrote it
 proofkin factory edit fin-analyst --profile alice    # in VISUAL or EDITOR; --from FILE (or -) replaces it
 proofkin factory check fin-analyst --profile alice   # fails while it has errors; --file checks a blueprint file
@@ -8009,6 +8037,14 @@ proofkin factory list --profile alice                # delete NAME removes a dra
   is checked and its problems go back to the model, at most 3 tries in all; then you get
   the last draft with its problems. It records the provider, model and effort that wrote it
   and the SHA-256 of your words, not the words.
+- Before a new draft, `new` (and **New agent**, and `POST /api/factory/drafts`) matches
+  what it is for (its template's requirements and your words) against the factory's released
+  and imported agents (#3046). When one fits, or several could, it drafts nothing and lists
+  them with the version, the needs each covers and lacks, and the evaluation report its
+  release passed: reuse one, or draft it anyway as a variant with `--variant`
+  (`"variant": true`; in **New agent**, press **Create as a variant**). `factory match`
+  lists the matches of any goal, as **Find an agent** does on the Agent factory card
+  (`POST /api/factory/matches` in the web UI's API).
 - Each problem has a code, says what is wrong and how to fix it, and points at its field
   (`/skills/0`). Errors (a skill, folder or model the profile doesn't have, a requirement
   no case proves) must be fixed; warnings flag asking for more than it needs (full access
@@ -8189,12 +8225,37 @@ proofkin factory evaluate fin-analyst --yes --profile bob              # once it
   `proofkin ops report`, that alerts you with the failing cases, and a run that passes
   closes it. A run its worker can't take is tried again for an hour, then skipped, counting
   neither way.
+- **Failure monitoring** is off until you turn it on for an agent through the web UI's API
+  (`PUT /api/factory/agents/fin-analyst/monitoring`), and it first shows its budget impact:
+  no model calls, what it would have observed over the last 30 days, and what each
+  regression case drafted from that adds to evaluations and the drift watch. Once you
+  confirm (with the estimate you saw: if it changed meanwhile, the new one is shown again
+  and nothing turns on), each task a deployment failed and each drift incident becomes an
+  observation that refers to its evidence (worker, task id, run, the drift evaluation and
+  failing case ids, with a link to the run or evaluation) and drafts a regression case,
+  keeping no prompt, output, error or who asked. Each
+  agent shows a watch status (`unwatched`, `watching` or `attention`), and an improvement
+  can start from its observations.
 - An **improvement** is written by your model from the active release's blueprint, its
   failing cases with their outputs (secrets redacted), its deployments' failed tasks
   (outcomes only, never their text) and your note. It becomes the agent's draft: other
   instructions and skills, maybe new requirements and cases, and a regression case for each
   failing one; it asks for nothing more, and keeps every requirement and case it had. It is
-  shown as a diff next to the active release; only a release changes what runs.
+  shown as a diff next to the active release; only a release changes what runs. Started from
+  observations, it asks your model for their regression cases and lists those it didn't
+  write as `unwritten`, and it keeps your note redacted and nothing of a failed task's text.
+  Each proposal shows its `comparison`: its evaluation next to the active release's, case by
+  case on the model the release runs on, with a verdict (`better`, `worse`, `mixed`, `same`,
+  `pending`). Its release always waits for your own sign-off, whoever else approves it. You
+  can decline it instead (`POST /api/factory/agents/fin-analyst/proposals/{id}/decline`, with
+  an optional `note`): the draft it replaced comes back, its build is never released, and
+  the active release and deployments stay exactly as they were.
+- In the web UI, the agent's **Drift** tab shows its watch status and turns failure
+  monitoring on only after showing its budget impact; **Improve** lists the observed
+  failures with their evidence and drafted regression cases, to tick for an improvement, and
+  each proposal's comparison case by case, with **Decline…** and **Release it for
+  sign-off…** (which only picks its evaluation in the Releases form). Nothing there releases
+  or deploys a proposal by itself.
 - **Publishing** grants peers on your allowlist the agent (`peers allow ... --agents
   fin-analyst` sets the same grant). They get its catalog entry while connected: name,
   version, purpose, the most access it asks for and how its evaluation went, never its
@@ -10549,7 +10610,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin share add|list|tasks|remove|team`, `proofkin mcp add|import|list|pause|resume|remove`,
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume|stats`, `proofkin kb list|show|add|remove|search|learn`,
-`proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
+`proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|match|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
 `proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons|deps`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [work-drive]`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_WORK_DIR` moves the worktrees and
 clones of the profiles that set no [work folder](docs/work-folder.md) of their own.
@@ -13288,8 +13349,8 @@ The pane above the text box has:
     the lead the session keeps (**New session** starts one with another lead). **Done**
     folds them.
   - **About** holds the help: a short summary, then a section each, in short bullets, on what
-    a lead does, where it runs, its changes and its follow-through (with keeping watch), on
-    the [section pattern](docs/ux-guidelines.md#sections).
+    a lead does (with an agent for the work), where it runs, its changes and its
+    follow-through (with keeping watch), on the [section pattern](docs/ux-guidelines.md#sections).
 - **Project**, once the profile has a
   [project of several repositories](#projects-an-app-of-several-repositories): the lead
   learns its repositories in the order their changes land, with the folders linked to each,
@@ -13303,6 +13364,14 @@ The pane above the text box has:
   open session it is saved at once and applies from the lead's next turn.
 - **What it made**: chips for the issues it filed (#N, linking to GitHub, open or closed)
   and the plans it ran (their status in Tasks; the chip shows the plan's card there).
+- **Suggest an agent for this work**, once you've described the work in a message: your
+  Factory's agent that fits it, by the factory's reuse rules (#3046), comes as a card in the
+  conversation, with its release and what it covers, and **Use…** (which asks first, then
+  shows its plan step and links to it in the Factory) and **Dismiss**. When several may fit,
+  or none wholly, the card lists them with their gaps, a **Use…** on each you may use now,
+  and **Create draft…**. When none fits, the card offers a new agent prefilled from your
+  words: **Create draft…** asks for its name in a dialog and creates only a draft.
+  See [An agent for the work](docs/develop-sessions.md#an-agent-for-the-work).
 - **Follow-through**, for an open session: what it follows (its plans and issues), how
   many events wait and when the lead wakes with them, and **Pause follow-through** (see
   [Follow-through](#follow-through) below). For the session keeping watch, **Keeping watch**
@@ -13406,6 +13475,7 @@ the rest of it, with the same request checks as its other POST routes.
 | `POST /api/develop/sessions/{id}/mode` | Sets whether the lead asks first: `{"mode": "ask_first"}` or `{"mode": "on_its_own"}`. |
 | `POST /api/develop/sessions/{id}/follow` | Pauses follow-through, `{"paused": true}` (what waits is dropped), or takes it up again, `{"paused": false}`. A session shows it as `follow`: `{paused, plans, issues, pending, wake_ms, held}`. For the session keeping watch, this is **Pause watch** and **Resume watch**. |
 | `POST /api/develop/sessions/{id}/scope` | What the session wakes on: `{"scope": "everything", "runs_on"?, "turns_per_day"?}` starts it keeping watch, or changes where its turns run on this agent (`sign_in`, the default, or `executor`) and its own turns a day; 409 with `watching`, the session that keeps watch, while another does. `{"scope": "made"}` stops it. A session shows it as `watch`: `{scope, keeping, paused, runs_on, peer, watching, estimate, since_ms, stopped_ms, budget, swept_ms, next_sweep_ms, did, problems}`, and `GET /api/develop/sessions` names the session keeping watch (`watching`) and each session's `scope`. See [Keeping watch](#keeping-watch). |
+| `POST /api/develop/sessions/{id}/factory` | Asks the agent factory which agent fits the work, by its reuse rules (#3046): `{"goal"?}`, else the owner's latest message, each sentence a need. The session's `factory.suggestion.offer` is the one usable release that covers every need (`kind: "agent"`, with what it `covered`, its evaluation and `why`), the candidates when not exactly one does (`kind: "choice"`, `agents` best first with their `gaps` and `notes`, and a `draft`), or a new agent prefilled from the goal (`kind: "draft"`: `name`, `purpose`, `requirements`). `POST .../factory/use` (`{"suggestion", "confirm": true, "agent"?}`, `agent` naming one of a choice's) checks the release again and answers its plan step (`agent=name@version`); `POST .../factory/draft` (`{"suggestion", "confirm": true, "name"?}`) creates the draft in the owner's factory; `POST .../factory/dismiss` (`{"suggestion"}`) dismisses it. Without `confirm`, nothing changes; none of them grants access, releases or deploys anything. See [An agent for the work](docs/develop-sessions.md#an-agent-for-the-work). |
 | `POST /api/develop/approvals/{id}` | Answers a request for approval: `{"approve": true}`, or `{"approve": false, "note"?}`; for a decision the lead proposes to remember or change, `{"approve": true, "decision"}` approves it as you reword it. A rejection answers with its `outcome`. An approval answers at once with `{"approving": true, "session"}`, the request `approving` in it: the change is made in a task of the agent's own, which a client that stops waiting doesn't cancel, and an approval sent while it runs is refused with 400. What came of it is saved in the session (`develop` event) and goes back to the lead as its next turn. A change that fails leaves the request waiting, with the agent's `error` on it: approving it again tries again. A review you approve whose pull request merged or closed meanwhile posts nothing: the offer to file its findings as an issue is the next request, which the lead's next turn waits for. |
 | `GET /api/develop/waiting` | Lists the plans leads keep with `run_plan_after`, and the live checks they keep with `upgrade_peers`, oldest first: `{"waiting": [{id, session, session_title, folder, summary, plan, after, waits_for, live_checks, created_ms, problem}]}`. |
 | `DELETE /api/develop/waiting/{id}` | Cancels a kept plan: it won't start, and its session hears so (404 when there is no such plan). |
@@ -16545,7 +16615,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider, and the images sent with them by name, type, size and SHA-256; and each topic or skill of the owner's a plan step shared with a peer, by name, size and SHA-256
 - [src/images.rs](src/images.rs): the images sent with a message, their limits and checks, and the owner-only stores that keep them beside their message and remove them with it; [src/llm/images.rs](src/llm/images.rs): which providers, models and peers take images, and the files a runner writes them to in `.proofkin-tmp`; [src/ui/images.rs](src/ui/images.rs) and [src/ui/plan_images.rs](src/ui/plan_images.rs): the web UI's API for them; [ui/app/62-images.js](ui/app/62-images.js): a message box's images, their thumbnails and the full-size view (see [Attachments in a message](#attachments-in-a-message)); [src/attachments.rs](src/attachments.rs) and [src/attachments/](src/attachments): the documents, knowledge topics, links and Microsoft 365 files attached to a message, read into text, cut, redacted and given to its runner as external content, and saving one as a knowledge topic; [src/ui/attach.rs](src/ui/attach.rs) and [ui/app/63-attach.js](ui/app/63-attach.js): the **+** menu and its API
 - [src/audit_export.rs](src/audit_export.rs): sends the audit log, as it's written, to a file share, syslog or an HTTPS endpoint, with the agent's proven account and the requester's, keeping what a failing sink hasn't taken
-- [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
+- [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), failure monitoring and its observations (`observe.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), matching a goal against the agents here (`reuse.rs`, #3046) and Lead's suggestions by those rules, with their prefilled drafts (`matching.rs`, #3047), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [ui/factory.js](ui/factory.js) and [ui/factory-share.js](ui/factory-share.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)
 - [src/check_detect.rs](src/check_detect.rs): [proposed checks](#proposed-checks-and-try-checks): the checks a folder's build files and CI workflows propose, each with where it came from, and Try checks, which runs them once on the default branch
 - [src/check_tools.rs](src/check_tools.rs): [other stacks' tools](#other-stacks-tools): the tools besides Rust's that a folder's checks need (from each command's first words, wrappers and make targets), the versions its repository asks for, what doctor reports of each with its fix, and what peers learn
@@ -16561,7 +16631,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/hidden.rs](src/hidden.rs): the one list of hidden characters (Unicode's invisible format characters, category Cf), which the envelope, the lesson checks, the stand-in's text and the bridge's copy use, and stripping them with the joiners and the England, Scotland and Wales flags that stay (see [Security model](#security-model))
 - [src/outbound.rs](src/outbound.rs): the outbound Markdown filter: images and HTML media removed, HTML comments removed and links' hosts shown in what Proofkin posts from a model's or a step's words (see [Outbound Markdown](#outbound-markdown))
 - [src/inbox.rs](src/inbox.rs) and [src/inbox/](src/inbox): the [Inbox](docs/inbox.md): its items and requests (`inbox/requests.json`, owner-only), each connected repository's Inbox settings, its sources with their checkpoints and budgets, triage and its grades, how requests show, and the daily digest; [src/inbox/actions/](src/inbox/actions): its handlers, the engine that runs them, Proofkin's rules for them, the policies their proposals go by, the actions they take and undo, the built-in handlers' extension points, #2189's pull request reviews (`pr_review.rs`, with their review task and what it reads in `pr_review/`) and the assigned-work handler, #2618's question and build-failure handlers (`repo_question.rs`, `status_question.rs`, `build_failure.rs`, with their limits in `limits.rs`), and their follows; [src/main/inbox.rs](src/main/inbox.rs): `proofkin inbox`; [src/ui/inbox.rs](src/ui/inbox.rs) and [ui/inbox.js](ui/inbox.js): its API and the Inbox panel
-- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/watch.rs](src/ui/develop/watch.rs), [src/ui/develop/upkeep.rs](src/ui/develop/upkeep.rs) and [src/ui/develop/never.rs](src/ui/develop/never.rs): keeping watch, its sweep, the tools that keep what runs going and what it never does (see [Keeping watch](#keeping-watch)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab
+- [src/develop.rs](src/develop.rs) and [skills/lead.md](skills/lead.md): lead sessions (the profile's `develop` folder, limits, the conversation a turn reads) and the lead's instructions; [src/ui/develop.rs](src/ui/develop.rs): their API, turns and the per-turn lead tools (see [Lead sessions](#lead-sessions)); [src/ui/develop/follow.rs](src/ui/develop/follow.rs): their follow-through (see [Follow-through](#follow-through)); [src/ui/develop/watch.rs](src/ui/develop/watch.rs), [src/ui/develop/upkeep.rs](src/ui/develop/upkeep.rs) and [src/ui/develop/never.rs](src/ui/develop/never.rs): keeping watch, its sweep, the tools that keep what runs going and what it never does (see [Keeping watch](#keeping-watch)); [src/ui/develop/after.rs](src/ui/develop/after.rs): the plans a lead keeps until an issue or pull request is done (see [Reviews, recovery and plans that wait](#reviews-recovery-and-plans-that-wait)); [ui/develop.js](ui/develop.js): the composer's Lead tab; [ui/develop-factory.js](ui/develop-factory.js): its agent suggestions from the Factory (see [An agent for the work](docs/develop-sessions.md#an-agent-for-the-work))
 - [src/redact.rs](src/redact.rs): secret redaction of results, check output, knowledge and alerts
 - [src/schedule.rs](src/schedule.rs): scheduled plans (`--when` parsing, `schedules.json`, the scheduler)
 - [src/plan.rs](src/plan.rs) and [src/plan/](src/plan): squads (`squads.json`), plan parsing and validation (claims, checks, approvals), and the dependency-ordered plan runner (load-aware squad picks, rerouting, timeouts)

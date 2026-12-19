@@ -778,12 +778,13 @@ fn tools() -> Value {
             "The agents and drafts of this profile's agent factory: each one's state, its draft's errors and warnings, and its latest evaluation.",
             json!({}), &[], true),
         tool("factory_draft", "Draft an agent",
-            "Start a new agent: from a template, or written by the owner's model from a description (read-only, in an empty folder: it grants nothing), or both. Returns the draft: its blueprint, problems with their fixes, and how it was written. Releasing, deploying and approving stay with the owner.",
+            "Start a new agent: from a template, or written by the owner's model from a description (read-only, in an empty folder: it grants nothing), or both. Returns the draft: its blueprint, problems with their fixes, and how it was written. When agents here already fit its goal, it drafts nothing and returns them instead (outcome, matches, offer): reuse one, or ask again with variant to draft it anyway. Releasing, deploying and approving stay with the owner.",
             json!({
                 "name": text("The agent's name (letters, digits, '-', '_' and '.'); default: the template's"),
                 "description": text("What it should do, in plain words (at most 4000 characters)"),
                 "template": text("A template to start from (see factory_templates)"),
                 "provider": { "type": "string", "enum": ["copilot", "claude", "codex"], "description": "Whose model writes it (default: the first the profile is signed in to)" },
+                "variant": { "type": "boolean", "description": "Draft it even when an agent here already fits its goal: a variant made on purpose" },
             }),
             &[], false),
         tool("factory_check", "Check an agent's draft",
@@ -930,18 +931,25 @@ async fn factory_draft(s: &AppState, args: &Value) -> Result<Value, String> {
         template: opt_text(args, "template"),
         name: opt_text(args, "name"),
         provider,
+        needs: Vec::new(),
+        variant: args
+            .get("variant")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
-    let draft = super::factory::new_draft(s, body, BY_AGENT)
+    let (code, answer) = super::factory::new_draft(s, body, BY_AGENT)
         .await
         .map_err(api_error)?;
-    s.system(
-        "info",
-        format!(
-            "Another agent (MCP) drafted {}",
-            draft["blueprint"]["name"].as_str().unwrap_or("an agent")
-        ),
-    );
-    Ok(draft)
+    if code == axum::http::StatusCode::CREATED {
+        s.system(
+            "info",
+            format!(
+                "Another agent (MCP) drafted {}",
+                answer["blueprint"]["name"].as_str().unwrap_or("an agent")
+            ),
+        );
+    }
+    Ok(answer)
 }
 
 /// Starts (with `confirm`) or estimates evaluating draft `name`, as `args` say.

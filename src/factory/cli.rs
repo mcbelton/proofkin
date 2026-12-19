@@ -15,7 +15,9 @@ use crate::factory::evals::check_fixtures;
 use crate::factory::report::{EvalState, Evaluation, RunState};
 use crate::factory::runner::{self, Judges, Planned, Request, Runner};
 use crate::factory::store::{Draft, FactoryStore, Provenance, now};
-use crate::factory::{capabilities, code, draft, improve, manage, routing, telemetry, templates};
+use crate::factory::{
+    capabilities, code, draft, improve, manage, reuse, routing, telemetry, templates,
+};
 use crate::llm::{ExecutorConfig, Provider, SdkExecutor};
 use crate::profile::Profile;
 use crate::workers::{Launch, Supervisor};
@@ -40,7 +42,11 @@ examples:
   proofkin factory new reviewer --template code-reviewer --profile alice
   proofkin factory new fin-analyst --describe \"Analyze quarterly reports, extract key metrics, flag risks, write an executive summary\" --profile alice
   proofkin factory new fin-analyst --template financial-analyst --describe \"...for our board, in euros\" --using claude --profile alice
-  proofkin factory new ask --from ./my-repo --profile alice")]
+  proofkin factory new ask --from ./my-repo --profile alice
+  proofkin factory new reviewer-strict --template code-reviewer --variant --profile alice
+When agents here already fit what it is for (its template's requirements and your words), it
+drafts nothing and lists them, as `factory match` does: reuse one, or add --variant to
+draft it anyway.")]
     New {
         /// The agent's name.
         name: String,
@@ -59,11 +65,37 @@ examples:
         /// profile is signed in to).
         #[arg(long, value_enum)]
         using: Option<Provider>,
+        /// Draft it even when an agent here already fits what it is for: a variant made on
+        /// purpose.
+        #[arg(long)]
+        variant: bool,
         #[command(flatten)]
         profile: ProfileOpt,
         /// Node bridge script for the Claude and Codex SDKs (default: the one `setup` installed).
         #[arg(long, env = "PROOFKIN_BRIDGE")]
         bridge: Option<PathBuf>,
+    },
+    /// Find the factory's agents that already fit a goal, before drafting a new one: each
+    /// match's version, which needs it covers and which it doesn't (with why), and the
+    /// evaluation report its release passed. It picks one only when exactly one usable
+    /// release covers every need.
+    #[command(after_help = "\
+examples:
+  proofkin factory match \"Extract revenue and operating margin with the page. Flag risks\" --profile alice
+  proofkin factory match \"Summarize board reports\" --need mcp:pdf/read_pdf --need access:read-only --profile alice
+Each sentence of the goal is a need in words; --need adds a capability: access:LEVEL,
+mcp:SERVER[/TOOL], check:NAME, workiq:SOURCE, skill:NAME or delegate.")]
+    Match {
+        /// What the agent should do, in your words.
+        goal: String,
+        /// A capability it must have (repeat it for more).
+        #[arg(long = "need")]
+        needs: Vec<String>,
+        /// Print the matches as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileOpt,
     },
     /// List the factory's agents and drafts, with their problems.
     List {
@@ -549,20 +581,30 @@ pub async fn run(command: FactoryCommand) -> Result<()> {
             describe,
             from,
             using,
+            variant,
             profile,
             bridge,
         } => {
             new(
                 &name,
-                template,
-                describe,
-                from.as_deref(),
-                using,
+                NewAsk {
+                    template,
+                    describe,
+                    from,
+                    using,
+                    variant,
+                },
                 &profile.name,
                 bridge,
             )
             .await?
         }
+        FactoryCommand::Match {
+            goal,
+            needs,
+            json,
+            profile,
+        } => find_matches(&Profile::open(&profile.name)?, &goal, &needs, json)?,
         FactoryCommand::List { profile } => list(&Profile::open(&profile.name)?)?,
         FactoryCommand::Show {
             name,
@@ -873,7 +915,7 @@ async fn improve(
     bridge: Option<PathBuf>,
 ) -> Result<()> {
     let store = FactoryStore::of(profile);
-    let material = improve::material(profile, name, cases, note)?;
+    let material = improve::material(profile, name, cases, note, &[])?;
     let catalog = Catalog::of(profile)?.without(name);
     let provider = match using {
         Some(provider) if catalog.providers.contains(&provider) => provider,
@@ -972,22 +1014,128 @@ async fn improve(
     evaluate(profile, name, &candidates, None, true, Some(bridge)).await
 }
 
-async fn new(
-    name: &str,
+/// What `factory new` was asked to draft from.
+struct NewAsk {
     template: Option<String>,
     describe: Option<String>,
-    from: Option<&Path>,
+    from: Option<PathBuf>,
     using: Option<Provider>,
-    profile: &str,
-    bridge: Option<PathBuf>,
-) -> Result<()> {
+    /// Draft it even when an agent here already fits its goal.
+    variant: bool,
+}
+
+/// `factory match`: the factory's agents that fit `goal` and `needs`.
+fn find_matches(profile: &Profile, goal: &str, needs: &[String], json: bool) -> Result<()> {
+    let goal = reuse::Goal::new(goal, needs)?;
+    let store = FactoryStore::of(profile);
+    let found = reuse::find(&store, &profile.identity()?.public().to_string(), &goal)?;
+    if json {
+        let mut value = serde_json::to_value(&found)?;
+        value["offer"] = Value::String(found.offer());
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    print_matches(&found);
+    Ok(())
+}
+
+/// The matches of a goal, best first, with what each covers and lacks, and the offer.
+fn print_matches(found: &reuse::Found) {
+    let outcome = match found.outcome {
+        reuse::Outcome::Exact => "one agent fits",
+        reuse::Outcome::Ambiguous => "agents fit in part or need a choice",
+        reuse::Outcome::Missing => "no agent fits",
+    };
+    println!("{outcome} (needs: {})", found.needs.join("; "));
+    for m in &found.matches {
+        let standing = match m.standing {
+            reuse::Standing::Usable => "usable",
+            reuse::Standing::NeedsApproval => "needs your sign-off",
+            reuse::Standing::NeedsEvaluation => "needs an evaluation here",
+        };
+        let picked = found
+            .picked
+            .as_ref()
+            .is_some_and(|p| p.agent == m.agent && p.version == m.version);
+        println!(
+            "{} {} {} ({}): {standing}, fits {:.0}%",
+            if picked { "*" } else { "-" },
+            m.agent,
+            m.version,
+            m.title,
+            m.fit * 100.0
+        );
+        for c in &m.covered {
+            let rate = c
+                .pass_rate
+                .map(|r| format!(", {:.0}% of its runs passed", r * 100.0))
+                .unwrap_or_default();
+            println!("    covers {}: {}{rate}", c.need, c.by);
+        }
+        for g in &m.gaps {
+            println!("    lacks {}: {}", g.need, g.why);
+        }
+        let e = &m.evidence;
+        println!(
+            "    evidence: report {} signed by {}{}, {:.0}% of {} cases passed",
+            e.evaluation,
+            e.signer,
+            if e.here { " (here)" } else { "" },
+            e.pass_rate * 100.0,
+            e.cases
+        );
+        for note in &m.notes {
+            println!("    note: {note}");
+        }
+    }
+    for p in &found.passed_over {
+        println!(
+            "  passed over: {}{}: {}",
+            p.agent,
+            p.version
+                .as_deref()
+                .map(|v| format!(" {v}"))
+                .unwrap_or_default(),
+            p.why
+        );
+    }
+    println!("{}", found.offer());
+}
+
+async fn new(name: &str, asked: NewAsk, profile: &str, bridge: Option<PathBuf>) -> Result<()> {
+    let NewAsk {
+        template,
+        describe,
+        from,
+        using,
+        variant,
+    } = asked;
     let profile = Profile::open(profile)?;
     let catalog = Catalog::of(&profile)?;
     if let Some(from) = from {
-        return new_from(&profile, &catalog, name, from);
+        return new_from(&profile, &catalog, name, &from);
     }
+    let store = FactoryStore::of(&profile);
+    let goal = reuse::goal_of_draft(template.as_deref(), describe.as_deref(), &[]);
+    // The agents that already fit what it is for come first, unless it is a variant.
+    let offer_first = || -> Result<()> {
+        let id = || Ok(profile.identity()?.public().to_string());
+        if let Some(found) = reuse::before_draft(&store, id, goal.as_ref(), variant)? {
+            print_matches(&found);
+            bail!(
+                "{name} isn't drafted: an agent here already fits what it is for. Reuse it, \
+                 or add --variant to draft {name} anyway"
+            );
+        }
+        Ok(())
+    };
     let (draft, what) = match (describe, template) {
         (Some(words), template) => {
+            // No model is needed to offer an agent that already fits.
+            if let Some(problem) = name_problem(name, &catalog) {
+                bail!("{problem}");
+            }
+            offer_first()?;
             let provider = match using {
                 Some(provider) => provider,
                 None => *catalog.providers.first().ok_or_else(|| {
@@ -1004,9 +1152,6 @@ async fn new(
                     profile.login_hint(provider)
                 );
             }
-            if let Some(problem) = name_problem(name, &catalog) {
-                bail!("{problem}");
-            }
             let bridge = crate::setup::resolve_bridge(
                 bridge.or_else(|| crate::profile::env_setting_os("BRIDGE").map(PathBuf::from)),
             );
@@ -1020,6 +1165,7 @@ async fn new(
                 name,
                 description: &words,
                 template: template.as_deref(),
+                needs: &[],
                 provider,
             };
             let written = draft::write(executor.as_ref(), &request, &catalog, &|line: String| {
@@ -1046,6 +1192,7 @@ async fn new(
             if let Some(problem) = name_problem(name, &catalog) {
                 bail!("{problem}");
             }
+            offer_first()?;
             let blueprint = templates::instantiate(&template, name, &catalog)?;
             let draft = Draft {
                 blueprint,
@@ -1063,7 +1210,6 @@ async fn new(
             "give --template NAME (proofkin factory templates lists them), --describe \"what the agent should do\" or --from FOLDER"
         ),
     };
-    let store = FactoryStore::of(&profile);
     store.create_draft(name, &draft, &profile.name, &what)?;
     // The files the template's cases work on.
     let fixtures = match &draft.provenance.template {
@@ -1380,6 +1526,7 @@ fn provenance_text(draft: &Draft) -> String {
             }
         ),
         "template" => "from a template".into(),
+        "lead" => "in Lead, from your goal".into(),
         other => format!("from {other}"),
     };
     if let Some(template) = &p.template {

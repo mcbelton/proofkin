@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-QUEUE-UNATTENDED-BEHIND-3115",
+      "area": "pull-requests",
+      "claim": "Under the strict merge queue, a pull request the boss watches without its peer whose head GitHub reports BEHIND main, as when branch protection requires branches to be up to date, still takes its turn: the boss merges main in through GitHub's Update branch and merges the new head once its CI passed, rather than leaving it to a person (issue #3115).",
+      "tests": [
+        "pull_reviews::a_pull_request_without_its_peer_behind_under_branch_protection_is_brought_up_to_date_in_its_turn"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-UNATTENDED-HOST-WAIT-3115",
+      "area": "pull-requests",
+      "claim": "Under the strict merge queue, a pull request the boss watches without its peer keeps its place in its repository's merge queue, ahead of those after it, while GitHub makes it wait for a while, as while it computes its mergeability again once the pull request before it merged; it merges once GitHub reports it mergeable (issue #3115).",
+      "tests": [
+        "pull_reviews::a_pull_request_without_its_peer_keeps_its_place_while_github_computes_its_mergeability"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-UNATTENDED-UPDATE-LAG-3115",
+      "area": "pull-requests",
+      "claim": "When GitHub takes the boss's Update branch of a pull request it watches without its peer before it shows the new head, the boss waits in its place for that head: it doesn't merge main in again, nor merge the old head whose CI ran on an older main, and merges the new head once its CI passed (issue #3115).",
+      "tests": [
+        "pull_reviews::a_pull_request_without_its_peer_waits_for_the_head_its_update_made"
+      ]
+    }
+  ]
+}

@@ -114,13 +114,34 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
       last: { at, outcome: "failed", version: "1.0.0", failed: ["E1"] },
       trend: [{ ts: Date.parse(at) / 1000, pass_rate: 0.8, ok: false }],
       incidents: [{ kind: "opened", ts: Date.parse(at) / 1000, text: "The gate failed" }] },
-    proposals: [{ id: "imp-1", at, basis: "1.0.0", evaluation: passed, diff: ["+ added", "- removed"], failures: [{ case: "E1", why: "Missing source" }] }],
+    proposals: [{ id: "imp-1", at, basis: "1.0.0", evaluation: passed, build: passed.build, observations: ["O1"], unwritten: ["O1-R1"],
+      diff: ["+ added", "- removed"], failures: [{ case: "E1", why: "Missing source" }],
+      comparison: { verdict: "better", text: "It passed more of its cases than 1.0.0 did.",
+        active: { evaluation: "ev-2", build: "fedcba987654", version: "1.0.0", state: "failed", gate: false, model: "copilot:gpt-5", own: { passed: 0, total: 1 }, adversarial: { passed: 1, total: 1 } },
+        proposal: { evaluation: "ev-1", build: passed.build, state: "passed", gate: true, model: "copilot:gpt-5", own: { passed: 1, total: 1 }, adversarial: { passed: 1, total: 1 } },
+        cases: [{ case: "E1", active: { passed: 0, total: 1 }, proposal: { passed: 1, total: 1 }, change: "improved" }] } }],
+    watch_status: { state: "attention", monitoring: false, drift: "incident", open: 1, observations: 2, last_observed: at, text: "Its drift watch has an incident open; 1 observed failure has no proposal" },
+    monitoring: { enabled: false, total: 2, observations: [
+      { id: "O2", kind: "drift-incident", happened: at, observed: at, version: "1.0.0", summary: "The drift run failed E1",
+        evidence: { evaluation: "ev-2", own: { passed: 0, total: 1 }, failed_cases: ["E1"], link: "/api/factory/evaluations/ev-2" },
+        regression: [{ id: "O2-R1", from_case: "E1", requirement: "R1", expect: ["contains"], todo: "Ask it from another angle" }] },
+      { id: "O1", kind: "failed-task", happened: at, observed: at, version: "1.0.0", summary: "A task failed its checks", proposal: "imp-1",
+        evidence: { worker: NAME, task_id: 7, attempts: 2, checks: { passed: 1, total: 2 }, secs: 40 },
+        regression: [{ id: "O1-R1", todo: "Write the input it failed on" }] }] },
     publication: { peers: ["reviewer"], versions: ["1.0.0"] },
   });
   sandbox.state.approvals = [{ title: `Release agent ${NAME} 1.1.0?`, text: "The evaluation passed." }];
   sandbox.state.agents = [{ name: "replacement" }];
   const entries = [{ name: "catalog-agent", version: "1.0.0", publisher: "reviewer", publisher_id: "peer-reviewer", description: "Reads reports", access: "read-only" }];
   const listed = [agentWith({ name: "old-triage", state: "retired" }), agent];
+  const evidence = { evaluation: "ev-1", signer: "boss", here: true, pass_rate: 1, cases: 1, adversarial: { passed: 1, total: 1 }, model: "copilot", finished: at };
+  const found = { outcome: "ambiguous", needs: ["Cite the report", "access:full"], matches: [
+    { agent: NAME, version: "1.0.0", title: "Support triage", standing: "usable", fit: 0.5, evidence,
+      covered: [{ need: "Cite the report", by: "R1", pass_rate: 1 }], gaps: [{ need: "access:full", why: "it asks for read-only access" }] },
+    { agent: "catalog-agent", version: "1.0.0", standing: "needs-approval", publisher: "reviewer", fit: 0.5,
+      evidence: { ...evidence, signer: "reviewer", here: false }, covered: [{ need: "Cite the report", by: "R1" }], gaps: [],
+      notes: ["it waits for the owner's sign-off here"] },
+  ], passed_over: [{ agent: "old-triage", version: "0.9.0", why: "old-triage is retired" }] };
   const answers = {
     "GET /api/factory/agents": { agents: listed },
     "GET /api/factory/templates": { templates: [{ name: "researcher", title: "Researcher", purpose: "Finds sources", access: "read-only", eval_cases: 3 }] },
@@ -129,11 +150,15 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
     [`GET ${AGENT}/metrics?since=7d`]: { agent: NAME, versions: [{ version: "1.0.0", tasks: 1, done: 1, failed: 0, refused: 0, attempts: 1, p50_secs: 1, p95_secs: 1 }] },
     [`GET ${AGENT}/releases/1.0.0`]: { manifest_sha256: "abcd", signer: "boss", signer_id: "test-key", previous: "0.9.0", diff: ["Changed instructions"] },
     [`POST /api/factory/drafts/${NAME}/check`]: { passed: false, grants: [{ folder: "reports", access: "read-only" }], problems: [problem] },
+    [`PUT ${AGENT}/monitoring`]: { enabled: false, confirm_needed: true, estimate: { model_calls: 0, days: 30, failed_tasks: 1, drift_incidents: 1, observations_a_week: 1,
+      runs_per_regression_case: 3, drift_tasks_a_day: 2, drift_tasks_per_case_a_day: 1, text: "It makes no model calls; 2 failures in 30 days." } },
+    "POST /api/factory/matches": found,
+    "POST /api/factory/drafts": found,
   };
   open(agent, draft, answers);
   await F.loadFactory();
   const card = $('[aria-labelledby="factory-h"]');
-  inOrder(card, "#factory-new-btn", "#factory-catalog-btn", "#factory-list button", ".factory-retired summary");
+  inOrder(card, "#factory-new-btn", "#factory-find-btn", "#factory-catalog-btn", "#factory-list button", ".factory-retired summary");
   audit(card);
   const retired = $(".factory-retired details");
   retired.open = true;
@@ -159,6 +184,48 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
   await fire($("#factory-new-cancel"), "click");
   assert.ok(!newDialog.open);
   focusIs(newAgent);
+
+  // An offer of the agents that fit: its line is a status, each match's button and the
+  // passed-over list come before Cancel and Create as a variant, the one primary button.
+  await fire(newAgent, "click");
+  $("#factory-name").value = "triage-variant";
+  await fire($("#factory-new-form"), "submit");
+  assert.equal($("#factory-new-offer").getAttribute("role"), "status");
+  assert.equal($("#factory-new-submit").textContent, "Create as a variant");
+  inOrder(newDialog, "#factory-name", "#factory-description", `#factory-new-matches [data-match="${NAME}@1.0.0"] button`,
+    '#factory-new-matches [data-match="catalog-agent@1.0.0"] button', "#factory-new-matches .factory-passed summary",
+    "#factory-new-cancel", "#factory-new-submit");
+  $("#factory-new-matches .factory-passed").open = true;
+  audit(newDialog);
+  await key("Escape");
+  assert.ok(!newDialog.open);
+  focusIs(newAgent);
+
+  const findBtn = $("#factory-find-btn");
+  const find = $("#factory-find-dialog");
+  await fire(findBtn, "click");
+  focusIs($("#factory-find-goal"));
+  await fire($("#factory-find-form"), "submit");
+  assert.equal($("#factory-find-error").getAttribute("role"), "alert");
+  focusIs($("#factory-find-goal"));
+  inOrder(find, "#factory-find-goal", "#factory-find-needs", "#factory-find-cancel", "#factory-find-submit");
+  audit(find);
+  $("#factory-find-goal").value = "Cite the report";
+  await fire($("#factory-find-form"), "submit");
+  assert.equal($("#factory-find-offer").getAttribute("role"), "status");
+  inOrder(find, "#factory-find-goal", "#factory-find-needs", `[data-match="${NAME}@1.0.0"] button`,
+    '[data-match="catalog-agent@1.0.0"] button', "#factory-find-matches .factory-passed summary", "#factory-find-new",
+    "#factory-find-cancel", "#factory-find-submit");
+  audit(find);
+  $("#factory-find-matches .factory-passed").open = true;
+  audit(find);
+  await key("Escape");
+  assert.ok(!find.open);
+  focusIs(findBtn);
+  await fire(findBtn, "click");
+  await fire($("#factory-find-cancel"), "click");
+  assert.ok(!find.open);
+  focusIs(findBtn);
 
   const catalogBtn = $("#factory-catalog-btn");
   const catalog = $("#factory-catalog-dialog");
@@ -214,8 +281,10 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
     releases: ["#factory-rel-eval", "#factory-rel-version", "#factory-rel-note", "#factory-release-btn", ".factory-release-details summary"],
     deployments: ["#factory-dep-version", "#factory-dep-canary", "#factory-dep-start", "#factory-deploy-btn", "#factory-rb-version", "#factory-rb-reason", "#factory-rollback-btn", "#factory-bud-tasks", "#factory-budgets-clear", "#factory-budgets-btn"],
     metrics: ["#factory-met-since", "#factory-metrics .factory-matrix-wrap"],
-    drift: ["#factory-watch-when", "#factory-watch-fail", "#factory-watch-pause", "#factory-watch-btn"],
-    improve: ['input[name="fcfg-improve-cases"]', "#factory-improve-note", "#factory-improve-using", "#factory-improve-evaluate", "#factory-improve-btn", "#factory-proposals summary", ".factory-change"],
+    drift: ["#factory-watch-review", "#factory-monitoring-show", "#factory-watch-when", "#factory-watch-fail", "#factory-watch-pause", "#factory-watch-btn"],
+    improve: ["#fobs-O2", '[data-observation="O2"] .factory-release-details button', "#fobs-O1", '[data-observation="O1"] .factory-actions button',
+      'input[name="fcfg-improve-cases"]', "#factory-improve-note", "#factory-improve-using", "#factory-improve-evaluate", "#factory-improve-btn",
+      "#factory-proposals summary", ".factory-change", "[data-comparison] .factory-matrix-wrap", "#fprop-imp-1-decline", "#fprop-imp-1-release"],
     share: ['input[name="fcfg-share-peers"]', 'input[name="fcfg-share-versions"]', "#factory-unpublish-btn", "#factory-publish-btn"],
   };
   const tabs = Object.keys(fields);
@@ -299,6 +368,26 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
       focusIs(cancel);
       F.factoryState.agent.evaluations.shift();
       F.renderFactoryEvaluate();
+    }
+    if (tab === "drift") {
+      // Its budget impact first; Cancel and Turn on, then back where it was.
+      const show = $("#factory-monitoring-show");
+      await fire(show, "click");
+      focusIs($("#factory-monitoring-on"));
+      inOrder(panel, "#factory-monitoring-cancel", "#factory-monitoring-on", "#factory-watch-when");
+      audit(dialog);
+      await fire($("#factory-monitoring-cancel"), "click");
+      focusIs($("#factory-monitoring-show"));
+    }
+    if (tab === "improve") {
+      const decline = $("#fprop-imp-1-decline");
+      await fire(decline, "click");
+      focusIs($("#fprop-imp-1-note"));
+      inOrder(panel, "#fprop-imp-1-note", "#fprop-imp-1-cancel", "#fprop-imp-1-confirm");
+      assert.equal($("#fprop-imp-1-error").getAttribute("role"), "alert");
+      audit(dialog);
+      await fire($("#fprop-imp-1-cancel"), "click");
+      focusIs($("#fprop-imp-1-decline"));
     }
     selected.focus();
   }

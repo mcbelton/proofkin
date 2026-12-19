@@ -1940,6 +1940,23 @@ impl MergeHost for AzureRepos {
         Ok(PullState::Merged { by_boss })
     }
 
+    /// Once the pull request completed, the commit its completion pushed to the target branch.
+    async fn pull_merge_commit(
+        &self,
+        _slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<String>> {
+        let pr = self.show(ready.number).await?;
+        if state_of(&pr) != Some("MERGED") {
+            return Ok(None);
+        }
+        let commit = pr["lastMergeCommit"]["commitId"]
+            .as_str()
+            .filter(|commit| !commit.is_empty())
+            .context("Azure DevOps didn't say which commit the pull request completed as")?;
+        Ok(Some(commit.to_owned()))
+    }
+
     /// Completes the pull request at its ready head, with the first merge type its target
     /// branch's merge strategy policy allows (#2496, see [`MergeRules::azure_merge`]), a
     /// merge commit without one, and never bypassing a policy: Azure DevOps refuses when its
@@ -2075,6 +2092,21 @@ impl MergeHost for AzureRepos {
         seen: &mut UnattendedSeen,
     ) -> Result<UnattendedPull> {
         self.check_unattended_pull(pull, branch, signed, seen).await
+    }
+
+    /// Behind when its base branch moved on from the commit its builds merged it with, as
+    /// [`Self::check_ready`] finds it under the strict merge queue.
+    async fn behind_base(&self, _slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>> {
+        self.ready_here(ready)?;
+        let pr = self.show(ready.number).await?;
+        if source_commit(&pr) != Some(ready.head.as_str()) {
+            bail!("the pull request's head changed on Azure DevOps");
+        }
+        let base = branch_of(&pr["targetRefName"])
+            .context("Azure DevOps didn't report the pull request's base branch")?;
+        let tested = pr["lastMergeTargetCommit"]["commitId"].as_str();
+        let behind = tested != Some(self.branch_head(base).await?.as_str());
+        Ok(behind.then(|| base.to_owned()))
     }
 
     async fn review_pull(&self, _slug: &str, number: u64, branch: &str) -> Result<ReviewPull> {
