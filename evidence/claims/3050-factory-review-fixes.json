@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "FACTORY-OBSERVATIONS-CAPPED-ONCE",
+      "area": "agent-factory",
+      "claim": "An agent keeps its newest 500 observations, and a failure older than those it would keep isn't observed: a later look that finds the same records adds nothing and numbers nothing, a newer failure takes the oldest's place, and one dropped isn't observed again.",
+      "tests": [
+        "lib::factory::observe::failures_past_the_observations_kept_are_not_observed_again_and_again"
+      ]
+    },
+    {
+      "id": "FACTORY-OBSERVATIONS-WHICH-TASKS",
+      "area": "agent-factory",
+      "claim": "Failure monitoring leaves out an evaluation's own runs by their worker, the requester their evidence names and their task id (any requester's task of that id on that worker for a run without evidence), so another requester's task with the same id is still observed; and it counts a task by when it ended, so a long task that arrived before the look but ended in it is observed, and one that ended before it isn't.",
+      "tests": [
+        "lib::factory::observe::only_an_evaluations_own_runs_and_long_tasks_that_ended_late_are_told_apart"
+      ]
+    },
+    {
+      "id": "FACTORY-COMPARISON-SAME-MODEL",
+      "area": "agent-factory",
+      "claim": "A proposal's comparison counts both sides on the model the active release runs on, each judged by that model's own gate rather than the evaluation's overall one; a cancelled evaluation of the release's build isn't its baseline; and a proposal whose evaluation didn't run on that model is pending, with nothing counted on another model.",
+      "tests": [
+        "lib::factory::improve::a_comparison_counts_the_releases_model_by_its_gate_and_no_cancelled_baseline"
+      ]
+    },
+    {
+      "id": "FACTORY-DECLINE-KEEPS-EDITED-DRAFT",
+      "area": "agent-factory",
+      "claim": "Declining an improvement proposal whose draft the owner edited since it was proposed (its provenance unchanged) leaves the edited draft as it is and records that it wasn't restored: only a draft still exactly the proposed one goes back to the one it replaced.",
+      "tests": [
+        "lib::factory::improve::declining_a_proposal_keeps_the_draft_the_owner_edited_since"
+      ]
+    }
+  ]
+}

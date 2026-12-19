@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "FACTORY-PROPOSAL-DECLINE",
+      "area": "agent-factory",
+      "claim": "An owner can decline an improvement proposal (POST /api/factory/agents/{name}/proposals/{id}/decline, with an optional note of at most 2,000 characters). Declining puts back the draft the proposal replaced, records who declined it, when and the note (redacted) in the proposal and the agent's history, and refuses any later release of its build. The agent's active release, versions, lifecycle state, deployments and release files stay exactly as they were. A second decline is refused as a conflict, an unknown proposal as not found, and a proposal that is a release waiting for its sign-offs is refused with the advice to reject that release.",
+      "tests": [
+        "lib::factory::improve::declining_a_proposal_restores_its_draft_and_leaves_what_runs_unchanged",
+        "factory_api::owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_ui"
+      ]
+    },
+    {
+      "id": "FACTORY-PROPOSAL-OWNER-SIGN-OFF",
+      "area": "agent-factory",
+      "claim": "Nothing promotes an improvement proposal by itself: a release of a proposal's build waits for the owner's own signed sign-off even when its blueprint names no approver, and asking for that release, evaluating the proposal and comparing it leave the active release unchanged until the owner signs it off.",
+      "tests": [
+        "lib::factory::improve::no_path_releases_a_proposal_without_the_owners_sign_off"
+      ]
+    },
+    {
+      "id": "FACTORY-PROPOSAL-COMPARISON",
+      "area": "agent-factory",
+      "claim": "Each improvement proposal the web UI API shows has a comparison of its evaluation with the active release's, on the model the release runs on: pending until its build is evaluated, then each case's change (improved, regressed, same, added, removed, pending) and a verdict, better when its cases pass more often than the active release's.",
+      "tests": [
+        "lib::factory::improve::no_path_releases_a_proposal_without_the_owners_sign_off",
+        "factory_api::owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_ui"
+      ]
+    },
+    {
+      "id": "FACTORY-PROPOSAL-NO-TASK-CONTENT",
+      "area": "agent-factory",
+      "claim": "An improvement proposed from an observed failed task asks the owner's model for the regression case the observation drafts and lists it as unwritten when the model doesn't write it. Neither the model's prompt nor the proposal, as returned and as kept on disk, contains the failed task's prompt, error, origin text, requester, account or secrets; its model name is sanitized and the owner's note is kept redacted.",
+      "tests": [
+        "lib::factory::improve::a_proposal_from_an_observed_failure_carries_no_task_content"
+      ]
+    },
+    {
+      "id": "FACTORY-PROPOSAL-CONTRACT",
+      "area": "agent-factory",
+      "claim": "The agent factory's OpenAPI contract describes the decline operation, the Proposal with its comparison and the DeclineRequest, with examples that fit their schemas, and the data dictionary classifies every one of their fields, as the design package's checks require.",
+      "tests": [
+        "factory::the_agent_factory_design_package_passes_the_checks_its_doc_names"
+      ]
+    }
+  ]
+}

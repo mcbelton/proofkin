@@ -1,0 +1,71 @@
+{
+  "claims": [
+    {
+      "id": "LEAD-FACTORY-RULES",
+      "area": "develop",
+      "claim": "A lead session's agent suggestions match by the Agent Factory's reuse rules of #3046 (factory::reuse, brought in unchanged): each sentence of the goal is a need covered by the requirements of a release that say it; a release is picked only when exactly one usable release (evaluated by this owner's agent and authorized by them) covers every need with no caveat; several or partial fits are ranked with their gaps and none is picked; retired agents, releases that don't verify, releases another key signed and releases waiting for a sign-off are never matches, and an import needs an evaluation here or a sign-off first (#3047).",
+      "tests": [
+        "lib::factory::reuse::a_goal_reads_its_sentences_and_capabilities_and_refuses_what_says_nothing",
+        "lib::factory::reuse::an_exact_match_picks_the_one_release_that_covers_every_need_with_its_evidence",
+        "lib::factory::reuse::an_ambiguous_goal_ranks_the_candidates_and_picks_none",
+        "lib::factory::reuse::a_missing_goal_finds_no_match_and_offers_a_new_draft",
+        "lib::factory::reuse::retired_unverified_and_unauthorized_releases_are_never_selected",
+        "lib::factory::reuse::an_import_fits_but_needs_local_evaluation_or_approval_and_is_never_picked",
+        "lib::factory::reuse::a_new_drafts_goal_is_its_templates_requirements_and_its_descriptions_sentences",
+        "lib::factory::reuse::before_a_draft_matches_are_offered_unless_none_fit_or_a_variant_is_asked_for",
+        "lib::factory::matching::lead_matching_picks_the_one_release_that_covers_every_need_and_says_why",
+        "lib::factory::matching::lead_matching_ranks_the_candidates_when_several_fit_and_picks_none",
+        "lib::factory::matching::a_release_waiting_for_sign_off_is_never_suggested"
+      ]
+    },
+    {
+      "id": "LEAD-FACTORY-REUSE",
+      "area": "develop",
+      "claim": "A lead session asked for an agent (POST /api/develop/sessions/{id}/factory, with goal or else the owner's latest message) offers the one release the reuse rules pick, with why it fits: the goal's needs it covers, by which requirements and their pass rates, and the evaluation its release passed here (#3047). Using it (POST .../factory/use) needs confirm: true; without it the answer says nothing changed and the suggestion still waits. Once confirmed it checks the release again by the same rules for the owner's key, records the agent and version chosen on the session, answers the plan step agent=name@version, leaves the session's messages as they were and deploys nothing.",
+      "tests": [
+        "lib::factory::matching::lead_matching_picks_the_one_release_that_covers_every_need_and_says_why",
+        "lib::develop::factory::work_a_proven_agent_fits_is_offered_to_it_and_used_only_once_confirmed",
+        "lib::develop::factory::using_an_agent_checks_its_release_again_by_the_reuse_rules"
+      ]
+    },
+    {
+      "id": "LEAD-FACTORY-CHOICE",
+      "area": "develop",
+      "claim": "When several agents fit the goal, or none wholly, a lead session's suggestion picks none: it lists the candidates best first with a draft prefilled from the goal (#3047, #3046). Using one needs the agent named, one the owner may use now; using without a name, or naming one not offered, is refused saying which may be used. Dismissing it keeps each agent it offered from being suggested again in the session.",
+      "tests": [
+        "lib::factory::matching::lead_matching_ranks_the_candidates_when_several_fit_and_picks_none",
+        "lib::develop::factory::when_several_agents_fit_the_owner_chooses_one_or_drafts_a_new_one"
+      ]
+    },
+    {
+      "id": "LEAD-FACTORY-NO-MATCH",
+      "area": "develop",
+      "claim": "When no agent fits the goal, the suggestion is a new agent prefilled from it: a name from its first words, free in the profile, its first sentence as the purpose and its sentences and list items as requirements (#3047). Creating it (POST /api/develop/sessions/{id}/factory/draft) needs confirm: true; without it no draft is made. Once confirmed it creates only a draft, in the owner's factory, asking for read-only access and accepted by the owner alone, with the problems its check finds; nothing is evaluated, released or deployed.",
+      "tests": [
+        "lib::factory::matching::work_no_proven_agent_fits_gets_a_draft_prefilled_from_the_goal",
+        "lib::develop::factory::work_no_proven_agent_fits_gets_a_draft_created_only_once_confirmed"
+      ]
+    },
+    {
+      "id": "LEAD-FACTORY-DISMISS",
+      "area": "develop",
+      "claim": "Dismissing a suggestion (POST /api/develop/sessions/{id}/factory/dismiss) needs no confirmation, leaves the session's messages as they were, and keeps the agents it offered from being suggested again in that session; a dismissed or replaced suggestion can't be used any more (#3047).",
+      "tests": [
+        "lib::develop::factory::a_dismissed_agent_is_not_suggested_again_in_the_session",
+        "lib::develop::factory::when_several_agents_fit_the_owner_chooses_one_or_drafts_a_new_one"
+      ]
+    },
+    {
+      "id": "LEAD-FACTORY-ERRORS",
+      "area": "develop",
+      "claim": "Every refusal of a suggestion's action says what to do next, with the status the factory's contract gives (#3047): no work described yet says to describe it or send it as goal (400); a goal that says nothing says how to describe the work (400); a draft name the factory has says to pick another name and send it as name (409); a suggestion whose agent's active release changed, or whose release isn't authorized here any more, says so and to ask for a new suggestion (409), changing nothing.",
+      "tests": [
+        "lib::develop::factory::a_session_with_no_work_described_says_how_to_give_it",
+        "lib::factory::matching::a_goal_that_says_nothing_says_how_to_describe_the_work",
+        "lib::develop::factory::work_no_proven_agent_fits_gets_a_draft_created_only_once_confirmed",
+        "lib::develop::factory::a_suggestion_whose_release_changed_says_to_ask_for_a_new_one",
+        "lib::develop::factory::using_an_agent_checks_its_release_again_by_the_reuse_rules"
+      ]
+    }
+  ]
+}

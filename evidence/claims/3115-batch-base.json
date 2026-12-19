@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "MERGE-QUEUE-BATCH-BASE-RECHECK",
+      "area": "plans",
+      "claim": "Under the strict merge queue, a batch reads its base branch again before each member's merge and before each retry, after a retry's wait too, and compares it with where the batch was built or with the commit its own last merge made, as the host says, not with a read of the base someone else may already have moved. When someone else moved it, for example a merge by hand right after one member's merge, the batch stops without merging the next member, and the boss makes the batch again on the new base with the members left, which merge once CI passed there, so the base ends with the tree CI tested (#3115).",
+      "tests": [
+        "pull_reviews::a_batch_whose_base_moves_by_hand_between_members_stops_and_is_made_again"
+      ]
+    }
+  ]
+}

@@ -915,7 +915,7 @@ async fn improve(
     bridge: Option<PathBuf>,
 ) -> Result<()> {
     let store = FactoryStore::of(profile);
-    let material = improve::material(profile, name, cases, note)?;
+    let material = improve::material(profile, name, cases, note, &[])?;
     let catalog = Catalog::of(profile)?.without(name);
     let provider = match using {
         Some(provider) if catalog.providers.contains(&provider) => provider,
@@ -1526,6 +1526,7 @@ fn provenance_text(draft: &Draft) -> String {
             }
         ),
         "template" => "from a template".into(),
+        "lead" => "in Lead, from your goal".into(),
         other => format!("from {other}"),
     };
     if let Some(template) = &p.template {

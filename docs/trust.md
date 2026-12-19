@@ -203,6 +203,16 @@ section is the source.
   ([how a handler runs](inbox.md#how-a-handler-runs), [policies](inbox.md#policies)), and
   approving asks the owner unless they opt a repository in
   ([approvals](inbox.md#approvals)).
+- **Lead's Factory suggestions need your confirmation**
+  ([#3047](https://github.com/mcbelton/proofkin/issues/3047),
+  [#3046](https://github.com/mcbelton/proofkin/issues/3046)). When you ask a lead session to
+  **Suggest an agent for this work**, it recommends a Factory agent by the factory's reuse
+  rules, lists the candidates to choose from, or offers a draft prefilled from your goal. It
+  creates no draft and assigns no work until you confirm, dismissing changes nothing else, and
+  it never grants access, releases or deploys by itself. Only releases this owner's agent
+  evaluated and the owner authorized can be used
+  ([the Lead page](develop-sessions.md#factory-agents-a-lead-recommends),
+  [from Lead](agent-factory.md#from-lead)).
 - **Suggest next** ([#2812](https://github.com/mcbelton/proofkin/issues/2812)). The button in
   Settings › GitHub › tracker › Board items, and `POST /api/tracker/suggest`, ask the profile's
   model which Ready items to plan next, and where.
@@ -309,6 +319,16 @@ section is the source.
   ([evidence-driven development](../README.md#evidence-driven-development-with-agents)).
   Approvals in the factory are signed by the approver's agent
   ([threat model, TM-8](agent-factory/design/threat-model.md#threats)).
+- **Factory monitoring and improvement** ([#3050](https://github.com/mcbelton/proofkin/issues/3050)).
+  - Monitoring is opt-in: an agent is watched only after its owner sets a watch, and the
+    budget impact is shown first
+    ([watch status and opt-in monitoring](agent-factory.md#11-observability-budgets-and-drift)).
+  - A proposal from an observed failure or a drift incident is never promoted automatically.
+    It is a draft, and it keeps the release's approval, evaluation, canary and rollback
+    requirements; declining it leaves the running agent unchanged
+    ([improvement](agent-factory.md#12-improvement)).
+  - No sensitive task content is copied into a proposal: it gets outcomes, case ids and
+    redacted outputs, never a task's text.
 
 ## Privacy
 

@@ -28,6 +28,9 @@ pub(super) enum PlanCommand {
     /// With automatic merges: merge ready plan pull requests in turn per repository, each
     /// once its CI ran on the latest base (strict, the default), or each as soon as its CI
     /// passed (off). Strict tests up to --batch ready pull requests together in one CI run.
+    /// GitHub's merge API pins only the head, not the base: turn on the base branch's
+    /// protection "Require branches to be up to date before merging" so GitHub makes the
+    /// base check atomic.
     MergeQueue {
         #[arg(value_enum)]
         setting: proofkin::profile::PlanMergeQueue,

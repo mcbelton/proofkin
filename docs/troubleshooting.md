@@ -878,21 +878,29 @@ each job does to stay short (issue #1120):
   hand gives it a 500 ms input-closed grace (`PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS`), not 30 s.
 - **A machine with room, watched** (#3190). The `test` job's runner froze or shut down in
   the evidence step about one run in ten from 12-17: no log at all, or "The runner has
-  received a shutdown signal" while the test binaries built. It ran out of memory: the
-  library's unit-test build (`proofkin` lib test) takes up to 10 GB while the library itself
-  takes 6 GB, and the runner has 15.7 GB of memory and 3 GB of swap. So the job first adds
-  16 GB of swap on the disk, which has room, and removes the runner's toolchains it doesn't
-  use (Android, .NET, GHC, CodeQL: about 25 GB), in the background. The build then used up to
-  4.1 GB of swap. When memory and half the swap still run out,
+  received a shutdown signal". It began with ubuntu-26.04's image 20261214: a VM that runs out
+  of memory loses its runner, with no out-of-memory line in the log
+  (actions/runner-images#15179). The library's unit-test build (`proofkin` lib test) takes up
+  to 10 GB while the library itself takes 6 GB, and the runner has 15.7 GB of memory and 3 GB
+  of swap. So the job first adds 16 GB of swap, on `/mnt` (the runner's temporary disk, so
+  swapping doesn't hold up the build and the runner's log on `/`; on `/` where `/mnt` isn't a
+  disk of its own), and removes the runner's toolchains it doesn't use (Android, .NET, GHC,
+  CodeQL: about 25 GB), in the background. The evidence step runs in a cgroup of its own
+  (`scripts/ci_capped.sh`, its shell) capped at 13 GB of memory: past that it swaps, and when
+  memory and swap are both used up the
+  kernel ends one of its processes, the test or compiler its log then names, while the runner
+  keeps the memory it needs to answer GitHub. When the machine as a whole still runs short,
   [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or test process and
-  leaves the runner's own processes alone, so the run fails with a log instead.
+  leaves the runner's own processes alone.
   `scripts/ci_machine.py` samples the machine every 10 s: available memory, swap, free disk,
-  processes and the biggest of them. The **Machine report** step
-  prints the least memory and disk the job left and any process ended for memory, and puts
-  `machine.md` and `machine.log` in the `evidence-report` artifact. Every minute the script
-  also posts its latest sample as the commit status `ci / machine` (always successful, so it
-  holds nothing), so a run that still loses its runner leaves its last sample on the commit:
-  `gh api repos/mcbelton/proofkin/commits/<sha>/statuses`.
+  processes, memory and I/O stalls (`/proc/pressure`), the evidence cgroup's memory and the
+  processes the kernel ended in it, and the biggest processes. The **Machine report** step
+  prints the least memory and disk the job left, the most it stalled, what the cgroup used and
+  any process ended for memory, and puts `machine.md` and `machine.log` in the
+  `evidence-report` artifact. The script also posts its latest sample as the commit status
+  `ci / machine` (always successful, so it holds nothing), every minute and every 15 s while
+  memory is short or the machine stalls, so a run that still loses its runner leaves its last
+  sample on the commit: `gh api repos/mcbelton/proofkin/commits/<sha>/statuses`.
 - **The image only when it can change.** The `image` job builds and smoke-tests the container
   on `main` and on pull requests that change the `Dockerfile`, `.dockerignore`, `deploy/`,
   `scripts/image-smoke.sh`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/`, `vendor/` or
@@ -1337,6 +1345,38 @@ it keeps its place; if it isn't first anymore, it waits for its turn again, at t
 the queue if it left it. A check that waits for CI stops as soon as the pull request isn't
 first anymore, so the one that is goes on. A pull request the boss was about to merge
 before the strict merge queue was turned on joins the queue's end instead of merging.
+
+A pull request the boss watches without its peer, such as one in a run resumed after its
+folder's agent went away, follows the same queue (issue
+[#3115](https://github.com/mcbelton/proofkin/issues/3115)). Under the strict queue it merges
+only in its turn and only when its head holds the latest base. Until its turn its card says
+**ready to merge; waiting for its turn: 2nd in the merge queue for acme/app, after #5**. In
+its turn the boss reads main again right before the merge; if main moved, it merges main in
+through GitHub's **Update branch** itself (**waiting for CI on the merge: the boss merged
+main in through GitHub (worker is gone); it keeps its place**) and merges once CI passes on
+that head. It never merges ahead of a pull request that keeps its place, nor on CI from
+before main moved. A head GitHub reports behind main (`BEHIND`, under **Require branches to
+be up to date before merging**) takes its turn the same way, to be brought up to date. While
+GitHub makes it wait, for example while it computes mergeability again after the one before
+it merged, it keeps its place for up to 2 minutes; paused, or with its merge held, it leaves
+the queue so those after it go on. With the queue off it merges as soon as its CI passed, as
+before.
+
+A batch reads the base again before each member's merge and before each retry, and compares
+it with the commit the batch's own last merge made (as GitHub or Azure DevOps reports it). If
+someone else moved it, for example by merging a pull request by hand right after one member's
+merge, the batch stops without merging the next member and is made again on the new base, so
+it never merges a combination CI didn't test.
+
+GitHub's merge API pins only the head (`sha`), not the base. So only branch protection's
+**Require branches to be up to date before merging** (a branch protection rule or a ruleset)
+makes the base check atomic on GitHub's side: GitHub then refuses a merge whose head doesn't
+hold the base, even when someone merges in the moment between the boss's check and its merge.
+Turn it on for the base branch of every repository the strict queue merges into. The boss's
+checks narrow the window; this setting closes it. It costs the batches' savings: a batch
+merges each pull request at its own head, which doesn't hold the batch's earlier merges, so
+GitHub refuses every member after the first, and the boss brings each pull request up to date
+and runs CI on it alone, one at a time. Choose between the safety and the shared CI runs.
 
 The queue is in `merge-queue.json` in the boss's profile folder, shared by its running
 plans. A plan that stops takes its pull requests out; if a boss stopped without doing so,

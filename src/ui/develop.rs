@@ -52,6 +52,7 @@ pub(super) mod after;
 mod changes;
 mod cost;
 mod drafts;
+pub(super) mod factory;
 pub(super) mod follow;
 mod github;
 mod here;
