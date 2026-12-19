@@ -1239,6 +1239,12 @@ pub fn ended(
                     if let Some(last) = Some(super::line(last)).filter(|last| !last.is_empty()) {
                         r.progress = Some(last);
                     }
+                    // A round that acted on nothing at the head it was sent from, though it
+                    // ends ready, used up none of the repair's rounds either (#3188).
+                    if crate::pulls::lessons_ready_idle(&said).is_some_and(|head| head == r.head) {
+                        r.round = r.round.saturating_sub(1);
+                        r.idle = true;
+                    }
                     return;
                 }
                 Err(why) => why,
@@ -2041,6 +2047,37 @@ mod tests {
             counted.blocker.as_deref(),
             Some(format!("laptop's round waits for you: {waits}").as_str())
         );
+    }
+
+    /// #3188: a round that ends ready, acting on nothing at the head it was sent from, uses up
+    /// none of the repair's rounds and still ends ready, its row saying what it ended on. One
+    /// that acted, or says it acted on nothing at another head, counts as any other.
+    #[tokio::test]
+    async fn a_ready_round_that_acted_on_nothing_uses_up_none_of_the_repairs_rounds() {
+        let other = "c".repeat(40);
+        for (idle, at, counted) in [(true, None, 0), (false, None, 1), (true, Some(&other), 1)] {
+            let g = gathering().await;
+            let github = FakeGithub::new(&g.merged);
+            let now = crate::runs::unix_now();
+            opened(&g, &github, now).await;
+            github.ready(31, "threads");
+            let workers = FakeWorkers::with(&["laptop"]);
+            tend(&g, &github, &workers, MergeMode::Ask, now).await;
+            let sent = repair(&g).head;
+            let ready = crate::pulls::lessons_ready(at.unwrap_or(&sent), idle);
+            let said = format!("Lessons pull request #31 repaired for the boss: {URL}\n\n{ready}");
+            ended(&g.profile, &g.repo, 31, 1, Ok(said), now + 60).unwrap();
+            let done = repair(&g);
+            let refunded = counted == 0;
+            assert_eq!(
+                (done.state, done.round, done.idle),
+                (RepairState::Ended, counted, refunded),
+                "idle {idle}, at {at:?}"
+            );
+            let progress = done.progress.unwrap();
+            assert!(progress.starts_with("Its head `"), "{progress}");
+            assert!(progress.contains("is ready to merge"), "{progress}");
+        }
     }
 
     /// Its worker's round ends waiting for a person, on a review thread it declined with its

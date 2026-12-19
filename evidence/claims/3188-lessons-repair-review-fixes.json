@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-ADDRESS-NOW-RETRIES-A-STALLED-CI-FIX-3188",
+      "area": "repo-lessons",
+      "claim": "On a lessons pull request whose failing check a CI fix already gave up on, at the same head with rounds left, a round waits for a person without running a model and offers another round; Address now then starts that CI fix again, as a pull request step's Retry does: its model runs once, and the round pushes its fix and ends ready.",
+      "tests": [
+        "pull_reviews::lessons_address_now_retries_a_ci_fix_that_gave_up_on_its_head"
+      ]
+    },
+    {
+      "id": "LESSONS-IDLE-READY-ROUND-USES-UP-NO-ROUND-3188",
+      "area": "repo-lessons",
+      "claim": "A lessons repair round that finds its pull request ready at the head the boss verified, its ready comment there already, runs no model, pushes and posts nothing, and ends ready saying it acted on nothing at that head; without that comment it posts it and doesn't say so. The boss counts such a round as none of the repair's rounds and keeps it ended, ready; a ready round that acted, or says so of another head, counts.",
+      "tests": [
+        "pull_reviews::a_lessons_round_that_finds_its_head_ready_says_whether_it_acted",
+        "lib::repo_lessons::repair::a_ready_round_that_acted_on_nothing_uses_up_none_of_the_repairs_rounds"
+      ]
+    }
+  ]
+}

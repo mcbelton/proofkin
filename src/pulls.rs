@@ -355,6 +355,37 @@ pub fn lessons_waited(said: &str) -> Option<(&str, &str)> {
     full.then_some((head, why))
 }
 
+/// How a worker's lessons repair round that ends ready says it acted on nothing (#3188), after
+/// what it says of the ready head ([`lessons_ready`]), then the head it was sent from: it ran no
+/// round, pushed nothing and posted nothing, so the boss counts it as none of the repair's
+/// rounds. Bosses before #3188 show it as part of what the round ended on.
+const LESSONS_READY_IDLE: &str = " Its round acted on nothing at ";
+
+/// What a lessons repair's round that ends with its pull request ready to merge at `head`
+/// answers; `idle`: it acted on nothing ([`LESSONS_READY_IDLE`]).
+pub fn lessons_ready(head: &str, idle: bool) -> String {
+    let short: String = head.chars().take(12).collect();
+    let mut said = format!(
+        "Its head `{short}` is ready to merge; the boss checks its lessons again and merges it \
+         as the repository's merge setting says."
+    );
+    if idle {
+        said.push_str(&format!(
+            "{LESSONS_READY_IDLE}{head}, so it used up none of the repair's rounds."
+        ));
+    }
+    said
+}
+
+/// The head at which a lessons repair's round that ended ready acted on nothing, as `said`
+/// says it ([`lessons_ready`]); None when it doesn't.
+pub fn lessons_ready_idle(said: &str) -> Option<&str> {
+    let at = said.find(LESSONS_READY_IDLE)?;
+    let (head, _) = said[at + LESSONS_READY_IDLE.len()..].split_once(',')?;
+    let full = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+    full.then_some(head)
+}
+
 /// The first release whose pull request steps repair the boss's lessons pull requests
 /// ([`PullRequestAsk::lessons`], #2816).
 pub const LESSONS_REPAIR_SINCE: &str = "0.56.22";

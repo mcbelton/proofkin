@@ -34,7 +34,8 @@ use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
     Asked, COPILOT_ASK_SINCE, ChecksWait, CommitStatus, CopilotReview, FailedCheck,
     LESSONS_BLOCKED, LESSONS_NOTHING, LessonsRepair, MergedPullRequest, Opened, ProfilePulls,
-    PullRequestAsk, PullRequests, Review, ReviewThreads, Status, lessons_idle, lessons_waited,
+    PullRequestAsk, PullRequests, Review, ReviewThreads, Status, lessons_idle, lessons_ready_idle,
+    lessons_waited,
 };
 use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
@@ -14104,6 +14105,108 @@ fn lessons_address_now_with_recorded_refusal_is_told_it() {
         async |gh| {
             let recorded = too_long(420);
             address_now_on_tried_threads(gh, Some(&recorded), &recorded).await;
+        },
+    );
+}
+
+/// #3188: on a lessons pull request whose failing check a CI fix already gave up on, at the
+/// same head and with rounds left, a round waits for a person, running no model, and offers
+/// another round; Address now then starts that CI fix again, as Retry does: its model runs
+/// once and the round pushes its fix and ends ready.
+#[test]
+fn lessons_address_now_retries_a_ci_fix_that_gave_up_on_its_head() {
+    with_fake_gh(
+        "lessons_address_now_retries_a_ci_fix_that_gave_up_on_its_head",
+        async |gh| {
+            let model =
+                LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+            let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["conversation"] = json!([{
+                "author": {"login": "Worker", "__typename": "User"},
+                "body": format!(
+                    "CI fix of `skill-links` needs a person.\n\n<!-- proofkin-ci-round: {verified} -->"
+                ),
+            }]);
+            f.fail_skill_links();
+            let (waited, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(waited.ok, "{}", waited.output);
+            let (head, why) = lessons_waited(&waited.output).expect(&waited.output);
+            assert_eq!(head, verified);
+            assert!(why.contains("you can ask for another round"), "{why}");
+            assert!(model.prompts().is_empty());
+
+            let run = f.send(address_now_task(&verified, None));
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            assert!(done.output.contains("is ready to merge"), "{}", done.output);
+            assert_eq!(f.lessons_head(), head);
+            let prompts = model.prompts();
+            assert_eq!(prompts.len(), 1, "the CI fix's model ran once");
+            assert!(prompts[0].contains(CI_CONTENT_SOURCE), "{}", prompts[0]);
+            assert!(f.skill_at(&head).contains(&reworded_line()));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #3188: a lessons repair round sent to a pull request that is ready at the head the boss
+/// verified, its ready comment there already, runs no model and pushes and posts nothing: it
+/// ends ready, saying it acted on nothing at that head. Without that comment, it posts it and
+/// doesn't say so.
+#[test]
+fn a_lessons_round_that_finds_its_head_ready_says_whether_it_acted() {
+    with_fake_gh(
+        "a_lessons_round_that_finds_its_head_ready_says_whether_it_acted",
+        async |gh| {
+            let model = LessonsModel::declining();
+            let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+            let verified = f.open_lessons_pull();
+            f.state["checkHead"] = json!(verified);
+            f.state["checks"] = json!([{
+                "name": "skill-links", "status": "COMPLETED", "conclusion": "SUCCESS",
+                "isRequired": true, "checkSuite": { "app": { "slug": "github-actions" } },
+            }]);
+            f.state["ciRollup"] = json!("SUCCESS");
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.state["conversation"] = json!([{
+                "author": {"login": "Worker", "__typename": "User"},
+                "body": format!(
+                    "Ready to merge at `{verified}`.\n\n<!-- proofkin-ready-to-merge: {verified} -->"
+                ),
+            }]);
+            f.save();
+            let (idle, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(idle.ok, "{}", idle.output);
+            assert!(idle.output.contains("is ready to merge"), "{}", idle.output);
+            assert_eq!(
+                lessons_ready_idle(&idle.output),
+                Some(verified.as_str()),
+                "{}",
+                idle.output
+            );
+            assert!(f.ready_comments().is_empty());
+
+            f.state["conversation"] = json!([]);
+            f.save();
+            let (posted, _) = repaired(f.repair_lessons(&verified)).await;
+            assert!(posted.ok, "{}", posted.output);
+            assert!(
+                posted.output.contains("is ready to merge"),
+                "{}",
+                posted.output
+            );
+            assert_eq!(
+                lessons_ready_idle(&posted.output),
+                None,
+                "{}",
+                posted.output
+            );
+            assert_eq!(f.ready_comments().len(), 1, "it posted its ready comment");
+            assert!(model.prompts().is_empty());
+            assert_eq!(f.lessons_head(), verified);
+            f.shutdown().await;
         },
     );
 }

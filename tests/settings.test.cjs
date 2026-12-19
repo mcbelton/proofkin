@@ -2085,6 +2085,11 @@ async function lessonsCases() {
   [status] = repairOf("app");
   assert.equal(words(status), `Warning: left to you by bob: ${blocker}`);
   assert.doesNotMatch(words(status), /you can ask for another round/);
+  // One that ended ready names none either.
+  pulls = repaired(0, { round: 0, state: "ended", idle: true, progress: "its head is ready to merge" });
+  await S.loadLessonsPulls();
+  [status] = repairOf("app");
+  assert.equal(words(status), "bob's round ended: its head is ready to merge · the boss checks its head when it next looks");
   pulls = saved;
   await S.loadLessonsPulls();
   assert.equal(list.querySelector("[data-lessons-repair]"), null, "none without an assignment");

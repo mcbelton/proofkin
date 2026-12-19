@@ -1113,7 +1113,9 @@ impl Inner {
         } else {
             pulls.poll()
         };
-        let mut retry_requested = false;
+        // A lessons repair round its owner asked for with Address now is also their ask for
+        // another round (#3188), as Retry is: it starts again a CI fix that gave up on its head.
+        let mut retry_requested = ask.lessons.as_ref().is_some_and(|lessons| lessons.asked);
         // Its owner asked it to address its review comments (#1388), until a review poll
         // takes the ask; and whether its card last offered that. A lessons repair round its
         // owner asked for with Address now asks so from the start (#3188).
@@ -2450,6 +2452,7 @@ impl Inner {
                 .await;
                 match result {
                     Ok(()) => {
+                        asks.acted.store(true, Ordering::SeqCst);
                         rounds.ready.insert(tip.commit.clone());
                     }
                     Err(error) => {
@@ -2510,10 +2513,16 @@ impl Inner {
                 if let Some(why) = asks.lessons_stopped.lock().unwrap().clone() {
                     bail!("{}{why}", crate::pulls::LESSONS_BLOCKED);
                 }
-                let short: String = tip.commit.chars().take(12).collect();
-                return Ok(FollowEnd::Repaired(format!(
-                    "Its head `{short}` is ready to merge; the boss checks its lessons again \
-                     and merges it as the repository's merge setting says."
+                // A round that posted, pushed and re-ran nothing, at the head the boss verified,
+                // used up none of the repair's rounds, though it ends ready (#3188).
+                let idle = !asks.acted.load(Ordering::SeqCst)
+                    && ask
+                        .lessons
+                        .as_ref()
+                        .is_some_and(|lessons| lessons.head == tip.commit);
+                return Ok(FollowEnd::Repaired(crate::pulls::lessons_ready(
+                    &tip.commit,
+                    idle,
                 )));
             }
         }

@@ -625,7 +625,9 @@ ones that are right, reply with reasons, and resolve only the threads they fixed
   model that refusal when the boss recorded none.
 - **Address now addresses every open thread** (#3188). A round you ask for with **Address
   now** addresses every open review thread its rounds act on, those an earlier round tried or
-  declined included, as **Address review comments** does for a pull request step.
+  declined included, as **Address review comments** does for a pull request step. It is also
+  your ask for another round, as a step's **Try another round** is: a CI fix that gave up on
+  the head starts again.
 - **The boss's own `proofkin` status isn't a failed check.** The worker's refusal is written as
   the `proofkin` commit status on the head. The boss leaves that status out when it counts
   failed GitHub checks, in the row's reason and in what a round is told to fix, so a refused
@@ -641,7 +643,9 @@ ones that are right, reply with reasons, and resolve only the threads they fixed
   pushes nothing, replies to no thread, posts no comment and re-runs or starts no CI, and ends
   at the head the boss sent it from, doesn't count toward the repair's 5 rounds. The row says
   so, with how many rounds are used, for example *bob's round acted on nothing and changed
-  nothing, so it used up none of the repair's rounds (0 of 5 used)*. Rounds already used up
+  nothing, so it used up none of the repair's rounds (0 of 5 used)*. A round that finds the
+  pull request already ready at that head, its ready comment there, ends ready all the same,
+  and uses up none either; its row names no round. Rounds already used up
   stay counted.
 - **Another round is offered only when it would act on something** (#3188). When the round
   waits for you, the row says what another round would do. If a round already tried each open

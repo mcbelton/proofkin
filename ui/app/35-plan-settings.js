@@ -471,15 +471,17 @@ function lessonsRepairNodes(p) {
     : r.away_unix ? ` · ${r.worker} keeps it running, waiting for the boss to come back (since ${stamp(r.away_unix * 1000)})`
     : r.rejoined_unix ? ` · rejoined after the boss restarted, ${stamp(r.rejoined_unix * 1000)}`
     : "";
-  // A last round that acted on nothing used up no round (#3188): its blocker says how many did.
+  // A last round that acted on nothing used up no round (#3188): its blocker says how many did,
+  // and its row names none.
   const after = r.idle ? "" : ` after ${round.toLowerCase()}`;
+  const ended = r.idle ? `${r.worker}'s round` : `${round} by ${r.worker}`;
   const status = blocked
     ? [el("strong", { text: "Warning: " }), `left to you${after} by ${r.worker}: ${r.blocker ?? "the boss stopped repairing it"}`]
     : [({
       assigned: `${round}: sent to ${r.worker}, since ${since}`,
       running: `${round}: ${r.worker} repairing it${said}`,
-      ended: `${round} by ${r.worker} ended${said} · the boss checks its head when it next looks`,
-      waiting: `${round} by ${r.worker} ended${said}`,
+      ended: `${ended} ended${said} · the boss checks its head when it next looks`,
+      waiting: `${ended} ended${said}`,
     }[r.state] ?? `${round} by ${r.worker}: ${r.state}`) + restart];
   const head = ["Verified head ", lessonsCommit(r.head)];
   if (r.tries) {

@@ -1160,9 +1160,9 @@ struct PullAsks {
     /// Why an earlier round of that repair was refused and not pushed, as that round's own
     /// comment says (#3188): its rounds' models are told it when the boss sent no refusal.
     lessons_read: Mutex<Option<String>>,
-    /// A round of it acted (#3188): it posted its report on the pull request, or re-ran or
-    /// started its CI. A lessons repair that ends with none, at the head the boss verified,
-    /// says it acted on nothing.
+    /// A round of it acted (#3188): it posted its report or its ready comment on the pull
+    /// request, or re-ran or started its CI. A lessons repair that ends with none, at the head
+    /// the boss verified, whether it waits or is ready, says it acted on nothing.
     acted: AtomicBool,
 }
 
