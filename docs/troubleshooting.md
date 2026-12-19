@@ -1032,7 +1032,7 @@ update, however long the wait or the round before it took:
   so CI runs once. If the model can't resolve it, the scope rule refuses it or the checks
   fail, the push leaves the base out and the round's comment says why; the step's conflict
   round follows. The step that opens a pull request still leaves a conflicting base to its
-  conflict round.
+  conflict round, and a lessons repair's round leaves it to the boss.
 - **The merged result is checked.** The step's own `verify=` checks (such as fmt and clippy)
   run on it again. If they fail, or change a tracked file (as a formatter does), the round
   pushes what it had checked, without the base, and says why it didn't take it.

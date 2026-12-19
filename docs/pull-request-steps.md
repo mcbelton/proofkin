@@ -967,7 +967,8 @@ ship after ok pr @alice:shop
   says `Merged main at 1a2b3c4 right before the push, after resolving its conflicts in
   <files>.` The push leaves main out, and says why, when the merge conflicts as the step
   opens its pull request, or the round can't resolve it, its scope rule refuses a file or
-  its checks fail (the step's conflict round merges it next), when a check fails because
+  its checks fail (the step's conflict round merges it next), when the merge conflicts in a
+  round of a lessons repair, which leaves its base to the boss, when a check fails because
   of a clean merge (an update round merges it and fixes that) or changes a tracked file,
   when CI failed on main's latest commit, or when main can't be read or merged. Opening on
   Azure Repos pushes the signed work as it is.

@@ -13525,6 +13525,79 @@ fn a_lessons_repair_round_that_changes_a_check_is_refused_unpushed_and_unanswere
     );
 }
 
+/// #2973: main moves on with a change that conflicts with the lessons pull request's skill. A
+/// lessons repair leaves its base to the boss (#2816): its round's model never resolves the
+/// conflict, which its lessons rules wouldn't check, and the round pushes its checked repair
+/// alone, its comment saying why main is left out.
+#[test]
+fn a_lessons_repair_leaves_a_base_that_conflicts_at_push_to_the_boss() {
+    with_fake_gh(
+        "a_lessons_repair_leaves_a_base_that_conflicts_at_push_to_the_boss",
+        async |gh| {
+            let model =
+                LessonsModel::new(vec![(BROKEN_LINK.to_owned(), ":".to_owned())], Vec::new());
+            let threads = vec![lessons_thread(
+                "link",
+                8,
+                "skills/release-gates.md doesn't exist here.",
+            )];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let verified = f.open_lessons_pull();
+            let author = f.lessons_author();
+            git(
+                &author,
+                &["switch", "-q", "-c", "main-moves", "origin/main"],
+            );
+            let skill = author.join(LESSONS_SKILL);
+            fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            fs::write(
+                &skill,
+                "---\nname: app-dev\n---\nMain's own development skill.\n",
+            )
+            .unwrap();
+            git(&author, &["add", "--", LESSONS_SKILL]);
+            git(
+                &author,
+                &[
+                    "-c",
+                    "user.name=Someone",
+                    "-c",
+                    "user.email=someone@example.test",
+                    "commit",
+                    "-qm",
+                    "Main moves",
+                ],
+            );
+            git(&author, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+            let main = git(&author, &["rev-parse", "HEAD"]);
+            let run = f.repair_lessons(&verified);
+            let head = f.pass_ci_once_pushed(&verified).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            assert_eq!(model.prompts().len(), 1);
+            assert_eq!(
+                bare_git(&f.reviewer.origin, &["show", "-s", "--format=%P", &head]),
+                verified
+            );
+            assert!(f.skill_at(&head).contains(&reworded_line()));
+            let summaries = f.summaries();
+            let summary = summaries
+                .last()
+                .and_then(|call| call["body"].as_str())
+                .unwrap_or_default();
+            assert!(
+                summary.contains(&format!(
+                    "main moved on to `{}`, and merging it conflicts in `{LESSONS_SKILL}`: a \
+                     lessons repair leaves its base to the boss, so the push leaves it out.",
+                    &main[..7]
+                )),
+                "{summary}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
 /// #2816: when the lessons pull request's head moved after the boss verified it, the step
 /// stops before any round, saying both heads, for the boss to check the new head again.
 #[test]

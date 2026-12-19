@@ -187,6 +187,12 @@ enum Case {
     /// As `ReviewMainConflicts`, but the round's model fails to resolve the conflict: the push
     /// leaves main out, and the step's conflict round merges it next (#2973).
     ReviewMainConflictsFails,
+    /// As `ReviewMainConflictsFails`, but the round's model resolves the conflict dropping the
+    /// review fix, so the step's check fails on its resolution (#2973).
+    ReviewMainConflictsUnchecked,
+    /// As `ReviewMainConflictsFails`, but the round's model's resolution also changes a file
+    /// main changed without a conflict (#2973).
+    ReviewMainConflictsOutside,
 }
 
 /// The README a model's resolution of the review fix's conflict with main writes (#2973).
@@ -228,6 +234,8 @@ impl Case {
                 | Self::ReviewMainMoves
                 | Self::ReviewMainConflicts
                 | Self::ReviewMainConflictsFails
+                | Self::ReviewMainConflictsUnchecked
+                | Self::ReviewMainConflictsOutside
         )
     }
 
@@ -235,7 +243,10 @@ impl Case {
     fn review_conflicts(self) -> bool {
         matches!(
             self,
-            Self::ReviewMainConflicts | Self::ReviewMainConflictsFails
+            Self::ReviewMainConflicts
+                | Self::ReviewMainConflictsFails
+                | Self::ReviewMainConflictsUnchecked
+                | Self::ReviewMainConflictsOutside
         )
     }
 
@@ -356,7 +367,17 @@ impl Executor for Resolver {
             if self.case == Case::ReviewMainConflictsFails && n <= 2 {
                 anyhow::bail!("the model crashed");
             }
-            fs::write(readme, readme_with(REVIEW_AND_MAIN, "last"))?;
+            // The late merge's resolution, its model's first run after the review fix's.
+            let late = n == 1;
+            let resolved = if self.case == Case::ReviewMainConflictsUnchecked && late {
+                "main moved"
+            } else {
+                REVIEW_AND_MAIN
+            };
+            fs::write(readme, readme_with(resolved, "last"))?;
+            if self.case == Case::ReviewMainConflictsOutside && late {
+                fs::write(ctx.workspace.join("from-main.txt"), "edited\n")?;
+            }
             return Ok(Ran::new(
                 "Resolved the conflict with main",
                 Some("fake-model".into()),
@@ -390,6 +411,9 @@ impl Executor for Resolver {
             }
             if self.case.review_conflicts() {
                 let main = self.main.as_ref().unwrap();
+                if self.case == Case::ReviewMainConflictsOutside {
+                    move_main(main, "from-main.txt");
+                }
                 commit(
                     main,
                     "README.md",
@@ -3249,6 +3273,22 @@ fn a_base_conflict_the_round_cannot_resolve_is_left_out_and_the_conflict_round_f
 }
 
 #[test]
+fn a_base_conflict_resolution_that_fails_a_check_is_left_out_and_the_conflict_round_follows() {
+    with_fake_gh(
+        "a_base_conflict_resolution_that_fails_a_check_is_left_out_and_the_conflict_round_follows",
+        &[Case::ReviewMainConflictsUnchecked],
+    );
+}
+
+#[test]
+fn a_base_conflict_resolution_that_changes_another_file_is_left_out() {
+    with_fake_gh(
+        "a_base_conflict_resolution_that_changes_another_file_is_left_out",
+        &[Case::ReviewMainConflictsOutside],
+    );
+}
+
+#[test]
 fn a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it() {
     with_fake_gh_run(
         "a_plan_pushes_work_without_retrying_a_check_that_also_fails_without_it",
@@ -3825,14 +3865,20 @@ async fn run_case(gh: &Path, case: Case) {
         ),
         Case::ReviewRegression if cfg!(windows) => r#"findstr /c:"ours" README.md"#,
         Case::ReviewRegression => "grep -F 'ours' README.md",
-        Case::ReviewMainMoves | Case::ReviewMainConflicts | Case::ReviewMainConflictsFails
+        Case::ReviewMainMoves
+        | Case::ReviewMainConflicts
+        | Case::ReviewMainConflictsFails
+        | Case::ReviewMainConflictsUnchecked
+        | Case::ReviewMainConflictsOutside
             if cfg!(windows) =>
         {
             r#"findstr /c:"review fixed" README.md"#
         }
-        Case::ReviewMainMoves | Case::ReviewMainConflicts | Case::ReviewMainConflictsFails => {
-            "grep -F 'review fixed' README.md"
-        }
+        Case::ReviewMainMoves
+        | Case::ReviewMainConflicts
+        | Case::ReviewMainConflictsFails
+        | Case::ReviewMainConflictsUnchecked
+        | Case::ReviewMainConflictsOutside => "grep -F 'review fixed' README.md",
         Case::CheckTimeout | Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
             concat!(
                 r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
@@ -4190,7 +4236,7 @@ async fn run_case(gh: &Path, case: Case) {
             assert_eq!(comments(gh).len(), 1, "{summary}");
             assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
             assert_eq!(pushes(), [head.clone()]);
-        } else if case == Case::ReviewMainConflictsFails {
+        } else if case.review_conflicts() {
             // The fix alone: the push leaves main out and says why (#2973).
             let main = git(&seed, &["rev-parse", "HEAD"]);
             assert_eq!(
@@ -4203,16 +4249,46 @@ async fn run_case(gh: &Path, case: Case) {
                     .starts_with("review fixed")
             );
             let short: String = main.chars().take(7).collect();
+            // Why, and the model's runs by then: the late merge's, after the review fix's.
+            let (why, tried) = match case {
+                Case::ReviewMainConflictsUnchecked => (
+                    vec![format!(
+                        "With them resolved, `{CHECK}` failed on this worker."
+                    )],
+                    2,
+                ),
+                Case::ReviewMainConflictsOutside => (
+                    vec![
+                        "The model's resolution also changed `from-main.txt`, outside the \
+                         conflicts."
+                            .to_owned(),
+                    ],
+                    2,
+                ),
+                _ => (
+                    vec![
+                        "This round couldn't resolve them: ".to_owned(),
+                        "the model crashed".to_owned(),
+                    ],
+                    3,
+                ),
+            };
             for want in [
-                format!("main moved on to `{short}`, and merging it conflicts in `README.md`."),
-                "This round couldn't resolve them: ".to_owned(),
-                "the model crashed".to_owned(),
-                "The push leaves it out, and the step's conflict round merges it next.".to_owned(),
-                "1 fixed, 0 declined".to_owned(),
-            ] {
+                vec![format!(
+                    "main moved on to `{short}`, and merging it conflicts in `README.md`."
+                )],
+                why,
+                vec![
+                    "The push leaves it out, and the step's conflict round merges it next."
+                        .to_owned(),
+                    "1 fixed, 0 declined".to_owned(),
+                ],
+            ]
+            .concat()
+            {
                 assert!(summary.contains(&want), "missing {want:?} in {summary}");
             }
-            assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), tried);
             assert_eq!(pushes(), [head.clone()]);
             // GitHub reports the conflict: the step's conflict round merges main next.
             reply(gh, "OPEN", "CONFLICTING", &main, &head);
@@ -4232,7 +4308,7 @@ async fn run_case(gh: &Path, case: Case) {
                     && posted[1].contains("after resolving `README.md`"),
                 "{posted:?}"
             );
-            assert_eq!(resolver.calls.load(Ordering::SeqCst), 4);
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), tried + 1);
             assert_eq!(pushes(), [merged.clone(), head.clone()]);
             head = merged;
         } else if case == Case::ReviewMainMoves {

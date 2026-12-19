@@ -2899,7 +2899,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// commit) resolves a merge that conflicts before its push, as its conflict round would
     /// ([`Self::resolve_base_before_push`], #2973), so it pushes once. The push leaves the base
     /// out when the merge conflicts in the step opening the pull request, or a round can't
-    /// resolve it (the step's conflict round merges it next), when a check fails because of it
+    /// resolve it (the step's conflict round merges it next), or in a lessons repair's round,
+    /// which leaves its base to the boss (#2816), when a check fails because of it
     /// or changes the merge's files, when CI failed on the base's latest commit, or when it
     /// can't be fetched or merged; the round's report says so. The merge an earlier try made
     /// on `on` (`earlier`) goes on while the base is still at the commit it merged. A machine
@@ -2957,6 +2958,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 Ok(BaseMerge::Has) => return Ok(LateMerge::default()),
                 Ok(BaseMerge::Merged(merged)) => Ok(merged),
                 Ok(BaseMerge::Conflicts(files)) => match opened {
+                    // A lessons repair's rules check only its round's change: it leaves its
+                    // base to the boss (#2816), and its model never resolves the base.
+                    Some(_) if self.lessons_repair(id, task_id).is_some() => {
+                        return Ok(left_out(format!(
+                            "{base} moved on to `{short}`, and merging it conflicts in {}: a \
+                             lessons repair leaves its base to the boss, so the push leaves it \
+                             out.",
+                            conflicts_named(&files)
+                        )));
+                    }
                     Some(opened) => Err((opened, files)),
                     None => {
                         return Ok(left_out(format!(
