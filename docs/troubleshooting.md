@@ -879,14 +879,15 @@ each job does to stay short (issue #1120):
 - **A machine with room, watched** (#3190). The `test` job's runner froze or shut down in
   the evidence step about one run in ten from 12-17: no log at all, or "The runner has
   received a shutdown signal" while the test binaries built. It ran out of memory: the
-  library's unit-test build (`proofkin` lib test) takes up to 8.6 GB while the library itself
-  takes 5.7 GB, and the runner has 15.7 GB of memory and 3 GB of swap. So the job first adds
+  library's unit-test build (`proofkin` lib test) takes up to 10 GB while the library itself
+  takes 6 GB, and the runner has 15.7 GB of memory and 3 GB of swap. So the job first adds
   16 GB of swap on the disk, which has room, and removes the runner's toolchains it doesn't
-  use (Android, .NET, GHC, CodeQL: about 25 GB), in the background. When memory and swap
-  still run low, [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or
-  test process, and the runner's own processes are the last any of them ends, so the run
-  fails with a log instead. `scripts/ci_machine.py` samples the machine every 10 s: available
-  memory, swap, free disk, processes and the biggest of them. The **Machine report** step
+  use (Android, .NET, GHC, CodeQL: about 25 GB), in the background. The build then used up to
+  4.1 GB of swap. When memory and half the swap still run out,
+  [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or test process and
+  leaves the runner's own processes alone, so the run fails with a log instead.
+  `scripts/ci_machine.py` samples the machine every 10 s: available memory, swap, free disk,
+  processes and the biggest of them. The **Machine report** step
   prints the least memory and disk the job left and any process ended for memory, and puts
   `machine.md` and `machine.log` in the `evidence-report` artifact. Every minute the script
   also posts its latest sample as the commit status `ci / machine` (always successful, so it
