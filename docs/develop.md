@@ -149,7 +149,8 @@ release as a failed CI check does, and when it finds no ux run on that commit it
 ("ux has no run on commit …") and tags nothing, so nothing is published. The tag starts
 GitHub Actions
 ([.github/workflows/release.yml](../.github/workflows/release.yml)), which builds Windows,
-Linux and macOS binaries and publishes their archives, each Windows build's
+Linux and macOS binaries, each serving the web UI's scripts
+[bundled and minified](#the-web-uis-bundle), and publishes their archives, each Windows build's
 `proofkin.pdb` in an archive of its own (`proofkin-<target>-symbols.zip`, for
 [stacks from a hung agent](troubleshooting.md#getting-a-stack-from-a-hung-agent); the install scripts and
 `--upgrade` never take it), the install scripts, and a `SHA256SUMS` file covering them all.
@@ -367,3 +368,42 @@ whichever part holds it. A function the test runs can then call any helper app.j
 so a new helper needs no change in the tests. Define fakes after it
 (`Object.assign(loadApp({}), { api })`), and write app.js's top-level helpers as `function`
 declarations, not `const` arrows, which the loader doesn't see.
+
+### The web UI's bundle
+
+A release build serves the page's scripts bundled and minified, with source maps beside them;
+a development build serves each script on its own, as above. The scripts the bundle holds are
+the `<script>` tags between `<!-- bundled: scripts -->` and `<!-- /bundled -->` in
+`ui/index.html`, in that order, so a new script's tag goes between them and needs nothing
+else. [scripts/bundle-ui.mjs](../scripts/bundle-ui.mjs) joins them in that order into a few
+files, never wrapped or made modules, so they share one global scope as before; neighbours that
+run strict (a top-level `"use strict"`) share a file, and so do sloppy ones. esbuild, the
+version `ESBUILD_VERSION` pins in `release.yml`, `ci.yml` and `ux.yml`, minifies each file into
+`target/ui-bundle` (`bundle-1.js`, `bundle-1.js.map`, …, and `scripts.txt`, their order); the
+script installs it under `target/` the first time. `cargo build` with
+`PROOFKIN_UI_BUNDLE=target/ui-bundle` embeds that folder: the page then loads `/bundle-1.js`
+and the rest in place of the marked tags, and the browser's tools show the original files and
+lines through the maps. Without `PROOFKIN_UI_BUNDLE` nothing changes. To try a release's page
+locally:
+
+```powershell
+$env:ESBUILD_VERSION = "0.25.5"; node scripts/bundle-ui.mjs
+$env:PROOFKIN_UI_BUNDLE = "target/ui-bundle"; cargo build --release --locked
+```
+
+CI runs the bundle script on every pull request, the release workflow bundles before it
+builds the binaries and the container image (into `ui-bundle`, as `.dockerignore` leaves out
+`target/`, named by the image's `PROOFKIN_UI_BUNDLE` build argument), and the
+[UX check](web-ui.md#the-ux-check) builds its test agent with the bundle, so
+its browser tests run against the page a release serves. After esbuild, the script measures a
+first load (#3183): the bundles and the other files the page loads (such as `app.css`, not
+source maps), each brotli-compressed as `src/ui/compress.rs` sends it. It prints what each
+sends, and fails, in each of those workflows, when they come to more than 1 MB
+(`FIRST_LOAD_BUDGET`). The Rust tests in `src/ui/page_load.rs` measure the same targets on
+the served page: what a first load sends, that a repeat visit sends no static bytes, and that
+API JSON is compressed. `cargo test --locked --lib ui::page_load -- --nocapture` prints each
+file's bytes, for the source files or, built with `PROOFKIN_UI_BUNDLE`, for the bundle, which
+must then fit in 1 MB. The Rust tests use a small bundle in
+`tests/fixtures/ui-bundle`;
+[tests/bundle_ui.test.cjs](../tests/bundle_ui.test.cjs) checks the grouping and the source
+maps with a stand-in for esbuild.

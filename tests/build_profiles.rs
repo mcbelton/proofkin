@@ -1373,7 +1373,8 @@ fn the_ux_check_runs_on_every_push_to_main_nightly_by_hand_and_for_ui_pull_reque
     );
     assert!(on.contains("\n  workflow_dispatch:"), "{on}");
 
-    // Pull requests keep their paths: the UI, its server, the test peers and the check.
+    // Pull requests keep their paths: the UI, its server, the test peers, the scripts' bundling
+    // (#3183) and the check.
     let (_, pull) = on
         .split_once("\n  pull_request:\n    paths:\n")
         .unwrap_or_else(|| panic!("pull_request paths in {on}"));
@@ -1389,6 +1390,8 @@ fn the_ux_check_runs_on_every_push_to_main_nightly_by_hand_and_for_ui_pull_reque
             "'src/ui*/**'",
             "'src/test_peers.rs'",
             "'e2e/**'",
+            "scripts/bundle-ui.mjs",
+            "build.rs",
             ".github/workflows/ux.yml",
         ],
         "{on}"
@@ -1698,6 +1701,55 @@ fn the_ux_check_runs_on_pushes_to_main_pull_requests_and_batch_branches_held_by_
     assert!(wait.contains("\n    timeout-minutes: 90\n"), "{wait}");
     let last = script.trim_end().lines().last().unwrap_or_default().trim();
     assert!(last.starts_with("echo \"::warning::"), "{script}");
+}
+
+/// Issue #3183: the UX check's browser tests run against the bundle a release serves. Each
+/// shard bundles the page's scripts with release.yml's esbuild before it builds the test agent,
+/// and builds and tests with PROOFKIN_UI_BUNDLE naming that folder, as release.yml builds with
+/// it: the agent embeds the bundle, and the tests read the same folder to check the page loads
+/// it.
+#[test]
+fn the_ux_check_builds_its_test_agent_with_the_bundle_a_release_serves() {
+    let ux = workflow("ux.yml");
+    let release = workflow("release.yml");
+    let shard = job(&ux, "ux-shard");
+
+    let folder = "PROOFKIN_UI_BUNDLE: target/ui-bundle";
+    assert_eq!(job_block(shard, "env"), [folder], "{shard}");
+    assert_eq!(shard.matches("PROOFKIN_UI_BUNDLE:").count(), 1, "{shard}");
+    assert!(
+        release.contains(&format!("          {folder}\n")),
+        "{release}"
+    );
+
+    let bundle = shard
+        .find("- name: Bundle the web UI\n")
+        .expect("a step that bundles the web UI");
+    let build = shard
+        .find("- name: Build the test agent\n")
+        .expect("the test agent's build");
+    assert!(bundle < build, "{shard}");
+    assert!(
+        shard[bundle..build]
+            .contains("        run: node scripts/bundle-ui.mjs \"$PROOFKIN_UI_BUNDLE\"\n"),
+        "{shard}"
+    );
+    assert!(
+        shard[build..].contains("        run: cargo build --locked --features test-peers\n"),
+        "{shard}"
+    );
+
+    // The esbuild release.yml pins, in every place it does.
+    let pins = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| line.trim().strip_prefix("ESBUILD_VERSION: "))
+            .map(str::to_string)
+            .collect()
+    };
+    let pinned = pins(&release);
+    assert!(!pinned.is_empty(), "{release}");
+    assert!(pinned.iter().all(|pin| *pin == pinned[0]), "{pinned:?}");
+    assert_eq!(pins(shard), [pinned[0].clone()], "{shard}");
 }
 
 /// What a report-failure job runs right before it opens its issue (#1877): the `P0` label,

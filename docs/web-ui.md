@@ -1146,6 +1146,21 @@ GitHub instead of the link (see below). Pages use a strict
 Content-Security-Policy and render peer text as text, never HTML.
 Press Ctrl+C in the terminal to stop the agent.
 
+Transfer: every text response, API JSON and the page's scripts and styles, comes compressed
+with brotli, or gzip when the browser accepts only gzip, when it is at least 1 KiB
+([#3183](https://github.com/mcbelton/proofkin/issues/3183)). Each script and style built into
+the binary is compressed once, the first time a tab asks for it, and kept until the agent
+stops. Live updates (event streams) and images go as they are. This matters most through a
+[Dev Tunnel](#reach-the-web-ui-through-a-dev-tunnel), remote access or a phone.
+
+Caching: the page asks for its scripts and styles by the agent's version (`?v=<version>`), and
+the browser keeps those for good (`immutable`), so a repeat visit downloads none of them. The
+page itself is checked again on every visit (`no-cache`), so after an upgrade the new page,
+which names the new version, loads the new scripts at once. The page and every API answer in
+JSON carry an `ETag`. When nothing changed since the browser's copy, the agent answers
+`304 Not Modified` without sending the body again. API answers are kept only by the browser,
+never by a proxy, and are always checked again before use.
+
 ## Slow endpoints answer from their last state
 
 A few API endpoints need slow work: a CLI such as `devtunnel`, a network check or a scan of
@@ -1830,6 +1845,15 @@ It opens these screens and dialogs:
   the Text view, and is measured with it; switching views changes the address, which never
   holds the plan's text ([e2e/ux/plan-editor.mjs](../e2e/ux/plan-editor.mjs)).
 
+The check runs against the release's bundle, as users get it: the `ux` workflow
+(`.github/workflows/ux.yml`) bundles and minifies the scripts with esbuild, as the release
+workflow does ([see above](#loading-fast-over-a-tunnel-or-a-phone-connection)), before it
+builds the test agent. In every test, an uncaught error on the page (`pageerror`) or a page
+script that fails to load fails the test, as a broken bundle would otherwise show only as a
+blank screen. Errors the page writes to the console are listed in the test's output, but
+don't fail it. The web UI's unit tests (`tests/*.test.cjs`)
+still read the source files in `ui/`, never the bundle, as does a development build.
+
 It opens each at 390 (a phone, 390 × 844), 1024, 1440 and 1920 px wide, in the light and the
 dark theme; a screen can name sizes of its own (`sizes`), as New from an idea does: 1280×720
 and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
@@ -2044,6 +2068,20 @@ first shard runs Board items again five times each at 390 px light and 1024 px d
 fake GitHub's state lock once stayed (#2698); their screenshots and traces are in `ux-report`
 under `board-items/`.
 
+Each shard builds its test agent as a release is built (#3183): it bundles the page's scripts
+first ([The web UI's bundle](develop.md#the-web-uis-bundle)), and builds and tests with
+`PROOFKIN_UI_BUNDLE` naming that folder, so the screens run the bundled, minified scripts a
+release serves. The `page-scripts` project checks that the page loads those bundles and not the
+separate scripts, and that their source maps hold every file of `ui/` as it is (run locally
+without `PROOFKIN_UI_BUNDLE`, it checks the separate scripts instead). Every test of the check
+fails on an uncaught error or promise rejection in the page, or a script of the page that fails
+to load ([e2e/ux/page-errors.mjs](../e2e/ux/page-errors.mjs)), so a bundle that builds but
+breaks the page fails it. Console errors don't fail a test, as Chromium logs expected failed
+requests (a 404, an offline test peer) as console errors: each test lists its console errors in
+its output and attaches them as `console-errors`. Rule 8's confirmations are read from the
+files each bundle's source map holds. The node tests (`tests/*.test.cjs`) still load the
+separate files of `ui/`.
+
 To run it locally (Node 20 or later):
 
 ```sh
@@ -2081,7 +2119,9 @@ private [Microsoft Dev Tunnel](https://learn.microsoft.com/azure/developer/dev-t
 and allow the tunnel's host name. Two layers then stand between the internet and your
 agent: the tunnel, which only your own Microsoft or GitHub account can open, and a GitHub
 sign-in at the page, which only the GitHub accounts you allow pass. A leaked address or a
-tunnel made public by mistake still meets the sign-in.
+tunnel made public by mistake still meets the sign-in. The page is built to load fast over
+such a link: see [Loading fast over a tunnel or a phone
+connection](#loading-fast-over-a-tunnel-or-a-phone-connection).
 
 First register a GitHub OAuth app for the sign-in, once per profile (or share one):
 
@@ -2285,6 +2325,46 @@ host is allowed, **This agent** › **Web UI** shows it, and the feed says so wh
 starts. For `forbidden host` and the other refusals at a remote host, see
 [Reaching the web UI remotely](troubleshooting.md#reaching-the-web-ui-remotely).
 
+## Loading fast over a tunnel or a phone connection
+
+Through a Dev Tunnel, remote access or a phone, what the page downloads is most of the
+wait ([#3183](https://github.com/mcbelton/proofkin/issues/3183)). The web UI keeps it small
+in four ways, with no setting to turn on:
+
+- **Compression.** Every text response, the API's JSON and the static files alike, is sent
+  with brotli or gzip when the browser's `Accept-Encoding` allows it, and the response says
+  so in `Content-Encoding`. Very small responses are sent as they are, as compressing them
+  saves nothing. Repetitive text such as the scripts and the lists shrinks to a fraction
+  of its size.
+- **Caching of versioned files.** The page asks for its scripts and styles with the
+  release's version in the address (`/app.js?v=<version>`), so a file with a version is
+  never different under the same address: it is sent with `Cache-Control: public,
+  max-age=31536000, immutable`, and a browser that has it doesn't ask again, so a repeat
+  visit downloads about none of the static files. `index.html` (the page at `/`) has no
+  version in its address, so it says `Cache-Control: no-cache`: the browser checks it each
+  time, and after an upgrade it gets the new page at once, which asks for the new release's
+  files.
+- **`ETag` and `304` on the API's lists.** A list response, such as the state or a list of
+  tasks, carries an `ETag`. A request that sends it back in `If-None-Match` while nothing
+  has changed gets `304 Not Modified` with no body, so a page that reads a list again
+  downloads only the headers.
+- **Scripts bundled and minified.** The page's script is many files in `ui/` and `ui/app/`
+  (52 static files, about 3.6 MB, before this). The release workflow
+  (`.github/workflows/release.yml`) bundles and minifies them with
+  [esbuild](https://esbuild.github.io), so a first load makes a few requests, and a first
+  load of the page transfers at most 1 MB of static files (compressed): the bundling fails
+  the release, and every pull request's CI, when the bundles and the other files the page
+  loads would send more. A source map sits
+  beside each bundle, so the browser's developer tools still show the original files and
+  lines. A development build (`cargo build` or `cargo run` from this tree, without
+  esbuild) serves the source files as they are, and works without Node: compressed, they
+  send about 1 MB of their 4 MB.
+
+To check it, open the browser's developer tools on the tab (**Network**): the static files
+show `br` or `gzip` under **Content-Encoding** and, on a repeat visit, come from the cache
+(`(memory cache)` or `(disk cache)`); the list requests show `304` while nothing changes.
+The live stream (`/api/events`) is never cached: it carries each event as it happens.
+
 ## Host on a VPS (container image)
 
 A boss can run on a server under your own domain, such as a Hostinger VPS with Ubuntu, from
@@ -2312,5 +2392,10 @@ sign-in, backups, upgrades and reaching peers.
 - **No coding tools in the image**: no Node, Copilot CLI, git or gh. The hosted boss plans,
   chats and delegates to its peers, which run the tasks on their own computers.
 
-Building the image yourself: `docker build -t proofkin .`. CI builds it on every pull
+Building the image yourself: `docker build -t proofkin .`. Its page loads each script on its
+own; a release's image serves them [bundled](develop.md#the-web-uis-bundle). To build it so,
+bundle into a folder of the build context first and name it:
+`node scripts/bundle-ui.mjs ui-bundle`, then
+`docker build --build-arg PROOFKIN_UI_BUNDLE=ui-bundle -t proofkin .` (with
+`ESBUILD_VERSION` set as the bundle script asks). CI builds it on every pull
 request and runs [scripts/image-smoke.sh](../scripts/image-smoke.sh) on it.

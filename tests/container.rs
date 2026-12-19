@@ -166,6 +166,65 @@ fn ci_smoke_tests_the_image_and_a_release_pushes_it_tagged_with_its_version() {
     );
 }
 
+/// #3183: a release's image serves the web UI's scripts bundled, as the release's binaries do.
+/// Its job bundles them with the esbuild the build job pins, into a folder of the build context
+/// (.dockerignore leaves out target/), before it builds the image naming that folder; the
+/// Dockerfile hands it to Proofkin's build, after the dependencies' layer. Without the argument,
+/// as CI's image and `docker build -t proofkin .` are built, the page loads each script.
+#[test]
+fn the_release_image_embeds_the_web_uis_bundle_as_the_release_binaries_do() {
+    let release = repo_file(".github/workflows/release.yml");
+    let start = release.find("\n  image:\n").expect("the image job");
+    let end = release[start..]
+        .find("\n  image-manifest:\n")
+        .map_or(release.len(), |at| start + at);
+    let image = &release[start..end];
+    let bundle = image
+        .find("        run: node scripts/bundle-ui.mjs ui-bundle\n")
+        .expect("the image job bundles the web UI");
+    let build = image.find("docker build").expect("the image's build");
+    assert!(bundle < build, "{image}");
+    assert!(
+        image[build..].contains("--build-arg PROOFKIN_UI_BUNDLE=ui-bundle \\\n"),
+        "{image}"
+    );
+    let pins: Vec<&str> = release
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("ESBUILD_VERSION: "))
+        .collect();
+    assert!(pins.len() >= 2, "{pins:?}");
+    assert!(pins.iter().all(|pin| *pin == pins[0]), "{pins:?}");
+    assert!(
+        image[..build].contains(&format!("ESBUILD_VERSION: {}\n", pins[0])),
+        "{image}"
+    );
+    let ignored = repo_file(".dockerignore");
+    assert!(
+        !ignored
+            .lines()
+            .any(|line| line.trim_end_matches('/') == "ui-bundle"),
+        "{ignored}"
+    );
+
+    let dockerfile = repo_file("Dockerfile");
+    let dependencies = dockerfile
+        .find("&& touch src/lib.rs \\\n")
+        .expect("the dependencies' layer");
+    let arg = dockerfile
+        .find("\nARG PROOFKIN_UI_BUNDLE=\n")
+        .expect("an empty PROOFKIN_UI_BUNDLE by default");
+    let env = dockerfile
+        .find("\nENV PROOFKIN_UI_BUNDLE=${PROOFKIN_UI_BUNDLE}\n")
+        .expect("the bundle folder handed to the build");
+    let proofkin = dockerfile
+        .find("RUN touch src/main.rs src/lib.rs \\\n")
+        .expect("Proofkin's build");
+    assert!(
+        dependencies < arg && arg < env && env < proofkin,
+        "{dockerfile}"
+    );
+}
+
 #[test]
 fn ci_builds_the_image_only_on_main_or_when_what_it_is_built_from_changes_with_a_layer_cache() {
     let ci = repo_file(".github/workflows/ci.yml");
