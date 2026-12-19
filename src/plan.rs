@@ -107,6 +107,7 @@ mod pull_requests;
 pub mod releases;
 mod remakes;
 mod restarts;
+pub mod retry_now;
 mod review_fixes;
 mod rework;
 mod round_moves;
@@ -147,6 +148,7 @@ pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
 pub use releases::AgentRelease;
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
+pub use retry_now::{NotEligible, Retries, RunRetries};
 pub use review_fixes::FIX_ROUNDS;
 pub(crate) use review_fixes::{changes_nothing, findings, reports_only};
 pub(crate) use rework::applied_only;
@@ -1875,6 +1877,9 @@ pub struct RunContext {
     /// Where its owner, or a pinned step's fallback, moved steps that hadn't started (see
     /// [`Moves`]).
     pub moves: RunMoves,
+    /// The work its steps' timeouts cut short, and the failed steps its owner tried again now
+    /// (#2962, see [`retry_now`]).
+    pub retries: RunRetries,
     /// How long one minute of `move-after=` lasts (none: a minute); tests shorten it.
     #[doc(hidden)]
     pub fallback_minute: Option<Duration>,

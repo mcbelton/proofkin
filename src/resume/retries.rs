@@ -66,6 +66,11 @@ pub struct Retry {
     pub automatic_n: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automatic_of: Option<usize>,
+    /// Whether its card offers Try again now (#2962): its timeout cancelled it after it made
+    /// progress, so it can run again in this run, from its kept work, with twice the time (see
+    /// [`retry_now`]). Left out when it doesn't.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub now: bool,
 }
 
 /// What happens next to each failed step of run `id`, while it goes on; nothing once it
@@ -147,10 +152,31 @@ pub fn of_going(profile: &Profile, id: &str) -> BTreeMap<String, Retry> {
                 next_timeout_secs,
                 automatic_n: try_number,
                 automatic_of: try_number.map(|_| AUTO_TRIES),
+                now: crate::plan::retry_now::eligible(
+                    &plan,
+                    &going.finished,
+                    &going.retries,
+                    &step.id,
+                )
+                .is_ok(),
             };
             Some((step.id.clone(), retry))
         })
         .collect()
+}
+
+/// Whether step `step` of run `run` can be tried again now, while the run goes on (#2962): the
+/// timeout that cancelled it if so, else why not. Only a step its timeout cancelled after it
+/// made progress can, and only while its run goes on.
+pub fn retry_now(
+    profile: &Profile,
+    run: &str,
+    step: &str,
+) -> Result<TimedOut, crate::plan::NotEligible> {
+    let going = queued::going(&profile.runs_in_progress_dir(), run)
+        .ok_or(crate::plan::NotEligible::RunEnded)?;
+    let plan = Plan::parse(&going.text).map_err(|_| crate::plan::NotEligible::RunEnded)?;
+    crate::plan::retry_now::eligible(&plan, &going.finished, &going.retries, step)
 }
 
 /// How many times `cancelled` (the timeout that cancelled a step, in seconds) the timeout
@@ -292,5 +318,59 @@ mod tests {
         std::fs::write(file, queued.to_string()).unwrap();
         let a = &of_going(&profile, "r1")["a"];
         assert_eq!(shown(a), (RetryKind::Queued, Some(90 * 60), 2, "r1".into()));
+    }
+
+    /// Issue #2962: only a step its timeout cancelled after it made progress can be tried
+    /// again now, while its run goes on. A step whose checks failed didn't time out; one its
+    /// timeout cancelled before it made an edit has no work to go on from; and a run no longer
+    /// going has ended. The one that can runs again with twice its timeout.
+    #[test]
+    fn a_step_whose_checks_failed_cant_be_tried_again_now() {
+        use crate::plan::NotEligible;
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let dir = profile.runs_in_progress_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let timed_out = json!({
+            "status": "failed",
+            "peer": "w",
+            "error": "cancelled: it took longer than its timeout=1h",
+        });
+        let checks = json!({
+            "status": "failed",
+            "peer": "w",
+            "error": "checks failed: cargo test: 2 tests failed",
+        });
+        let made = json!({ "peer": "w", "task_id": 7, "edits": 3, "files": ["src/lib.rs"] });
+        let kept = json!({
+            "run_id": "r1",
+            "text": "a @w:app timeout=1h Do it\nb @w:app timeout=1h That\n\
+                     c @w:app timeout=1h This\nd @w:app Then",
+            "finished": { "a": timed_out, "b": checks, "c": timed_out },
+            "retries": { "cut": {
+                "a": made,
+                "b": made,
+                "c": { "peer": "w", "task_id": 8, "edits": 0 },
+            } },
+        });
+        std::fs::write(dir.join("1.json"), kept.to_string()).unwrap();
+        let a = retry_now(&profile, "r1", "a").unwrap();
+        assert_eq!((a.timeout, a.doubled()), (3600, 7200));
+        assert_eq!(
+            retry_now(&profile, "r1", "b").unwrap_err(),
+            NotEligible::NotTimedOut
+        );
+        assert_eq!(
+            retry_now(&profile, "r1", "c").unwrap_err(),
+            NotEligible::NoProgress
+        );
+        assert_eq!(
+            retry_now(&profile, "r1", "d").unwrap_err(),
+            NotEligible::NotTimedOut
+        );
+        assert_eq!(
+            retry_now(&profile, "r0", "a").unwrap_err(),
+            NotEligible::RunEnded
+        );
     }
 }

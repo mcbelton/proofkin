@@ -1100,6 +1100,13 @@ async fn run_plan_here(
     let mut ended_before: std::collections::HashSet<String> =
         progress.finished.keys().cloned().collect();
     let resume = progress.resume();
+    // Its failed steps tried again now, and the work its timeouts cut short (#2962).
+    let retries = crate::plan::RunRetries::new(progress.retries.clone());
+    shared
+        .run_retries
+        .lock()
+        .unwrap()
+        .insert(run_id.clone(), retries.clone());
     let work_log = match (&resuming, &earlier) {
         (Some(r), Some(earlier)) => {
             crate::plan::WorkLog::with(crate::resume::reused_workiq(&runs_dir, earlier, &r.reused))
@@ -1168,6 +1175,32 @@ async fn run_plan_here(
             }
             if let Some(shared) = weak.upgrade() {
                 show_moves(&shared, &steps, moved);
+            }
+        });
+    }
+    // Its retries are kept with the run, with the steps they make wait again, at once (#2962).
+    {
+        let (kept, dir) = (progress.clone(), dir.clone());
+        let (weak, watched) = (Arc::downgrade(&shared), run_id.clone());
+        retries.set_keep(move |now: &crate::plan::Retries, again: &[String]| {
+            {
+                let mut kept = kept.lock().unwrap();
+                kept.retried(now, again);
+                kept.save(&dir);
+            }
+            // What happens next to its failed steps changes as one is tried again: a resume
+            // queued for it no longer runs it once the run stops.
+            if !again.is_empty()
+                && let Some(shared) = weak.upgrade()
+            {
+                let profile = &shared.info.profile;
+                if let Err(e) = crate::resume::queued::without(profile, &watched, again) {
+                    shared.system(
+                        "warn",
+                        format!("Could not update the queued resume of run {watched}: {e:#}"),
+                    );
+                }
+                queued_resume::show_retries(&shared, &watched);
             }
         });
     }
@@ -1293,6 +1326,7 @@ async fn run_plan_here(
         cancellation,
         pauses: pauses.clone(),
         moves: moves.clone(),
+        retries: retries.clone(),
         fallback_minute: None,
         notices: crate::plan::notices(
             &shared.info.profile,
@@ -1352,6 +1386,16 @@ async fn run_plan_here(
             let id = step_ids[step];
             if state.finished() {
                 shared.running.lock().unwrap().remove(&id);
+            } else if review.is_none() && matches!(state, StepState::Waiting) {
+                // A step tried again now (#2962) is the plan's Cancel target again.
+                let mut running = shared.running.lock().unwrap();
+                if !running.contains_key(&id)
+                    && let Some(handle) = step_ids
+                        .values()
+                        .find_map(|other| running.get(other).cloned())
+                {
+                    running.insert(id, handle);
+                }
             }
             if matches!(state, StepState::Running { .. }) {
                 sent_steps.insert(step.to_owned());
@@ -1460,6 +1504,8 @@ async fn run_plan_here(
     }
     pauses.set_keep(|_| {});
     moves.set_keep(|_| {});
+    retries.set_keep(|_, _| {});
+    shared.run_retries.lock().unwrap().remove(&run_id);
     order.set_keep(|_| {});
     // Nor issues to keep for a restart: its record has them once it is saved, and its
     // tracking may end after the file kept for a restart is gone.

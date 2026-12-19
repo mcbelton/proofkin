@@ -964,7 +964,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   time it gets), sent to `POST /api/runs/{id}/queued-resume`. Proofkin makes that resume as
   soon as the run's last step ends; meanwhile the card says *Queued: tries again when `add`
   ends, with twice the time*, the plan stays out of **Needs you**, and **Cancel retry**
-  (`DELETE /api/runs/{id}/queued-resume`) takes it back. Once resumed, the step says **Resumed in plan N** (or **run**, when
+  (`DELETE /api/runs/{id}/queued-resume`) takes it back. Beside it, a step that timed out
+  after making progress (kept work or edits) also offers **Try again now** (#2962): it runs
+  the step again at once in the running run, from its kept work with twice its timeout, and
+  the steps skipped behind it go back to waiting. A step that failed for another reason,
+  such as a check that found a problem, doesn't offer it, and the action refuses it with
+  the reason. The retry survives a restart of the boss. Once resumed, the step says **Resumed in plan N** (or **run**, when
   its plan isn't listed) and links to it, adding how the same step ended there when known (for example, *pull request #646
   merged*). A team run you led for a peer's team step is that peer's to resume, with the
   plan the step is in.
