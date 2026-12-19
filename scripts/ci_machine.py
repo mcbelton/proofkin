@@ -7,13 +7,17 @@ binaries built. A runner that runs out of disk or memory can't write its log, so
 the machine as the job goes:
 
   watch --log FILE    appends a sample to FILE every 10 s, a JSON object a line: available
-                      memory, swap used, free disk, processes and threads, load, and the
-                      biggest processes. Every minute it also posts the latest sample as the
-                      commit status `ci / machine` (always success, so it holds nothing), so
-                      a run whose runner dies still leaves its last sample on the commit:
-                      `gh api repos/OWNER/REPO/commits/SHA/statuses`.
+                      memory, swap used, free disk, processes and threads, load, memory and
+                      I/O pressure (the share of time every task stalled on them, over 10 s),
+                      the evidence step's cgroup (its memory, swap and processes it ended for
+                      memory) and the biggest processes. It also posts the latest sample as
+                      the commit status `ci / machine` (always success, so it holds nothing):
+                      every minute, and every 15 s while the machine is short of memory or
+                      stalls, so a run whose runner dies still leaves its last sample on the
+                      commit: `gh api repos/OWNER/REPO/commits/SHA/statuses`.
   report --log FILE   prints the least memory and disk the job left, when, the biggest
-                      processes then, and the last samples.
+                      processes then, the most pressure, what the cgroup used and ended, and
+                      the last samples.
 
 The status needs GITHUB_TOKEN with `statuses: write`, GITHUB_REPOSITORY and
 MACHINE_STATUS_SHA; without them it isn't posted. Linux only (/proc); the standard library only.
@@ -28,6 +32,12 @@ import urllib.request
 
 GIB = 1024**3
 CONTEXT = "ci / machine"
+# The cgroup ci.yml runs the evidence step in.
+CGROUP = "/sys/fs/cgroup/proofkin-evidence"
+# Short of memory or stalling: the status is posted every 15 s instead of every minute.
+PRESSED_MEM = 3 * GIB
+PRESSED_SWAP = 1 * GIB
+PRESSED_PSI = 10.0
 
 
 def meminfo():
@@ -79,6 +89,51 @@ def processes(top=3):
     return count, threads, [[name, rss, pid] for rss, name, pid in sizes[:top]]
 
 
+def pressure(kind):
+    """The share of the last 10 s in which every task stalled on `kind` (`memory`, `io`), in
+    percent, from /proc/pressure; None where the kernel doesn't report it."""
+    try:
+        with open(f"/proc/pressure/{kind}", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("full "):
+                    for field in line.split()[1:]:
+                        key, _, value = field.partition("=")
+                        if key == "avg10":
+                            return float(value)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def cgroup(path=CGROUP):
+    """The evidence step's cgroup, once ci.yml made it: its memory and swap now, its peak, and
+    how many processes the kernel ended in it for memory. None before it exists."""
+    def read(name):
+        try:
+            with open(os.path.join(path, name), encoding="ascii") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    current = read("memory.current")
+    if current is None:
+        return None
+    events = {}
+    for row in (read("memory.events") or "").splitlines():
+        key, _, value = row.partition(" ")
+        if value.strip().isdigit():
+            events[key] = int(value)
+    def number(text):
+        return int(text) if text and text.strip().isdigit() else None
+
+    return {
+        "mem": number(current),
+        "swap": number(read("memory.swap.current")),
+        "peak": number(read("memory.peak")),
+        "oom_kills": events.get("oom_kill", 0),
+    }
+
+
 def sample(workspace):
     mem = meminfo()
     count, threads, top = processes()
@@ -93,20 +148,40 @@ def sample(workspace):
         "procs": count,
         "threads": threads,
         "load": round(os.getloadavg()[0], 1),
+        "psi_mem": pressure("memory"),
+        "psi_io": pressure("io"),
+        "cgroup": cgroup(),
         "top": top,
     }
+
+
+def pressed(s):
+    """Whether the machine is short of memory or stalls, in sample `s`."""
+    stalls = [p for p in (s.get("psi_mem"), s.get("psi_io")) if p is not None]
+    return (
+        s["mem_available"] < PRESSED_MEM
+        or s["swap_used"] > PRESSED_SWAP
+        or any(p >= PRESSED_PSI for p in stalls)
+    )
 
 
 def gib(n):
     return "?" if n is None else f"{n / GIB:.1f}G"
 
 
+def psi(value):
+    return "?" if value is None else f"{value:.0f}%"
+
+
 def line(s):
     """A sample in one line of at most 140 characters, a commit status's limit."""
     top = ", ".join(f"{name} {gib(rss)}" for name, rss, _ in s["top"][:2])
+    cg = s.get("cgroup")
+    held = f", cg {gib(cg['mem'])} oom {cg['oom_kills']}" if cg else ""
     text = (
         f"{s['t']} mem {gib(s['mem_available'])} free, swap {gib(s['swap_used'])}, "
-        f"disk {gib(s['disk_free'])} free, {s['procs']} procs; {top}"
+        f"stall m{psi(s.get('psi_mem'))} io{psi(s.get('psi_io'))}{held}, "
+        f"disk {gib(s['disk_free'])}; {top}"
     )
     return text[:140]
 
@@ -156,7 +231,8 @@ def watch(args):
         s = sample(workspace)
         with open(args.log, "a", encoding="utf-8") as f:
             f.write(json.dumps(s) + "\n")
-        if posted is None or time.monotonic() - posted >= args.status_every:
+        every = args.pressed_every if pressed(s) else args.status_every
+        if posted is None or time.monotonic() - posted >= every:
             posted = time.monotonic()
             error = post_status(line(s))
             if error and not told:
@@ -210,6 +286,21 @@ def report(args):
         f"- processes: at most {busiest['procs']} with {busiest['threads']} threads at "
         f"{busiest['t']}; load at most {max(s['load'] for s in samples)}"
     )
+    for kind, key in (("memory", "psi_mem"), ("I/O", "psi_io")):
+        seen = [s for s in samples if s.get(key) is not None]
+        if seen:
+            worst = max(seen, key=lambda s: s[key])
+            print(f"- {kind} stalls: at most {psi(worst[key])} of 10 s at {worst['t']}")
+    held = [s for s in samples if s.get("cgroup")]
+    if held:
+        top = max(held, key=lambda s: s["cgroup"]["mem"] or 0)
+        cg = held[-1]["cgroup"]
+        peak = cg.get("peak") or top["cgroup"]["mem"]
+        print(
+            f"- the evidence step's cgroup: at most {gib(peak)} of memory, "
+            f"{gib(max(s['cgroup']['swap'] or 0 for s in held))} of swap; "
+            f"the kernel ended {cg['oom_kills']} of its processes for memory"
+        )
     print("Last samples:")
     for s in samples[-6:]:
         print(f"  {line(s)}")
@@ -222,6 +313,7 @@ def main():
     watching.add_argument("--log", required=True)
     watching.add_argument("--interval", type=float, default=10)
     watching.add_argument("--status-every", type=float, default=60)
+    watching.add_argument("--pressed-every", type=float, default=15)
     watching.add_argument("--max-minutes", type=float, default=90)
     reporting = commands.add_parser("report", help="print what a watch recorded")
     reporting.add_argument("--log", required=True)
