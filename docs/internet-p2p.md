@@ -142,6 +142,9 @@ on the peer's machine. Turn the setting off to withdraw permission. Neither chan
 restart. Only allowlisted peers can get this right. It's off by default, including when you
 accept the defaults in `proofkin join`; that review asks about upgrades separately.
 An allowed peer keeps taking tasks while it waits for an idle moment, for up to six hours.
+A task it served counts until its result has been written to its requester's connection, or
+that connection has closed (at most 10 minutes for a requester that stays connected but
+doesn't read), so a large result isn't lost to the restart.
 It checks the release download for its platform, tries the new binary, and restarts with
 the same arguments. If a sign-in service runs the agent, the service starts the new binary.
 A terminal agent started by hand keeps serving after the shell takes back its input;
@@ -158,6 +161,24 @@ replaced. A request for the same or an older release is refused as before (**thi
 already has an upgrade request**). The boss's request keeps the time of the first one, and
 the peer's card says how long it has waited (**upgrading to v0.53.0 when idle · waited
 1 h 5 min**).
+
+<a id="upgrade-waits-for-results"></a>
+
+A task counts as running until its result has reached its requester, not just until the
+model or its checks end. A peer asked to upgrade or restart when idle therefore waits while
+it writes a result, such as one with a large patch over a slow connection, and restarts only
+once the requester has it (#3219). The step ends done on that peer instead of starting over
+on another one, with its model work paid for twice. As it stops to restart, or to go offline
+when its owner asked, it says goodbye on each connection and waits, up to 30 seconds, until
+each peer has received all it sent before it closes the connection.
+
+When a peer comes back from its upgrade, a step the boss sends to it again stays there. The
+upgrade messages the peer reports when it connects ("is installing", "upgraded to",
+"is restarting on"), some from before its restart, don't count as another restart, so the
+boss doesn't give the step up as **came back without it a second time**. If a step is lost
+anyway, because its peer restarted to upgrade before the result reached the boss, the feed
+says why: **worker restarted to upgrade to v0.53.0 before step review's result reached the
+boss**.
 
 A busy peer may never be idle. A pull request step it follows doesn't keep it busy, though:
 between its looks at its open pull request it holds no work, so the peer upgrades then
@@ -286,6 +307,18 @@ became of it, and so does the feed (`Plan run <run>: step <step> ...`):
 | The worker came back without it, and it is sent there again | *sent again to worker, which came back without it* | `sent again to worker, which came back without it` |
 | The worker came back without it and can't take it any more: it no longer serves the step's provider, or no longer shares its folder | The step fails: *worker came back without it and can't take it again: worker doesn't serve copilot*, or *…: worker shares no folder 'app' with you* | A warning: `not sent again to worker, which came back without it: worker doesn't serve copilot` |
 | The worker came back without it a second time | The step fails: *worker came back without it a second time* | A warning: `not sent again to worker, which came back without it a second time` |
+
+A sending counts once it reached the worker: the worker said something of the step. If the
+connection the step went on again is lost before then, such as the loser of the two
+connections both sides dial as the worker comes back, the step is sent to the worker again
+(up to 3 times) rather than given up as one it came back without a second time.
+
+When the worker came back on a newer release, it restarted onto an upgrade before the step's
+result reached the requester, and the feed warns so too: `<worker> restarted to upgrade to
+v0.56.28 before step <step>'s result reached the boss`. The upgrade messages a worker reports
+again as it connects, from before its restart (*is installing*, *upgraded to*, *is restarting
+on*), don't count as another restart, so a step sent to a worker back from
+[an upgrade when idle](#upgrade-waits-for-results) stays there.
 
 A step that fails this way moves as one whose worker stayed away does: on a squad, it goes
 to another member at once, its card saying **moved here** and why (*moved here: worker:
