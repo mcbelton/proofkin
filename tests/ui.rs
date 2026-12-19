@@ -4543,6 +4543,52 @@ async fn an_api_list_is_compressed_with_an_etag_and_a_matching_if_none_match_get
     agent.shutdown().await;
 }
 
+/// #3183: the A2A agent card, compressed like any JSON, carries the weak `ETag` of its
+/// uncompressed body, the same in every encoding, never a strong one; asked with it, it gets
+/// `304` with that tag and `Vary: Accept-Encoding`.
+#[tokio::test]
+async fn the_agent_card_is_compressed_with_a_weak_etag_and_its_304_varies_by_encoding() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = solo_ui(home.path()).await;
+    let host = format!("127.0.0.1:{port}");
+    let on = request(port, "POST", "/api/connect", &host, Some(&token), None).await;
+    assert_eq!(on.status, 200, "{}", on.body);
+    let card = "/.well-known/agent-card.json";
+
+    let (head, _) = get_with(port, card, None, &[("Accept-Encoding", "br, gzip")]).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("content-encoding: br"), "{head}");
+    assert!(
+        lower.contains("cache-control: private, max-age=300"),
+        "{head}"
+    );
+    let etag = etag_in(&head);
+    assert!(etag.starts_with("W/\""), "{etag}");
+    let (head, _) = get_with(port, card, None, &[("Accept-Encoding", "identity")]).await;
+    assert!(
+        !head.to_ascii_lowercase().contains("content-encoding"),
+        "{head}"
+    );
+    assert_eq!(etag_in(&head), etag);
+
+    let (head, body) = get_with(
+        port,
+        card,
+        None,
+        &[("Accept-Encoding", "gzip"), ("If-None-Match", &etag)],
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 304 "), "{head}");
+    assert!(body.is_empty(), "{} bytes", body.len());
+    assert_eq!(etag_in(&head), etag);
+    assert!(
+        head.to_ascii_lowercase().contains("vary: accept-encoding"),
+        "{head}"
+    );
+    agent.shutdown().await;
+}
+
 /// #3183: the page's script, asked for with `Accept-Encoding: br, gzip`, comes as brotli in at
 /// most 30% of its size and unpacks to the same script; gzip alone gets gzip; and an API's
 /// JSON is compressed when the request accepts it and sent as it is when not.

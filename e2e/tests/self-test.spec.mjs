@@ -1132,7 +1132,7 @@ test.describe("page errors", () => {
     await page.route("http://ux-self-test.invalid/**", (route) => {
       const { pathname } = new URL(route.request().url());
       if (pathname === "/") {
-        const tags = scripts.map((name) => `<script src="/${name}?v=1"></script>`).join("");
+        const tags = scripts.map((name) => `<script defer src="/${name}?v=1"></script>`).join("");
         return route.fulfill({ contentType: "text/html", body: `<!doctype html><html lang="en"><head><title>Page errors</title>${tags}</head><body><main>Page</main></body></html>` });
       }
       const body = served[pathname.slice(1)];
