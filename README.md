@@ -8169,8 +8169,9 @@ proofkin factory retire fin-analyst --reason "replaced" --profile alice   # --pu
   who released it, and for an imported agent its publisher), and a result whose evidence
   names another agent or release fails the step.
 - Drafting a plan, and checking one in the plan editor, **recommends** a proven agent (active,
-  its active release released and verified) for each model step without `agent=` that it
-  fits by Lead's matching rules (its requirements or skills share the step's words) and
+  its active release released, verified, signed by the owner's key and evaluated by the
+  owner's agent; never another key's release or an import on its publisher's report alone)
+  for each model step without `agent=` that it fits by Lead's matching rules and
   whose folder gives what it needs: the check's and the draft's `agents`. Each
   recommendation names the agent and release, says why it matches and lists the folder
   access, MCP servers, checks and Microsoft 365 sources it needs. The plan editor's API

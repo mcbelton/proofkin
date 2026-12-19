@@ -1509,8 +1509,21 @@ pub struct Skills {
     plugin_agents: Vec<PluginAgentRef>,
     /// The profile's agent factory: its agents' releases (see [`crate::factory::release`]).
     factory: Option<crate::factory::FactoryStore>,
+    /// The identity key of the factory's owner, read when a pinned release is checked.
+    factory_owner: Option<FactoryOwner>,
     /// Where the profile's linked repositories are listed (see [`Skills::with_linked_repos`]).
     linked_repos: Option<PathBuf>,
+}
+
+/// Reads the identity key of a factory's owner, which a release a plan pins must be signed
+/// and evaluated by (see [`Skills::with_factory_owner`]).
+#[derive(Clone)]
+struct FactoryOwner(std::sync::Arc<dyn Fn() -> Result<String> + Send + Sync>);
+
+impl std::fmt::Debug for FactoryOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FactoryOwner")
+    }
 }
 
 /// What a step's folder has of its repository's own skills, for [`Skills::sections_in`].
@@ -1541,6 +1554,7 @@ impl Skills {
             plugins: Vec::new(),
             plugin_agents: Vec::new(),
             factory: None,
+            factory_owner: None,
             linked_repos: None,
         }
     }
@@ -1558,6 +1572,18 @@ impl Skills {
     /// before its plugins'.
     pub fn with_factory(mut self, store: crate::factory::FactoryStore) -> Self {
         self.factory = Some(store);
+        self
+    }
+
+    /// With `owner` reading the identity key of the factory's owner: a release a plan pins
+    /// (`name@version`) is used only when that owner may use it by the factory's reuse rules
+    /// ([`crate::factory::reuse::usable_release`]): signed by their key, on a report their
+    /// agent signed. Without it, no pinned release is used.
+    pub fn with_factory_owner(
+        mut self,
+        owner: impl Fn() -> Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.factory_owner = Some(FactoryOwner(std::sync::Arc::new(owner)));
         self
     }
 
@@ -1999,8 +2025,10 @@ impl Skills {
     }
 
     /// The factory release `label` (`name@version`) names, as a plan step pinned to it runs
-    /// it (#3048): verified, released, and its agent not retired, with where it came from.
-    /// `None`: `label` names no version. Fails, naming why, when the release can't be used.
+    /// it (#3048): verified, released, its agent not retired, and usable by the factory's
+    /// owner by its reuse rules (#3046: signed by their key, on a report their agent signed),
+    /// with where it came from. `None`: `label` names no version. Fails, naming why, when the
+    /// release can't be used.
     pub fn agent_release(&self, label: &str) -> Result<Option<crate::plan::AgentRelease>> {
         Ok(self.agent_release_needs(label)?.map(|(release, _)| release))
     }
@@ -2048,6 +2076,7 @@ impl Skills {
         if let Some((true, why)) = &note {
             bail!("{why}");
         }
+        let pinned = version.is_some();
         let version = match (version, &state.active_version) {
             (Some(v), _) => v.to_owned(),
             (None, Some(v)) => v.clone(),
@@ -2059,6 +2088,23 @@ impl Skills {
                 "release {version} of {name} is {}: plans use released releases",
                 found.state
             );
+        }
+        if pinned {
+            let owner = self.factory_owner.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "release {version} of {name} can't be checked: the factory's owner isn't \
+                     known here"
+                )
+            })?;
+            let owner_id = (owner.0)()?;
+            if let Err(why) =
+                crate::factory::reuse::usable_release(store, &owner_id, name, &version)
+            {
+                bail!(
+                    "release {version} of {name} isn't usable here ({why}): plans pin releases \
+                     their owner evaluated and authorized"
+                );
+            }
         }
         let build = release::build_of(store, name, &version)?;
         let model = found

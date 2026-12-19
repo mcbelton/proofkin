@@ -34,7 +34,7 @@ pub(super) fn picks_of(s: &Shared, text: &str) -> Picks {
     let store = FactoryStore::of(&profile);
     agent_picks::recommend(
         &plan,
-        &agent_picks::candidates(&store),
+        &agent_picks::candidates(&store, &s.agent.id().to_string()),
         &s.agent.peers(),
         &Declines::of(&store),
     )
@@ -81,7 +81,7 @@ async fn assign(s: &Shared, body: PickBody, choice: Choice) -> Result<Json<Value
         &body.step,
         &body.agent,
         choice,
-        &agent_picks::candidates(&store),
+        &agent_picks::candidates(&store, &s.agent.id().to_string()),
         &s.agent.peers(),
         &Declines::of(&store),
     )

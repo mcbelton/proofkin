@@ -1,21 +1,24 @@
-//! Which proven factory agents a plan's model steps could act as (#3048): what drafting and
-//! editing a plan recommend, and accepting, changing or declining a recommendation.
+//! Which factory agents a plan's model steps could act as (#3048): what drafting and editing a
+//! plan recommend, and accepting, changing or declining a recommendation.
 //!
 //! The agents and their matching rules are Lead's ([`crate::factory::matching`], #3046):
-//! the proven agents are [`matching::proven`]'s, an agent suits a step when
-//! [`matching::fit`] says it fits the step's words, and they rank as [`matching::best`] ranks
-//! them, so a plan and Lead recommend the same agent for the same work. A step is recommended
-//! an agent only when it runs a model ([`super::Step::runs_model`]) and has no `agent=`: an
-//! `agent=` the owner wrote is theirs and is never replaced (it is listed in
-//! [`Picks::kept`]). Where the step names a connected peer, the folder it runs in must also
-//! give what the agent needs, and a peer that is a deployed agent is recommended only the
-//! release it runs.
+//! only releases the owner may use ([`reuse::usable`]: signed by the owner's key, on a report
+//! the owner's agent signed), an agent suits a step when [`reuse`] finds it fits the step's
+//! words, they rank as [`reuse::ranked`] ranks them, and why one fits is said as Lead says it
+//! ([`matching::fit_with`]), so a plan and Lead recommend the same agent for the same work. A
+//! release another key signed, or an import that rests on its publisher's report, is never
+//! recommended. A step is recommended an agent only when it runs a model
+//! ([`super::Step::runs_model`]) and has no `agent=`: an `agent=` the owner wrote is theirs and
+//! is never replaced (it is listed in [`Picks::kept`]). Where the step names a connected peer,
+//! the folder it runs in must also give what the agent needs, and a peer that is a deployed
+//! agent is recommended only the release it runs.
 //!
 //! Accepting writes `agent=name@version` on the step, the exact release that was shown, and
 //! is refused if that is no longer what the step is recommended; changing writes another of the
 //! agents that suit it. Either way the step then acts as that release, which running the plan
-//! checks again ([`crate::skills::Skills::agent`]). Declining one remembers it for the step's
-//! words, in the factory's folder, so it isn't recommended for them again.
+//! checks again by the same rules ([`crate::skills::Skills::agent_release`]). Declining one
+//! remembers it for the step's words, in the factory's folder, so it isn't recommended for
+//! them again.
 
 use std::path::{Path, PathBuf};
 
@@ -25,8 +28,9 @@ use serde::{Deserialize, Serialize};
 use super::{Plan, Step, Target};
 use crate::agent::PeerInfo;
 use crate::factory::blueprint::Capabilities;
-use crate::factory::matching::{self, Proven, ProvenFit};
+use crate::factory::matching::{self, Fit};
 use crate::factory::release;
+use crate::factory::reuse::{self, Goal, Usable};
 use crate::factory::store::{FactoryStore, read_json, write_json};
 use crate::factory::{conflict, invalid, not_found};
 use crate::llm::Access;
@@ -37,34 +41,44 @@ use crate::store::FileLock;
 /// The most declines kept: the oldest go first.
 const MAX_DECLINES: usize = 1000;
 
-/// A proven agent, as Lead's matching finds it, with its release's evaluation.
+/// A release the owner may use, as Lead's matching finds it, with its evaluation.
 #[derive(Debug, Clone)]
 pub struct Candidate {
-    pub proven: Proven,
-    /// Its release's evaluation, when it can be read.
+    pub release: Usable,
+    /// The evaluation it stands on: one the owner's agent signed.
     pub eval: Option<EvalSummary>,
 }
 
 impl Candidate {
     /// What a plan step writes to act as exactly this release: `agent=` this.
     pub fn pin(&self) -> String {
-        format!("{}@{}", self.proven.name, self.proven.version)
+        format!("{}@{}", self.release.agent, self.release.version)
     }
 }
 
-/// The proven agents of `store` ([`matching::proven`]), each with its release's evaluation.
-/// None when the factory can't be read.
-pub fn candidates(store: &FactoryStore) -> Vec<Candidate> {
-    matching::proven(store)
+/// The releases of `store` the owner whose identity key is `owner_id` may use
+/// ([`reuse::usable`]), each with its evaluation. None when the factory can't be read.
+pub fn candidates(store: &FactoryStore, owner_id: &str) -> Vec<Candidate> {
+    reuse::usable(store, owner_id)
         .unwrap_or_default()
         .into_iter()
-        .map(|proven| {
-            let eval = release::report_of(store, &proven.name, &proven.version)
-                .ok()
-                .map(|report| crate::factory::catalog::summary_of(&report));
-            Candidate { proven, eval }
+        .map(|release| {
+            let eval = Some(crate::factory::catalog::summary_of(release.report()));
+            Candidate { release, eval }
         })
         .collect()
+}
+
+/// [`candidates`] of `profile`'s factory `store`, for `profile`'s owner: its identity key is
+/// read only when the factory has an agent.
+pub fn candidates_of(profile: &crate::profile::Profile, store: &FactoryStore) -> Vec<Candidate> {
+    if !store.names().is_ok_and(|names| !names.is_empty()) {
+        return Vec::new();
+    }
+    match profile.identity() {
+        Ok(key) => candidates(store, &key.public().to_string()),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// What the folder a step runs in gives its tasks.
@@ -117,9 +131,9 @@ pub struct Match {
     /// Why it suits the step, a reason a line: Lead's reason first.
     pub why: Vec<String>,
     pub needs: Needs,
-    /// How well it fits, as [`matching::fit`] scores it.
+    /// How it fits, as [`reuse`] weighs it, for ranking.
     #[serde(skip)]
-    score: u32,
+    fit: reuse::Match,
 }
 
 /// The agent a step is recommended, and the others that suit it too.
@@ -258,31 +272,35 @@ fn suits(step: &Step, agents: &[Candidate], peers: &[PeerInfo], declines: &Decli
         .collect()
 }
 
-/// The agents of `agents` that fit work `text` by Lead's rules ([`matching::fit`]) and whose
-/// needs `folder` (None: not known yet) gives, best first as [`matching::best`] ranks them:
-/// the highest score, then by name.
+/// The agents of `agents` that fit work `text` by Lead's rules ([`reuse`]) and whose needs
+/// `folder` (None: not known yet) gives, best first as [`reuse::ranked`] ranks them.
 fn matches(text: &str, folder: Option<&Folder>, agents: &[Candidate]) -> Vec<Match> {
+    let Ok(goal) = Goal::new(text, &[]) else {
+        return Vec::new();
+    };
     let mut found: Vec<Match> = agents
         .iter()
         .filter_map(|candidate| {
-            let fit = matching::fit(text, &candidate.proven)?;
-            let caps = &candidate.proven.blueprint.capabilities;
+            let fit = candidate.release.fit(&goal)?;
+            let bp = &candidate.release.blueprint;
+            let caps = &bp.capabilities;
             let gives = match folder {
                 Some(folder) => Some(gives(caps, folder)?),
                 None => None,
             };
+            let lead = matching::fit_with(&fit, &bp.purpose, goal.needs.len());
             Some(Match {
-                agent: fit.agent.clone(),
-                version: fit.version.clone(),
+                agent: lead.agent.clone(),
+                version: lead.version.clone(),
                 pin: candidate.pin(),
-                title: fit.title.clone(),
-                why: reasons(candidate, &fit, gives),
+                title: lead.title.clone(),
+                why: reasons(candidate, &lead, gives),
                 needs: Needs::of(caps),
-                score: fit.score,
+                fit,
             })
         })
         .collect();
-    found.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.agent.cmp(&b.agent)));
+    found.sort_by(|a, b| reuse::ranked(&a.fit, &b.fit));
     found
 }
 
@@ -310,7 +328,7 @@ pub(super) fn gives(caps: &Capabilities, folder: &Folder) -> Option<String> {
 }
 
 /// Why `candidate` suits a step: Lead's reason, its evaluation, and its folder.
-fn reasons(candidate: &Candidate, fit: &ProvenFit, gives: Option<String>) -> Vec<String> {
+fn reasons(candidate: &Candidate, fit: &Fit, gives: Option<String>) -> Vec<String> {
     let mut why = vec![fit.why.clone()];
     if let Some(e) = &candidate.eval {
         why.push(format!(
@@ -479,6 +497,11 @@ b after a @x Rename the build script
         f
     }
 
+    /// The fixture's owner's identity key.
+    fn owner(f: &Fixture) -> String {
+        f.owner.public().to_string()
+    }
+
     fn picks_of(text: &str, agents: &[Candidate], declines: &Declines) -> Picks {
         recommend(&Plan::parse(text).unwrap(), agents, &[], declines)
     }
@@ -505,7 +528,7 @@ b after a @x Rename the build script
     #[test]
     fn a_model_step_is_recommended_the_proven_agent_that_suits_it_and_accepting_pins_its_release() {
         let f = released();
-        let agents = candidates(&f.store);
+        let agents = candidates(&f.store, &owner(&f));
         let picks = picks_of(PLAN, &agents, &Declines::default());
         assert_eq!(picks.recommendations.len(), 1, "{picks:?}");
         let r = &picks.recommendations[0];
@@ -513,8 +536,12 @@ b after a @x Rename the build script
         assert_eq!(r.pick.pin, "fin-analyst@1.0.0");
         // Lead's rules pick it, and Lead's reason comes first (#3046).
         let step = Plan::parse(PLAN).unwrap().steps[0].clone();
-        let proven = matching::proven(&f.store).unwrap();
-        let lead = matching::best(step.own_text(), &proven, &[]).expect("Lead picks it too");
+        let goal = matching::goal(step.own_text()).unwrap();
+        let matching::Matched::Picked(lead) =
+            matching::find(&f.store, &owner(&f), &goal, &[]).unwrap()
+        else {
+            panic!("Lead picks it too");
+        };
         assert_eq!(
             (lead.agent.as_str(), lead.version.as_str()),
             ("fin-analyst", "1.0.0")
@@ -568,7 +595,7 @@ b after a @x Rename the build script
     #[test]
     fn an_agent_is_recommended_only_where_the_steps_folder_gives_what_it_needs() {
         let f = released();
-        let agents = candidates(&f.store);
+        let agents = candidates(&f.store, &owner(&f));
         let text = Plan::parse(PLAN).unwrap().steps[0].own_text().to_owned();
         let reports = Folder {
             name: "reports".into(),
@@ -581,7 +608,7 @@ b after a @x Rename the build script
             "Folder reports gives what it needs: read-only access."
         );
         let mut with_mcp = agents.clone();
-        with_mcp[0].proven.blueprint.capabilities.mcp = vec![crate::factory::blueprint::McpAsk {
+        with_mcp[0].release.blueprint.capabilities.mcp = vec![crate::factory::blueprint::McpAsk {
             server: "pdf".into(),
             tools: vec!["*".into()],
             why: "PDFs".into(),
@@ -598,7 +625,7 @@ b after a @x Rename the build script
     #[test]
     fn a_step_on_a_deployed_peer_is_recommended_only_the_release_it_runs() {
         let f = released();
-        let agents = candidates(&f.store);
+        let agents = candidates(&f.store, &owner(&f));
         let plan = Plan::parse(PLAN).unwrap();
         let mut x = crate::plan::testing::any_peer(
             "x",
@@ -634,10 +661,47 @@ b after a @x Rename the build script
         assert_eq!(picks.recommendations[0].pick.pin, "fin-analyst@1.0.0");
     }
 
+    /// #3046's rules: a release signed by another key than the owner's, and an import released
+    /// here on its publisher's report alone, not evaluated here, are neither recommended nor
+    /// accepted or changed to for a pin.
+    #[test]
+    fn a_release_another_key_signed_or_an_import_not_evaluated_here_is_never_recommended() {
+        let f = released();
+        let ours = candidates(&f.store, &owner(&f));
+        assert_eq!(
+            picks_of(PLAN, &ours, &Declines::default()).recommendations[0]
+                .pick
+                .pin,
+            "fin-analyst@1.0.0",
+            "its owner is recommended it"
+        );
+        let someone = iroh::SecretKey::generate().public().to_string();
+        let (_dir, imported, dana) = crate::factory::reuse::tests::imported_on_publishers_report();
+        let state = imported.state("fin-analyst").unwrap().unwrap();
+        assert_eq!(state.active_version.as_deref(), Some("1.0.0"), "released");
+        let dana = dana.public().to_string();
+        for (store, owner) in [(&f.store, &someone), (&imported, &dana)] {
+            let agents = candidates(store, owner);
+            assert!(agents.is_empty(), "{agents:?}");
+            assert_eq!(
+                picks_of(PLAN, &agents, &Declines::default()),
+                Picks::default()
+            );
+            for choice in [Choice::Accept, Choice::Change] {
+                let refused = take(PLAN, "a", "fin-analyst@1.0.0", choice, &agents).unwrap_err();
+                assert_eq!(refusal_kind(&refused), Some(RefusalKind::Conflict));
+                assert!(
+                    refused.to_string().contains("no proven agent suits it now"),
+                    "{refused:#}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn an_agent_the_plan_names_is_kept_and_never_replaced_by_a_recommendation() {
         let f = released();
-        let agents = candidates(&f.store);
+        let agents = candidates(&f.store, &owner(&f));
         let text = "a @x agent=sec Extract the operating margin from the quarterly reports and \
                     flag risks\n";
         let picks = picks_of(text, &agents, &Declines::default());
@@ -664,7 +728,7 @@ b after a @x Rename the build script
     #[test]
     fn steps_no_proven_agent_suits_get_no_recommendation_and_are_left_as_they_are() {
         let f = released();
-        let agents = candidates(&f.store);
+        let agents = candidates(&f.store, &owner(&f));
         let text = "a @x Rename the build script\nb approve @me Extract quarterly reports?\n";
         assert_eq!(
             picks_of(text, &agents, &Declines::default()),
@@ -688,7 +752,12 @@ b after a @x Rename the build script
     fn a_kept_agent_shows_the_release_it_runs_and_says_when_that_release_is_unavailable() {
         let f = released();
         let dir = tempfile::tempdir().unwrap();
-        let skills = Skills::new(dir.path().join("skills")).with_factory(f.store.clone());
+        let skills = Skills::new(dir.path().join("skills"))
+            .with_factory(f.store.clone())
+            .with_factory_owner({
+                let id = owner(&f);
+                move || Ok(id.clone())
+            });
         let text = "\
 a @x agent=fin-analyst@1.0.0 Extract the operating margin
 b @x agent=fin-analyst Extract the operating margin
@@ -725,7 +794,7 @@ c @x agent=fin-analyst@9.9.9 Extract the operating margin
     #[test]
     fn a_declined_recommendation_is_not_made_again_for_the_same_step_words() {
         let f = released();
-        let agents = candidates(&f.store);
+        let agents = candidates(&f.store, &owner(&f));
         decline(&f.store, PLAN, "a", "fin-analyst@1.0.0").unwrap();
         decline(&f.store, PLAN, "a", "fin-analyst").unwrap();
         let declines = Declines::of(&f.store);

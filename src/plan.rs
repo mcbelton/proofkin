@@ -2331,7 +2331,12 @@ mod tests {
         f.release(&second.id, None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let kb = KnowledgeBase::new(dir.path().join("kb"));
-        let skills = Skills::new(dir.path().join("skills")).with_factory(f.store.clone());
+        let skills = Skills::new(dir.path().join("skills"))
+            .with_factory(f.store.clone())
+            .with_factory_owner({
+                let id = f.owner.public().to_string();
+                move || Ok(id.clone())
+            });
         assert!(
             skills
                 .agents()

@@ -1824,7 +1824,7 @@ pub(crate) async fn write(
             let store = crate::factory::store::FactoryStore::of(profile);
             crate::plan::agent_picks::recommend(
                 plan,
-                &crate::plan::agent_picks::candidates(&store),
+                &crate::plan::agent_picks::candidates_of(profile, &store),
                 &available.peers,
                 &crate::plan::agent_picks::Declines::of(&store),
             )

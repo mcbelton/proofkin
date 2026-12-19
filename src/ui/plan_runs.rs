@@ -2096,7 +2096,9 @@ mod tests {
         use super::super::images::tests::{Recorder, boss, model};
         let boss = boss().await;
         let store = crate::factory::FactoryStore::of(&boss.server.shared.info.profile);
-        let factory = crate::factory::release::tests::Fixture::in_store(store);
+        let mut factory = crate::factory::release::tests::Fixture::in_store(store);
+        // Its owner, the boss, signs the release and its evaluation: usable here (#3046).
+        factory.owner = boss.server.shared.info.profile.identity().unwrap();
         let evaluated = factory.evaluated(
             |v| {
                 v["approvers"] = json!([]);

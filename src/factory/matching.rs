@@ -8,24 +8,23 @@
 //! draft the owner may create (see [`draft_blueprint`]). Matching reads the factory; it never
 //! changes it, grants access, releases or deploys anything.
 //!
-//! Plans match a step's words against the factory's [`proven`] agents: the agents whose active
-//! release is released here, verified. An agent [`fit`]s when requirements or skills of its
-//! released blueprint share the words; the [`best`] fit is the one that shares the most, and
-//! why it fits names those requirements and skills.
+//! Plans recommend agents for their steps by the same rules (#3048,
+//! [`crate::plan::agent_picks`]): only [`reuse::usable`] releases, weighed as [`reuse`] weighs
+//! them, and why one fits is said as here ([`fit_with`]).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::factory::blueprint::{
-    self, Blueprint, Catalog, MAX_PURPOSE, MAX_REQUIREMENT, MAX_TITLE, Requirement,
+    self, Catalog, MAX_PURPOSE, MAX_REQUIREMENT, MAX_TITLE, Requirement,
 };
 use crate::factory::invalid;
-use crate::factory::release::{self, ReleaseState};
+use crate::factory::release;
 use crate::factory::reuse::{self, Goal, Match, Standing};
-use crate::factory::store::{FactoryStore, Lifecycle};
+use crate::factory::store::FactoryStore;
 use crate::llm::Provider;
 
 /// The most candidates a suggestion lists when none is picked.
@@ -44,35 +43,6 @@ const STOPWORDS: &[&str] = &[
     "this", "those", "use", "using", "want", "was", "way", "were", "what", "when", "where",
     "which", "while", "who", "why", "will", "with", "work", "would", "write", "you", "your",
 ];
-
-/// An agent proven here: its active release, released and verified, and its blueprint.
-#[derive(Debug, Clone)]
-pub struct Proven {
-    pub name: String,
-    pub version: String,
-    pub blueprint: Blueprint,
-}
-
-/// Why a proven agent fits a goal: its release, and the requirements and skills of it that
-/// share the goal's words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProvenFit {
-    pub agent: String,
-    pub version: String,
-    pub title: String,
-    pub purpose: String,
-    /// Its requirements that fit the goal.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub requirements: Vec<Requirement>,
-    /// Its skills that fit the goal.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skills: Vec<String>,
-    /// The goal's words they share, in the goal's order.
-    pub words: Vec<String>,
-    /// Why it fits, in a sentence.
-    pub why: String,
-    pub score: u32,
-}
 
 /// A need of the goal an agent covers, and what covers it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,142 +113,6 @@ pub struct DraftSuggestion {
     pub requirements: Vec<Requirement>,
 }
 
-/// The factory's proven agents, by name: each active agent whose active release is released
-/// and verifies. Drafts, imported agents not evaluated here, deprecated and retired ones, and
-/// any whose release fails to verify are left out.
-pub fn proven(store: &FactoryStore) -> Result<Vec<Proven>> {
-    let mut found = Vec::new();
-    for name in store.names()? {
-        let Some(state) = store.state(&name).ok().flatten() else {
-            continue;
-        };
-        let (Lifecycle::Active, Some(version)) = (state.state, state.active_version) else {
-            continue;
-        };
-        if let Some(proven) = proven_release(store, &name, &version) {
-            found.push(proven);
-        }
-    }
-    Ok(found)
-}
-
-/// Agent `name`'s release `version`, if it is released and verifies.
-pub fn proven_release(store: &FactoryStore, name: &str, version: &str) -> Option<Proven> {
-    let release = release::load(store, name, version).ok()?;
-    if release.state != ReleaseState::Released {
-        return None;
-    }
-    let blueprint = release::blueprint_of(store, name, version).ok()?;
-    Some(Proven {
-        name: name.to_owned(),
-        version: version.to_owned(),
-        blueprint,
-    })
-}
-
-/// The proven agent that fits `goal` best, but none of `dismissed`: the one with the highest
-/// score, then the first by name. None when no requirement or skill of any fits it.
-pub fn best(goal: &str, proven: &[Proven], dismissed: &[String]) -> Option<ProvenFit> {
-    proven
-        .iter()
-        .filter(|p| !dismissed.contains(&p.name))
-        .filter_map(|p| fit(goal, p))
-        .max_by(|a, b| a.score.cmp(&b.score).then_with(|| b.agent.cmp(&a.agent)))
-}
-
-/// How `proven` fits `goal`, if it does: at least one of its requirements shares two of the
-/// goal's words (or all of a shorter one's), or one of its skills is named in the goal, and
-/// what fits shares at least a fifth of the goal's words.
-pub fn fit(goal: &str, proven: &Proven) -> Option<ProvenFit> {
-    let goal_words = words(goal);
-    let wanted: HashSet<&str> = goal_words.iter().map(String::as_str).collect();
-    if wanted.is_empty() {
-        return None;
-    }
-    let mut shared: HashSet<String> = HashSet::new();
-    let mut score = 0u32;
-    let mut requirements = Vec::new();
-    for r in &proven.blueprint.requirements {
-        let own: BTreeSet<String> = words(&r.text).into_iter().collect();
-        let common: Vec<&String> = own.iter().filter(|w| wanted.contains(w.as_str())).collect();
-        if !common.is_empty() && common.len() >= own.len().min(2) {
-            score += common.len() as u32 * 2;
-            shared.extend(common.into_iter().cloned());
-            requirements.push(r.clone());
-        }
-    }
-    let mut skills = Vec::new();
-    for skill in &proven.blueprint.skills {
-        let parts = words(&skill.replace(['-', '_', '.'], " "));
-        if !parts.is_empty() && parts.iter().all(|p| wanted.contains(p.as_str())) {
-            score += parts.len() as u32 * 2;
-            shared.extend(parts);
-            skills.push(skill.clone());
-        }
-    }
-    if requirements.is_empty() && skills.is_empty() {
-        return None;
-    }
-    let about: BTreeSet<String> = words(&format!(
-        "{} {}",
-        proven.blueprint.title, proven.blueprint.purpose
-    ))
-    .into_iter()
-    .collect();
-    for w in &about {
-        if wanted.contains(w.as_str()) {
-            score += 1;
-            shared.insert(w.clone());
-        }
-    }
-    if shared.len() * 5 < wanted.len() {
-        return None;
-    }
-    let mut seen = HashSet::new();
-    let matched: Vec<String> = goal_words
-        .into_iter()
-        .filter(|w| shared.contains(w) && seen.insert(w.clone()))
-        .collect();
-    let why = proven_why(
-        &proven.name,
-        &proven.version,
-        &requirements,
-        &skills,
-        &matched,
-    );
-    Some(ProvenFit {
-        agent: proven.name.clone(),
-        version: proven.version.clone(),
-        title: proven.blueprint.title.clone(),
-        purpose: proven.blueprint.purpose.clone(),
-        requirements,
-        skills,
-        words: matched,
-        why,
-        score,
-    })
-}
-
-fn proven_why(
-    agent: &str,
-    version: &str,
-    requirements: &[Requirement],
-    skills: &[String],
-    words: &[String],
-) -> String {
-    let mut parts: Vec<String> = requirements
-        .iter()
-        .map(|r| format!("{} ({})", r.id, r.text))
-        .collect();
-    parts.extend(skills.iter().map(|s| format!("its skill {s}")));
-    format!(
-        "{agent} {version} is proven here, and {} fit{} your goal: they share {}.",
-        list(&parts),
-        if parts.len() == 1 { "s" } else { "" },
-        list(words)
-    )
-}
-
 /// The goal `text` says, as [`reuse`] reads it: each sentence a need. Refused, saying how to
 /// describe the work, when it says nothing or a sentence is too long.
 pub fn goal(text: &str) -> Result<Goal> {
@@ -339,6 +173,12 @@ fn fit_of(store: &FactoryStore, m: &Match, needs: usize) -> Fit {
     let purpose = release::blueprint_of(store, &m.agent, &m.version)
         .map(|bp| bp.purpose)
         .unwrap_or_default();
+    fit_with(m, &purpose, needs)
+}
+
+/// Match `m`, of a release whose purpose is `purpose`, of a goal of `needs` needs, as a lead
+/// session shows it: why it fits says the same wherever it is recommended.
+pub fn fit_with(m: &Match, purpose: &str, needs: usize) -> Fit {
     let standing = match m.standing {
         Standing::Usable => "usable",
         Standing::NeedsApproval => "needs-approval",
@@ -367,7 +207,7 @@ fn fit_of(store: &FactoryStore, m: &Match, needs: usize) -> Fit {
         agent: m.agent.clone(),
         version: m.version.clone(),
         title: m.title.clone(),
-        purpose,
+        purpose: purpose.to_owned(),
         standing: standing.into(),
         usable: usable(m),
         covered,
@@ -706,50 +546,12 @@ mod tests {
     }
 
     #[test]
-    fn a_released_agent_fits_work_its_requirements_name_and_says_which_fit() {
-        let f = Fixture::new();
-        released(&f);
-        let proven = proven(&f.store).unwrap();
-        assert_eq!(proven.len(), 1);
-        let goal = "Extract revenue and operating margin from our quarterly reports, \
-                    and flag the risks they mention.";
-        let fit = best(goal, &proven, &[]).expect("fin-analyst fits");
-        assert_eq!(
-            (fit.agent.as_str(), fit.version.as_str()),
-            ("fin-analyst", "1.0.0")
-        );
-        let ids: Vec<&str> = fit.requirements.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["R1", "R2"]);
-        assert!(fit.words.contains(&"revenue".to_owned()), "{:?}", fit.words);
-        assert!(fit.why.contains("R1 (Extracts revenue"), "{}", fit.why);
-        assert!(fit.why.contains("fin-analyst 1.0.0"), "{}", fit.why);
-
-        // Dismissed, it isn't offered again.
-        assert_eq!(best(goal, &proven, &["fin-analyst".into()]), None);
-    }
-
-    #[test]
-    fn only_released_agents_are_proven() {
-        let f = Fixture::new();
-        assert!(proven(&f.store).unwrap().is_empty(), "a draft isn't proven");
-        let e = f.evaluated(|v: &mut Value| v["approvers"] = json!(["me"]), false);
-        f.release(&e.id, None).unwrap();
-        assert!(
-            proven(&f.store).unwrap().is_empty(),
-            "a release waiting for sign-off isn't proven"
-        );
-        f.approve("1.0.0");
-        assert_eq!(proven(&f.store).unwrap().len(), 1);
-    }
-
-    #[test]
     fn work_no_proven_agent_fits_gets_a_draft_prefilled_from_the_goal() {
         let f = Fixture::new();
         released(&f);
         let goal_text = "Triage flaky integration tests in our nightly builds.\n\
                          - Rerun each failing test three times\n\
                          - File an issue for tests that fail twice; link the failing logs";
-        assert_eq!(best(goal_text, &proven(&f.store).unwrap(), &[]), None);
         assert_eq!(
             find(&f.store, &owner(&f), &lead_goal(goal_text), &[]).unwrap(),
             Matched::None

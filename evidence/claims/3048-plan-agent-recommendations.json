@@ -3,10 +3,8 @@
     {
       "id": "FACTORY-AGENT-MATCHING",
       "area": "agent factory",
-      "claim": "Plans recommend factory agents with Lead's matching rules (#3046), the one copy in src/factory/matching.rs, not a copy of their own (#3048): only proven agents (active, their active release released and verifying), never drafts or releases waiting for sign-off; an agent fits a step when its blueprint's requirements or skills share the step's words, and the best fit is the one Lead picks. Where the step's folder is known, an agent is recommended only if the folder gives at least its access, every check it runs and every MCP server it uses. Each recommendation names the agent and release (name@version), gives Lead's reason first, then its evaluation's pass rate and the folder, and lists what it needs: access, MCP servers, checks and Microsoft 365 sources.",
+      "claim": "Plans recommend factory agents with Lead's matching rules (#3046), the one copy in src/factory/reuse.rs and src/factory/matching.rs, not a copy of their own (#3048): only releases reuse stands as usable (active agents whose active release is released, verifies, is signed by the owner's key and rests on a report the owner's agent signed), never drafts, releases waiting for sign-off, releases another key authorized or imports released on their publisher's report alone; an agent fits a step as Lead's matching scores it, and the best fit is the one Lead picks. Where the step's folder is known, an agent is recommended only if the folder gives at least its access, every check it runs and every MCP server it uses. Each recommendation names the agent and release (name@version), gives Lead's reason first, then its evaluation's pass rate and the folder, and lists what it needs: access, MCP servers, checks and Microsoft 365 sources.",
       "tests": [
-        "lib::factory::matching::a_released_agent_fits_work_its_requirements_name_and_says_which_fit",
-        "lib::factory::matching::only_released_agents_are_proven",
         "lib::factory::matching::work_no_proven_agent_fits_gets_a_draft_prefilled_from_the_goal",
         "lib::plan::agent_picks::a_model_step_is_recommended_the_proven_agent_that_suits_it_and_accepting_pins_its_release",
         "lib::plan::agent_picks::an_agent_is_recommended_only_where_the_steps_folder_gives_what_it_needs"

@@ -526,15 +526,17 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
   an imported agent), and a result naming another agent or release fails.
 - **Recommended in plans** (#3048): drafting a plan and checking one in the plan editor
   recommend a proven agent for each model step without `agent=` that it suits. Proven and
-  suits are Lead's matching rules (`src/factory/matching.rs`, #3046), the one copy for
-  anything that recommends agents. Proven means active, with its active release released
-  and verifying. It suits a step when one of its blueprint's requirements shares two of the
-  step's words (or all of a shorter requirement's), or one of its skills is named in the
-  step, and what fits shares at least a fifth of the step's words; the best fit is the one
-  that shares the most, then the first by name. Where the step names a connected peer, the
+  suits are Lead's reuse rules (`src/factory/reuse.rs` and `src/factory/matching.rs`,
+  #3046), the one copy for anything that recommends agents. Proven means usable here:
+  active, its active release released and verifying, signed by the owner's key and resting
+  on a report the owner's agent signed; a release another key authorized, or an import
+  released on its publisher's report alone without an evaluation here, is never
+  recommended. It suits a step as Lead scores the step's needs against the agent's
+  requirements, skills and purpose, and the best fit is the one Lead picks. Where the step
+  names a connected peer, the
   folder must also give at least the agent's access, every check it runs and every MCP
   server it uses. Each recommendation names the agent and release, says why it matches
-  (Lead's reason: the requirements and skills that fit and the words they share; its
+  (Lead's reason; its
   evaluation's pass rate; the folder) and lists what it needs: folder access, MCP servers,
   checks and Microsoft 365 sources. The owner **accepts** it, which writes
   `agent=name@version` on the step (refused if that release is no longer the one
@@ -607,12 +609,14 @@ edited, Proofkin looks at each model step and recommends a proven Factory agent 
 one suits it. It matches with the same rules Lead uses to pick an agent for a task, so a plan
 and Lead never disagree about which agent suits a step. Only a **proven** release is
 recommended: one that is active, passed its release gate and is neither deprecated nor
-retired. A step with no match gets no recommendation and runs as it would have, with no
-message and no `agent=`.
+retired, whose release is signed by your key and rests on an evaluation your agent signed.
+A release another key authorized, or an import accepted on its publisher's report alone,
+isn't recommended until it is evaluated here. A step with no match gets no recommendation
+and runs as it would have, with no message and no `agent=`.
 
 - **Each recommendation explains itself.** It names the agent and the release, says why the
-  step matches (the requirements and skills of the agent's blueprint the rules matched and
-  the words they share, and the release's evaluation result), and lists the **access** the
+  step matches (Lead's reason for the match, and the release's evaluation result), and
+  lists the **access** the
   step would run with: the folder access (read or edit), the MCP servers, the checks and the
   Microsoft 365 sources the release asks for, so you see what the agent brings before you
   say yes.
@@ -631,7 +635,8 @@ message and no `agent=`.
   same pin, so **the release you see in the preview is the release that runs**.
 - **The run checks again.** Before the step's task is sent, Proofkin rechecks that the
   pinned release is still eligible: the agent isn't retired, the release exists, is released
-  and verifies, it is the very release (the same manifest) the run started with, and the
+  and verifies, is signed by your key and rests on an evaluation your agent signed, it is
+  the very release (the same manifest) the run started with, and the
   member it goes to isn't a deployment of another release. It never silently substitutes
   another release, even a newer active one.
 - **An unavailable release is reported, not replaced.** If the pinned release is no longer

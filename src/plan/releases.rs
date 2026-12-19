@@ -237,8 +237,20 @@ mod tests {
         );
         f.release(&second.id, None).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let skills = Skills::new(dir.path().join("skills")).with_factory(f.store.clone());
+        let skills = owned(&dir, &f.store, &f.owner);
         (f, dir, skills)
+    }
+
+    /// Skills of `store` for the owner with identity `key`.
+    fn owned(
+        dir: &tempfile::TempDir,
+        store: &crate::factory::store::FactoryStore,
+        key: &iroh::SecretKey,
+    ) -> Skills {
+        let id = key.public().to_string();
+        Skills::new(dir.path().join("skills"))
+            .with_factory(store.clone())
+            .with_factory_owner(move || Ok(id.clone()))
     }
 
     fn peer(name: &str, deployed: Option<&str>) -> PeerInfo {
@@ -358,6 +370,36 @@ mod tests {
         );
     }
 
+    /// #3046's rules at run time: a step pinned to a release signed by another key than the
+    /// owner's, or to an import released on its publisher's report alone, isn't resolved and
+    /// fails before it is sent, saying why the release is unavailable.
+    #[test]
+    fn a_pin_to_a_release_another_key_signed_or_an_import_not_evaluated_here_is_refused() {
+        let (f, dir, _skills) = factory();
+        let someone = owned(&dir, &f.store, &iroh::SecretKey::generate());
+        let (imports, store, dana) = crate::factory::reuse::tests::imported_on_publishers_report();
+        let imported = owned(&imports, &store, &dana);
+        let unowned = Skills::new(dir.path().join("skills")).with_factory(f.store.clone());
+        let plan = Plan::parse("a @alice agent=fin-analyst@1.0.0 Analyze q3").unwrap();
+        let step = &plan.steps[0];
+        for (skills, why) in [
+            (&someone, "not this owner's"),
+            (&imported, "rests on alice's report"),
+            (&unowned, "the factory's owner isn't known here"),
+        ] {
+            let refused = resolve(skills, step).unwrap_err();
+            assert!(format!("{refused:#}").contains(why), "{refused:#}");
+            let unavailable = recheck(Some(skills), step, &peer("alice", None), None).unwrap_err();
+            assert!(
+                unavailable
+                    .starts_with("agent release fin-analyst@1.0.0 is not available to alice: ")
+                    && unavailable.contains(why)
+                    && unavailable.contains("doesn't run on another release"),
+                "{unavailable}"
+            );
+        }
+    }
+
     /// A result whose signed evidence names another agent or release than the one its step
     /// is pinned to and sent with isn't counted as that release's work.
     #[test]
@@ -405,7 +447,7 @@ mod tests {
         // Its owner signs off the MCP server it uses.
         f.approve("1.0.0");
         let dir = tempfile::tempdir().unwrap();
-        let skills = Skills::new(dir.path().join("skills")).with_factory(f.store.clone());
+        let skills = owned(&dir, &f.store, &f.owner);
         let plan = Plan::parse("a @alice agent=fin-analyst@1.0.0 Analyze q3").unwrap();
         let step = &plan.steps[0];
         let planned = resolve(&skills, step).unwrap();
