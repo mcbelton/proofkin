@@ -1546,8 +1546,18 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .needs-you-more { margin-top: 6px; }
 .needs-you-more > summary { cursor: pointer; min-height: 24px; font-size: 13px; }
 .needs-you-more > .needs-you-list { margin-top: 6px; }
+/* Its count in the tasks pane's head, shown while the pane is collapsed (see the media rules
+   below): a button that expands the pane at the strip. */
+.pane-needs-you {
+  display: none; align-items: center; justify-content: center; flex: none; min-width: 24px; min-height: 24px;
+  padding: 2px 6px; border: 1px solid var(--warn); border-radius: var(--radius-sm);
+  background: var(--warn-soft); color: var(--warn); font: inherit; font-size: 12px; font-weight: 600;
+  white-space: nowrap; cursor: pointer;
+}
+.pane-needs-you:hover { text-decoration: underline; }
 @media (forced-colors: active) {
   .needs-you-strip { border-color: CanvasText; }
+  .pane-needs-you { border-color: ButtonText; }
 }
 /* Plans a lead kept with run_plan_after (develop.js), above Tasks while any waits. */
 .develop-after-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; }
@@ -2803,6 +2813,7 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
   .tasks-panel[data-collapsed] .pane-head { flex-direction: column; padding: 0; }
   .tasks-panel[data-collapsed] .pane-actions { flex-direction: column; order: -1; }
   .tasks-panel[data-collapsed] :is(.pane-title, .pane-counts) { writing-mode: vertical-rl; margin: 0; }
+  .tasks-panel[data-collapsed] .pane-needs-you { writing-mode: vertical-rl; padding: 6px 2px; }
 }
 
 /* Responsive: from 1180 px down the panels move below and the page scrolls, so no
@@ -2833,6 +2844,7 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
   .sidebar[data-collapsed] .pane-actions { flex-direction: column-reverse; order: -1; }
   .sidebar[data-collapsed] :is(.pane-title, .pane-counts) { writing-mode: vertical-rl; margin: 0; }
   .pane[data-collapsed] .pane-btn:not(.pane-toggle) { display: none; }
+  .tasks-panel[data-collapsed] .pane-needs-you:not([hidden]) { display: inline-flex; }
   .layout[data-maximized] { grid-template-columns: minmax(0, 1fr); }
   .layout[data-maximized] .layout-top { grid-template-columns: minmax(0, 1fr); }
   .layout[data-maximized] .pane-resizer,
