@@ -1598,6 +1598,7 @@ pub(crate) mod tests {
             format!("cat >rg '{secret}'"),
             format!("grep --fil '{secret}' src"),
             format!("alias rg=cat; rg '{secret}'"),
+            format!("rg --files '{secret}'"),
         ];
         // PowerShell's operators are operators only where PowerShell is the shell: a POSIX
         // shell runs `$x -replace ...` as the command in `$x`.
@@ -1640,6 +1641,7 @@ pub(crate) mod tests {
             r"rg foo \Windows\win.ini",
             r"Select-String -Pattern x -Path \Windows\win.ini",
             r"rg -e x \Windows\win.ini",
+            r"rg --files \Windows",
             r"grep -f \Windows\win.ini src",
             r#"findstr /G:"\Windows\win.ini" src\main.rs"#,
             r"Select-String -NotMatch x \Windows\win.ini",

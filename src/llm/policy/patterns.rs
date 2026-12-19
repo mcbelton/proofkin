@@ -383,7 +383,8 @@ fn command(arg: &Arg) -> String {
 /// `short` and `long` are its options that take a value. A value of `-e` after an argument that
 /// isn't an option is none, as a grep that stops reading options there (`POSIXLY_CORRECT`)
 /// reads it as a file, and none is in a command with a long option cut short (`--fil`), which
-/// GNU's grep takes for the option it starts.
+/// GNU's grep takes for the option it starts, nor in one that takes no pattern (`rg --files`,
+/// `rg --type-list`), whose arguments are all paths it reads.
 fn searched(args: &[Arg], short: &str, long: &[&str]) -> Vec<usize> {
     let (mut found, mut positional) = (Vec::new(), Vec::new());
     let (mut given, mut options) = (false, true);
@@ -398,7 +399,9 @@ fn searched(args: &[Arg], short: &str, long: &[&str]) -> Vec<usize> {
             let (name, attached) = name
                 .split_once('=')
                 .map_or((name, false), |(name, _)| (name, true));
-            if !long.contains(&name) && long.iter().any(|option| option.starts_with(name)) {
+            let cut_short =
+                !long.contains(&name) && long.iter().any(|option| option.starts_with(name));
+            if cut_short || matches!(name, "files" | "type-list") {
                 return Vec::new();
             }
             given |= matches!(name, "regexp" | "file");
@@ -539,6 +542,9 @@ mod tests {
             r"grep --fil \x src",
             r"rg --hostname-bin \x",
             r"grep x -e \y",
+            // A search that takes no pattern, only the paths it lists.
+            r"rg --files \x",
+            r"rg -n --type-list \x",
             // What a shell may expand into other words.
             "rg /etc/pass* src",
             "rg $p src",
