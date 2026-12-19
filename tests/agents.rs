@@ -775,6 +775,65 @@ async fn wait_for_peers(agent: &Agent, count: usize) {
     });
 }
 
+/// Waits at most `limit` for `what` (#3206): a test whose waits each have a deadline of their
+/// own, well inside nextest's 5-minute slow-timeout, fails at it naming what it waited for, to
+/// which the caller adds the last state it saw, instead of hanging until nextest ends it.
+async fn within<T>(
+    what: &str,
+    limit: Duration,
+    wait: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    timeout(limit, wait)
+        .await
+        .map_err(|_| format!("waited {} s for {what}", limit.as_secs()))
+}
+
+/// Waits until `done` holds, at most `limit` (see [`within`]): past it, the test fails naming
+/// `what` and the state `seen` describes.
+async fn until_within(
+    what: &str,
+    limit: Duration,
+    done: impl Fn() -> bool,
+    seen: impl Fn() -> String,
+) {
+    let polled = within(what, limit, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    if let Err(missed) = polled {
+        panic!("{missed}; last seen: {}", seen());
+    }
+}
+
+/// `agent`'s peers as it last heard from them, for a failed wait's message: each one's slots and
+/// queue, and its machine's resources, which squad placement weighs against its floors.
+fn peer_loads(agent: &Agent) -> String {
+    let peers: Vec<String> = agent
+        .peers()
+        .iter()
+        .map(|peer| {
+            let load = peer.load.map_or_else(
+                || "no load".to_owned(),
+                |l| format!("{} of {} running, {} queued", l.running, l.slots, l.queued),
+            );
+            let machine = peer.machine.as_ref().map_or_else(
+                || "no machine".to_owned(),
+                |machine| {
+                    let floors = (machine.limits.memory_floor, machine.limits.disk_floor);
+                    format!(
+                        "{} (memory and disk floors {floors:?})",
+                        machine.resources_summary()
+                    )
+                },
+            );
+            format!("{}: {load}; {machine}", peer.name)
+        })
+        .collect();
+    format!("[{}]", peers.join(" | "))
+}
+
 #[tokio::test]
 async fn peers_discover_each_other_via_gossip_and_chat() {
     let (mut a, mut b, mut c) = (Node::new("a"), Node::new("b"), Node::new("c"));
@@ -17131,11 +17190,32 @@ async fn with_work_off_no_step_goes_to_an_agent_on_the_boss_machine() {
 /// so a squad step goes off the boss's machine, to far, and waits there. Once here frees up while
 /// far is still full, the step moves before its model starts on far, runs on here, and its card
 /// says why it moved, naming far's slots as when a step is placed on the boss's machine.
+///
+/// Issue #3206: the boss moves the step to here only while here's machine readings are above
+/// its memory and disk floors, and on a loaded runner they can stay under one for minutes, the
+/// step then waiting on far, whose slots never free, until nextest ended the test at 5 minutes.
+/// here and far have no floors, and each wait fails at its own deadline, naming what it waited
+/// for and what it last saw.
 #[tokio::test]
 async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_can_start_it() {
     use proofkin::agent::MAX_CONCURRENT_TASKS;
+    // Each of the five waits gets a fifth of the shared budget (60 s by default), so a slow
+    // runner isn't a failure but a missed wait still fails well inside nextest's 5 minutes.
+    let deadline = wait() / 5;
     let own = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
+    let no_floors = |home: &Path, name: &str| {
+        let profile = Profile::open_in(home, name).unwrap();
+        let limits = proofkin::protocol::ResourceLimits {
+            memory_floor: Some(0),
+            disk_floor: Some(0),
+            ..Default::default()
+        };
+        profile.update_limits(&limits, true).unwrap();
+        profile
+    };
+    let far_profile = no_floors(other.path(), "far");
+    let here_profile = no_floors(own.path(), "here");
     let mut boss = Node::new("boss");
     boss.machine_home = Some(own.path().to_path_buf());
     let mut far = Node::new("far").serving(vec![Provider::Copilot]);
@@ -17144,12 +17224,32 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
     here.machine_home = Some(own.path().to_path_buf());
     mutual(&mut far, &mut boss);
     mutual(&mut here, &mut boss);
-    let (boss, _be) = boss.start().await;
-    let (far, _fe) = far.start().await;
-    let (here, _he) = here.start().await;
-    boss.connect(far.addr()).await.unwrap();
-    boss.connect(here.addr()).await.unwrap();
-    wait_for_peers(&boss, 2).await;
+    // Boxed: the three start futures together overflow the test thread's stack on Linux.
+    let started = within(
+        "the boss, far and here to start and connect",
+        deadline,
+        Box::pin(async {
+            let (boss, be) = boss.start().await;
+            let (far, fe) = far
+                .start_with(|config| config.pause_profile = Some(far_profile))
+                .await;
+            let (here, he) = here
+                .start_with(|config| config.pause_profile = Some(here_profile))
+                .await;
+            boss.connect(far.addr()).await.unwrap();
+            boss.connect(here.addr()).await.unwrap();
+            (boss, be, far, fe, here, he)
+        }),
+    )
+    .await;
+    let (boss, _be, far, _fe, here, _he) = started.unwrap_or_else(|missed| panic!("{missed}"));
+    until_within(
+        "the boss to have far and here as peers",
+        deadline,
+        || boss.peers().len() == 2,
+        || peer_loads(&boss),
+    )
+    .await;
     let fill = |worker: &Agent| -> Vec<_> {
         (0..MAX_CONCURRENT_TASKS)
             .map(|_| {
@@ -17160,15 +17260,22 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
     };
     let _far_busy = fill(&far);
     let here_busy = fill(&here);
-    wait_until(|| {
-        let peers = boss.peers();
-        peers.len() == 2
-            && peers.iter().all(|p| {
-                p.machine.is_some()
-                    && p.load
+    until_within(
+        "far and here to report their machines without floors and every slot taken",
+        deadline,
+        || {
+            let peers = boss.peers();
+            peers.len() == 2
+                && peers.iter().all(|p| {
+                    p.machine.as_ref().is_some_and(|m| {
+                        m.limits.memory_floor == Some(0) && m.limits.disk_floor == Some(0)
+                    }) && p
+                        .load
                         .is_some_and(|l| l.running as usize == MAX_CONCURRENT_TASKS)
-            })
-    })
+                })
+        },
+        || peer_loads(&boss),
+    )
     .await;
 
     let (said, mut cards) = mpsc::unbounded_channel();
@@ -17189,7 +17296,7 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
         }
     });
     let mut seen = Vec::new();
-    timeout(wait(), async {
+    let queued = within("the step to wait for a free slot on far", deadline, async {
         while let Some(card) = cards.recv().await {
             let queued = card.0 == "far" && card.1.starts_with("waiting for a free slot on far");
             seen.push(card);
@@ -17198,17 +17305,35 @@ async fn a_queued_squad_step_moves_to_the_boss_machine_once_only_an_agent_there_
             }
         }
     })
-    .await
-    .expect("it waits on far");
+    .await;
+    if let Err(missed) = queued {
+        panic!(
+            "{missed}; last seen: cards {seen:?}, peers {}",
+            peer_loads(&boss)
+        );
+    }
     drop(here_busy);
-    let states = timeout(wait(), run).await.unwrap().unwrap();
+    let ended = within(
+        "the step to move from far to here, the boss's machine, and end there",
+        deadline,
+        run,
+    )
+    .await;
+    while let Ok(card) = cards.try_recv() {
+        seen.push(card);
+    }
+    let states = ended
+        .unwrap_or_else(|missed| {
+            panic!(
+                "{missed}; last seen: cards {seen:?}, peers {}",
+                peer_loads(&boss)
+            )
+        })
+        .unwrap();
     assert!(
         matches!(&states["work"], StepState::Done { peer, .. } if peer == "here"),
         "{states:?}"
     );
-    while let Ok(card) = cards.try_recv() {
-        seen.push(card);
-    }
     let moved = "moved here: far: waiting for a free slot on far (next in line); on here (the \
                  boss's machine): no member elsewhere has a free slot (far 2 of 2";
     assert!(

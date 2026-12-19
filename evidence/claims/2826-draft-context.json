@@ -13,20 +13,20 @@
     {
       "id": "DRAFT-CONTEXT-CHAT-AROUND",
       "area": "stand-in",
-      "claim": "Draft context, a chat read around its question (#3043): the gatherer reads a chat's newest page of 50 messages, then follows @odata.nextLink back, one fetch a page, for at most 5 pages, until it finds 15 messages before the question or those it keeps fill 8,000 characters. It keeps up to 15 messages before the question and 5 after it, the nearest first in turn within 8,000 characters (the first that doesn't fit whole is cut), oldest first, so a busy chat's draft gets the messages before the question. The Context choice's label and the queue context's reading say how many it keeps before and after the question, and why it stopped early: no earlier messages, 5 pages, the character cap, or a fetch that gives no link back, which leaves the draft one page of 50 and still drafts.",
+      "claim": "Draft context, a chat read around its question (#3043, #3178): the gatherer reads a chat's newest page of 50 messages, then the messages sent before the question directly, with a createdDateTime filter, one fetch a read, for at most 5 reads in all, until it finds 15 messages before the question or those it keeps fill 8,000 characters. It keeps up to 15 messages before the question and 5 after it, the nearest first in turn within 8,000 characters (the first that doesn't fit whole is cut), oldest first, so a busy chat's draft gets the messages before the question. The Context choice's label and the queue context's reading say how many it keeps before and after the question, and why it stopped early: no earlier messages, 5 reads, the character cap, or a fetch that ignores the filter, which leaves the draft the newest page; it still drafts, and says it drafted without the earlier messages.",
       "tests": [
         "lib::draft_context::a_busy_chat_gives_the_fifteen_messages_before_the_question_and_five_after_it",
         "lib::draft_context::a_chat_with_no_earlier_messages_gives_none_before_the_question_and_says_so",
         "lib::draft_context::reading_back_through_a_chat_stops_at_five_pages_and_says_so",
-        "lib::draft_context::a_fetch_that_cannot_page_back_gives_one_page_of_fifty_and_the_draft_goes_on"
+        "lib::draft_context::a_fetch_that_ignores_the_filter_keeps_the_newest_page_and_drafts_without_the_earlier"
       ]
     },
     {
       "id": "STAND-THREAD-READ-BACK",
       "area": "stand-in",
-      "claim": "Triage and topic routing context (#3043): when a poll reaches a chat's checkpoint and an unread question it found there has fewer than 10 messages before it among those read, the watcher follows @odata.nextLink back past the checkpoint, batched with the poll's other pages and within its 5 pages, until the question has 10; a page read only for that which can't be read counts neither as an unreadable chat nor as skipped new messages, and the checkpoint stays where the new messages end.",
+      "claim": "Triage and topic routing context (#3043, #3178): when an unread question a poll found in a chat has fewer than 10 messages before it among those read, the watcher reads the messages sent before the oldest message read directly (createdDateTime lt its time, newest first, $top=50), never by @odata.nextLink, batched with the poll's other pages and within its 5 pages, until the question has 10; a read only for that which can't be read counts neither as an unreadable chat nor as skipped new messages, and the checkpoint stays where the new messages end.",
       "tests": [
-        "lib::standin::chats::watcher::a_question_short_of_earlier_messages_reads_the_pages_before_its_checkpoint"
+        "lib::standin::chats::watcher::a_question_short_of_earlier_messages_reads_those_before_it_directly_past_its_checkpoint"
       ]
     },
     {
