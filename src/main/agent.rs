@@ -225,6 +225,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             config.kept_repairs = proofkin::ui::kept_lessons_repairs(&profile);
         }
         config.pull_retries = Some(profile.clone());
+        // Its forward of each repository its pull request steps on peers need listens for them,
+        // and it sends them their events, so they start no forward of their own (#2803).
+        config.github_events = Some(proofkin::github_events::hub().clone());
         // An owner's agent publishes what their factory shares with peers (a worker owns none).
         if profile.config.owner.is_none() {
             config.publisher = Some(proofkin::factory::catalog::ProfilePublisher::new(

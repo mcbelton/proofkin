@@ -10,6 +10,12 @@ use crate::shares::ShareInfo;
 /// QUIC ALPN identifying this protocol; peers speaking anything else are refused.
 pub const ALPN: &[u8] = b"p2pagents/1";
 
+/// How long a pull request step counts a `pull_events` message saying its sender's forward
+/// listens as true (#2803): the sender says it again every [`PULL_EVENTS_EVERY`].
+pub const PULL_EVENTS_FRESH: std::time::Duration = std::time::Duration::from_secs(90);
+/// How often a sender of `pull_events` says again whether its forward listens.
+pub const PULL_EVENTS_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Wire messages, framed as one JSON object per line on a QUIC stream. The
 /// sender's identity is not in the messages: it is the connection's
 /// cryptographically verified endpoint id.
@@ -101,6 +107,13 @@ pub enum Message {
         /// its owner allows (#1127); changes come in a `reviews` message. Never a token.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
+        /// The sender holds the webhook forward of its pull request steps' repositories on
+        /// github.com, and sends the receiver's steps their events in `pull_events` (#2803), so
+        /// the receiver starts no forward of its own for them; and it takes them for the steps
+        /// it runs, so a receiver whose hello says so sends them, and starts the forward. Older
+        /// peers don't: the steps start their own, as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relays_events: bool,
         /// The sender's owner's recovery key: a revocation it signs drops the sender's key
         /// on the receiver (see [`crate::keys::Revocation`]). The receiver keeps the first
         /// one a peer tells it. Absent when its owner made none, and on older peers.
@@ -354,6 +367,23 @@ pub enum Message {
     /// rounds act on, the ones it declined included (#1388). Older peers ignore it.
     PullAddressReviews {
         task_id: u64,
+    },
+    /// What the sender's forward of this pull request step's repository heard (#2803), sent
+    /// only to peers whose hello says `relays_events`: each event the step's subscriptions want
+    /// wakes it, as one its own forward heard would. Only what routes an event, never its
+    /// payload. Older peers ignore it.
+    PullEvents {
+        task_id: u64,
+        /// Whether the sender's forward listens: while it says so, at least every
+        /// [`PULL_EVENTS_FRESH`], the step looks every 5 to 10 minutes, else every 60 s.
+        listening: bool,
+        /// The events the step's subscriptions may want, oldest first.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        events: Vec<crate::github_events::GithubEvent>,
+        /// The step reads everything again: the sender's forward connected again, or events
+        /// were let go before it sent them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reread: bool,
     },
     /// The sender's folders the receiver may now use (sent when its grant changes).
     Shares {
@@ -3226,6 +3256,7 @@ mod tests {
             images: true,
             ranks: true,
             reviews: Vec::new(),
+            relays_events: true,
             recovery: None,
             os: Some("linux".into()),
             display_name: Some("Belton Albert".into()),
@@ -3298,6 +3329,7 @@ mod tests {
             .replace(r#","repo_connects":true"#, "")
             .replace(r#","images":true"#, "")
             .replace(r#","ranks":true"#, "")
+            .replace(r#","relays_events":true"#, "")
             .replace(r#","os":"linux""#, "")
             .replace(r#","display_name":"Belton Albert""#, "")
             .replace(r#","tasks":[12,40]"#, "")
@@ -3323,6 +3355,7 @@ mod tests {
             repo_connects,
             images,
             ranks,
+            relays_events,
             version,
             os,
             display_name,
@@ -3349,6 +3382,7 @@ mod tests {
                 && !repo_connects
                 && !images
                 && !ranks
+                && !relays_events
                 && version.is_none()
                 && os.is_none()
                 && display_name.is_none()

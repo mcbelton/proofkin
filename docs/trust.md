@@ -340,6 +340,12 @@ section is the source.
   - [the agent factory's fields](agent-factory/design/data-dictionary.md#fields) and
     [where it keeps them](agent-factory/design/data-dictionary.md#where-it-is-kept);
   - [what an agent's work keeps on disk](housekeeping.md#what-its-work-keeps-on-disk).
+- **GitHub event payloads** ([#2522](https://github.com/mcbelton/proofkin/issues/2522),
+  [#2803](https://github.com/mcbelton/proofkin/issues/2803)). The boss holds one
+  `gh webhook forward` for each repository and relays each event to the worker whose step
+  needs it, over the peer channel. A payload is never kept and never given to a model: only
+  its kind and action, repository, pull request or issue number, branch, head commit and label
+  wake a step ([GitHub events](github-events.md#what-each-event-wakes)).
 - **Retention settings.** The stand-in's log keeps a question 30 days, or as long as
   `proofkin standin retention` says, 1 to 90 days, and the Inbox's items, grades, runs and
   reviews follow that period ([the stand-in](stand-in.md#stand-in),

@@ -1566,6 +1566,7 @@ async fn run_connection(
         images: inner.executor.is_some(),
         ranks: true,
         reviews: inner.reviews_for(&peer_id),
+        relays_events: inner.github_events.is_some(),
         recovery: inner.recovery,
         os: Some(std::env::consts::OS.to_owned()),
         display_name: inner.display_name.lock().unwrap().clone(),
@@ -1610,6 +1611,7 @@ async fn run_connection(
         images,
         ranks,
         reviews,
+        relays_events,
         recovery,
         os,
         display_name,
@@ -1681,6 +1683,7 @@ async fn run_connection(
         repo_connects,
         images,
         ranks,
+        relays_events,
         queue: Vec::new(),
         reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
@@ -2048,6 +2051,18 @@ async fn run_connection(
                     {
                         asks.address_reviews.store(true, Ordering::SeqCst);
                         asks.wake.notify_one();
+                    }
+                }
+                Message::PullEvents {
+                    task_id,
+                    listening,
+                    events,
+                    reread,
+                } => {
+                    let asks = (inner.served.lock().unwrap().pulls.get(&(peer_id, task_id)))
+                        .map(|(_, _, asks)| asks.clone());
+                    if let Some(asks) = asks {
+                        asks.relay.heard(listening, &events, reread);
                     }
                 }
                 Message::TaskResult {
@@ -2588,6 +2603,7 @@ pub(super) mod tests {
                 repo_connects: false,
                 images: false,
                 ranks: false,
+                relays_events: false,
                 queue: Vec::new(),
                 reviews: Vec::new(),
                 context_conn: None,

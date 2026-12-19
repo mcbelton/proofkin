@@ -57,8 +57,10 @@ pub const INSTALL_EXTENSION: &str = "gh extension install cli/gh-webhook";
 /// oldest go, and its holder reads everything again (see [`Subscription::reconnected`]).
 pub const MAX_HEARD: usize = 64;
 
-/// What Proofkin reads of a GitHub event: only what routes a wake, never its payload.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What Proofkin reads of a GitHub event: only what routes it, never its payload; a boss sends
+/// it so to the peers whose pull request steps it is about (#2803).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GithubEvent {
     /// The repository, as `host/owner/name` (see [`key`]).
     pub repo: String,
@@ -114,6 +116,13 @@ pub enum Why {
     Disconnected,
     /// Its subscription hasn't started.
     NotStarted,
+    /// Its forward started but hasn't said it is ready yet (see [`forward::READY`]).
+    NotReady,
+    /// Another agent holds the repository's forward, as GitHub lets a repository have one.
+    HeldElsewhere,
+    /// Only parts whose events another agent relays hold it, as a step for a boss that holds
+    /// the repository's forward (see [`Hub::hold_relayed`]), so this agent runs none.
+    Relayed,
 }
 
 impl Why {
@@ -126,6 +135,15 @@ impl Why {
             Self::AzureRepos => "it's on Azure Repos, which has no gh webhook forward",
             Self::Disconnected => "its subscription ended, and it connects again soon",
             Self::NotStarted => "its subscription hasn't started",
+            Self::NotReady => "its subscription started but isn't forwarding events yet",
+            Self::HeldElsewhere => {
+                "another agent holds this repository's webhook forward, and GitHub allows only \
+                 one; it tries again every 10 minutes"
+            }
+            Self::Relayed => {
+                "the boss holds this repository's webhook forward and sends this agent's pull \
+                 request steps their events; they look every 60 s while it doesn't"
+            }
         }
     }
 
@@ -268,6 +286,9 @@ struct Inner {
 /// A held repository's subscription.
 struct Repo {
     holders: usize,
+    /// How many of its holds are relayed ones ([`Hub::hold_relayed`]): while every hold is,
+    /// no forward runs.
+    relayed: usize,
     status: Status,
     reconnects: u64,
     subs: Vec<Entry>,
@@ -294,6 +315,16 @@ struct Entry {
 }
 
 impl Entry {
+    /// Queues `event`, which is about it, and wakes its holder.
+    fn hear(&mut self, event: &GithubEvent) {
+        if self.heard.len() >= MAX_HEARD {
+            self.heard.pop_front();
+            self.missed = true;
+        }
+        self.heard.push_back(event.clone());
+        self.wake.notify_one();
+    }
+
     /// Whether `event` is about it.
     fn wants(&self, event: &GithubEvent) -> bool {
         let named = self.names.iter().any(|name| match name.split_once('.') {
@@ -348,8 +379,10 @@ impl Hub {
         inner.runner = Some(runner.clone());
         for (repo, held) in &mut inner.repos {
             let host = repo.split('/').next().unwrap_or_default();
-            if held.forward.is_none() && Why::of_host(host).is_none() {
+            let own = held.holders > held.relayed;
+            if own && held.forward.is_none() && Why::of_host(host).is_none() {
                 let after = inner.stopping.remove(repo);
+                held.unrelay();
                 held.forward =
                     forward::start(weak.clone(), inner.timing, repo, runner.clone(), after);
             }
@@ -360,16 +393,25 @@ impl Hub {
     /// starts with its first hold that can run it, with the agent's runner once it is set
     /// ([`Hub::run_with`]; see [`Hub::hold_with`]), and stops once none is held.
     pub fn hold(&self, repo: &str) -> Hold {
-        self.take(repo, None)
+        self.take(repo, None, false)
     }
 
     /// A hold on `repo` that runs its forward with `runner` if none runs yet and its host has
     /// one (github.com): within a Tokio runtime, it starts now.
     pub fn hold_with(&self, repo: &str, runner: Arc<dyn Runner>) -> Hold {
-        self.take(repo, Some(runner))
+        self.take(repo, Some(runner), false)
     }
 
-    fn take(&self, repo: &str, runner: Option<Arc<dyn Runner>>) -> Hold {
+    /// A hold on `repo` for a part whose events another agent sends it, as a boss that holds
+    /// the repository's forward sends a worker's pull request step its events (#2803): it starts
+    /// no forward, as GitHub lets a repository have one, and while every hold on `repo` is one,
+    /// none runs and the repository looks for [`Why::Relayed`]. Its subscriptions take the
+    /// events sent through [`Subscription::relayed`].
+    pub fn hold_relayed(&self, repo: &str) -> Hold {
+        self.take(repo, None, true)
+    }
+
+    fn take(&self, repo: &str, runner: Option<Arc<dyn Runner>>, relayed: bool) -> Hold {
         let repo = key(repo);
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -379,12 +421,19 @@ impl Hub {
         let held = match inner.repos.get_mut(&repo) {
             Some(held) => {
                 held.holders += 1;
+                held.relayed += usize::from(relayed);
                 held
             }
             None => {
-                let why = Why::of_host(host).unwrap_or(Why::NotStarted);
+                let own = if relayed {
+                    Why::Relayed
+                } else {
+                    Why::NotStarted
+                };
+                let why = Why::of_host(host).unwrap_or(own);
                 let held = Repo {
                     holders: 1,
+                    relayed: usize::from(relayed),
                     status: Status::Looking { why, detail: None },
                     reconnects: 0,
                     subs: Vec::new(),
@@ -394,27 +443,47 @@ impl Hub {
                 inner.repos.entry(repo.clone()).or_insert(held)
             }
         };
-        if let Some(runner) = runner.filter(|_| can && held.forward.is_none()) {
+        if let Some(runner) = runner.filter(|_| !relayed && can && held.forward.is_none()) {
             let weak = Arc::downgrade(&self.inner);
             let after = inner.stopping.remove(&repo);
+            held.unrelay();
             held.forward = forward::start(weak, inner.timing, &repo, runner, after);
         }
         drop(guard);
         Hold {
             hub: self.clone(),
             repo,
+            relayed,
         }
     }
 
-    /// Lets go of a hold on `repo`, and stops its subscription if it was the last.
-    fn release(&self, repo: &str) {
+    /// Lets go of a hold on `repo`, a relayed one if `relayed`, and stops its subscription if
+    /// it was the last, or its forward if only relayed holds are left.
+    fn release(&self, repo: &str, relayed: bool) {
         let stopped = {
-            let mut inner = self.lock();
+            let mut guard = self.lock();
+            let inner = &mut *guard;
             let Some(held) = inner.repos.get_mut(repo) else {
                 return;
             };
             held.holders = held.holders.saturating_sub(1);
+            held.relayed = held.relayed.saturating_sub(usize::from(relayed));
             if held.holders > 0 {
+                if held.holders == held.relayed
+                    && let Some(forward) = held.forward.take()
+                {
+                    if held.status.listening() {
+                        held.subs.iter().for_each(|entry| entry.wake.notify_one());
+                    }
+                    held.status = Status::Looking {
+                        why: Why::Relayed,
+                        detail: None,
+                    };
+                    if let Some(task) = forward.stop() {
+                        inner.stopping.retain(|_, task| !task.is_finished());
+                        inner.stopping.insert(repo.to_owned(), task);
+                    }
+                }
                 return;
             }
             let mut stopped = inner.repos.remove(repo);
@@ -444,12 +513,7 @@ impl Hub {
         }
         let mut woke = 0;
         for entry in held.subs.iter_mut().filter(|entry| entry.wants(event)) {
-            if entry.heard.len() >= MAX_HEARD {
-                entry.heard.pop_front();
-                entry.missed = true;
-            }
-            entry.heard.push_back(event.clone());
-            entry.wake.notify_one();
+            entry.hear(event);
             woke += 1;
         }
         woke
@@ -550,13 +614,27 @@ impl Repo {
             self.reconnects,
         )
     }
+
+    /// Stops saying another agent relays its events, as its own forward starts: until that one
+    /// says it is ready, it hasn't started.
+    fn unrelay(&mut self) {
+        if let Status::Looking {
+            why: why @ Why::Relayed,
+            ..
+        } = &mut self.status
+        {
+            *why = Why::NotStarted;
+        }
+    }
 }
 
 /// A part's hold on a repository, which keeps its subscription running: it stops once no hold
-/// is left. A clone is another hold.
+/// is left. A clone is another hold, of the same kind.
 pub struct Hold {
     hub: Hub,
     repo: String,
+    /// Whether another agent sends its events ([`Hub::hold_relayed`]).
+    relayed: bool,
 }
 
 impl Hold {
@@ -643,13 +721,13 @@ impl Hold {
 
 impl Clone for Hold {
     fn clone(&self) -> Self {
-        self.hub.hold(&self.repo)
+        self.hub.take(&self.repo, None, self.relayed)
     }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.hub.release(&self.repo);
+        self.hub.release(&self.repo, self.relayed);
     }
 }
 
@@ -729,6 +807,49 @@ impl Subscription {
     /// How long `part` waits before it looks again (see [`look_interval`]).
     pub fn look_every(&self, part: &str) -> Duration {
         self.hold.look_every(part)
+    }
+
+    /// Where another agent's events for it go, as a boss sends a worker's pull request step
+    /// those it heard (see [`Hub::hold_relayed`]).
+    pub fn relayed(&self) -> Relayed {
+        Relayed {
+            hub: self.hold.hub.clone(),
+            repo: self.hold.repo.clone(),
+            id: self.id,
+            wake: self.wake.clone(),
+        }
+    }
+}
+
+/// Where another agent's events for a subscription go ([`Subscription::relayed`]); it holds
+/// nothing, and once the subscription is dropped, they go nowhere.
+#[derive(Clone)]
+pub struct Relayed {
+    hub: Hub,
+    repo: String,
+    id: u64,
+    wake: Arc<Notify>,
+}
+
+impl Relayed {
+    /// Queues `event` for the subscription and wakes its holder, as if this agent had heard
+    /// it, if it is about the subscription's repository and subject and names an event it
+    /// wants; whether it did. The repository's count of events heard doesn't change, as this
+    /// agent didn't hear it.
+    pub fn deliver(&self, event: &GithubEvent) -> bool {
+        if key(&event.repo) != self.repo {
+            return false;
+        }
+        let mut inner = self.hub.lock();
+        let entry = (inner.repos.get_mut(&self.repo))
+            .and_then(|held| held.subs.iter_mut().find(|entry| entry.id == self.id))
+            .filter(|entry| entry.wants(event));
+        entry.map(|entry| entry.hear(event)).is_some()
+    }
+
+    /// Wakes the subscription's holder, so it reads again and looks at how often to look.
+    pub fn wake(&self) {
+        self.wake.notify_one();
     }
 }
 

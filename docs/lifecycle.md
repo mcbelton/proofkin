@@ -1186,8 +1186,10 @@ read again first, refusing them with the error and fixes it would refuse the run
   repository's tracker with **Change**: its own issues, a shared tracker, Azure Boards or off.
   When the privacy guard refuses a change, the dialog says why, with **Track it in its own
   issues** and **Don't track its runs**.
-**GitHub events**: each repository's GitHub event subscription (#2522): **Listening** since
-  when, with the events heard, or **Looking** every minute instead, with why, and
+**GitHub events**: each repository's GitHub event subscription (#2522, #2803): **Listening**
+  since the forward printed its ready line, with the events heard, or **Looking** every minute
+  instead, with why (including that another agent holds the forward, and that the forward
+  isn't ready within 30 seconds), and
   `gh extension install cli/gh-webhook` where gh has no webhook extension.
 
 See [Repository accounts](repository-accounts.md#in-settings) for the cards and their API.

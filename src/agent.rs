@@ -30,6 +30,7 @@ mod ci_start;
 mod connections;
 mod delegation;
 mod devbox_wakes;
+mod event_relay;
 mod housekeeping;
 mod knowledge_shares;
 mod lead;
@@ -260,6 +261,10 @@ pub struct AgentConfig {
     pub task_ids: Option<PathBuf>,
     /// Where this profile keeps the pull request steps it can ask to try again.
     pub pull_retries: Option<crate::profile::Profile>,
+    /// The hub whose forward of each repository its pull request steps on peers need listens
+    /// for them, and whose events it sends those steps (#2803): its peers then start no forward
+    /// of their own for them. None sends none, and its peers' steps start their own.
+    pub github_events: Option<crate::github_events::Hub>,
     /// What it remembers when it serves tasks: the knowledge put in front of each, and
     /// the lessons its verified tasks teach it (see [`crate::factory::memory`]).
     pub memory: Option<Arc<crate::factory::memory::WorkerMemory>>,
@@ -378,6 +383,7 @@ impl AgentConfig {
             model_refusal_wait: crate::model_refusals::DEFAULT_WAIT,
             task_ids: None,
             pull_retries: None,
+            github_events: None,
             memory: None,
             owner_id: None,
             deployed: None,
@@ -914,6 +920,9 @@ struct PeerHandle {
     /// It starts the tasks waiting for its slots by their rank, and takes `task_rank`
     /// (#1839); older peers start them first in, first out.
     ranks: bool,
+    /// It holds the webhook forward of its pull request steps' repositories and sends this
+    /// agent's steps their events (#2803).
+    relays_events: bool,
     /// This agent's tasks waiting for its slots, in the order they start, as its load last
     /// said (#1839); none from older peers.
     queue: Vec<crate::protocol::QueuedTask>,
@@ -1157,6 +1166,8 @@ struct PullAsks {
     /// Why the change its round's model made last was refused for a lesson line rule: the
     /// round's model runs again, told it (#3032).
     lessons_told: Mutex<Option<String>>,
+    /// The events its requester's forward hears for it (#2803).
+    relay: pull_requests::Relay,
 }
 
 struct TaskRun {
@@ -1296,6 +1307,8 @@ struct Inner {
     task_ids: Option<PathBuf>,
     task_ids_write: Mutex<()>,
     pull_retries: Option<crate::profile::Profile>,
+    /// See [`AgentConfig::github_events`].
+    github_events: Option<crate::github_events::Hub>,
     /// Tasks (and approval requests) left running when this agent stops (see
     /// [`Agent::keep_on_exit`]).
     kept: Mutex<HashSet<u64>>,
@@ -1589,6 +1602,7 @@ impl Agent {
             task_ids: config.task_ids,
             task_ids_write: Mutex::new(()),
             pull_retries: config.pull_retries,
+            github_events: config.github_events,
             kept: Mutex::new(HashSet::new()),
             stopping: Mutex::new(HashMap::new()),
             stops: watch::Sender::new(()),

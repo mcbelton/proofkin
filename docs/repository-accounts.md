@@ -113,10 +113,12 @@ repository connected to none uses it.
 repository's runs are tracked. The profile's tracker link (the **Tracker** card) tracks the runs
 of the repositories on its host that have no tracker of their own.
 
-**GitHub events** shows, for each linked github.com repository, whether the agent
-[listens to its events](github-events.md#what-settings-and-proofkin-doctor-show): since when
-and the events heard, or that it looks instead and why (no gh webhook extension, the account
-can't manage the repository's webhooks, GHE.com or Azure Repos).
+**GitHub events** shows, for each linked github.com repository, whether the boss
+[listens to its events](github-events.md#what-settings-and-proofkin-doctor-show) (one forward
+for the whole boss and its workers): since when, from the forward's ready line, and the events
+heard, or that it looks instead and why (no gh webhook extension, the account
+can't manage the repository's webhooks, another agent holds the forward, the forward isn't
+ready yet, GHE.com or Azure Repos).
 **Change** on a repository's account sets it. It offers the accounts of the repository's host and
 a token. The account must reach the repository first, as Connect checks it
 ([The reach check](#the-reach-check)). If it can't, Change is refused with the reason, and the

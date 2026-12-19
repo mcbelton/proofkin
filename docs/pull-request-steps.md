@@ -237,15 +237,23 @@ ship after ok pr @alice:shop
   while it waits, and on a tracked run its issue is **In review**. Branch protection still
   decides what merging needs, whether a person merges or the boss does. A
   `timeout=` on the step stops the wait; the pull request stays open.
-- **GitHub events wake it** (#2522). For a pull request on github.com, the agent's one
-  subscription to the repository's events (`gh webhook forward`, which needs no public URL)
-  wakes the step that owns the pull request when a check suite, check run or workflow run
+- **GitHub events wake it** (#2522, [#2803](https://github.com/mcbelton/proofkin/issues/2803)).
+  For a pull request on github.com, the boss's one subscription to the repository's events
+  (`gh webhook forward`, which needs no public URL) wakes the step that owns the pull request
+  when a check suite, check run or workflow run
   completes, when the pull request is pushed to, closed, reopened, made ready for review or
   has its base edited, and when a review, a review comment or a review thread changes. The
   step then reads its pull request at once; an event for another pull request doesn't wake it.
-  What an event says is never kept nor given to a model. If the subscription drops, the step
-  looks every minute again, and reads everything again after it reconnects. The extension
-  must be installed (`gh extension install cli/gh-webhook`, which `proofkin doctor` offers) and
+  A step that runs on a worker is woken too: the boss holds the repository's one forward and
+  relays the events the step needs to the worker over the peer channel, matched by pull request
+  number, head or branch. What an event says is never kept nor given to a model. The
+  subscription counts as listening only once the forward prints its ready line; it has 30
+  seconds to, and the step looks every minute until it does (a late line counts from then). If
+  the subscription drops, the step
+  looks every minute again, and reads everything again after it reconnects. If another agent
+  holds the forward (`Hook already exists`), the step looks every minute, and the forward
+  tries again about every 10 minutes. The extension
+  must be installed on the boss (`gh extension install cli/gh-webhook`, which `proofkin doctor` offers) and
   the repository's account must be able to manage its webhooks; GHE.com and Azure Repos
   aren't supported, and there is no public receiver (a classic repository webhook or a GitHub
   App's), which would need an anonymous public endpoint a private Dev Tunnel isn't. Those

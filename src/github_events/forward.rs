@@ -3,16 +3,24 @@
 //! delivery is published as a [`GithubEvent`] and let go.
 //!
 //! It starts with the repository's first hold that can run it ([`super::Hub::hold_with`]) and
-//! stops, with what it ran, once no hold is left (see [`super::tree`]). It renews every
-//! [`Timing::renew`] (24 hours), once the forward it replaces ended, as GitHub lets a
-//! repository have only one; one that ends connects again a minute later, then five, and a day
-//! later once it didn't connect [`MAX_TRIES`] times in a row. Each connect raises the
-//! repository's reconnect counter, so its parts read again. Until then, the repository looks,
-//! and says why: gh has no webhook extension (checked before each connect, with
-//! [`has_extension`], and again every [`Timing::retry_later`] until it has it, never a day
-//! later), the account may not manage its webhooks, or gh's last words.
+//! stops, with what it ran, once no hold is left (see [`super::tree`]). It counts as connected,
+//! and the repository as listening, only once gh says it forwards ([`READY`]): until then its
+//! parts look every 60 s, and once [`Timing::ready_wait`] (30 s) passed without it, the
+//! repository says it isn't forwarding yet; if gh says so later, it listens from then. It
+//! renews every [`Timing::renew`] (24 hours), once the forward it replaces ended, as GitHub lets
+//! a repository have only one; one that ends connects again a minute later, then five, and a
+//! day later once it didn't connect [`MAX_TRIES`] times in a row. One that ends because another
+//! agent holds the repository's forward (`Hook already exists`, [`Why::HeldElsewhere`]) says
+//! so and tries again about every [`Timing::held_retry`] (10 minutes, with a little random
+//! jitter so agents don't try together), never a day later: the holder is another process, so
+//! this one can't tell when it lets go. Each connect raises the repository's reconnect counter,
+//! so its parts read again. Until then, the repository looks, and says why: gh has no webhook
+//! extension (checked before each connect, with [`has_extension`], and again every
+//! [`Timing::retry_later`] until it has it, never a day later), the account may not manage its
+//! webhooks, another agent holds the forward, or gh's last words.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +64,11 @@ const MAX_EVENT_BYTES: usize = 1 << 20;
 const MAX_DETAIL_CHARS: usize = 300;
 /// What gh says when it has no webhook extension.
 const NO_EXTENSION: &str = "unknown command \"webhook\"";
+/// What gh's webhook extension prints, on stderr, once its websocket is connected, just before
+/// it activates the repository's hook: from then on the forward listens.
+pub const READY: &str = "Forwarding Webhook events from GitHub...";
+/// What GitHub says when the repository already has the hook another forward made.
+const HOOK_EXISTS: &str = "hook already exists";
 
 /// How a forward paces itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +85,13 @@ pub struct Timing {
     pub off: Duration,
     /// How long a renewal waits for the forward it replaces to end, once killed.
     pub end_wait: Duration,
+    /// How long a started forward may take to say it is ready ([`READY`]) before the
+    /// repository says it isn't forwarding yet.
+    pub ready_wait: Duration,
+    /// About how long it waits after another agent held the repository's forward.
+    pub held_retry: Duration,
+    /// How far that wait may go either way, at random, so agents don't try together.
+    pub held_jitter: Duration,
 }
 
 impl Default for Timing {
@@ -83,7 +103,21 @@ impl Default for Timing {
             lasted: Duration::from_secs(10 * 60),
             off: Duration::from_secs(24 * 60 * 60),
             end_wait: Duration::from_secs(10),
+            ready_wait: Duration::from_secs(30),
+            held_retry: Duration::from_secs(10 * 60),
+            held_jitter: Duration::from_secs(30),
         }
+    }
+}
+
+impl Timing {
+    /// How long it waits after another agent held the repository's forward: [`Self::held_retry`],
+    /// give or take up to [`Self::held_jitter`] at random.
+    fn held_wait(&self) -> Duration {
+        let span = 2 * self.held_jitter.as_millis() + 1;
+        let offset = uuid::Uuid::new_v4().as_u128() % span;
+        let offset = u64::try_from(offset).unwrap_or(0);
+        (self.held_retry + Duration::from_millis(offset)).saturating_sub(self.held_jitter)
     }
 }
 
@@ -343,31 +377,33 @@ impl Run {
         loop {
             let started = tokio::time::Instant::now();
             let (why, detail, lasted) = match self.connect().await {
-                Ok(running) => {
-                    if !self.tell(|hub| hub.connected(&self.repo, epoch_secs())) {
-                        return;
+                Ok(running) => match self.listen(running).await {
+                    (Ended::Renew, _) => {
+                        tries = 0;
+                        continue;
                     }
-                    match self.listen(running).await {
-                        Ended::Renew => {
-                            tries = 0;
-                            continue;
-                        }
-                        Ended::Said(why, detail) => {
-                            (why, detail, started.elapsed() >= self.timing.lasted)
-                        }
-                    }
-                }
+                    (Ended::Said(why, detail), ready) => (
+                        why,
+                        detail,
+                        ready && started.elapsed() >= self.timing.lasted,
+                    ),
+                },
                 Err((why, detail)) => (why, detail, false),
             };
-            if why == Why::NoExtension {
-                // Until a person installs the extension, nothing connects: it checks again every
-                // few minutes, which asks GitHub nothing, so it listens soon after the install.
+            if matches!(why, Why::NoExtension | Why::HeldElsewhere) {
+                // Until a person installs the extension, or the agent that holds the forward lets
+                // go, nothing connects: it tries again every few minutes, never a day later, so
+                // it listens soon after. A missing extension is checked without asking GitHub.
                 tries = 0;
                 if !self.tell(|hub| hub.looking(&self.repo, why, detail)) {
                     return;
                 }
+                let wait = match why {
+                    Why::HeldElsewhere => self.timing.held_wait(),
+                    _ => self.timing.retry_later,
+                };
                 tokio::select! {
-                    () = tokio::time::sleep(self.timing.retry_later) => {}
+                    () = tokio::time::sleep(wait) => {}
                     () = self.poke.notified() => {}
                 }
                 continue;
@@ -416,25 +452,46 @@ impl Run {
             })
     }
 
-    /// Publishes what `running` hears until it ends or is renewed.
-    async fn listen(&self, running: Running) -> Ended {
+    /// Publishes what `running` hears until it ends or is renewed; and whether it said it was
+    /// ready ([`READY`]), from when it counts as connected.
+    async fn listen(&self, running: Running) -> (Ended, bool) {
         let Running {
             stdout,
             stderr,
             process,
         } = running;
-        let mut heard = Box::pin(hear(stdout, stderr, |value| {
+        let ready = AtomicBool::new(false);
+        // A delivery also shows it is ready: GitHub sends none before the hook is active.
+        let on_ready = || {
+            if !ready.swap(true, Ordering::SeqCst) {
+                self.tell(|hub| hub.connected(&self.repo, epoch_secs()));
+            }
+        };
+        let mut heard = Box::pin(hear(stdout, stderr, &on_ready, |value| {
             if let Some(event) = GithubEvent::of(&self.repo, &value) {
                 self.tell(|hub| {
                     hub.publish(&event);
                 });
             }
         }));
-        tokio::select! {
+        let startup = async {
+            tokio::time::sleep(self.timing.ready_wait).await;
+            if !ready.load(Ordering::SeqCst) {
+                let detail = format!(
+                    "gh webhook forward hasn't said it is ready after {} s; it listens once it \
+                     does",
+                    self.timing.ready_wait.as_secs()
+                );
+                self.tell(|hub| hub.looking(&self.repo, Why::NotReady, Some(detail)));
+            }
+            std::future::pending::<()>().await;
+        };
+        let ended = tokio::select! {
             (why, detail) = &mut heard => {
                 drop(process);
                 Ended::Said(why, detail)
             }
+            () = startup => unreachable!("it waits for ever once it said"),
             () = tokio::time::sleep(self.timing.renew) => {
                 drop(process);
                 // The new forward starts once the old one ended, as GitHub lets a repository
@@ -442,15 +499,18 @@ impl Run {
                 let _ = tokio::time::timeout(self.timing.end_wait, heard).await;
                 Ended::Renew
             }
-        }
+        };
+        (ended, ready.load(Ordering::SeqCst))
     }
 }
 
 /// Reads the deliveries a forward prints on `stdout`, each a JSON value on one line or more,
-/// giving each to `heard`; then why it ended, from gh's last words on `stderr`.
+/// giving each to `heard`, after calling `ready`, which it also calls when gh says it is ready
+/// on `stderr` ([`READY`]); then why it ended, from gh's last words on `stderr`.
 async fn hear(
     stdout: impl AsyncRead + Unpin,
     stderr: impl AsyncRead + Unpin,
+    ready: &(impl Fn() + Sync),
     mut heard: impl FnMut(Value),
 ) -> (Why, Option<String>) {
     let out = async {
@@ -470,6 +530,7 @@ async fn hear(
             match serde_json::from_str::<Value>(&buffer) {
                 Ok(value) => {
                     buffer.clear();
+                    ready();
                     heard(value);
                 }
                 Err(e) if e.is_eof() => {}
@@ -479,21 +540,33 @@ async fn hear(
     };
     let err = async {
         let (mut last, mut no_extension, mut refused) = (None, false, false);
+        let mut held = None;
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let line = line.trim();
+            if is_ready(line) {
+                ready();
+                continue;
+            }
             no_extension |= line.contains(NO_EXTENSION);
-            refused |= why_of(line) == Why::NoRight;
+            match why_of(line) {
+                Why::NoRight => refused = true,
+                Why::HeldElsewhere => held = Some(line.to_owned()),
+                _ => {}
+            }
             if !line.is_empty() {
                 last = Some(line.to_owned());
             }
         }
-        (last, no_extension, refused)
+        (held.or(last), no_extension, refused)
     };
     let ((), (last, no_extension, refused)) = tokio::join!(out, err);
     if no_extension {
         return (Why::NoExtension, None);
     }
+    let held = last
+        .as_deref()
+        .is_some_and(|said| why_of(said) == Why::HeldElsewhere);
     let detail = match last {
         Some(said) => {
             let said = crate::redact::redact(&said).0;
@@ -501,7 +574,9 @@ async fn hear(
         }
         None => "gh webhook forward ended".to_owned(),
     };
-    let why = if refused {
+    let why = if held {
+        Why::HeldElsewhere
+    } else if refused {
         Why::NoRight
     } else {
         Why::Disconnected
@@ -509,14 +584,23 @@ async fn hear(
     (why, Some(cut(&detail)))
 }
 
+/// Whether gh said `line` as it got ready ([`READY`]), whatever its case or trailing dots.
+fn is_ready(line: &str) -> bool {
+    let ready = READY.trim_end_matches('.');
+    line.get(..ready.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(ready))
+}
+
 /// Why a forward that said `said` doesn't run: the account may not manage the repository's
-/// webhooks when GitHub refused them; gh has no webhook extension; else it just isn't
-/// connected.
+/// webhooks when GitHub refused them; gh has no webhook extension; another agent holds the
+/// repository's forward, as its hook already exists; else it just isn't connected.
 fn why_of(said: &str) -> Why {
     let said = said.to_ascii_lowercase();
     let hooks = said.contains("/hooks") && (said.contains("http 403") || said.contains("http 404"));
     if said.contains(NO_EXTENSION) {
         Why::NoExtension
+    } else if said.contains(HOOK_EXISTS) {
+        Why::HeldElsewhere
     } else if hooks
         || said.contains("admin:repo_hook")
         || said.contains("must have admin rights")

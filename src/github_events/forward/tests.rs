@@ -7,7 +7,9 @@ use serde_json::json;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use super::*;
-use crate::github_events::{INSTALL_EXTENSION, LOOK_DOWN, Status, Subject};
+use crate::github_events::{
+    GithubEvent, INSTALL_EXTENSION, LOOK_DOWN, LOOK_UP_MIN, Status, Subject,
+};
 
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -18,8 +20,10 @@ const DROPPED: &str = "websocket: close 1006 (abnormal closure): unexpected EOF"
 
 /// What the fake does at a connect.
 enum Then {
-    /// It runs until killed or ended.
+    /// It says it is ready, then runs until killed or ended.
     Stay,
+    /// It runs until killed or ended, but says nothing until the test has it say it is ready.
+    Silent,
     /// It starts, says this and ends at once.
     Say(&'static str),
     /// It doesn't start, for this reason.
@@ -86,6 +90,15 @@ impl Conn {
         }
     }
 
+    /// Says it is ready, as gh's webhook extension does once its websocket is connected.
+    fn ready(&self) {
+        let mut pipes = self.pipes.lock().unwrap();
+        let pipes = pipes.as_mut().expect("it runs");
+        let line = format!("{READY}\n");
+        let written = pipes.stderr.write_all(line.as_bytes()).now_or_never();
+        written.expect("the pipe has room").unwrap();
+    }
+
     fn killed(&self) -> bool {
         self.killed.load(Ordering::SeqCst)
     }
@@ -128,8 +141,10 @@ impl Runner for Fake {
         let (stderr, err) = tokio::io::duplex(1 << 16);
         let conn = Conn::default();
         *conn.pipes.lock().unwrap() = Some(Pipes { stdout, stderr });
-        if let Then::Say(said) = then {
-            conn.end(said);
+        match then {
+            Then::Say(said) => conn.end(said),
+            Then::Stay => conn.ready(),
+            Then::Silent | Then::Refuse(_) => {}
         }
         state.conns.push(conn.clone());
         Ok(Running {
@@ -276,7 +291,8 @@ async fn a_forward_renews_daily_and_connects_again_after_a_minute_then_five_then
     after(SECOND).await;
     assert_eq!(fake.started().len(), 5);
     assert!(hold.listening());
-    assert_eq!(hold.reconnects(), 5);
+    // The two that ended at once never said they were ready, so they didn't connect.
+    assert_eq!(hold.reconnects(), 3);
 }
 
 /// A forward runs while any hold on its repository is kept and stops once none is: its
@@ -373,6 +389,72 @@ async fn a_hold_without_a_runner_starts_the_forward_with_the_agents() {
     assert_eq!(ghe.status().unwrap().status, looking(Why::GheCom, None));
 }
 
+/// A repository whose events another agent relays (#2803), as a boss sends a worker's pull
+/// request step those its forward hears, runs no forward while only relayed holds, and their
+/// subscriptions' clones, hold it: it says why. A hold of this agent's own starts one, and
+/// once it lets go, the forward stops and the subscriptions are woken to look sooner, while
+/// the relayed ones still hold the repository. A relayed event wakes only the subscription it
+/// is about, of the subscription's repository, and isn't counted as heard here.
+#[tokio::test(start_paused = true)]
+async fn relayed_holds_start_no_forward_and_take_the_events_sent_for_them() {
+    let hub = Hub::default();
+    let fake = Arc::new(Fake::default());
+    hub.run_with(fake.clone());
+    let step = hub
+        .hold_relayed("octo/repo")
+        .subscribe(&["check_suite.completed"], Subject::PullRequest(12));
+    let other = hub
+        .hold_relayed("octo/repo")
+        .subscribe(&["check_suite.completed"], Subject::PullRequest(13));
+    after(HOUR).await;
+    assert!(fake.started().is_empty());
+    let status = step.hold().status().unwrap();
+    assert_eq!(status.status, looking(Why::Relayed, None));
+    assert_eq!(
+        (status.says, status.holders),
+        (Some(Why::Relayed.says()), 2)
+    );
+
+    let suite = |repo: &str, pull: u64| GithubEvent {
+        repo: repo.to_owned(),
+        event: "check_suite".to_owned(),
+        action: Some("completed".to_owned()),
+        pulls: vec![pull],
+        ..GithubEvent::default()
+    };
+    let relayed = step.relayed();
+    assert!(!relayed.deliver(&suite("octo/other", 12)));
+    assert!(!relayed.deliver(&suite("octo/repo", 13)));
+    assert!(relayed.deliver(&suite("github.com/Octo/Repo", 12)));
+    step.woken().now_or_never().expect("the event woke it");
+    assert!(other.woken().now_or_never().is_none());
+    assert_eq!(step.heard(), [suite("github.com/Octo/Repo", 12)]);
+
+    let own = hub.hold("octo/repo");
+    assert_eq!(
+        step.hold().status().unwrap().status,
+        looking(Why::NotStarted, None),
+        "its own forward started, so nothing relays it"
+    );
+    own.settled().await;
+    settle().await;
+    assert_eq!(fake.started().len(), 1);
+    assert!(step.hold().listening());
+    let conn = fake.conn(0);
+    step.woken().now_or_never().expect("its connect woke it");
+    drop(own);
+    settle().await;
+    assert!(conn.killed());
+    step.woken().now_or_never().expect("its drop woke it");
+    let status = step.hold().status().unwrap();
+    assert_eq!(
+        (status.status, status.holders),
+        (looking(Why::Relayed, None), 2)
+    );
+    after(HOUR).await;
+    assert_eq!(fake.started().len(), 1);
+}
+
 /// A forward that can't run says why: GitHub refused the repository's webhooks to its
 /// account, gh says it has no webhook command, or gh didn't start. A missing extension doesn't
 /// count toward the connects in a row that make it wait a day.
@@ -412,6 +494,142 @@ fn gh_webhook_s_403_says_the_account_may_not_manage_webhooks() {
     let said = "error creating webhook: HTTP 403: You do not have access to this feature";
     assert_eq!(why_of(said), Why::NoRight);
     assert_eq!(why_of("connection reset by peer"), Why::Disconnected);
+}
+
+/// What GitHub says, through gh, when another agent's forward holds the repository's hook.
+const HOOK_HELD: &str = "error creating webhook: HTTP 422: Validation Failed \
+                         (https://api.github.com/repos/octo/repo/hooks): Hook already exists on \
+                         this repository";
+
+/// A forward that never says it is ready (#2803) doesn't count as listening: after 30 s the
+/// repository says it isn't forwarding yet, and its parts go on looking every 60 s, as before
+/// #2522, while it keeps running.
+#[tokio::test(start_paused = true)]
+async fn a_forward_that_never_says_it_is_ready_isnt_listening_and_looking_stays_at_60_s() {
+    let hub = Hub::default();
+    let fake = Arc::new(Fake::default());
+    fake.plan([Then::Silent]);
+    let hold = hub.hold_with("octo/repo", fake.clone());
+    settle().await;
+    assert_eq!(fake.started().len(), 1);
+    let ready_wait = Timing::default().ready_wait;
+    assert_eq!(ready_wait, 30 * SECOND);
+    after(ready_wait - SECOND).await;
+    assert!(!hold.listening());
+    let status = hold.status().unwrap().status;
+    assert_eq!(status, looking(Why::NotStarted, None));
+    assert_eq!(hold.look_every("octo/repo#1"), LOOK_DOWN);
+
+    after(SECOND).await;
+    let not_ready =
+        "gh webhook forward hasn't said it is ready after 30 s; it listens once it does";
+    let status = hold.status().unwrap();
+    assert_eq!(status.status, looking(Why::NotReady, Some(not_ready)));
+    assert_eq!(status.says, Some(Why::NotReady.says()));
+    assert_eq!(status.reconnects, 0);
+    assert_eq!(hold.look_every("octo/repo#1"), LOOK_DOWN);
+    tokio::time::timeout(SECOND, hold.settled())
+        .await
+        .expect("it said how its connect went");
+
+    after(HOUR).await;
+    assert!(!hold.listening());
+    assert_eq!(hold.look_every("octo/repo#1"), LOOK_DOWN);
+    assert_eq!(fake.started().len(), 1);
+    assert!(!fake.conn(0).killed());
+}
+
+/// A forward that says it is ready after its 30 s (#2803) listens from then: it connects,
+/// raising the reconnect counter and waking its parts, which look every 5 to 10 minutes.
+#[tokio::test(start_paused = true)]
+async fn a_forward_that_says_it_is_ready_late_listens_from_then() {
+    let hub = Hub::default();
+    let fake = Arc::new(Fake::default());
+    fake.plan([Then::Silent]);
+    let hold = hub.hold_with("octo/repo", fake.clone());
+    let mut sub = hold.subscribe(&["push"], Subject::Repository);
+    hold.settled().await;
+    after(MINUTE).await;
+    assert_eq!(
+        hold.status().unwrap().status,
+        looking(
+            Why::NotReady,
+            Some("gh webhook forward hasn't said it is ready after 30 s; it listens once it does")
+        )
+    );
+    assert!(!sub.reconnected());
+    assert!(sub.woken().now_or_never().is_none());
+
+    let before = epoch_secs();
+    fake.conn(0).ready();
+    settle().await;
+    let Status::Listening { since, heard } = hold.status().unwrap().status else {
+        panic!("it listens once it said it is ready");
+    };
+    assert!(since >= before, "it listens from when it said so");
+    assert!(heard.is_empty());
+    assert_eq!(hold.reconnects(), 1);
+    assert!(sub.woken().now_or_never().is_some());
+    assert!(sub.reconnected());
+    assert!(hold.look_every("octo/repo#1") >= LOOK_UP_MIN);
+    assert_eq!(fake.started().len(), 1);
+}
+
+/// A forward that ends because another agent holds the repository's forward (`Hook already
+/// exists`, #2803) says so, not that it can't connect, and tries again about every 10 minutes,
+/// with a little random jitter so agents don't try together; however many times it fails so,
+/// it never waits a day, and it listens once the holder let go.
+#[tokio::test(start_paused = true)]
+async fn a_forward_another_agent_holds_says_so_and_tries_again_in_about_ten_minutes() {
+    let hub = Hub::default();
+    let fake = Arc::new(Fake::default());
+    let held = 2 * MAX_TRIES as usize;
+    fake.plan((0..held).map(|_| Then::Say(HOOK_HELD)));
+    let hold = hub.hold_with("octo/repo", fake.clone());
+    hold.settled().await;
+    settle().await;
+    let said = format!("gh webhook forward ended: {HOOK_HELD}");
+    let status = hold.status().unwrap();
+    assert_eq!(status.status, looking(Why::HeldElsewhere, Some(&said)));
+    let says = status.says.expect("it says why");
+    assert!(
+        says.starts_with("another agent holds this repository's webhook forward"),
+        "{says}"
+    );
+    assert_eq!((status.fix, status.reconnects), (None, 0));
+    assert_eq!(hold.look_every("octo/repo#1"), LOOK_DOWN);
+
+    let timing = Timing::default();
+    let (earliest, latest) = (
+        timing.held_retry - timing.held_jitter,
+        timing.held_retry + timing.held_jitter,
+    );
+    assert_eq!(
+        (earliest, latest),
+        (9 * MINUTE + 30 * SECOND, 10 * MINUTE + 30 * SECOND)
+    );
+    for tries in 1..=held {
+        assert_eq!(
+            hold.status().unwrap().status,
+            looking(Why::HeldElsewhere, Some(&said))
+        );
+        let from = tokio::time::Instant::now();
+        while fake.started().len() == tries {
+            assert!(from.elapsed() <= latest + SECOND, "it never waits a day");
+            after(SECOND).await;
+        }
+        let waited = from.elapsed();
+        assert!(
+            waited + SECOND >= earliest,
+            "try {tries} came after {waited:?}"
+        );
+    }
+    assert_eq!(fake.started().len(), held + 1);
+    assert!(hold.listening(), "it listens once the holder let go");
+
+    let waits: std::collections::BTreeSet<Duration> = (0..50).map(|_| timing.held_wait()).collect();
+    assert!(waits.iter().all(|wait| (earliest..=latest).contains(wait)));
+    assert!(waits.len() > 1, "its waits differ at random");
 }
 
 /// A repository held again soon after its last hold let go starts its forward once the one

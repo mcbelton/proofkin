@@ -9555,6 +9555,258 @@ async fn a_ci_completed_event_wakes_the_step_that_owns_the_pull_request_which_re
     wait_until(|| hub.statuses().is_empty()).await;
 }
 
+/// A fake gh for the GitHub event tests (#2803): each forward it starts says it is ready, and
+/// prints the deliveries the test writes to it, until the test ends.
+#[derive(Default)]
+struct FakeForwards {
+    /// The repositories whose forwards it started, in order.
+    started: Mutex<Vec<String>>,
+    /// The ends each forward's output is written to, in order.
+    outputs: tokio::sync::Mutex<Vec<(tokio::io::DuplexStream, tokio::io::DuplexStream)>>,
+}
+
+impl FakeForwards {
+    /// Has forward `n` print `payload`, a delivery of event `event`, as gh's webhook extension
+    /// does.
+    async fn deliver(&self, n: usize, event: &str, payload: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let delivery = serde_json::json!({
+            "header": { "X-Github-Event": [event] },
+            "body": payload.to_string(),
+        });
+        let mut outputs = self.outputs.lock().await;
+        let line = format!("{delivery}\n");
+        outputs[n].0.write_all(line.as_bytes()).await.unwrap();
+    }
+}
+
+#[async_trait]
+impl proofkin::github_events::Runner for FakeForwards {
+    async fn has_extension(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn forward(
+        &self,
+        slug: &str,
+        _events: &str,
+    ) -> Result<proofkin::github_events::Running, String> {
+        use tokio::io::AsyncWriteExt;
+        self.started.lock().unwrap().push(slug.to_owned());
+        let (stdout, out) = tokio::io::duplex(1 << 16);
+        let (mut stderr, err) = tokio::io::duplex(1 << 16);
+        let ready = format!("{}\n", proofkin::github_events::forward::READY);
+        stderr.write_all(ready.as_bytes()).await.unwrap();
+        self.outputs.lock().await.push((stdout, stderr));
+        Ok(proofkin::github_events::Running {
+            stdout: Box::new(out),
+            stderr: Box::new(err),
+            process: Box::new(()),
+        })
+    }
+}
+
+/// Issue #2803: GitHub lets a repository have one webhook forward, so the boss holds it for
+/// the pull request steps it gives its workers whose hello says they take relayed events, and
+/// such a worker starts none of its own for them:
+/// its repository says the boss relays its events. While the boss's forward listens, the step
+/// looks only every 5 to 10 minutes. The boss sends each event its forward hears about the
+/// step's pull request, and only what routes it, and the step reads at once, as for one it
+/// heard itself; an event about another pull request doesn't wake it. A closed event ends the
+/// step at once, and then both agents let go of the repository.
+#[tokio::test]
+async fn the_boss_holds_the_only_forward_and_relays_its_events_to_the_workers_pull_request_step() {
+    use proofkin::github_events::{Hub, Status, Why};
+
+    /// How many reads the step made once it stopped reading for a while.
+    async fn settled(pulls: &FakePulls) -> usize {
+        timeout(wait(), async {
+            loop {
+                let before = pulls.reads.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if pulls.reads.load(Ordering::SeqCst) == before {
+                    return before;
+                }
+            }
+        })
+        .await
+        .expect("the step stops reading while the boss's forward listens")
+    }
+
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let worker_hub = Hub::default();
+    let worker_gh = Arc::new(FakeForwards::default());
+    worker_hub.run_with(worker_gh.clone());
+    assert!(pulls.events.set(worker_hub.clone()).is_ok());
+    let boss_hub = Hub::default();
+    let boss_gh = Arc::new(FakeForwards::default());
+    boss_hub.run_with(boss_gh.clone());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    worker.pulls = Some(pulls.clone());
+    let (worker, _worker_events) = worker
+        .start_with(|config| config.github_events = Some(worker_hub.clone()))
+        .await;
+    let (boss, _boss_events) = boss
+        .start_with(|config| config.github_events = Some(boss_hub.clone()))
+        .await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan =
+        Plan::parse("impl @worker:app create feature.txt\nship after impl pr @worker:app").unwrap();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move { run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await }
+    });
+    wait_until(|| pulls.reads.load(Ordering::SeqCst) > 0).await;
+    wait_until(|| boss_hub.listening("acme/app")).await;
+    assert_eq!(*boss_gh.started.lock().unwrap(), ["acme/app"]);
+    let [held] = worker_hub
+        .statuses()
+        .try_into()
+        .expect("one repository held");
+    assert_eq!(held.repo, "github.com/acme/app");
+    assert_eq!(
+        (held.status, held.holders),
+        (
+            Status::Looking {
+                why: Why::Relayed,
+                detail: None
+            },
+            2
+        )
+    );
+
+    let quiet = settled(&pulls).await;
+    let suite = |number: u64| {
+        serde_json::json!({
+            "action": "completed",
+            "check_suite": { "head_sha": "x", "pull_requests": [{ "number": number }] },
+            "repository": { "default_branch": "main" },
+        })
+    };
+    boss_gh.deliver(0, "check_suite", suite(2)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        pulls.reads.load(Ordering::SeqCst),
+        quiet,
+        "another pull request's CI doesn't wake it"
+    );
+    boss_gh.deliver(0, "check_suite", suite(1)).await;
+    timeout(Duration::from_secs(5), async {
+        while pulls.reads.load(Ordering::SeqCst) <= quiet {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("its CI completing, which the boss heard, reads it at once");
+
+    let quiet = settled(&pulls).await;
+    pulls.states.lock().unwrap().insert(1, "MERGED".into());
+    let closed = serde_json::json!({
+        "action": "closed",
+        "number": 1,
+        "pull_request": { "number": 1, "merged": true },
+        "repository": { "default_branch": "main" },
+    });
+    boss_gh.deliver(0, "pull_request", closed).await;
+    let result = timeout(Duration::from_secs(5), run)
+        .await
+        .expect("its merge, which the boss heard, ends it at once")
+        .unwrap();
+    assert!(
+        matches!(result["ship"], StepState::Done { verified: true, .. }),
+        "{result:?}"
+    );
+    assert!(pulls.reads.load(Ordering::SeqCst) > quiet);
+    wait_until(|| boss_hub.statuses().is_empty() && worker_hub.statuses().is_empty()).await;
+    assert!(worker_gh.started.lock().unwrap().is_empty());
+}
+
+/// Issue #2803: a worker whose hello doesn't say it takes relayed events, as an older one's
+/// doesn't, starts its own forward for its pull request step, so the boss starts none for it:
+/// GitHub lets a repository have one, and the two would take turns failing with "Hook already
+/// exists". The step's events come through the worker's own forward.
+#[tokio::test]
+async fn the_boss_relays_nothing_to_a_worker_that_doesnt_take_relayed_events() {
+    use proofkin::github_events::Hub;
+
+    let repo = git_repo();
+    let pulls = Arc::new(FakePulls::default());
+    let worker_hub = Hub::default();
+    let worker_gh = Arc::new(FakeForwards::default());
+    worker_hub.run_with(worker_gh.clone());
+    assert!(pulls.events.set(worker_hub.clone()).is_ok());
+    let boss_hub = Hub::default();
+    let boss_gh = Arc::new(FakeForwards::default());
+    boss_hub.run_with(boss_gh.clone());
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    worker
+        .shares
+        .add_with(
+            "app",
+            repo.path(),
+            Access::WorkspaceWrite,
+            Default::default(),
+            true,
+        )
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::WorkspaceWrite, &["app"]);
+    worker.pulls = Some(pulls.clone());
+    let (worker, _worker_events) = worker.start().await;
+    let (boss, _boss_events) = boss
+        .start_with(|config| config.github_events = Some(boss_hub.clone()))
+        .await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan =
+        Plan::parse("impl @worker:app create feature.txt\nship after impl pr @worker:app").unwrap();
+    let run = tokio::spawn({
+        let boss = boss.clone();
+        async move { run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await }
+    });
+    wait_until(|| worker_hub.listening("acme/app")).await;
+    assert_eq!(*worker_gh.started.lock().unwrap(), ["acme/app"]);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(boss_gh.started.lock().unwrap().is_empty());
+    assert!(boss_hub.statuses().is_empty());
+
+    pulls.states.lock().unwrap().insert(1, "MERGED".into());
+    let closed = serde_json::json!({
+        "action": "closed",
+        "number": 1,
+        "pull_request": { "number": 1, "merged": true },
+        "repository": { "default_branch": "main" },
+    });
+    worker_gh.deliver(0, "pull_request", closed).await;
+    let result = timeout(Duration::from_secs(5), run)
+        .await
+        .expect("its merge, which its own forward heard, ends it at once")
+        .unwrap();
+    assert!(
+        matches!(result["ship"], StepState::Done { verified: true, .. }),
+        "{result:?}"
+    );
+    assert!(boss_gh.started.lock().unwrap().is_empty());
+}
+
 /// Issue #1695: each task a plan run sends carries the step issues as they are when it is
 /// sent. One the run's tracking makes after the run started (GitHub's limit for creating
 /// issues held it back) goes with the steps sent after: the pull request step's task carries
