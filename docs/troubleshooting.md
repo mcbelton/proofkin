@@ -878,21 +878,29 @@ each job does to stay short (issue #1120):
   hand gives it a 500 ms input-closed grace (`PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS`), not 30 s.
 - **A machine with room, watched** (#3190). The `test` job's runner froze or shut down in
   the evidence step about one run in ten from 12-17: no log at all, or "The runner has
-  received a shutdown signal" while the test binaries built. It ran out of memory: the
-  library's unit-test build (`proofkin` lib test) takes up to 10 GB while the library itself
-  takes 6 GB, and the runner has 15.7 GB of memory and 3 GB of swap. So the job first adds
-  16 GB of swap on the disk, which has room, and removes the runner's toolchains it doesn't
-  use (Android, .NET, GHC, CodeQL: about 25 GB), in the background. The build then used up to
-  4.1 GB of swap. When memory and half the swap still run out,
+  received a shutdown signal". It began with ubuntu-26.04's image 20261214: a VM that runs out
+  of memory loses its runner, with no out-of-memory line in the log
+  (actions/runner-images#15179). The library's unit-test build (`proofkin` lib test) takes up
+  to 10 GB while the library itself takes 6 GB, and the runner has 15.7 GB of memory and 3 GB
+  of swap. So the job first adds 16 GB of swap, on `/mnt` (the runner's temporary disk, so
+  swapping doesn't hold up the build and the runner's log on `/`; on `/` where `/mnt` isn't a
+  disk of its own), and removes the runner's toolchains it doesn't use (Android, .NET, GHC,
+  CodeQL: about 25 GB), in the background. The evidence step runs in a cgroup of its own
+  (`scripts/ci_capped.sh`, its shell) capped at 13 GB of memory: past that it swaps, and when
+  memory and swap are both used up the
+  kernel ends one of its processes, the test or compiler its log then names, while the runner
+  keeps the memory it needs to answer GitHub. When the machine as a whole still runs short,
   [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or test process and
-  leaves the runner's own processes alone, so the run fails with a log instead.
+  leaves the runner's own processes alone.
   `scripts/ci_machine.py` samples the machine every 10 s: available memory, swap, free disk,
-  processes and the biggest of them. The **Machine report** step
-  prints the least memory and disk the job left and any process ended for memory, and puts
-  `machine.md` and `machine.log` in the `evidence-report` artifact. Every minute the script
-  also posts its latest sample as the commit status `ci / machine` (always successful, so it
-  holds nothing), so a run that still loses its runner leaves its last sample on the commit:
-  `gh api repos/mcbelton/proofkin/commits/<sha>/statuses`.
+  processes, memory and I/O stalls (`/proc/pressure`), the evidence cgroup's memory and the
+  processes the kernel ended in it, and the biggest processes. The **Machine report** step
+  prints the least memory and disk the job left, the most it stalled, what the cgroup used and
+  any process ended for memory, and puts `machine.md` and `machine.log` in the
+  `evidence-report` artifact. The script also posts its latest sample as the commit status
+  `ci / machine` (always successful, so it holds nothing), every minute and every 15 s while
+  memory is short or the machine stalls, so a run that still loses its runner leaves its last
+  sample on the commit: `gh api repos/mcbelton/proofkin/commits/<sha>/statuses`.
 - **The image only when it can change.** The `image` job builds and smoke-tests the container
   on `main` and on pull requests that change the `Dockerfile`, `.dockerignore`, `deploy/`,
   `scripts/image-smoke.sh`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/`, `vendor/` or
