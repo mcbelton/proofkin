@@ -3057,8 +3057,16 @@ async fn start_inner(
         )
         .route("/api/factory/agents/{name}/watch", put(releases::set_watch))
         .route(
+            "/api/factory/agents/{name}/monitoring",
+            put(releases::set_monitoring),
+        )
+        .route(
             "/api/factory/agents/{name}/improvements",
             post(factory::propose_improvement),
+        )
+        .route(
+            "/api/factory/agents/{name}/proposals/{id}/decline",
+            post(factory::decline_proposal),
         )
         .route(
             "/api/factory/agents/{name}/publication",

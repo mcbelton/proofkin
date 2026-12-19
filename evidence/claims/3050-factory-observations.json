@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "FACTORY-MONITORING-OPT-IN",
+      "area": "agent-factory",
+      "claim": "Failure monitoring of a factory agent is off until its owner opts in: while it is off, a look reads and writes nothing. Asking to turn it on first only answers confirm_needed with its budget impact (no model calls, the failed tasks and drift incidents it would have observed over the last 30 days), and writes nothing. Only the owner's confirm turns it on, recorded in the agent's history with the estimate accepted; a confirm naming an estimate that is no longer the one, or naming none, turns nothing on and answers the current estimate again. Then each failed task of the agent's deployments is observed once. Turned off, it observes nothing new and keeps its observations.",
+      "tests": [
+        "lib::factory::observe::monitoring_stays_off_until_the_owner_opts_in_after_seeing_its_budget_impact"
+      ]
+    },
+    {
+      "id": "FACTORY-OBSERVATIONS-REDACTED",
+      "area": "agent-factory",
+      "claim": "An observation of a failed task keeps only references and a structural summary: the worker, task id, a plan run id that has a run id's shape (with a link to that run as its evidence), attempts, check tally, duration and a sanitized model name. It keeps none of the task's prompt, error, origin text, requester or account, and drafts a regression case whose input the owner writes. Only failed tasks of this agent count, and each is observed once. An observation of a drift incident refers to the drift evaluation that opened it, its tallies and failing case ids, and drafts a <case>-regression case for each failing case of the agent's own suite (not for built-in attacks), with no incident text, case input or run output.",
+      "tests": [
+        "lib::factory::observe::a_failed_task_is_observed_by_reference_without_its_text_or_secrets",
+        "lib::factory::observe::a_drift_incident_is_observed_with_a_regression_draft_from_its_failing_case"
+      ]
+    },
+    {
+      "id": "FACTORY-WATCH-STATUS",
+      "area": "agent-factory",
+      "claim": "Each factory agent has a watch status: unwatched with neither failure monitoring nor a drift watch, attention while an observation has no improvement proposed from it, and watching once all have one. An improvement named with observations takes the suite cases their regression drafts come from, refuses an observation the agent doesn't have, and marks them with the proposal. The web UI API shows each agent's watch status and, in its detail, its monitoring; PUT /api/factory/agents/{name}/monitoring answers its budget impact with confirm_needed and writes nothing until confirmed, then turns it on and off, as the contract says.",
+      "tests": [
+        "lib::factory::observe::an_improvement_takes_the_cases_of_its_observations_and_marks_them_proposed",
+        "ui::the_factory_api_answers_as_its_contract_says"
+      ]
+    }
+  ]
+}

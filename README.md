@@ -8187,12 +8187,37 @@ proofkin factory evaluate fin-analyst --yes --profile bob              # once it
   `proofkin ops report`, that alerts you with the failing cases, and a run that passes
   closes it. A run its worker can't take is tried again for an hour, then skipped, counting
   neither way.
+- **Failure monitoring** is off until you turn it on for an agent through the web UI's API
+  (`PUT /api/factory/agents/fin-analyst/monitoring`), and it first shows its budget impact:
+  no model calls, what it would have observed over the last 30 days, and what each
+  regression case drafted from that adds to evaluations and the drift watch. Once you
+  confirm (with the estimate you saw: if it changed meanwhile, the new one is shown again
+  and nothing turns on), each task a deployment failed and each drift incident becomes an
+  observation that refers to its evidence (worker, task id, run, the drift evaluation and
+  failing case ids, with a link to the run or evaluation) and drafts a regression case,
+  keeping no prompt, output, error or who asked. Each
+  agent shows a watch status (`unwatched`, `watching` or `attention`), and an improvement
+  can start from its observations.
 - An **improvement** is written by your model from the active release's blueprint, its
   failing cases with their outputs (secrets redacted), its deployments' failed tasks
   (outcomes only, never their text) and your note. It becomes the agent's draft: other
   instructions and skills, maybe new requirements and cases, and a regression case for each
   failing one; it asks for nothing more, and keeps every requirement and case it had. It is
-  shown as a diff next to the active release; only a release changes what runs.
+  shown as a diff next to the active release; only a release changes what runs. Started from
+  observations, it asks your model for their regression cases and lists those it didn't
+  write as `unwritten`, and it keeps your note redacted and nothing of a failed task's text.
+  Each proposal shows its `comparison`: its evaluation next to the active release's, case by
+  case on the model the release runs on, with a verdict (`better`, `worse`, `mixed`, `same`,
+  `pending`). Its release always waits for your own sign-off, whoever else approves it. You
+  can decline it instead (`POST /api/factory/agents/fin-analyst/proposals/{id}/decline`, with
+  an optional `note`): the draft it replaced comes back, its build is never released, and
+  the active release and deployments stay exactly as they were.
+- In the web UI, the agent's **Drift** tab shows its watch status and turns failure
+  monitoring on only after showing its budget impact; **Improve** lists the observed
+  failures with their evidence and drafted regression cases, to tick for an improvement, and
+  each proposal's comparison case by case, with **Decline…** and **Release it for
+  sign-off…** (which only picks its evaluation in the Releases form). Nothing there releases
+  or deploys a proposal by itself.
 - **Publishing** grants peers on your allowlist the agent (`peers allow ... --agents
   fin-analyst` sets the same grant). They get its catalog entry while connected: name,
   version, purpose, the most access it asks for and how its evaluation went, never its
@@ -16552,7 +16577,7 @@ A stack shows where each of an agent's threads is stuck, which a restart loses. 
 - [src/audit.rs](src/audit.rs): per-profile audit log of peers' tasks (`audit.jsonl`, no prompt text) with the usage providers reported, summed per peer and provider, and the images sent with them by name, type, size and SHA-256; and each topic or skill of the owner's a plan step shared with a peer, by name, size and SHA-256
 - [src/images.rs](src/images.rs): the images sent with a message, their limits and checks, and the owner-only stores that keep them beside their message and remove them with it; [src/llm/images.rs](src/llm/images.rs): which providers, models and peers take images, and the files a runner writes them to in `.proofkin-tmp`; [src/ui/images.rs](src/ui/images.rs) and [src/ui/plan_images.rs](src/ui/plan_images.rs): the web UI's API for them; [ui/app/62-images.js](ui/app/62-images.js): a message box's images, their thumbnails and the full-size view (see [Attachments in a message](#attachments-in-a-message)); [src/attachments.rs](src/attachments.rs) and [src/attachments/](src/attachments): the documents, knowledge topics, links and Microsoft 365 files attached to a message, read into text, cut, redacted and given to its runner as external content, and saving one as a knowledge topic; [src/ui/attach.rs](src/ui/attach.rs) and [ui/app/63-attach.js](ui/app/63-attach.js): the **+** menu and its API
 - [src/audit_export.rs](src/audit_export.rs): sends the audit log, as it's written, to a file share, syslog or an HTTPS endpoint, with the agent's proven account and the requester's, keeping what a failing sink hasn't taken
-- [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), matching a goal against the agents here (`reuse.rs`, #3046) and Lead's suggestions by those rules, with their prefilled drafts (`matching.rs`, #3047), a release's work in a time window and the baselines its time saved is measured against (`work.rs`, `baselines.rs`, `work_view.rs`, #3049), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [src/ui/factory_work.rs](src/ui/factory_work.rs), [ui/factory.js](ui/factory.js), [ui/factory-share.js](ui/factory-share.js) and [ui/factory-work.js](ui/factory-work.js): its web UI API and card
+- [src/factory/](src/factory) and [factory/templates/](factory/templates): the agent factory: blueprints checked against the profile and linted for least privilege (`blueprint.rs`), eval suites and their graders (`evals.rs`), the profile's factory store, with builds kept by their hash (`store.rs`), the built-in templates (`templates.rs`), drafts written by the owner's model (`draft.rs`), builds (`build.rs`), capabilities resolved against the owner's folders (`capabilities.rs`), the models an agent is evaluated and runs on (`routing.rs`), a worker's memory and lessons (`memory.rs`), evaluations: the built-in adversarial suite (`adversarial.rs`), the runner on the owner's evaluation worker (`runner.rs`), signed reports and the release gate (`report.rs`) and judges (`judge.rs`), agents as code and the `agent:*` checks (`code.rs`), releases and sign-offs (`release.rs`, `signoff.rs`), deployments, canaries and budgets (`deploy.rs`), the lifecycle (`lifecycle.rs`), metrics (`metrics.rs`), drift watches (`drift.rs`), failure monitoring and its observations (`observe.rs`), improvements (`improve.rs`), publishing, the catalog and imports (`catalog.rs`), matching a goal against the agents here (`reuse.rs`, #3046) and Lead's suggestions by those rules, with their prefilled drafts (`matching.rs`, #3047), a release's work in a time window and the baselines its time saved is measured against (`work.rs`, `baselines.rs`, `work_view.rs`, #3049), and `proofkin factory` (`cli.rs`, `manage.rs`); [src/ui/factory.rs](src/ui/factory.rs), [src/ui/releases.rs](src/ui/releases.rs), [src/ui/sharing.rs](src/ui/sharing.rs), [src/ui/factory_work.rs](src/ui/factory_work.rs), [ui/factory.js](ui/factory.js), [ui/factory-share.js](ui/factory-share.js) and [ui/factory-work.js](ui/factory-work.js): its web UI API and card
 - [src/shares.rs](src/shares.rs): shared folders (built-in read-only `.proofkin-data` folder, named shares with a maximum access, their checks and MCP servers)
 - [src/check_detect.rs](src/check_detect.rs): [proposed checks](#proposed-checks-and-try-checks): the checks a folder's build files and CI workflows propose, each with where it came from, and Try checks, which runs them once on the default branch
 - [src/check_tools.rs](src/check_tools.rs): [other stacks' tools](#other-stacks-tools): the tools besides Rust's that a folder's checks need (from each command's first words, wrappers and make targets), the versions its repository asks for, what doctor reports of each with its fix, and what peers learn

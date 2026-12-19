@@ -4,6 +4,7 @@
 //! factory/
 //!   drafts/<name>.json          an agent's draft: its blueprint, as written or edited, and how it was first written
 //!   agents/<name>/state.json    its lifecycle: state, active version, deployments, and the history of every change
+//!   agents/<name>/monitoring.json  whether its real failures are watched, and what was observed of them (see crate::factory::observe)
 //!   agents/<name>/fixtures/     files its eval cases work on
 //!   agents/<name>/builds/<hash>/  its builds, by hash (see crate::factory::build)
 //!   agents/<name>/evaluations/<id>.json  its evaluations: each one's journal while it runs, its signed report when it ends
@@ -425,6 +426,12 @@ impl FactoryStore {
 
     pub fn state_path(&self, name: &str) -> PathBuf {
         self.agent_dir(name).join("state.json")
+    }
+
+    /// Agent `name`'s failure monitoring and its observations (see
+    /// [`crate::factory::observe`]).
+    pub fn monitoring_path(&self, name: &str) -> PathBuf {
+        self.agent_dir(name).join("monitoring.json")
     }
 
     /// The folder agent `name`'s eval cases take their fixtures from.

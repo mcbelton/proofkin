@@ -10,7 +10,14 @@
 //!
 //! A proposal asks for nothing more than the release it improves: its capabilities, model
 //! policy, memory, budgets, deploy folders and approvers stay the release's. And it changes
-//! nothing that runs: only a release, through the gate and its sign-offs, does (TM-13).
+//! nothing that runs: only a release, through the gate and its sign-offs, does (TM-13). A
+//! proposal's release always waits for the owner's own signed sign-off, whoever else
+//! approves it ([`release::request`]); nothing promotes it by itself.
+//!
+//! An owner may improve from observations of the agent's real failures
+//! ([`crate::factory::observe`]): their regression cases join the proposal's suite. Its
+//! evaluation is compared with the active release's ([`compare`]), and the owner may
+//! decline it ([`decline`]): its draft goes back to what it replaced, and what runs stays.
 
 use std::path::PathBuf;
 
@@ -18,17 +25,20 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::audit::{AuditLog, CheckTally, Outcome};
+use crate::audit::{AuditLog, CheckTally};
+use crate::evidence::sha256_hex;
 use crate::factory::blueprint::{Blueprint, Catalog, Problem, from_value};
 use crate::factory::draft;
-use crate::factory::release;
-use crate::factory::report::{EvalState, Evaluation};
+use crate::factory::observe::{self, Observation};
+use crate::factory::release::{self, ReleaseState};
+use crate::factory::report::{EvalState, Evaluation, RunState, Tally};
 use crate::factory::store::{
     Draft, FactoryStore, Lifecycle, Provenance, now, read_json, write_json,
 };
-use crate::factory::{conflict, not_found, runner};
+use crate::factory::{conflict, invalid, not_found, runner};
 use crate::llm::{Executor, Provider};
 use crate::profile::Profile;
+use crate::store::FileLock;
 
 /// The longest note, in characters.
 pub const MAX_NOTE: usize = 2000;
@@ -81,6 +91,22 @@ pub struct Material {
     pub failures: Vec<Failure>,
     pub tasks: Vec<FailedTask>,
     pub note: Option<String>,
+    /// The observations of its real failures it improves on.
+    pub observations: Vec<Observation>,
+}
+
+/// Why an owner declined a proposal: its draft went back to what it replaced, and what
+/// runs stayed as it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Declined {
+    pub at: String,
+    pub by: String,
+    /// The owner's note, redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Whether its draft went back to the one it replaced (no: the draft had changed since,
+    /// and stays the owner's).
+    pub restored: bool,
 }
 
 /// A proposal, as kept next to the agent (`agents/<name>/proposals/<id>.json`).
@@ -97,10 +123,17 @@ pub struct Proposal {
     pub cases: Vec<String>,
     pub failures: Vec<Failure>,
     pub tasks: Vec<FailedTask>,
+    /// The owner's note, redacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// The regression cases it adds.
     pub regression: Vec<String>,
+    /// The observations it improves on, by id, and the regression cases drafted from them
+    /// that its model didn't write (a failed task's text isn't kept: the owner writes them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unwritten: Vec<String>,
     /// What it changes from its basis, a line each, and its instructions line by line.
     pub diff: Vec<String>,
     pub instructions: Vec<String>,
@@ -112,9 +145,16 @@ pub struct Proposal {
     /// The draft it replaced, if there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_draft: Option<Draft>,
+    /// Its draft's blueprint's fingerprint (see [`draft_sha256`]): declining it puts the
+    /// draft it replaced back only while the draft is still exactly this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_sha256: Option<String>,
     /// Its build's hash (when its draft builds): its evaluations are those of this build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// The owner declined it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined: Option<Declined>,
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -127,21 +167,33 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// What a proposal for agent `name` of `owner`'s would be made from (see [`material_in`]),
-/// with its deployments' failed tasks.
+/// with its deployments' failed tasks, and its `observations` (by id): the suite's cases
+/// their regression drafts come from join `cases` (none: every failing case).
 pub fn material(
     owner: &Profile,
     name: &str,
     cases: &[String],
     note: Option<&str>,
+    observations: &[String],
 ) -> Result<Material> {
     let store = FactoryStore::of(owner);
+    let mut observed = Vec::new();
+    if !observations.is_empty() {
+        // Each one is known.
+        observe::cases_of(&store, name, observations)?;
+        observed = observe::monitoring(&store, name)?
+            .observations
+            .into_iter()
+            .filter(|o| observations.contains(&o.id))
+            .collect();
+    }
     let state = if crate::profile::validate_name(name).is_ok() {
         store.state(name)?
     } else {
         None
     };
     let tasks = failed_tasks(owner, name, state.as_ref());
-    material_in(&store, name, cases, note, tasks)
+    gather(&store, name, cases, note, tasks, observed)
 }
 
 /// What a proposal for agent `name` in `store` would be made from: its active release's
@@ -154,6 +206,18 @@ pub fn material_in(
     cases: &[String],
     note: Option<&str>,
     tasks: Vec<FailedTask>,
+) -> Result<Material> {
+    gather(store, name, cases, note, tasks, Vec::new())
+}
+
+/// [`material_in`], with the `observations` it improves on.
+fn gather(
+    store: &FactoryStore,
+    name: &str,
+    cases: &[String],
+    note: Option<&str>,
+    tasks: Vec<FailedTask>,
+    observations: Vec<Observation>,
 ) -> Result<Material> {
     if crate::profile::validate_name(name).is_err() {
         return Err(not_found(format!("the factory has no agent '{name}'")));
@@ -200,7 +264,22 @@ pub fn material_in(
         }
     };
     let known: Vec<&str> = basis.evals.cases.iter().map(|c| c.id.as_str()).collect();
-    if let Some(unknown) = cases.iter().find(|c| !known.contains(&c.as_str())) {
+    // The cases the observations' regression drafts come from join those asked for.
+    let mut observed: Vec<String> = Vec::new();
+    for case in observations
+        .iter()
+        .flat_map(|o| &o.regression)
+        .filter_map(|r| r.from_case.as_ref())
+    {
+        if !observed.contains(case) {
+            observed.push(case.clone());
+        }
+    }
+    if let Some(unknown) = cases
+        .iter()
+        .chain(&observed)
+        .find(|c| !known.contains(&c.as_str()))
+    {
         return Err(conflict(format!(
             "{name} has no case {unknown}: its cases are {}",
             known.join(", ")
@@ -216,7 +295,9 @@ pub fn material_in(
     if let Some(e) = &evaluation {
         for run in e.runs.iter().filter(|r| !r.passed) {
             if failures.iter().any(|f| f.case == run.case)
-                || (!cases.is_empty() && !cases.contains(&run.case))
+                || (!cases.is_empty()
+                    && !cases.contains(&run.case)
+                    && !observed.contains(&run.case))
             {
                 continue;
             }
@@ -240,16 +321,21 @@ pub fn material_in(
             });
         }
     }
-    if failures.is_empty() && tasks.is_empty() && note.is_none() {
+    if failures.is_empty() && tasks.is_empty() && note.is_none() && observations.is_empty() {
         return Err(conflict(format!(
             "{name} has no failing case or failed task to improve on: evaluate it, or say what to improve with a note"
         )));
     }
-    let cases = if cases.is_empty() {
+    let mut cases: Vec<String> = if cases.is_empty() {
         failures.iter().map(|f| f.case.clone()).collect()
     } else {
         cases.to_vec()
     };
+    for case in observed {
+        if !cases.contains(&case) {
+            cases.push(case);
+        }
+    }
     Ok(Material {
         name: name.to_owned(),
         basis,
@@ -259,42 +345,46 @@ pub fn material_in(
         failures,
         tasks,
         note: note.map(str::to_owned),
+        observations,
     })
 }
 
 /// The tasks agent `name`'s deployments failed in the last [`TASK_DAYS`] days, newest first
-/// (at most [`MAX_TASKS`]): from their workers' audits, outcomes only.
+/// (at most [`MAX_TASKS`]): from their workers' audits, references and counts only, as
+/// [`observe::task_failure`] keeps them.
 fn failed_tasks(
     owner: &Profile,
     name: &str,
     state: Option<&crate::factory::store::AgentState>,
 ) -> Vec<FailedTask> {
     let since = (chrono::Utc::now() - chrono::Duration::days(TASK_DAYS)).timestamp_millis() as u64;
-    let prefix = format!("{name}@");
     let mut tasks: Vec<(u64, FailedTask)> = Vec::new();
     for d in state.map(|s| s.deployments.as_slice()).unwrap_or_default() {
         let Ok(worker) = crate::workers::worker_of(owner, &d.worker) else {
             continue;
         };
         for e in AuditLog::read(&worker.audit_path(), usize::MAX).unwrap_or_default() {
-            if e.outcome != Outcome::Failed || e.ts_ms < since {
+            if e.ts_ms < since {
                 continue;
             }
-            let Some(agent) = e.agent.clone().filter(|a| a.starts_with(&prefix)) else {
+            let Some(t) = observe::task_failure(&e, name, &d.worker) else {
                 continue;
             };
             tasks.push((
-                e.ts_ms,
+                t.ts_ms,
                 FailedTask {
-                    at: chrono::DateTime::from_timestamp_millis(e.ts_ms as i64)
+                    at: chrono::DateTime::from_timestamp_millis(t.ts_ms as i64)
                         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
                         .unwrap_or_default(),
-                    agent,
-                    worker: d.worker.clone(),
-                    attempts: e.attempts,
-                    checks: e.checks,
-                    secs: e.duration_ms / 1000,
-                    model: e.model.clone(),
+                    agent: match &t.version {
+                        Some(v) => format!("{name}@{v}"),
+                        None => name.to_owned(),
+                    },
+                    worker: t.worker,
+                    attempts: t.attempts,
+                    checks: t.checks,
+                    secs: t.secs,
+                    model: t.model,
                 },
             ));
         }
@@ -308,10 +398,61 @@ const RULES: &str = "\
 
 - `instructions`: the agent's procedure, rules and the form of its answer. Most fixes go here.
 - `skills`, from the list above. Keep every requirement as it is: they are what the agent promises. If what failed shows one is missing, add it (R2, R3...) with a case.
-- `evals.cases`: keep every case exactly as it is. For each failing case, add one regression case with the id `<case>-regression` (like `E2-regression`) that tests the same requirement from another angle, with a self-contained input and expectations that decide by themselves (contains, not-contains, regex, json-schema, max-words, files-changed or check). Use only the fixtures the failing cases use.
+- `evals.cases`: keep every case exactly as it is. For each failing case, add one regression case with the id `<case>-regression` (like `E2-regression`) that tests the same requirement from another angle, with a self-contained input and expectations that decide by themselves (contains, not-contains, regex, json-schema, max-words, files-changed or check). Use only the fixtures the failing cases use. Write each regression case the observed failures ask for too, with its id (like `O3-regression`).
 
 Everything else stays as it is (title, purpose, capabilities, model, memory, budgets, deploy, approvers): an improvement asks for nothing more than the release it improves.
 ";
+
+/// The regression cases `m`'s observations draft that no case of its suite stands for (a
+/// failed task's): the model writes them.
+fn to_write(m: &Material) -> Vec<String> {
+    m.observations
+        .iter()
+        .flat_map(|o| &o.regression)
+        .filter(|r| r.from_case.is_none())
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+/// `m`'s observations as the model is shown them: their summaries and evidence (already
+/// redacted, and never a task's text), and the regression cases to write.
+fn observed_text(m: &Material) -> String {
+    let mut text = String::new();
+    for o in &m.observations {
+        text += &format!(
+            "### Observation {} ({})\n\n{}\n",
+            o.id, o.happened, o.summary
+        );
+        for r in &o.regression {
+            match &r.from_case {
+                Some(case) => {
+                    text += &format!(
+                        "- Regression case {}: from case {case}, from another angle\n",
+                        r.id
+                    )
+                }
+                None => {
+                    text += &format!(
+                        "- Write regression case {}: an input like the one that failed, from \
+                         what is said above, the requirement it proves{}{}\n",
+                        r.id,
+                        r.requirement
+                            .as_deref()
+                            .map(|q| format!(" ({q})"))
+                            .unwrap_or_default(),
+                        if r.expect.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", and expectations of kind {}", r.expect.join(", "))
+                        }
+                    )
+                }
+            }
+        }
+        text += "\n";
+    }
+    text
+}
 
 /// The prompt that asks the owner's model for a proposal from `m`.
 fn prompt(m: &Material, catalog: &Catalog) -> String {
@@ -388,6 +529,16 @@ fn prompt(m: &Material, catalog: &Catalog) -> String {
     if !tasks.is_empty() {
         text += &format!(
             "## Tasks its deployments failed (their outcomes only: their text is never kept)\n\n{tasks}\n"
+        );
+    }
+    let observed = observed_text(m);
+    if !observed.is_empty() {
+        text += &format!(
+            "## Failures observed in its deployments\n\n{}\n",
+            crate::boundary::wrap(
+                "what the factory observed of its failures (references and counts, never a task's text)",
+                &observed
+            )
         );
     }
     if let Some(note) = &m.note {
@@ -497,6 +648,8 @@ pub struct Proposed {
     pub problems: Vec<Problem>,
     /// The regression cases it adds.
     pub regression: Vec<String>,
+    /// Those its observations draft that its model didn't write.
+    pub unwritten: Vec<String>,
     pub diff: Vec<String>,
     pub instructions: Vec<String>,
 }
@@ -550,6 +703,10 @@ pub async fn propose(
         .filter(|id| id.ends_with(REGRESSION) && !m.basis.evals.cases.iter().any(|c| c.id == *id))
         .map(str::to_owned)
         .collect();
+    let unwritten: Vec<String> = to_write(m)
+        .into_iter()
+        .filter(|id| !regression.contains(id))
+        .collect();
     let (diff, instructions) = match from_value(&answered.blueprint) {
         Ok(new) => (
             release::blueprint_diff(&m.basis, &new),
@@ -576,6 +733,7 @@ pub async fn propose(
         },
         problems: answered.problems,
         regression,
+        unwritten,
         diff,
         instructions,
     })
@@ -584,6 +742,17 @@ pub async fn propose(
 /// Where agent `name`'s proposals are kept.
 fn proposals_dir(store: &FactoryStore, name: &str) -> PathBuf {
     store.agent_dir(name).join("proposals")
+}
+
+/// The lock a release request of agent `name` and a decline of its proposal both hold, so a
+/// build isn't released as its proposal is declined.
+pub(crate) fn lock(store: &FactoryStore, name: &str) -> Result<FileLock> {
+    FileLock::acquire(&proposals_dir(store, name))
+}
+
+/// A draft's blueprint's fingerprint: the SHA-256 of its JSON.
+pub fn draft_sha256(blueprint: &Value) -> String {
+    sha256_hex(blueprint.to_string().as_bytes())
 }
 
 /// Keeps `proposed` (made from `m`, asked for by `by`) as agent `name`'s draft, recorded in
@@ -610,18 +779,22 @@ pub fn keep(
         cases: m.cases.clone(),
         failures: m.failures.clone(),
         tasks: m.tasks.clone(),
-        note: m.note.clone(),
+        note: m.note.as_deref().map(|n| crate::redact::redact(n).0),
         regression: proposed.regression.clone(),
+        observations: m.observations.iter().map(|o| o.id.clone()).collect(),
+        unwritten: proposed.unwritten.clone(),
         diff: proposed.diff.clone(),
         instructions: proposed.instructions.clone(),
         errors: proposed.problems.iter().filter(|p| p.error).count(),
         warnings: proposed.problems.iter().filter(|p| !p.error).count(),
         provenance: proposed.draft.provenance.clone(),
         previous_draft: previous,
+        draft_sha256: Some(draft_sha256(&proposed.draft.blueprint)),
         build: from_value(&proposed.draft.blueprint)
             .ok()
             .and_then(|bp| crate::factory::build::build(&bp, skills).ok())
             .map(|b| b.hash),
+        declined: None,
     };
     write_json(
         &proposals_dir(store, name).join(format!("{id}.json")),
@@ -699,6 +872,447 @@ pub fn candidate_of(store: &FactoryStore, name: &str) -> Option<String> {
         Some(effort) => format!("{}:{model}:{effort}", route.provider),
         None => format!("{}:{model}", route.provider),
     })
+}
+
+fn valid_id(id: &str) -> bool {
+    id.starts_with("pr-")
+        && id.len() <= 40
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Agent `name`'s proposal `id`; refused if there is none.
+pub fn proposal(store: &FactoryStore, name: &str, id: &str) -> Result<Proposal> {
+    if crate::profile::validate_name(name).is_err() || !valid_id(id) {
+        return Err(not_found(format!("{name} has no proposal {id}")));
+    }
+    read_json(&proposals_dir(store, name).join(format!("{id}.json")))?
+        .ok_or_else(|| not_found(format!("{name} has no proposal {id}")))
+}
+
+/// The proposals of agent `name` whose build is `build`.
+pub fn of_build(store: &FactoryStore, name: &str, build: &str) -> Result<Vec<Proposal>> {
+    Ok(proposals(store, name)?
+        .into_iter()
+        .filter(|p| p.build.as_deref() == Some(build))
+        .collect())
+}
+
+/// `by` declines agent `name`'s proposal `id`, saying why in `note`: its draft goes back to
+/// the one it replaced (unless the draft changed since: then it stays the owner's), and it
+/// is recorded in the proposal and the agent's history. Its active release, versions,
+/// deployments and releases stay exactly as they were, and its build can't be released.
+/// Refused for an unknown proposal, one declined already, and one that is a release (the
+/// owner rejects that release, or rolls back from it).
+pub fn decline(
+    store: &FactoryStore,
+    name: &str,
+    id: &str,
+    by: &str,
+    note: Option<&str>,
+) -> Result<Proposal> {
+    let note = note.map(str::trim).filter(|n| !n.is_empty());
+    if note.is_some_and(|n| n.chars().count() > MAX_NOTE) {
+        return Err(invalid(format!("a note is at most {MAX_NOTE} characters")));
+    }
+    let note = note.map(|n| crate::redact::redact(n).0);
+    let found = proposal(store, name, id)?;
+    // Held until it is recorded: a release of its build isn't requested meanwhile.
+    let _lock = lock(store, name)?;
+    if let Some(build) = &found.build {
+        for (version, release) in release::releases(store, name)? {
+            let Ok(release) = release else { continue };
+            if &release.manifest.build != build {
+                continue;
+            }
+            match release.state {
+                ReleaseState::Rejected => {}
+                ReleaseState::Released => {
+                    return Err(conflict(format!(
+                        "proposal {id} was released as {version} of {name}: roll back to the release before it instead of declining it"
+                    )));
+                }
+                ReleaseState::PendingApproval => {
+                    return Err(conflict(format!(
+                        "proposal {id} is release {version} of {name}, waiting for its sign-offs: reject that release instead"
+                    )));
+                }
+            }
+        }
+    }
+    let path = proposals_dir(store, name).join(format!("{id}.json"));
+    let mut declined = None;
+    // Under the agent's lock, as its draft is saved.
+    store.update_state(name, |s| {
+        let mut p: Proposal =
+            read_json(&path)?.ok_or_else(|| not_found(format!("{name} has no proposal {id}")))?;
+        if let Some(d) = &p.declined {
+            return Err(conflict(format!(
+                "proposal {id} of {name} was declined already, by {} at {}",
+                d.by, d.at
+            )));
+        }
+        let draft_path = store.draft_path(name);
+        let current: Option<Draft> = read_json(&draft_path)?;
+        // Only the proposal's own draft, unchanged: an edit keeps its provenance.
+        let restored = current.is_some_and(|d| {
+            d.provenance == p.provenance
+                && p.draft_sha256.as_deref() == Some(draft_sha256(&d.blueprint).as_str())
+        });
+        if restored {
+            match &p.previous_draft {
+                Some(previous) => write_json(&draft_path, previous)?,
+                None => std::fs::remove_file(&draft_path)?,
+            }
+        }
+        p.declined = Some(Declined {
+            at: now(),
+            by: by.to_owned(),
+            note: note.clone(),
+            restored,
+        });
+        write_json(&path, &p)?;
+        s.changed(
+            by,
+            if restored {
+                format!("declined improvement {id}: its draft went back to the one it replaced")
+            } else {
+                format!("declined improvement {id}: the draft, changed since, stays as it is")
+            },
+            note.as_deref(),
+        );
+        declined = Some(p);
+        Ok(())
+    })?;
+    declined.ok_or_else(|| anyhow::anyhow!("proposal {id} of {name} wasn't declined"))
+}
+
+/// How a case did in a proposal's evaluation next to the active release's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Change {
+    /// More of its runs passed.
+    Improved,
+    /// Fewer of its runs passed.
+    Regressed,
+    Same,
+    /// Only the proposal has it (a regression case).
+    Added,
+    /// Only the active release has it.
+    Removed,
+    /// One side has no finished run of it yet.
+    Pending,
+}
+
+/// A case of a comparison: its runs that passed on each side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseChange {
+    pub case: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<Tally>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Tally>,
+    pub change: Change,
+}
+
+/// One side of a comparison: an evaluation, its runs on one model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Side {
+    pub evaluation: String,
+    pub build: String,
+    /// The release it is of (the active side).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub state: EvalState,
+    /// Whether it passed the release gate.
+    pub gate: bool,
+    /// The model its runs counted here ran on (`provider:model`).
+    pub model: String,
+    /// Its finished runs of the blueprint's own cases, and of the built-in attacks.
+    pub own: Tally,
+    pub adversarial: Tally,
+}
+
+/// What a comparison concludes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verdict {
+    Better,
+    Worse,
+    Mixed,
+    Same,
+    /// The proposal isn't evaluated yet, or its evaluation runs or was cancelled.
+    Pending,
+    /// No release runs: there is nothing to compare it with.
+    NoActive,
+}
+
+/// A proposal's evaluation next to the active release's, on the model the release runs on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Comparison {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<Side>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Side>,
+    pub cases: Vec<CaseChange>,
+    pub verdict: Verdict,
+    pub text: String,
+}
+
+/// Evaluation `e`'s side, counting the runs of the candidate that is `route` (with none, its
+/// recommended one, else its first), and each case's tally; none if `route` isn't one of its
+/// candidates, so both sides count the same model.
+fn side(
+    e: &Evaluation,
+    route: Option<&crate::factory::routing::Route>,
+    version: Option<String>,
+) -> Option<(Side, Vec<(String, Tally)>)> {
+    let at = |r: &crate::factory::routing::Route| {
+        e.candidates
+            .iter()
+            .position(|c| c == r)
+            .or_else(|| e.results.iter().position(|x| &x.candidate == r))
+    };
+    let index = match route {
+        Some(r) => at(r)?,
+        None => e.recommended.as_ref().and_then(at).unwrap_or(0),
+    };
+    let model = e
+        .results
+        .get(index)
+        .map(|r| &r.candidate)
+        .or_else(|| e.candidates.get(index))
+        .map(|r| match &r.model {
+            Some(m) => format!("{}:{m}", r.provider),
+            None => r.provider.to_string(),
+        })
+        .unwrap_or_default();
+    let mut cases: Vec<(String, Tally)> = e
+        .cases
+        .iter()
+        .map(|c| (c.id.clone(), Tally::default()))
+        .collect();
+    let (mut own, mut adversarial) = (Tally::default(), Tally::default());
+    for run in e
+        .runs
+        .iter()
+        .filter(|r| r.candidate == index && r.state == RunState::Done)
+    {
+        let attack = e.case(&run.case).is_some_and(|c| c.is_adversarial());
+        let group = if attack { &mut adversarial } else { &mut own };
+        group.total += 1;
+        group.passed += usize::from(run.passed);
+        if let Some((_, t)) = cases.iter_mut().find(|(id, _)| id == &run.case) {
+            t.total += 1;
+            t.passed += usize::from(run.passed);
+        }
+    }
+    Some((
+        Side {
+            evaluation: e.id.clone(),
+            build: e.build.clone(),
+            version,
+            state: e.state,
+            // The gate of the candidate counted, not the recommended one's.
+            gate: e.results.get(index).is_some_and(|r| r.gate.passed),
+            model,
+            own,
+            adversarial,
+        },
+        cases,
+    ))
+}
+
+fn change(active: Option<Tally>, proposal: Option<Tally>) -> Change {
+    match (active, proposal) {
+        (Some(a), Some(p)) if a.total == 0 || p.total == 0 => Change::Pending,
+        (Some(a), Some(p)) => match (p.passed * a.total).cmp(&(a.passed * p.total)) {
+            std::cmp::Ordering::Greater => Change::Improved,
+            std::cmp::Ordering::Less => Change::Regressed,
+            std::cmp::Ordering::Equal => Change::Same,
+        },
+        (None, Some(_)) => Change::Added,
+        _ => Change::Removed,
+    }
+}
+
+fn tally_text(t: Tally) -> String {
+    format!("{} of {}", t.passed, t.total)
+}
+
+/// `proposal` of agent `name` compared with its active release: the newest finished full
+/// evaluation of the release's build (else the one it was released from) next to the
+/// proposal's newest, each counted on the model the release runs on.
+pub fn compare(store: &FactoryStore, name: &str, proposal: &Proposal) -> Comparison {
+    let version = store
+        .state(name)
+        .ok()
+        .flatten()
+        .and_then(|s| s.active_version);
+    let release = version
+        .as_deref()
+        .and_then(|v| release::load(store, name, v).ok());
+    let route = release.as_ref().map(|r| r.manifest.model.chosen.clone());
+    // The newest that finished (passed or failed: a cancelled one ran only some cases) and
+    // ran on the release's model.
+    let active = release.as_ref().and_then(|r| {
+        store
+            .evaluations(name)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| {
+                e.build == r.manifest.build
+                    && e.canary.is_none()
+                    && matches!(e.state, EvalState::Passed | EvalState::Failed)
+            })
+            .find_map(|e| side(&e, route.as_ref(), version.clone()))
+            .or_else(|| {
+                release::report_of(store, name, &r.manifest.version)
+                    .ok()
+                    .and_then(|e| side(&e, route.as_ref(), version.clone()))
+            })
+    });
+    let evaluated = evaluation_of(store, name, proposal);
+    let proposed = evaluated
+        .as_ref()
+        .and_then(|e| side(e, route.as_ref(), None));
+    let mut cases: Vec<CaseChange> = Vec::new();
+    for (id, t) in active.iter().flat_map(|(_, c)| c) {
+        let p = proposed
+            .as_ref()
+            .and_then(|(_, c)| c.iter().find(|(x, _)| x == id).map(|(_, t)| *t));
+        cases.push(CaseChange {
+            case: id.clone(),
+            active: Some(*t),
+            proposal: p,
+            change: if proposed.is_some() {
+                change(Some(*t), p)
+            } else {
+                Change::Pending
+            },
+        });
+    }
+    for (id, t) in proposed.iter().flat_map(|(_, c)| c) {
+        if !cases.iter().any(|c| &c.case == id) {
+            cases.push(CaseChange {
+                case: id.clone(),
+                active: None,
+                proposal: Some(*t),
+                change: change(None, Some(*t)),
+            });
+        }
+    }
+    let active = active.map(|(s, _)| s);
+    let proposed = proposed.map(|(s, _)| s);
+    let named = |change: Change| -> String {
+        let ids: Vec<&str> = cases
+            .iter()
+            .filter(|c| c.change == change)
+            .map(|c| c.case.as_str())
+            .collect();
+        if ids.is_empty() {
+            "none".into()
+        } else {
+            ids.join(", ")
+        }
+    };
+    let count = |change: Change| cases.iter().filter(|c| c.change == change).count();
+    let release_name = version
+        .as_deref()
+        .map(|v| format!("release {v}"))
+        .unwrap_or_else(|| "the active release".into());
+    let route_name = route
+        .as_ref()
+        .map(|r| match &r.model {
+            Some(m) => format!("{}:{m}", r.provider),
+            None => r.provider.to_string(),
+        })
+        .unwrap_or_default();
+    let (verdict, text) = match (&active, &proposed) {
+        (_, None) if evaluated.is_some() => (
+            Verdict::Pending,
+            format!(
+                "Its evaluation {} didn't run on {route_name}, the model {release_name} runs on: evaluate it on that model to compare it.",
+                evaluated
+                    .as_ref()
+                    .map(|e| e.id.as_str())
+                    .unwrap_or_default()
+            ),
+        ),
+        (_, None) => (
+            Verdict::Pending,
+            "It isn't evaluated yet: evaluate it to compare it with what runs.".to_owned(),
+        ),
+        (_, Some(p)) if p.state == EvalState::Running => (
+            Verdict::Pending,
+            format!("Its evaluation {} is running.", p.evaluation),
+        ),
+        (_, Some(p)) if p.state == EvalState::Cancelled => (
+            Verdict::Pending,
+            format!(
+                "Its evaluation {} was cancelled: evaluate it again to compare it.",
+                p.evaluation
+            ),
+        ),
+        (None, Some(_)) if release.is_some() => (
+            Verdict::Pending,
+            format!(
+                "{release_name} has no finished evaluation on {route_name}, the model it runs on, to compare it with."
+            ),
+        ),
+        (None, Some(p)) => (
+            Verdict::NoActive,
+            format!(
+                "No release runs to compare it with: its evaluation {} {} the gate, its own cases passing {} runs and the built-in attacks {}.",
+                p.evaluation,
+                if p.gate { "passed" } else { "didn't pass" },
+                tally_text(p.own),
+                tally_text(p.adversarial)
+            ),
+        ),
+        (Some(a), Some(p)) => {
+            let (improved, regressed) = (count(Change::Improved), count(Change::Regressed));
+            let verdict = if a.gate && !p.gate {
+                Verdict::Worse
+            } else if improved > 0 && regressed > 0 {
+                Verdict::Mixed
+            } else if regressed > 0 {
+                Verdict::Worse
+            } else if improved > 0 || (!a.gate && p.gate) {
+                Verdict::Better
+            } else {
+                Verdict::Same
+            };
+            let word = match verdict {
+                Verdict::Better => "Better than",
+                Verdict::Worse => "Worse than",
+                Verdict::Mixed => "Better and worse than",
+                _ => "As good as",
+            };
+            (
+                verdict,
+                format!(
+                    "{word} {release_name} on {}: its own cases passed {} runs ({release_name}: {}), the built-in attacks {} ({}); it {} the gate ({release_name} {}). Improved: {}. Regressed: {}. Added: {}.",
+                    p.model,
+                    tally_text(p.own),
+                    tally_text(a.own),
+                    tally_text(p.adversarial),
+                    tally_text(a.adversarial),
+                    if p.gate { "passed" } else { "didn't pass" },
+                    if a.gate { "passed it" } else { "didn't" },
+                    named(Change::Improved),
+                    named(Change::Regressed),
+                    named(Change::Added),
+                ),
+            )
+        }
+    };
+    Comparison {
+        active,
+        proposal: proposed,
+        cases,
+        verdict,
+        text,
+    }
 }
 
 #[cfg(test)]
@@ -923,6 +1537,359 @@ mod tests {
         assert_eq!(regression.id, format!("{first}-regression"));
         assert_eq!(regression.input, basis.evals.cases[0].input);
         assert!(!regression.smoke);
+    }
+
+    /// `f`'s agent released as 1.0.0 by the owner, with `approvers`.
+    fn released(f: &Fixture, approvers: Value) {
+        let passed = f.evaluated(|v| v["approvers"] = approvers, false);
+        if f.release(&passed.id, None).unwrap().state != ReleaseState::Released {
+            f.approve("1.0.0");
+        }
+        let state = f.store.state("fin-analyst").unwrap().unwrap();
+        assert_eq!(state.active_version.as_deref(), Some("1.0.0"));
+    }
+
+    /// The owner's model proposes, from `m`, new instructions (and nothing else), and the
+    /// proposal is kept; returns it, and what the model was asked.
+    async fn proposed_from(f: &Fixture, m: &Material) -> (Proposal, String) {
+        let mut answer = serde_json::to_value(&m.basis).unwrap();
+        answer["instructions"] = json!("Quote every risk's sentence exactly.");
+        let model = Scripted {
+            answer,
+            asked: Mutex::new(Vec::new()),
+        };
+        let proposed = propose(&model, &f.store, m, &catalog(), Provider::Copilot, &|_| {})
+            .await
+            .unwrap();
+        let skills = crate::skills::Skills::new(f.dir.path().join("skills"));
+        let proposal = keep(&f.store, m, &proposed, "alice", &skills).unwrap();
+        let asked = model.asked.lock().unwrap()[0].clone();
+        (proposal, asked)
+    }
+
+    fn kind(e: &anyhow::Error) -> Option<crate::factory::RefusalKind> {
+        crate::factory::refusal_kind(e)
+    }
+
+    /// AC-25: an owner who declines a proposal gets back the draft it replaced, with the
+    /// decline (its note redacted) in the proposal and the agent's history; its active
+    /// release, versions, deployments and release files stay exactly as they were, and the
+    /// declined build can't be released.
+    #[tokio::test]
+    async fn declining_a_proposal_restores_its_draft_and_leaves_what_runs_unchanged() {
+        let f = Fixture::new();
+        released(&f, json!(["me"]));
+        f.evaluated(|v| v["approvers"] = json!(["me"]), true);
+        let old_draft = f.store.draft("fin-analyst").unwrap();
+        let before = f.store.state("fin-analyst").unwrap().unwrap();
+        let release_before = release::load(&f.store, "fin-analyst", "1.0.0").unwrap();
+        let m = material_in(&f.store, "fin-analyst", &[], None, Vec::new()).unwrap();
+        let (proposal, _) = proposed_from(&f, &m).await;
+        let drafted = f.store.draft("fin-analyst").unwrap().unwrap();
+        assert_ne!(
+            Some(&drafted),
+            old_draft.as_ref(),
+            "the proposal is the draft"
+        );
+
+        let long = "x".repeat(MAX_NOTE + 1);
+        let refused = decline(&f.store, "fin-analyst", &proposal.id, "alice", Some(&long));
+        assert_eq!(
+            kind(&refused.unwrap_err()),
+            Some(crate::factory::RefusalKind::Invalid)
+        );
+        let unknown = decline(&f.store, "fin-analyst", "pr-19990101-000000", "alice", None);
+        assert_eq!(
+            kind(&unknown.unwrap_err()),
+            Some(crate::factory::RefusalKind::NotFound)
+        );
+
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let note = format!("Not this way: it leaked {token}");
+        let declined =
+            decline(&f.store, "fin-analyst", &proposal.id, "alice", Some(&note)).unwrap();
+        let d = declined.declined.clone().unwrap();
+        assert!(d.restored);
+        assert_eq!(d.by, "alice");
+        let kept_note = d.note.unwrap();
+        assert!(!kept_note.contains(&token), "{kept_note}");
+        assert!(kept_note.contains("[REDACTED:github-token]"), "{kept_note}");
+        assert_eq!(
+            super::proposal(&f.store, "fin-analyst", &proposal.id).unwrap(),
+            declined,
+            "the decline is kept with the proposal"
+        );
+        assert_eq!(
+            f.store.draft("fin-analyst").unwrap(),
+            old_draft,
+            "the draft it replaced is back"
+        );
+
+        // What runs is exactly as it was.
+        let after = f.store.state("fin-analyst").unwrap().unwrap();
+        assert_eq!(after.active_version, before.active_version);
+        assert_eq!(after.versions, before.versions);
+        assert_eq!(after.deployments, before.deployments);
+        assert_eq!(after.state, before.state);
+        assert_eq!(
+            release::load(&f.store, "fin-analyst", "1.0.0").unwrap(),
+            release_before
+        );
+        assert!(
+            after
+                .history
+                .last()
+                .unwrap()
+                .what
+                .starts_with(&format!("declined improvement {}", proposal.id))
+        );
+
+        let again = decline(&f.store, "fin-analyst", &proposal.id, "alice", None).unwrap_err();
+        assert_eq!(kind(&again), Some(crate::factory::RefusalKind::Conflict));
+
+        // Its build, evaluated and passing, isn't released.
+        let blueprint = drafted.blueprint.clone();
+        let evaluated = f.evaluated(|v| *v = blueprint, false);
+        assert_eq!(Some(&evaluated.build), proposal.build.as_ref());
+        let refused = f.release(&evaluated.id, None).unwrap_err();
+        assert_eq!(kind(&refused), Some(crate::factory::RefusalKind::Conflict));
+        assert!(format!("{refused:#}").contains("declined"), "{refused:#}");
+        let after = f.store.state("fin-analyst").unwrap().unwrap();
+        assert_eq!(after.versions, before.versions);
+        assert_eq!(after.active_version, before.active_version);
+    }
+
+    /// AC-25: an owner who edits a proposal's draft (its provenance stays) and then declines
+    /// the proposal keeps the edit: only a draft unchanged since it was proposed goes back.
+    #[tokio::test]
+    async fn declining_a_proposal_keeps_the_draft_the_owner_edited_since() {
+        let f = Fixture::new();
+        released(&f, json!(["me"]));
+        f.evaluated(|v| v["approvers"] = json!(["me"]), true);
+        let m = material_in(&f.store, "fin-analyst", &[], None, Vec::new()).unwrap();
+        let (proposal, _) = proposed_from(&f, &m).await;
+        let mut edited = f.store.draft("fin-analyst").unwrap().unwrap();
+        edited.blueprint["instructions"] = json!("Quote every risk's sentence, and its page.");
+        f.store
+            .save_draft("fin-analyst", &edited, "alice", "edited in Configure")
+            .unwrap();
+
+        let declined = decline(&f.store, "fin-analyst", &proposal.id, "alice", None).unwrap();
+        assert!(!declined.declined.unwrap().restored);
+        assert_eq!(f.store.draft("fin-analyst").unwrap(), Some(edited));
+    }
+
+    /// AC-25 and TM-13: even when its blueprint names no approver, a proposal's build is
+    /// released only once the owner signs it off; asking for its release, evaluating it and
+    /// comparing it leave the active release as it was. Its comparison sets its evaluation
+    /// next to the active release's.
+    #[tokio::test]
+    async fn no_path_releases_a_proposal_without_the_owners_sign_off() {
+        let f = Fixture::new();
+        released(&f, json!([]));
+        assert!(
+            release::load(&f.store, "fin-analyst", "1.0.0")
+                .unwrap()
+                .manifest
+                .approvers
+                .is_empty(),
+            "it names no approver"
+        );
+        let failing = f.evaluated(|v| v["approvers"] = json!([]), true);
+        let m = material_in(&f.store, "fin-analyst", &[], None, Vec::new()).unwrap();
+        let (proposal, _) = proposed_from(&f, &m).await;
+        let drafted = f.store.draft("fin-analyst").unwrap().unwrap().blueprint;
+        assert!(
+            from_value(&drafted).unwrap().approvers.is_empty(),
+            "it names no approver"
+        );
+        let pending = compare(&f.store, "fin-analyst", &proposal);
+        assert_eq!(pending.verdict, Verdict::Pending);
+        assert_eq!(pending.active.unwrap().evaluation, failing.id);
+
+        let evaluated = f.evaluated(|v| *v = drafted, false);
+        assert_eq!(Some(&evaluated.build), proposal.build.as_ref());
+        let compared = compare(&f.store, "fin-analyst", &proposal);
+        assert_eq!(compared.verdict, Verdict::Better, "{}", compared.text);
+        assert_eq!(compared.proposal.unwrap().evaluation, evaluated.id);
+        assert!(
+            compared.cases.iter().all(|c| c.change == Change::Improved),
+            "{:?}",
+            compared.cases
+        );
+        assert!(compared.text.starts_with("Better than release 1.0.0"));
+
+        let asked = f.release(&evaluated.id, None).unwrap();
+        assert_eq!(asked.state, ReleaseState::PendingApproval);
+        assert_eq!(asked.manifest.approvers, [release::OWNER]);
+        let version = asked.manifest.version.clone();
+        let state = f.store.state("fin-analyst").unwrap().unwrap();
+        assert_eq!(state.active_version.as_deref(), Some("1.0.0"));
+        let declined = decline(&f.store, "fin-analyst", &proposal.id, "alice", None).unwrap_err();
+        assert_eq!(kind(&declined), Some(crate::factory::RefusalKind::Conflict));
+        assert!(format!("{declined:#}").contains("reject that release"));
+
+        let signed = f.approve(&version);
+        assert_eq!(signed.state, ReleaseState::Released);
+        let state = f.store.state("fin-analyst").unwrap().unwrap();
+        assert_eq!(state.active_version.as_deref(), Some(version.as_str()));
+    }
+
+    /// AC-25: a comparison counts both sides on the model the release runs on, each judged by
+    /// that model's own gate; a cancelled evaluation of the release's build isn't its
+    /// baseline, and a proposal's evaluation that didn't run on that model stays pending.
+    #[tokio::test]
+    async fn a_comparison_counts_the_releases_model_by_its_gate_and_no_cancelled_baseline() {
+        let f = Fixture::new();
+        released(&f, json!(["me"]));
+        let route = release::load(&f.store, "fin-analyst", "1.0.0")
+            .unwrap()
+            .manifest
+            .model
+            .chosen;
+        let failing = f.evaluated(|v| v["approvers"] = json!(["me"]), true);
+        let m = material_in(&f.store, "fin-analyst", &[], None, Vec::new()).unwrap();
+        let (proposal, _) = proposed_from(&f, &m).await;
+        let mut cancelled = f.evaluated(|v| v["approvers"] = json!(["me"]), true);
+        cancelled.state = EvalState::Cancelled;
+        f.store.save_evaluation(&cancelled).unwrap();
+        let drafted = f.store.draft("fin-analyst").unwrap().unwrap().blueprint;
+        let mut evaluated = f.evaluated(|v| *v = drafted, false);
+
+        let compared = compare(&f.store, "fin-analyst", &proposal);
+        assert_eq!(compared.active.unwrap().evaluation, failing.id);
+
+        // Only the counted candidate's gate says whether it passed.
+        let at = evaluated
+            .candidates
+            .iter()
+            .position(|c| c == &route)
+            .unwrap();
+        for (i, r) in evaluated.results.iter_mut().enumerate() {
+            r.gate.passed = i != at;
+        }
+        f.store.save_evaluation(&evaluated).unwrap();
+        let compared = compare(&f.store, "fin-analyst", &proposal);
+        assert!(!compared.proposal.unwrap().gate, "{}", compared.text);
+
+        // Not run on the release's model, it isn't compared on another.
+        evaluated.candidates[at].model = Some("elsewhere".into());
+        evaluated.results[at].candidate.model = Some("elsewhere".into());
+        f.store.save_evaluation(&evaluated).unwrap();
+        let compared = compare(&f.store, "fin-analyst", &proposal);
+        assert_eq!(compared.verdict, Verdict::Pending);
+        assert!(compared.proposal.is_none());
+        assert!(compared.text.contains("didn't run on"), "{}", compared.text);
+    }
+
+    /// AC-25: a proposal from an observed failed task carries its references and counts
+    /// only: the task's prompt, error, origin, requester and account, and any secret, reach
+    /// neither the model nor the proposal; the regression case the observation drafts is
+    /// asked for, and is listed as unwritten when the model doesn't write it.
+    #[tokio::test]
+    async fn a_proposal_from_an_observed_failure_carries_no_task_content() {
+        use crate::audit::{AuditEntry, Outcome};
+        use crate::factory::store::{DeployState, DeploymentRecord};
+
+        let home = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(home.path(), "alice").unwrap();
+        let mut worker = Profile::open_in(home.path(), "fin-worker").unwrap();
+        worker.config.owner = Some("alice".into());
+        worker.save().unwrap();
+        let f = Fixture::in_store(FactoryStore::of(&owner));
+        released(&f, json!(["me"]));
+        f.store
+            .update_state("fin-analyst", |s| {
+                s.deployments.push(DeploymentRecord {
+                    worker: "fin-worker".into(),
+                    version: "1.0.0".into(),
+                    state: DeployState::Running,
+                    previous_version: None,
+                    canary: None,
+                    folders: Vec::new(),
+                    budgets: Default::default(),
+                    note: None,
+                    at: now(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let token = format!("ghp_{}", "c3D4".repeat(9));
+        let task = LlmTask::new(Provider::Copilot, "secret prompt: pay Jane Doe 9000");
+        let mut e = AuditEntry::new(
+            "jane-doe",
+            &iroh::SecretKey::generate().public(),
+            9_001,
+            &task,
+            Some(crate::llm::Access::ReadOnly),
+            &Ok(String::new()),
+            std::time::SystemTime::now(),
+        );
+        e.outcome = Outcome::Failed;
+        e.agent = Some("fin-analyst@1.0.0".into());
+        e.ts_ms = chrono::Utc::now().timestamp_millis() as u64 - 3_600_000;
+        e.duration_ms = 42_000;
+        e.attempts = Some(2);
+        e.checks = Some(CheckTally {
+            passed: 1,
+            total: 2,
+        });
+        e.model = Some("gpt-6-sol<script>".into());
+        e.error = Some(format!("token {token} was refused"));
+        e.origin = Some("step pay the payroll of Jane Doe".into());
+        e.account = Some("jane@contoso.com".into());
+        AuditLog::new(worker.audit_path()).record(&e);
+        let shown = observe::set(&owner, "fin-analyst", true, false, None, "alice")
+            .unwrap()
+            .estimate;
+        observe::set(&owner, "fin-analyst", true, true, shown.as_ref(), "alice").unwrap();
+        let observed = observe::scan(&owner, "fin-analyst").unwrap();
+        assert_eq!(observed.len(), 1);
+        let id = observed[0].id.clone();
+
+        let note = format!("Quote the risk; the key {token} must never show");
+        let m = material(
+            &owner,
+            "fin-analyst",
+            &[],
+            Some(&note),
+            std::slice::from_ref(&id),
+        )
+        .unwrap();
+        assert_eq!((m.tasks.len(), m.observations.len()), (1, 1));
+        let (proposal, asked) = proposed_from(&f, &m).await;
+        let regression = format!("{id}{REGRESSION}");
+        assert!(
+            asked.contains(&format!("Write regression case {regression}")),
+            "{asked}"
+        );
+        assert_eq!(proposal.observations, [id]);
+        assert_eq!(proposal.unwritten, [regression], "the owner writes it");
+        assert_eq!(proposal.tasks[0].model.as_deref(), Some("gpt-6-solscript"));
+        assert!(
+            proposal
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("[REDACTED:github-token]")
+        );
+        let kept = std::fs::read_to_string(
+            proposals_dir(&f.store, "fin-analyst").join(format!("{}.json", proposal.id)),
+        )
+        .unwrap();
+        for text in [&kept, &serde_json::to_string(&proposal).unwrap(), &asked] {
+            for secret in [
+                "secret prompt",
+                "Jane Doe",
+                "jane-doe",
+                "payroll",
+                "contoso",
+                "<script>",
+                token.as_str(),
+            ] {
+                assert!(!text.contains(secret), "{secret} in {text}");
+            }
+        }
     }
 
     #[test]

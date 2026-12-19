@@ -261,6 +261,7 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         ("PUT", "/api/factory/agents/ask/budgets"),
         ("PUT", "/api/factory/agents/ask/watch"),
         ("POST", "/api/factory/agents/ask/improvements"),
+        ("POST", "/api/factory/agents/ask/proposals/pr-1/decline"),
         ("PUT", "/api/factory/agents/ask/publication"),
         ("GET", "/api/factory/catalog"),
         ("POST", "/api/factory/imports"),
@@ -872,6 +873,64 @@ async fn owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_
         "only a release changes what runs"
     );
     assert_eq!(shown["proposals"][0]["id"], proposed["proposal"]["id"]);
+    assert_eq!(
+        shown["proposals"][0]["comparison"]["verdict"], "pending",
+        "{shown}"
+    );
+
+    // AC-25: the owner declines it: the draft it replaced is back, and what runs is as it was.
+    let decline = "/api/factory/agents/{name}/proposals/{id}/decline";
+    let id = proposed["proposal"]["id"].as_str().unwrap().to_owned();
+    let declined = ui
+        .call(
+            "POST",
+            &format!("/api/factory/agents/ask/proposals/{id}/decline"),
+            decline,
+            json!({ "note": "Not this way" }),
+            200,
+        )
+        .await;
+    assert_eq!(declined["declined"]["restored"], true, "{declined}");
+    assert_eq!(declined["declined"]["note"], "Not this way");
+    assert_ne!(
+        FactoryStore::of(&boss)
+            .draft("ask")
+            .unwrap()
+            .unwrap()
+            .blueprint["instructions"],
+        "Research it, and cite every source with its link.",
+        "the draft it replaced is back"
+    );
+    ui.call(
+        "POST",
+        &format!("/api/factory/agents/ask/proposals/{id}/decline"),
+        decline,
+        json!({}),
+        409,
+    )
+    .await;
+    ui.call(
+        "POST",
+        "/api/factory/agents/ask/proposals/pr-19990101-000000/decline",
+        decline,
+        json!({}),
+        404,
+    )
+    .await;
+    let shown = ui
+        .call(
+            "GET",
+            "/api/factory/agents/ask",
+            agent_view,
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(
+        shown["active_version"], "1.0.0",
+        "declining changes nothing that runs"
+    );
+    assert!(shown["proposals"][0]["declined"].is_object(), "{shown}");
 
     // AC-26: published to a peer on the allowlist, released versions only.
     let publication = "/api/factory/agents/{name}/publication";
