@@ -327,7 +327,7 @@ pub(crate) fn newest<T: Line>(
 #[serde(rename_all = "kebab-case", tag = "at", content = "error")]
 pub enum Stopped {
     /// The chat has no messages before those read: a read of those before them came back
-    /// empty (see [`read_before`]).
+    /// empty, without a next link (see [`read_before`]).
     #[serde(rename = "no-earlier-messages")]
     Start,
     /// It read [`MAX_PAGES`] pages.
@@ -588,12 +588,14 @@ pub fn before_url(chat: &str, at: i64) -> Option<String> {
 /// Reads the messages of the chat `chat` sent before `at`, in milliseconds since the Unix
 /// epoch, back from it, through `work` for `call`, at most `reads` `fetch` calls: each read
 /// asks for those sent before the oldest read so far (see [`before_url`]), or follows the
-/// page's `@odata.nextLink` when it has one. Each page's items sent before the oldest read
-/// so far go to `page`, newest first, which says whether the caller has enough. It doesn't
-/// trust the filter: an item not sent before them is dropped, and a page of only such items
-/// stops the read, as Work IQ couldn't page further back ([`Stopped::NoPaging`]). Only an
-/// empty page is the start of the chat ([`Stopped::Start`]): a short page, or one without a
-/// next link, proves nothing, since Work IQ was seen giving 20 messages for `$top=50`.
+/// page's `@odata.nextLink` when it has one, with the same bound as the read it continues, so
+/// messages sent at the very millisecond of a page's oldest aren't lost. Each page's items
+/// sent before the bound of its read go to `page`, newest first, which says whether the caller
+/// has enough. It doesn't trust the filter: an item not sent before it is dropped, and a page
+/// of only such items stops the read, as Work IQ couldn't page further back
+/// ([`Stopped::NoPaging`]). Only an empty page without a next link is the start of the chat
+/// ([`Stopped::Start`]): a short page, or one without a next link, proves nothing, since Work
+/// IQ was seen giving 20 messages for `$top=50`.
 pub async fn read_before(
     work: &dyn WorkContext,
     call: &CallContext,
@@ -620,6 +622,16 @@ pub async fn read_before(
         let Ok(items) = values(&listed) else {
             break Some(Stopped::Unreadable(unreadable("the earlier messages")));
         };
+        let next = chats::next_link(&listed, &url);
+        if items.is_empty() {
+            match next {
+                Some(next) => {
+                    url = next;
+                    continue;
+                }
+                None => break Some(Stopped::Start),
+            }
+        }
         let older = match sent_before(items, bound) {
             Ok(older) => older,
             Err(stopped) => break Some(stopped),
@@ -631,10 +643,15 @@ pub async fn read_before(
         if page(&older) {
             break None;
         }
-        bound = oldest;
-        url = match chats::next_link(&listed, &url).or_else(|| before_url(chat, bound)) {
+        url = match next {
             Some(next) => next,
-            None => break Some(Stopped::NoPaging),
+            None => {
+                bound = oldest;
+                match before_url(chat, bound) {
+                    Some(next) => next,
+                    None => break Some(Stopped::NoPaging),
+                }
+            }
         };
     };
     back.stopped = stopped;
@@ -2521,6 +2538,73 @@ mod tests {
             .collect();
         assert_eq!(texts, nearest);
         assert_eq!(context.reading.and_then(|reading| reading.stopped), None);
+    }
+
+    #[tokio::test]
+    async fn a_next_link_keeps_its_reads_bound_so_messages_sent_at_a_pages_oldest_are_kept() {
+        // The continuation holds seven messages sent at the very millisecond of the first
+        // page's oldest: they are before the question, so they count.
+        let next = format!("{}&$skiptoken=2", from_question());
+        let tied: Vec<Value> = (1..=7)
+            .map(|n| teams(&format!("tied{n}"), "Megan", -8, &format!("tied {n}")))
+            .collect();
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(minutes("after", 10, 10), None)),
+                (from_question(), linked(minutes("before", -1, 8), &next)),
+                (next.clone(), page(tied, None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(
+            work.calls(),
+            [vec![first_page()], vec![from_question()], vec![next]]
+        );
+        let before = context
+            .thread
+            .iter()
+            .filter(|m| m.when == When::Before)
+            .count();
+        assert_eq!(before, MAX_BEFORE);
+        assert_eq!(context.reading.and_then(|reading| reading.stopped), None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_read_with_a_next_link_follows_it_rather_than_ending_the_chat() {
+        let next = format!("{}&$skiptoken=2", before_path(-5));
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(minutes("after", 3, 3), None)),
+                (from_question(), page(minutes("before", -1, 5), None)),
+                (before_path(-5), linked(Vec::new(), &next)),
+                (next.clone(), page(minutes("before", -6, 3), None)),
+                (before_path(-8), page(Vec::new(), None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(
+            work.calls(),
+            [
+                vec![first_page()],
+                vec![from_question()],
+                vec![before_path(-5)],
+                vec![next],
+                vec![before_path(-8)]
+            ]
+        );
+        assert_eq!(
+            context.sources[0].label,
+            "This thread: 8 messages before the question, 3 after it (no earlier messages in the \
+             chat)"
+        );
     }
 
     #[tokio::test]

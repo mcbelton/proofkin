@@ -2968,8 +2968,10 @@ is:
   ([#3178](https://github.com/mcbelton/proofkin/issues/3178)):
   `$filter=createdDateTime lt <just after the question's time>`, so the first read gives the
   question too and shows the filter reached it, newest first, 50 at most, one more read
-  each, for at most 5 reads in all. It follows that read's `@odata.nextLink` when it has one;
-  otherwise it reads again before the oldest message read. It drops any message such a read
+  each, for at most 5 reads in all. It follows that read's `@odata.nextLink` when it has one,
+  even from an empty page, keeping the read's filter, so messages sent at the very millisecond
+  of a page's oldest aren't lost; otherwise it reads again before the oldest message read. It
+  drops any message such a read
   gives that isn't older than the question, and stops once it has found 15 messages with text
   before the question or the 8,000 characters leave out some of those before it (while each one
   before it is kept, an earlier one would take the room of one after it). An Ask reply card
