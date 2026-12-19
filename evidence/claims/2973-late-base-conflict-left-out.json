@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "PR-LATE-BASE-RESOLUTION-UNVERIFIED-LEFT-OUT-2973",
+      "area": "pull-requests",
+      "claim": "When a review round's model resolves a base that conflicts right before its push, but its resolution fails one of the step's checks or also changes a file outside the conflicts, the round pushes its review fix without the base, its comment names the failed check or the other file and says the conflict round merges the base next, and the step's conflict round then does.",
+      "tests": [
+        "pull_updates::a_base_conflict_resolution_that_fails_a_check_is_left_out_and_the_conflict_round_follows",
+        "pull_updates::a_base_conflict_resolution_that_changes_another_file_is_left_out"
+      ]
+    },
+    {
+      "id": "PR-LESSONS-REPAIR-LEAVES-CONFLICTING-BASE-2973",
+      "area": "pull-requests",
+      "claim": "When the base of the boss's lessons pull request conflicts right before a lessons repair round's push, the round's model doesn't resolve it: the round pushes its checked lessons repair without the base, and its comment says a lessons repair leaves its base to the boss.",
+      "tests": [
+        "pull_reviews::a_lessons_repair_leaves_a_base_that_conflicts_at_push_to_the_boss"
+      ]
+    }
+  ]
+}

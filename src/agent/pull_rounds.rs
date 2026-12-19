@@ -389,6 +389,51 @@ impl std::fmt::Display for OutsideConflicts {
 
 impl std::error::Error for OutsideConflicts {}
 
+/// The future `make` makes, made and kept on the heap. In a debug build, a future made in an
+/// async function itself takes its whole size in that function's stack frame, which is on the
+/// stack whenever the function is polled: a round's merge before its push, deep in the round,
+/// would overflow a test thread's stack resolving its conflicts (#1532, #2973).
+fn on_heap<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
+/// Git's merge of `fetched`, the base's fetched commit, into `wt`'s head, with the claims both
+/// sides only added moved to a file of their own, named for the step's `original` commit and
+/// pull request `number` ([`Worktree::settle_claims`]): none when the head has it already. A
+/// conflict round merges so, and a round whose base conflicts right before its push (#2973).
+async fn merge_settling_claims(
+    wt: &Worktree,
+    fetched: &str,
+    original: &str,
+    number: u64,
+) -> Result<Option<(PendingMerge, Option<crate::pulls::claims::MovedClaims>)>> {
+    let Some(mut merge) = wt.merge_base(fetched).await? else {
+        return Ok(None);
+    };
+    let message = wt.commit_message(original).await.unwrap_or_default();
+    let stem = crate::pulls::claims::file_stem(&message, number);
+    let moved = wt.settle_claims(&mut merge, fetched, &stem).await?;
+    Ok(Some((merge, moved)))
+}
+
+/// The tree of `merge`, Git's merge with no conflicts left for the model (none, or only those
+/// [`Worktree::settle_claims`] settled), staged in `wt`: an error when it adds conflict markers
+/// or changes files other than the conflicts ([`OutsideConflicts`]).
+async fn settled_tree(wt: &Worktree, merge: &PendingMerge) -> Result<String> {
+    let (markers, outside) = wt.stage_resolution(merge).await?;
+    if !markers.is_empty() {
+        bail!("the merge adds conflict markers");
+    }
+    if !outside.is_empty() {
+        return Err(OutsideConflicts {
+            resolution: false,
+            files: outside,
+        }
+        .into());
+    }
+    wt.resolution_tree().await
+}
+
 /// Why a conflict round left its conflicts to a person, as a sentence, redacted and cut, and
 /// whether another round can help: it can when the model failed or the machine stopped it.
 fn conflict_round_why(error: &anyhow::Error, model_failed: bool) -> (String, bool) {
@@ -1863,7 +1908,7 @@ impl Inner {
                 let late = Box::pin(self.merge_base_before_push(
                     id,
                     task_id,
-                    Some(opened),
+                    Some((opened, original)),
                     kept.access,
                     &active,
                     &mut wt,
@@ -2266,12 +2311,11 @@ impl Inner {
             wt.commit_as_owner(self.commit_author.as_deref(), &share.name)
                 .await;
             let _workspace = self.workspaces.worktree(&wt.path, statuses.leftovers);
-            let Some(mut merge) = wt.merge_base(&fetched).await? else {
+            let Some((merge, moved)) =
+                merge_settling_claims(&wt, &fetched, original, opened.number).await?
+            else {
                 return Ok(None);
             };
-            let message = wt.commit_message(original).await.unwrap_or_default();
-            let stem = crate::pulls::claims::file_stem(&message, opened.number);
-            let moved = wt.settle_claims(&mut merge, &fetched, &stem).await?;
             let moved_note = moved.as_ref().map(|moved| moved.summary(base));
             files = conflicts_named(&merge.conflicts);
             let subject = format!("Merge {base} into {branch}");
@@ -2284,18 +2328,7 @@ impl Inner {
             // conflicts (#1208).
             let mut merge_message = subject.clone();
             let (tree, note, finished, unverified) = if merge.conflicts.is_empty() {
-                let (markers, outside) = wt.stage_resolution(&merge).await?;
-                if !markers.is_empty() {
-                    bail!("the merge adds conflict markers");
-                }
-                if !outside.is_empty() {
-                    return Err(OutsideConflicts {
-                        resolution: false,
-                        files: outside,
-                    }
-                    .into());
-                }
-                let tree = wt.resolution_tree().await?;
+                let tree = settled_tree(&wt, &merge).await?;
                 // The merge queue merges what CI tests next: check that it still builds.
                 // Boxed, as the round's other large futures are: they share one stack in tests.
                 let checked = if requested {
@@ -2499,7 +2532,7 @@ impl Inner {
             let late = Box::pin(self.merge_base_before_push(
                 id,
                 task_id,
-                Some(opened),
+                Some((opened, original)),
                 access,
                 &active,
                 &mut wt,
@@ -2862,18 +2895,22 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// round, or the step opening the pull request, is about to push, in `wt` (#2804): CI
     /// then builds what the merge queue merges. A clean merge runs the step's own verify
     /// checks, as an update round's does (#2849): one that fails at the base on this worker
-    /// too is reported, not fixed. The push leaves the base out when the merge conflicts (the
-    /// step's conflict round merges it next), when a check fails because of it or changes the
-    /// merge's files, when CI failed on the base's latest commit, or when it can't be fetched
-    /// or merged; the round's report says so. The merge an earlier try made on `on`
-    /// (`earlier`) goes on while the base is still at the commit it merged. A machine stop
-    /// stops the try.
+    /// too is reported, not fixed. A round (`opened`: its pull request and the step's original
+    /// commit) resolves a merge that conflicts before its push, as its conflict round would
+    /// ([`Self::resolve_base_before_push`], #2973), so it pushes once. The push leaves the base
+    /// out when the merge conflicts in the step opening the pull request, or a round can't
+    /// resolve it (the step's conflict round merges it next), or in a lessons repair's round,
+    /// which leaves its base to the boss (#2816), when a check fails because of it
+    /// or changes the merge's files, when CI failed on the base's latest commit, or when it
+    /// can't be fetched or merged; the round's report says so. The merge an earlier try made
+    /// on `on` (`earlier`) goes on while the base is still at the commit it merged. A machine
+    /// stop of a clean merge's checks stops the try.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn merge_base_before_push(
         &self,
         id: &EndpointId,
         task_id: u64,
-        opened: Option<&Opened>,
+        opened: Option<(&Opened, &str)>,
         access: Access,
         share: &Share,
         wt: &mut Worktree,
@@ -2915,16 +2952,31 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let mut slot = None;
         let (merged, short) = loop {
             let short: String = fetched.chars().take(7).collect();
+            // A round's merge that conflicts: the files, for its model to resolve once the
+            // base's CI is known.
             let merged = match wt.merge_base_into(on, &fetched, &subject).await {
                 Ok(BaseMerge::Has) => return Ok(LateMerge::default()),
-                Ok(BaseMerge::Merged(merged)) => merged,
-                Ok(BaseMerge::Conflicts(files)) => {
-                    return Ok(left_out(format!(
-                        "{base} moved on to `{short}`, and merging it conflicts in {}: the push \
-                         leaves it out, and the step's conflict round merges it next.",
-                        conflicts_named(&files)
-                    )));
-                }
+                Ok(BaseMerge::Merged(merged)) => Ok(merged),
+                Ok(BaseMerge::Conflicts(files)) => match opened {
+                    // A lessons repair's rules check only its round's change: it leaves its
+                    // base to the boss (#2816), and its model never resolves the base.
+                    Some(_) if self.lessons_repair(id, task_id).is_some() => {
+                        return Ok(left_out(format!(
+                            "{base} moved on to `{short}`, and merging it conflicts in {}: a \
+                             lessons repair leaves its base to the boss, so the push leaves it \
+                             out.",
+                            conflicts_named(&files)
+                        )));
+                    }
+                    Some(opened) => Err((opened, files)),
+                    None => {
+                        return Ok(left_out(format!(
+                            "{base} moved on to `{short}`, and merging it conflicts in {}: the \
+                             push leaves it out, and the step's conflict round merges it next.",
+                            conflicts_named(&files)
+                        )));
+                    }
+                },
                 Err(error) => {
                     let _ = wt.reset_to(on).await;
                     return Ok(left_out(format!(
@@ -2966,9 +3018,31 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             break (merged, short);
         };
+        let merged = match merged {
+            Ok(merged) => merged,
+            Err((opened, files)) => {
+                let (fetched, files) = (fetched.as_str(), files.as_slice());
+                return on_heap(move || {
+                    self.resolve_base_before_push(
+                        id,
+                        task_id,
+                        opened,
+                        access,
+                        share,
+                        wt,
+                        signed,
+                        (base, fetched),
+                        on,
+                        files,
+                        timeout,
+                    )
+                })
+                .await;
+            }
+        };
         let checking = format!("merging {base} at `{short}` before the push: checking the merge");
         match opened {
-            Some(opened) => self.pull_progress(id, task_id, opened, &checking),
+            Some((opened, _)) => self.pull_progress(id, task_id, opened, &checking),
             None => self.send_progress(id, task_id, Progress::new(Phase::PullRequest, checking)),
         }
         // Its failures aren't the round's own: a merge they stop is left out.
@@ -3016,6 +3090,171 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             commit: Some(merged),
             note: Some(note),
             base: Some(fetched),
+        })
+    }
+
+    /// Resolves the conflicts in `files` of merging `fetched`, the latest commit of `base`,
+    /// into `on`, the commit a round of pull request `opened` is about to push (#2973), as the
+    /// step's conflict round resolves them ([`Self::update_pull_branch`]): claims both sides only
+    /// added move to a file of their own, named for the step's `original` commit, and the
+    /// round's model resolves the rest, with a conflict round's scope rules and checks. A merge
+    /// that moving the claims settles runs the step's own checks, as a clean merge before the
+    /// push does. The round then pushes the merge, once, as part of the same round. The push
+    /// leaves the base out, and says why, when the model can't resolve them or may not change
+    /// their files, or when the checks fail or change files, or the resolution changes other
+    /// files: the step's conflict round merges it next. The worktree is at `on` then.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_base_before_push(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        (opened, original): (&Opened, &str),
+        access: Access,
+        share: &Share,
+        wt: &mut Worktree,
+        signed: &Evidence,
+        (base, fetched): (&str, &str),
+        on: &str,
+        files: &[String],
+        timeout: Duration,
+    ) -> Result<LateMerge> {
+        let short: String = fetched.chars().take(7).collect();
+        let named = conflicts_named(files);
+        let left_out = |why: &str| LateMerge {
+            commit: None,
+            note: Some(format!(
+                "{base} moved on to `{short}`, and merging it conflicts in {named}. {why} The \
+                 push leaves it out, and the step's conflict round merges it next."
+            )),
+            base: None,
+        };
+        self.pull_progress(
+            id,
+            task_id,
+            opened,
+            &format!("merging {base} at `{short}` before the push: resolving conflicts in {named}"),
+        );
+        // The round merges its base now (#1943), unless it is the conflict round, which does
+        // already.
+        let asks = self
+            .pull_asks(id, task_id)
+            .filter(|asks| !asks.merging.load(std::sync::atomic::Ordering::SeqCst));
+        let _merging = MergingRound::start(asks);
+        let round = format!("merge of {base} at `{short}` before the push");
+        let subject = format!("Merge {base} into {}", wt.branch);
+        // Its failures aren't the round's own: a resolution they stop is left out.
+        let mut scratch = RetryRound::default();
+        let failed = |checks: &[CheckResult]| {
+            let failed: Vec<String> = checks
+                .iter()
+                .filter(|check| !check.passed)
+                .map(|check| check.name.clone())
+                .collect();
+            conflicts_named(&failed)
+        };
+        let resolved = async {
+            wt.reset_to(on).await?;
+            let (merge, moved) = merge_settling_claims(wt, fetched, original, opened.number)
+                .await?
+                .context("Git found nothing to merge")?;
+            let moved = moved.map(|moved| moved.summary(base));
+            let (tree, message, done) = if merge.conflicts.is_empty() {
+                let tree = settled_tree(wt, &merge).await?;
+                // Settled without a model, it is a clean merge: the step's own checks check
+                // it, as they check one before the push.
+                let held: &Worktree = wt;
+                let retry = &mut scratch;
+                let checked = on_heap(move || {
+                    self.check_clean_merge(
+                        id, task_id, access, share, held, signed, fetched, retry, timeout,
+                    )
+                })
+                .await?;
+                if !checked.changed.is_empty() {
+                    return Ok(Err(format!(
+                        "With them settled, the checks changed {}, so what they checked isn't \
+                         the merge.",
+                        conflicts_named(&checked.changed)
+                    )));
+                }
+                if let Some(unverified) = checked.unverified {
+                    return Ok(Err(format!(
+                        "With them settled, {} failed on this worker.",
+                        failed(&unverified.checks)
+                    )));
+                }
+                let mut done = format!("after settling its conflicts in {named}.");
+                for words in [checked.ran, checked.left].into_iter().flatten() {
+                    done += &format!(" {words}");
+                }
+                (tree, subject, done)
+            } else {
+                let conflicts = PullTask::Conflicts(&merge);
+                let held: &Worktree = wt;
+                let round = round.as_str();
+                let retry = &mut scratch;
+                let resolution = on_heap(move || {
+                    self.run_pull_task(
+                        id, task_id, access, share, held, conflicts, round, signed, retry, timeout,
+                        None,
+                    )
+                })
+                .await?;
+                if let Some(unverified) = resolution.unverified {
+                    let why = if unverified.outside.is_empty() {
+                        format!(
+                            "With them resolved, {} failed on this worker.",
+                            failed(&unverified.checks)
+                        )
+                    } else {
+                        format!(
+                            "The model's resolution also changed {}, outside the conflicts.",
+                            conflicts_named(&unverified.outside)
+                        )
+                    };
+                    return Ok(Err(why));
+                }
+                let message = authorship::with_trailers(&subject, &resolution.ai);
+                let done = format!(
+                    "after resolving its conflicts in {named}. {}",
+                    resolution.details
+                );
+                (resolution.tree, message, done)
+            };
+            let commit = wt.commit_merge(&tree, fetched, &message).await?;
+            wt.continue_from(&commit).await?;
+            Ok::<_, anyhow::Error>(Ok((commit, done, moved)))
+        }
+        .await;
+        let (commit, done, moved) = match resolved {
+            Ok(Ok(resolved)) => resolved,
+            Ok(Err(why)) => {
+                wt.reset_to(on).await?;
+                return Ok(left_out(&crate::redact::redact(&why).0));
+            }
+            Err(error) => {
+                wt.reset_to(on).await?;
+                let why = if error.is::<OutsideConflicts>() {
+                    conflict_round_why(&error, false).0
+                } else {
+                    let reason = crate::redact::redact(&format!("{error:#}")).0;
+                    let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
+                    format!(
+                        "This round couldn't resolve them: {}.",
+                        reason.trim_end_matches('.')
+                    )
+                };
+                return Ok(left_out(&why));
+            }
+        };
+        let mut note = format!("Merged {base} at `{short}` right before the push, {done}");
+        if let Some(moved) = moved {
+            note += &format!(" {moved}");
+        }
+        Ok(LateMerge {
+            commit: Some(commit),
+            note: Some(note),
+            base: Some(fetched.to_owned()),
         })
     }
 
@@ -3803,18 +4042,21 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 if let Some(deps) = &deps {
                     // The lockfile update is part of the tree to verify. Other checks
                     // must still leave that tree unchanged.
-                    (results, _) = self
-                        .run_task_checks(
+                    let checked_in: &Path = &ctx.workspace;
+                    let deps = std::slice::from_ref(deps);
+                    (results, _) = on_heap(move || {
+                        self.run_task_checks(
                             id,
                             task_id,
-                            &ctx.workspace,
-                            std::slice::from_ref(deps),
+                            checked_in,
+                            deps,
                             (used, attempts),
                             check_timeout,
                             None,
                             None,
                         )
-                        .await;
+                    })
+                    .await;
                     if results[0].passed {
                         let staged = work.stage(wt, &workspace).await?;
                         let updated = wt.resolution_tree().await?;
@@ -3851,28 +4093,33 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             .is_some_and(|(name, _)| **name == failing_name),
                 );
                 let (first, rest) = checks.split_at(failing_first);
-                let (checked, mut notes) = self
-                    .run_task_checks(
+                let checked_in: &Path = &ctx.workspace;
+                let baseline = compares.then(|| CheckBaseline {
+                    share,
+                    start,
+                    defer_to_ci,
+                    pull_request_ci,
+                    timeouts_to_ci: false,
+                    comparisons: &mut retry.check_comparisons,
+                    caused: caused.clone(),
+                    limit_from_history: is_ci,
+                    message: None,
+                });
+                // On the heap: a round that resolves a base's conflicts before its push runs
+                // this a few rounds deep, on one stack in tests (#2973).
+                let (checked, mut notes) = on_heap(move || {
+                    self.run_task_checks(
                         id,
                         task_id,
-                        &ctx.workspace,
+                        checked_in,
                         first,
                         (used, attempts),
                         check_timeout,
                         None,
-                        compares.then(|| CheckBaseline {
-                            share,
-                            start,
-                            defer_to_ci,
-                            pull_request_ci,
-                            timeouts_to_ci: false,
-                            comparisons: &mut retry.check_comparisons,
-                            caused: caused.clone(),
-                            limit_from_history: is_ci,
-                            message: None,
-                        }),
+                        baseline,
                     )
-                    .await;
+                })
+                .await;
                 let failing_failed = checked.iter().any(|r| r.blocks(defer_to_ci));
                 let stopped = checked
                     .iter()
@@ -3884,28 +4131,32 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     .copied()
                     .collect();
                 if !stopped {
-                    let (checked, more) = self
-                        .run_task_checks(
+                    let checked_in: &Path = &ctx.workspace;
+                    let rest = rest.as_slice();
+                    let baseline = compares.then(|| CheckBaseline {
+                        share,
+                        start,
+                        defer_to_ci,
+                        pull_request_ci,
+                        timeouts_to_ci: false,
+                        comparisons: &mut retry.check_comparisons,
+                        caused: caused.clone(),
+                        limit_from_history: is_ci,
+                        message: None,
+                    });
+                    let (checked, more) = on_heap(move || {
+                        self.run_task_checks(
                             id,
                             task_id,
-                            &ctx.workspace,
-                            &rest,
+                            checked_in,
+                            rest,
                             (used, attempts),
                             check_timeout,
                             None,
-                            compares.then(|| CheckBaseline {
-                                share,
-                                start,
-                                defer_to_ci,
-                                pull_request_ci,
-                                timeouts_to_ci: false,
-                                comparisons: &mut retry.check_comparisons,
-                                caused: caused.clone(),
-                                limit_from_history: is_ci,
-                                message: None,
-                            }),
+                            baseline,
                         )
-                        .await;
+                    })
+                    .await;
                     results.extend(checked);
                     notes.extend(more);
                     // A fix of the claims's claims gate, against the tests CI ran (#2246).

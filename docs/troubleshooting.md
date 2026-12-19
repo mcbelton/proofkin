@@ -116,7 +116,7 @@ name or number that changes.
 | `waiting for a person to push a fix: its 4 rounds are used up (review rounds 2, CI fixes 2), and `test` still fails on `abc1234` after the CI fix Try another round started` | The CI fix that **Try another round** started on that head didn't fix it. A head gets one such fix: the card no longer offers **Try another round**, and another **Try another round** on the same head starts none. The folder's agent keeps that record only while it runs: after a restart, **Try another round** can start one more. | Push a fix yourself. Its new head gets its own **Try another round** if its checks fail. |
 | `conflict update with main at `abc1234`` | `main` moved on and the pull request conflicts with it. The folder's agent merges `main` into the branch; the progress says `conflict update: merging main at `<commit>` into <branch>`, then `Merging main: resolving conflicts in <files>` while the model resolves them. | Wait, then [check the merge](#check-a-merge-of-main). |
 | `conflicts with main at `abc1234` in <files>: they need resolving by hand` | The merge couldn't be resolved. If its checks failed, a fix commit was tried after it; the message then names the files the fix changed outside the conflicts and the failing checks, where to start. | Resolve it yourself, then **Try again**, or `proofkin pr retry <PR> --profile boss`. |
-| `merging main at `abc1234` before the push: checking the merge` | `main` moved on before the step opened its pull request, or while a review round, CI fix or update round worked. The folder's agent merges it into what it is about to push and checks the merge with the step's own checks (#2804). The comment then says `Merged main at `abc1234` right before the push.`, or why the push left main out: the merge conflicts (the conflict round merges it next), a check failed with it merged (an update round fixes that), CI failed on main's latest commit, or main couldn't be read or merged ([more](pull-request-steps.md)). | Wait. |
+| `merging main at `abc1234` before the push: checking the merge` | `main` moved on before the step opened its pull request, or while a review round, CI fix or update round worked. The folder's agent merges it into what it is about to push and checks the merge with the step's own checks (#2804). The comment then says `Merged main at `abc1234` right before the push.`, or why the push left main out: the merge conflicts and the round couldn't resolve it (the conflict round follows; the step that opens a pull request always leaves it to that round), a check failed with it merged (an update round fixes that), CI failed on main's latest commit, or main couldn't be read or merged ([more](pull-request-steps.md)). | Wait. |
 | `review round 1 of 3: addressing 2 review comments` | Review threads from a worker or reviewer agent are being addressed. | Wait. |
 | `review comments need a person: <why>` | The review round ended on what waiting doesn't mend: GitHub refused its sign-in or a permission, Proofkin couldn't read the review threads, the round declined a person's thread and fixed none (`declined review threads from people are still open`), its model failed or its model's work failed its checks, or the head or threads changed while it worked. Its comment marks its threads as tried, so no later round takes them up by itself. A failure of GitHub's connection first waits for GitHub ([more](#when-github-fails-during-a-round)). | Fix what it names, such as a sign-in (`gh auth login` on the worker) or a declined thread (answer or resolve it on GitHub), then **Try another round** or **Address review comments** on the card. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped, or one of its checks timed out or ran out of disk space or memory. It is tried again after 10 minutes, then after 30. A CI fix's check that runs the whole suite and timed out (`...: check test timed out after 1800s`) is left to the pull request's CI on its next tries, which run the failing tests CI's log names, by name, instead (#2246); another check that timed out runs again. | Wait, or **Try again** now. |
@@ -1015,7 +1015,8 @@ checked, unless the head moved meanwhile (see
 
 ### Each push takes the latest base
 
-Issue [#2804](https://github.com/mcbelton/proofkin/issues/2804). The agent merges the
+Issues [#2804](https://github.com/mcbelton/proofkin/issues/2804) and
+[#2973](https://github.com/mcbelton/proofkin/issues/2973). The agent merges the
 pull request's latest base into its branch right before each push, so a head isn't already
 behind when CI first runs on it and the merge queue needn't update it again. This covers the
 push that opens the pull request, and the push of each review round, CI fix and conflict
@@ -1025,10 +1026,13 @@ update, however long the wait or the round before it took:
   `master` or another), and merges it in if the head lacks any of it. It never rebases and
   never force-pushes, so review threads keep their place and signed commits and proof notes
   stay valid. The commit is `Merge <base> into <branch>`.
-- **A conflicting base waits for the conflict round.** When the base that moved conflicts with
-  what the round is about to push, the push leaves it out and the round's comment says so; the
-  step's conflict round then merges it, with a push of its own. Resolving it in the same round,
-  so each round pushes once, is still to come.
+- **A conflicting base is resolved in the same round.** When the base that moved conflicts with
+  what a review, CI-fix or conflict round is about to push, the round resolves the conflict
+  with its model, under the same scope rules and checks as a conflict round, and pushes once,
+  so CI runs once. If the model can't resolve it, the scope rule refuses it or the checks
+  fail, the push leaves the base out and the round's comment says why; the step's conflict
+  round follows. The step that opens a pull request still leaves a conflicting base to its
+  conflict round, and a lessons repair's round leaves it to the boss.
 - **The merged result is checked.** The step's own `verify=` checks (such as fmt and clippy)
   run on it again. If they fail, or change a tracked file (as a formatter does), the round
   pushes what it had checked, without the base, and says why it didn't take it.

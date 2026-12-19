@@ -25,6 +25,15 @@
       "tests": [
         "pull_updates::a_base_commit_whose_ci_failed_is_not_merged_in_before_the_push"
       ]
+    },
+    {
+      "id": "PR-ROUND-RESOLVES-BASE-CONFLICT-BEFORE-PUSH-2973",
+      "area": "pull-requests",
+      "claim": "When the base a review round merges right before its push conflicts, the round's model resolves the conflict as a conflict round would, and the round pushes one head that contains the base, so CI runs once. When the model can't resolve it, the push leaves the base out, its comment says why, and the step's conflict round merges the base next.",
+      "tests": [
+        "pull_updates::review_round_resolves_a_base_that_conflicts_at_push_and_pushes_once",
+        "pull_updates::a_base_conflict_the_round_cannot_resolve_is_left_out_and_the_conflict_round_follows"
+      ]
     }
   ]
 }
