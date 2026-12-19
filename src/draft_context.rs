@@ -3,12 +3,13 @@
 //!
 //! - **Teams**: the message's chat, or its channel thread (the replies and the thread's first
 //!   message), before and after the message, each marked [`When::Before`] or [`When::After`]
-//!   the question, which is left out. A chat is read around the question (#3043): pages of
-//!   [`PAGE`] messages, newest first, following `@odata.nextLink` back for at most
-//!   [`MAX_PAGES`] pages, keeping up to [`MAX_BEFORE`] messages before it and [`MAX_AFTER`]
-//!   after it, the nearest first, within [`MAX_CHARS`] characters, and saying why it stopped
-//!   early (see [`Stopped`]). A channel thread keeps the newest up to [`MAX_MESSAGES`]
-//!   messages and [`MAX_CHARS`] characters.
+//!   the question, which is left out. A chat is read around the question (#3043, #3178): its
+//!   newest page of [`PAGE`] messages, newest first, then the messages sent before the
+//!   question, read directly with a `createdDateTime` filter (see [`read_before`]), for at
+//!   most [`MAX_PAGES`] reads, keeping up to [`MAX_BEFORE`] messages before it and
+//!   [`MAX_AFTER`] after it, the nearest first, within [`MAX_CHARS`] characters, and saying
+//!   why it stopped early (see [`Stopped`]). A channel thread keeps the newest up to
+//!   [`MAX_MESSAGES`] messages and [`MAX_CHARS`] characters.
 //! - **Mail**: the mail's conversation (`conversationId`), each mail's own new part
 //!   (`uniqueBody`) as text, oldest first, the latest marked: the draft replies to it.
 //! - **The topic**: its knowledge and sources, its Microsoft 365 search sources and its MCP
@@ -51,7 +52,8 @@ const MAX_MAILS: usize = 50;
 pub const MAX_BEFORE: usize = 15;
 /// The most messages after a chat's question a draft gets, the nearest first.
 pub const MAX_AFTER: usize = 5;
-/// The most pages of a chat's messages one read fetches, following `@odata.nextLink` back.
+/// The most reads of a chat's messages one draft makes: its newest page, then those before
+/// the question (see [`read_before`]).
 pub const MAX_PAGES: usize = 5;
 /// The messages of a chat one page asks for (`$top`): the most Microsoft Graph gives.
 pub const PAGE: usize = 50;
@@ -324,7 +326,8 @@ pub(crate) fn newest<T: Line>(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case", tag = "at", content = "error")]
 pub enum Stopped {
-    /// The chat has no messages before those read.
+    /// The chat has no messages before those read: a read of those before them came back
+    /// empty, without a next link (see [`read_before`]).
     #[serde(rename = "no-earlier-messages")]
     Start,
     /// It read [`MAX_PAGES`] pages.
@@ -333,7 +336,9 @@ pub enum Stopped {
     /// The messages it keeps fill [`MAX_CHARS`] characters.
     #[serde(rename = "character-cap")]
     Chars,
-    /// Work IQ's fetch gave a full page without a link to the one before it.
+    /// Work IQ's fetch couldn't read further back: a read of the messages before those read
+    /// gave none sent before them, or the first read back gave none at all, not even the
+    /// question (see [`read_thread`]).
     #[serde(rename = "no-paging")]
     NoPaging,
     /// An earlier page couldn't be read: why.
@@ -487,10 +492,12 @@ pub struct ConversationRead {
 /// The messages of `asked`'s Teams chat or thread, before and after it, through `work` for
 /// `call`; or why they couldn't be read. A channel thread is one `fetch` of its replies and
 /// its first message. A chat is read around the question: its newest page of [`PAGE`]
-/// messages, then the pages before it, one `fetch` each, following `@odata.nextLink` for at
-/// most [`MAX_PAGES`] pages, until it has [`MAX_BEFORE`] messages before the question or
-/// [`MAX_CHARS`] characters leave out some of those before it (see [`enough`]). Only the first
-/// page must be read: when it can't read further back, it keeps what it has and says why.
+/// messages, for those after it, then, unless that is enough (see [`enough`]), the messages
+/// sent before just after the question, read directly (see [`read_before`]), one `fetch` each,
+/// for at most [`MAX_PAGES`] reads in all, until it has [`MAX_BEFORE`] messages before the
+/// question or [`MAX_CHARS`] characters leave out some of those before it. The first of those
+/// reads gives the question too: the chat starts there only once a read reached it. Only the
+/// first page must be read: when it can't read further back, it keeps what it has and says why.
 pub async fn read_thread(
     work: &dyn WorkContext,
     call: &CallContext,
@@ -511,29 +518,32 @@ pub async fn read_thread(
             ..ThreadRead::default()
         });
     }
-    let mut url = urls[0].to_owned();
-    let mut page = listed;
-    let mut pages = 1;
-    let stopped = loop {
-        let items = match values(&page) {
-            Ok(items) => items,
-            Err(_) => break Some(Stopped::Unreadable(unreadable("the messages"))),
-        };
-        collect(asked, items.iter(), &mut seen, &mut found);
-        if enough(&found) {
-            break None;
+    collect(asked, items.iter(), &mut seen, &mut found);
+    // The first read back starts just after the question, so it gives the question itself and
+    // proves the filter reached it. A reply to the whole chat, as Ask's reply cards draft (`at`
+    // is `i64::MAX`), comes after any time a filter can name: it reads back from just after the
+    // newest message read.
+    let from = items
+        .iter()
+        .filter_map(sent)
+        .max()
+        .map_or(asked.at, |newest| asked.at.min(newest))
+        .saturating_add(1);
+    let stopped = if enough(&found) {
+        None
+    } else {
+        let back = read_before(work, call, &asked.chat, from, MAX_PAGES - 1, |older| {
+            collect(asked, older.iter().copied(), &mut seen, &mut found);
+            enough(&found)
+        })
+        .await;
+        match back.stopped {
+            // Each message a read back counts was sent at or before the question. When none
+            // did, no read reached the question, though the first should have given it (or
+            // the newest message): an empty page then isn't the start of the chat.
+            Some(Stopped::Start) if back.older == 0 => Some(Stopped::NoPaging),
+            stopped => stopped,
         }
-        match chats::next_link(&page, &url) {
-            None if items.len() >= PAGE => break Some(Stopped::NoPaging),
-            None => break Some(Stopped::Start),
-            Some(_) if pages >= MAX_PAGES => break Some(Stopped::Pages),
-            Some(next) => url = next,
-        }
-        pages += 1;
-        page = match fetched(work, call, &[url.as_str()], "the messages").await {
-            Ok((page, _)) => page,
-            Err(why) => break Some(Stopped::Unreadable(why)),
-        };
     };
     let found_after = found.iter().filter(|m| m.when == When::After).count();
     let (messages, capped) = around_question(found);
@@ -550,6 +560,126 @@ pub async fn read_thread(
         found_after,
         stopped,
     })
+}
+
+/// How reading back through a chat before a time went (see [`read_before`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Back {
+    /// Why it stopped before the caller had enough, if it did.
+    pub stopped: Option<Stopped>,
+    /// How many `fetch` calls it made.
+    pub reads: usize,
+    /// How many of the items it read were sent before the time asked.
+    pub older: usize,
+}
+
+/// The path of the messages of the chat `chat` sent before `at`, in milliseconds since the
+/// Unix epoch, newest sent first, [`PAGE`] at most: Microsoft Graph filters a chat's messages
+/// by `createdDateTime` only with `lt`, and only ordered by it, newest first.
+pub fn before_url(chat: &str, at: i64) -> Option<String> {
+    let at = chrono::DateTime::from_timestamp_millis(at)?
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    Some(format!(
+        "{}&$filter=createdDateTime%20lt%20{at}&$top={PAGE}",
+        chats::newest_sent(chat)
+    ))
+}
+
+/// Reads the messages of the chat `chat` sent before `at`, in milliseconds since the Unix
+/// epoch, back from it, through `work` for `call`, at most `reads` `fetch` calls: each read
+/// asks for those sent before the oldest read so far (see [`before_url`]), or follows the
+/// page's `@odata.nextLink` when it has one, with the same bound as the read it continues, so
+/// messages sent at the very millisecond of a page's oldest aren't lost. Each page's items
+/// sent before the bound of its read go to `page`, newest first, which says whether the caller
+/// has enough. It doesn't trust the filter: an item not sent before it is dropped, and a page
+/// of only such items stops the read, as Work IQ couldn't page further back
+/// ([`Stopped::NoPaging`]). Only an empty page without a next link is the start of the chat
+/// ([`Stopped::Start`]): a short page, or one without a next link, proves nothing, since Work
+/// IQ was seen giving 20 messages for `$top=50`.
+pub async fn read_before(
+    work: &dyn WorkContext,
+    call: &CallContext,
+    chat: &str,
+    at: i64,
+    reads: usize,
+    mut page: impl FnMut(&[&Value]) -> bool,
+) -> Back {
+    let mut back = Back::default();
+    let mut bound = at;
+    let Some(mut url) = before_url(chat, bound) else {
+        back.stopped = Some(Stopped::NoPaging);
+        return back;
+    };
+    let stopped = loop {
+        if back.reads >= reads {
+            break Some(Stopped::Pages);
+        }
+        back.reads += 1;
+        let listed = match fetched(work, call, &[url.as_str()], "the earlier messages").await {
+            Ok((listed, _)) => listed,
+            Err(why) => break Some(Stopped::Unreadable(why)),
+        };
+        let Ok(items) = values(&listed) else {
+            break Some(Stopped::Unreadable(unreadable("the earlier messages")));
+        };
+        let next = chats::next_link(&listed, &url);
+        if items.is_empty() {
+            match next {
+                Some(next) => {
+                    url = next;
+                    continue;
+                }
+                None => break Some(Stopped::Start),
+            }
+        }
+        let older = match sent_before(items, bound) {
+            Ok(older) => older,
+            Err(stopped) => break Some(stopped),
+        };
+        let Some(oldest) = older.iter().filter_map(|item| sent(item)).min() else {
+            break Some(Stopped::NoPaging);
+        };
+        back.older += older.len();
+        if page(&older) {
+            break None;
+        }
+        url = match next {
+            Some(next) => next,
+            None => {
+                bound = oldest;
+                match before_url(chat, bound) {
+                    Some(next) => next,
+                    None => break Some(Stopped::NoPaging),
+                }
+            }
+        };
+    };
+    back.stopped = stopped;
+    back
+}
+
+/// When the chat message `item` was sent, in milliseconds since the Unix epoch.
+fn sent(item: &Value) -> Option<i64> {
+    time_of(item.get("createdDateTime"))
+}
+
+/// Of `items`, a page of a chat's messages read for those sent before `bound` (see
+/// [`before_url`]), those sent before it, as given; or why reading back stops there. The
+/// filter isn't trusted: an item not sent before `bound` is dropped. Only an empty page is the
+/// start of the chat ([`Stopped::Start`]); a page with none sent before `bound` means Work IQ
+/// couldn't page further back ([`Stopped::NoPaging`]), not that the chat has nothing earlier.
+pub fn sent_before(items: &[Value], bound: i64) -> Result<Vec<&Value>, Stopped> {
+    if items.is_empty() {
+        return Err(Stopped::Start);
+    }
+    let older: Vec<&Value> = items
+        .iter()
+        .filter(|item| sent(item).is_some_and(|sent| sent < bound))
+        .collect();
+    if older.is_empty() {
+        return Err(Stopped::NoPaging);
+    }
+    Ok(older)
 }
 
 /// Adds to `found` each of `items` that is a message with text other than `asked`, once by
@@ -1205,6 +1335,13 @@ impl Context {
             }
             Some(Ok(read)) => {
                 let label = read.label();
+                if let Some(stopped @ (Stopped::NoPaging | Stopped::Unreadable(_))) = &read.stopped
+                {
+                    self.without.push(format!(
+                        "the earlier messages of the chat: {}",
+                        stopped.describe()
+                    ));
+                }
                 self.since = Some(Since::Messages(read.after()));
                 let mut reading = read.reading();
                 let (chosen, out) = chosen(read.messages, choice, |m| m.id.as_deref());
@@ -1580,16 +1717,54 @@ mod tests {
         format!("{}&$skiptoken={n}", first_page())
     }
 
+    /// The read of [`CHAT`]'s messages sent before `minutes` after the question.
+    fn before_path(minutes: i64) -> String {
+        before_url(CHAT, ASKED + minutes * MINUTE).unwrap()
+    }
+
+    /// The first read back through [`CHAT`]: of its messages sent before just after the
+    /// question, so it gives the question too.
+    fn from_question() -> String {
+        before_url(CHAT, ASKED + 1).unwrap()
+    }
+
+    /// Work IQ with all of [`CHAT`]'s `messages`, newest first: the newest page holds them
+    /// all, the read from the question those sent at or before it, and the read before the
+    /// oldest of those comes back empty, as Microsoft Graph's filter gives them.
+    fn whole_chat(messages: Vec<Value>) -> FakeWork {
+        let sent = |m: &Value| time_of(m.get("createdDateTime")).unwrap();
+        let older: Vec<Value> = messages
+            .iter()
+            .filter(|m| sent(m) <= ASKED)
+            .cloned()
+            .collect();
+        let mut pages = BTreeMap::from([(first_page(), page(messages, None))]);
+        if let Some(oldest) = older.iter().map(sent).min() {
+            let path = before_url(CHAT, oldest).unwrap();
+            pages.insert(path, page(Vec::new(), None));
+        }
+        pages.insert(from_question(), page(older, None));
+        FakeWork {
+            pages,
+            ..FakeWork::default()
+        }
+    }
+
     /// Work IQ's answer with a page of `messages`, newest first, linking to the page `next`.
     fn page(messages: Vec<Value>, next: Option<usize>) -> Value {
-        let mut data = json!({ "value": messages });
-        if let Some(next) = next {
-            data["@odata.nextLink"] = json!(format!(
-                "https://graph.microsoft.com/v1.0{}",
-                page_path(next)
-            ));
+        match next {
+            Some(next) => linked(messages, &page_path(next)),
+            None => answer(vec![(200, json!({ "value": messages }))]),
         }
-        answer(vec![(200, data)])
+    }
+
+    /// Work IQ's answer with a page of `messages`, newest first, linking to the path `next`.
+    fn linked(messages: Vec<Value>, next: &str) -> Value {
+        let link = format!("https://graph.microsoft.com/v1.0{next}");
+        answer(vec![(
+            200,
+            json!({ "value": messages, "@odata.nextLink": link }),
+        )])
     }
 
     /// Work IQ's answer to a fetch: each entity's status and data.
@@ -1751,7 +1926,7 @@ mod tests {
             teams("m3", "Alice", 2, "I'll check."),
             teams("m2", "Megan", -1, "Asking for the go-live."),
         ];
-        let work = FakeWork::answering(answer(vec![(200, json!({ "value": messages }))]));
+        let work = whole_chat(messages);
         let asked = Asked::Teams(question());
 
         let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
@@ -1770,7 +1945,14 @@ mod tests {
                 ("Never mind, Dana told me.", When::After),
             ]
         );
-        assert_eq!(work.calls(), [vec![first_page()]]);
+        assert_eq!(
+            work.calls(),
+            [
+                vec![first_page()],
+                vec![from_question()],
+                vec![before_path(-10)]
+            ]
+        );
         assert_eq!(
             context.sources[0].label,
             "This thread: 2 messages before the question, 2 after it (no earlier messages in the \
@@ -1864,13 +2046,14 @@ mod tests {
     }
 
     /// `count` messages from Megan, newest first, the first `from` minutes after the question
-    /// and each one a minute before the one after it (`from` below zero: before it).
+    /// and each one a minute before the one after it (`from` below zero: before it), each
+    /// named by its prefix and minute.
     fn minutes(prefix: &str, from: i64, count: i64) -> Vec<Value> {
         (0..count)
             .map(|n| {
                 let at = from - n;
                 teams(
-                    &format!("{prefix}{n}"),
+                    &format!("{prefix}{at}"),
                     "Megan",
                     at,
                     &format!("{prefix} {at}"),
@@ -1881,8 +2064,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_busy_chat_gives_the_fifteen_messages_before_the_question_and_five_after_it() {
-        // The newest page is the 30 messages after the question; the one before it has the
-        // question and 20 messages before it, and links to more that the read doesn't need.
+        // The newest page is the 30 messages after the question; the read before the question
+        // gives 20 messages before it, and links to more that the draft doesn't need. Work IQ
+        // left the question on it: it isn't sent before itself, so it is dropped.
         let mut second = minutes("before", -1, 20);
         second.insert(
             0,
@@ -1891,7 +2075,7 @@ mod tests {
         let work = FakeWork {
             pages: BTreeMap::from([
                 (first_page(), page(minutes("after", 30, 30), Some(2))),
-                (page_path(2), page(second, Some(3))),
+                (from_question(), page(second, Some(3))),
             ]),
             ..FakeWork::default()
         };
@@ -1899,7 +2083,7 @@ mod tests {
 
         let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
 
-        assert_eq!(work.calls(), [vec![first_page()], vec![page_path(2)]]);
+        assert_eq!(work.calls(), [vec![first_page()], vec![from_question()]]);
         let texts: Vec<&str> = context.thread.iter().map(|m| m.text.as_str()).collect();
         let before: Vec<String> = (1..=15).rev().map(|n| format!("before -{n}")).collect();
         let after: Vec<String> = (1..=5).map(|n| format!("after {n}")).collect();
@@ -1976,10 +2160,12 @@ mod tests {
             "Who approves the payments release?",
         ));
         first.push(teams("b1", "Megan", -1, "before -1"));
+        let mut earlier = vec![teams("b1", "Megan", -1, "before -1")];
+        earlier.extend(minutes("before", -2, 4));
         let work = FakeWork {
             pages: BTreeMap::from([
                 (first_page(), page(first, Some(2))),
-                (page_path(2), page(minutes("before", -2, 4), None)),
+                (from_question(), page(earlier, None)),
             ]),
             ..FakeWork::default()
         };
@@ -1987,7 +2173,7 @@ mod tests {
 
         let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
 
-        assert_eq!(work.calls(), [vec![first_page()], vec![page_path(2)]]);
+        assert_eq!(work.calls(), [vec![first_page()], vec![from_question()]]);
         let before: Vec<&str> = context
             .thread
             .iter()
@@ -2010,16 +2196,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_chat_with_no_earlier_messages_gives_none_before_the_question_and_says_so() {
+        // The question is the chat's first message: the read from it gives only it, and the
+        // read before it comes back empty.
         let messages = vec![
             teams("m1", "Adele", 2, "Hi! Let me know."),
             teams("q1", "Adele", 0, "Who approves the payments release?"),
         ];
-        let work = FakeWork::answering(page(messages, None));
+        let work = whole_chat(messages);
         let asked = Asked::Teams(question());
 
         let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
 
-        assert_eq!(work.calls(), [vec![first_page()]]);
+        assert_eq!(
+            work.calls(),
+            [
+                vec![first_page()],
+                vec![from_question()],
+                vec![before_path(0)]
+            ]
+        );
+        assert!(context.without.is_empty(), "{:?}", context.without);
         let marks: Vec<When> = context.thread.iter().map(|m| m.when).collect();
         assert_eq!(marks, [When::After]);
         assert_eq!(
@@ -2044,14 +2240,17 @@ mod tests {
 
     #[tokio::test]
     async fn reading_back_through_a_chat_stops_at_five_pages_and_says_so() {
-        let mut pages = BTreeMap::new();
-        for n in 1..=MAX_PAGES + 1 {
-            let path = if n == 1 { first_page() } else { page_path(n) };
-            let from = i64::try_from(1_000 - n * 10).unwrap();
-            pages.insert(
-                path,
-                page(minutes(&format!("p{n}-"), from, 10), Some(n + 1)),
-            );
+        // Each read before the question gives two messages, and no link: the next one asks
+        // for those before the oldest of them, until the draft has read five times.
+        let mut pages = BTreeMap::from([(first_page(), page(minutes("after", 10, 10), None))]);
+        for n in 0..MAX_PAGES {
+            let from = -2 * i64::try_from(n).unwrap();
+            let path = if n == 0 {
+                from_question()
+            } else {
+                before_path(from)
+            };
+            pages.insert(path, page(minutes(&format!("p{n}-"), from - 1, 2), None));
         }
         let work = FakeWork {
             pages,
@@ -2063,13 +2262,17 @@ mod tests {
 
         let calls = work.calls();
         assert_eq!(calls.len(), MAX_PAGES, "{calls:?}");
-        assert_eq!(calls[4], [page_path(5)]);
-        assert_eq!(context.thread.len(), MAX_AFTER);
-        assert!(context.thread.iter().all(|m| m.when == When::After));
-        assert_eq!(context.since, Some(Since::Messages(50)));
+        assert_eq!(calls[4], [before_path(-6)]);
+        let before = context
+            .thread
+            .iter()
+            .filter(|m| m.when == When::Before)
+            .count();
+        assert_eq!((before, context.thread.len() - before), (8, MAX_AFTER));
+        assert_eq!(context.since, Some(Since::Messages(10)));
         assert_eq!(
             context.sources[0].label,
-            "This thread: no messages before the question, 5 after it (stopped at 5 pages)"
+            "This thread: 8 messages before the question, 5 after it (stopped at 5 pages)"
         );
         assert_eq!(
             context.reading.and_then(|reading| reading.stopped),
@@ -2078,8 +2281,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fetch_that_cannot_page_back_gives_one_page_of_fifty_and_the_draft_goes_on() {
-        // A full page and no link to the one before it: Work IQ's fetch pages no further.
+    async fn a_fetch_that_ignores_the_filter_keeps_the_newest_page_and_drafts_without_the_earlier()
+    {
+        // A full page and no link to the one before it; and Work IQ answers each read before
+        // the question with that same page: it pages no further back.
         let mut messages = minutes("after", 45, 45);
         messages.push(teams(
             "q1",
@@ -2094,9 +2299,27 @@ mod tests {
 
         let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
 
-        assert_eq!(work.calls(), [vec![first_page()]]);
+        assert_eq!(
+            work.calls(),
+            [
+                vec![first_page()],
+                vec![from_question()],
+                vec![before_path(-4)]
+            ]
+        );
         assert!(context.is_on(THREAD));
-        assert!(context.without.is_empty(), "{:?}", context.without);
+        assert_eq!(
+            context.without,
+            ["the earlier messages of the chat: Work IQ couldn't page further back"]
+        );
+        assert!(
+            context.used().contains(
+                "Drafted without the earlier messages of the chat: Work IQ couldn't page \
+                 further back"
+            ),
+            "{}",
+            context.used()
+        );
         let texts: Vec<&str> = context.thread.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -2122,6 +2345,335 @@ mod tests {
             Some(Stopped::NoPaging)
         );
         assert!(context.prompt().contains("[before] Megan: before -1"));
+    }
+
+    #[tokio::test]
+    async fn an_old_question_without_a_next_link_gets_the_messages_just_before_it() {
+        // The newest page is 20 messages long after the question, without the question or a
+        // next link; the read before the question gives fewer than it asked for, one of them
+        // newer than the question, as if Work IQ half ignored the filter.
+        let mut earlier = vec![teams("late", "Megan", 60, "a later message")];
+        earlier.extend(minutes("before", -1, 20));
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(minutes("after", 120, 20), None)),
+                (from_question(), page(earlier, None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(work.calls(), [vec![first_page()], vec![from_question()]]);
+        assert!(from_question().contains(
+            "$orderby=createdDateTime%20desc&$filter=createdDateTime%20lt%20\
+             2026-12-15T10:00:00.001Z&$top=50"
+        ));
+        let before: Vec<&Message> = context
+            .thread
+            .iter()
+            .filter(|m| m.when == When::Before)
+            .collect();
+        let texts: Vec<&str> = before.iter().map(|m| m.text.as_str()).collect();
+        let nearest: Vec<String> = (1..=MAX_BEFORE)
+            .rev()
+            .map(|n| format!("before -{n}"))
+            .collect();
+        assert_eq!(texts, nearest, "the nearest before it, oldest first");
+        assert!(before.iter().all(|m| m.at < ASKED));
+        assert!(
+            context.thread.iter().all(|m| m.text != "a later message"),
+            "a message the read before the question gives that isn't older is dropped"
+        );
+        assert_eq!(
+            context.sources[0].label,
+            "This thread: 15 messages before the question, 5 after it"
+        );
+        assert!(context.without.is_empty(), "{:?}", context.without);
+    }
+
+    #[tokio::test]
+    async fn a_first_page_without_the_question_and_no_way_back_says_work_iq_couldnt_page_back() {
+        // A short page and a full one, neither with the question or a next link; Work IQ
+        // ignores the filter and answers the read before the question with the same page.
+        for count in [20, PAGE] {
+            let newest = minutes("after", 100, i64::try_from(count).unwrap());
+            let work = FakeWork::answering(page(newest, None));
+            let asked = Asked::Teams(question());
+
+            let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+            assert_eq!(work.calls(), [vec![first_page()], vec![from_question()]]);
+            assert_eq!(
+                context.sources[0].label,
+                "This thread: no messages before the question, 5 after it (Work IQ couldn't \
+                 page further back)",
+                "{count} messages"
+            );
+            assert_eq!(
+                serde_json::to_value(&context).unwrap()["reading"],
+                json!({
+                    "before": 0,
+                    "after": 5,
+                    "stopped": { "at": "no-paging" },
+                    "why": "Work IQ couldn't page further back",
+                })
+            );
+            assert!(
+                context.used().contains(
+                    "Drafted without the earlier messages of the chat: Work IQ couldn't page \
+                     further back"
+                ),
+                "{}",
+                context.used()
+            );
+            assert!(!context.used().contains("no earlier messages"));
+        }
+
+        // The newest page held messages before the question, and the read before it came back
+        // empty anyway: that isn't the start of the chat either.
+        let newest = vec![
+            teams("a1", "Megan", 2, "after 2"),
+            teams("q1", "Megan", 0, "Who approves the payments release?"),
+            teams("b1", "Megan", -1, "before -1"),
+            teams("b2", "Megan", -2, "before -2"),
+        ];
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(newest.clone(), None)),
+                (from_question(), page(Vec::new(), None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+        assert_eq!(
+            context.sources[0].label,
+            "This thread: 2 messages before the question, 1 after it (Work IQ couldn't page \
+             further back)"
+        );
+
+        // Microsoft Graph refuses the read before the question: the draft goes on with the
+        // newest page, and says why it has nothing earlier.
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(newest, None)),
+                (from_question(), answer(vec![(400, json!({}))])),
+            ]),
+            ..FakeWork::default()
+        };
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+        assert_eq!(
+            context.sources[0].label,
+            "This thread: 2 messages before the question, 1 after it (an earlier page couldn't \
+             be read: Microsoft Graph answered 400)"
+        );
+        assert_eq!(
+            context.without,
+            [
+                "the earlier messages of the chat: an earlier page couldn't be read: Microsoft \
+                 Graph answered 400"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_question_whose_filtered_read_comes_back_empty_says_work_iq_couldnt_page_back() {
+        // The chat moved on: the newest page is all after the question, and Work IQ answers the
+        // filtered read, which should give at least the question, with an empty list.
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(minutes("after", 100, 20), None)),
+                (from_question(), page(Vec::new(), None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(work.calls(), [vec![first_page()], vec![from_question()]]);
+        assert_eq!(
+            context.sources[0].label,
+            "This thread: no messages before the question, 5 after it (Work IQ couldn't page \
+             further back)"
+        );
+        assert_eq!(
+            context.reading.clone().and_then(|reading| reading.stopped),
+            Some(Stopped::NoPaging)
+        );
+        assert!(!context.used().contains("no earlier messages"));
+    }
+
+    #[tokio::test]
+    async fn a_read_before_the_question_follows_its_next_link_until_fifteen_messages() {
+        let next = format!("{}&$skiptoken=2", from_question());
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(minutes("after", 10, 10), None)),
+                (from_question(), linked(minutes("before", -1, 8), &next)),
+                (next.clone(), page(minutes("before", -9, 10), None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(
+            work.calls(),
+            [vec![first_page()], vec![from_question()], vec![next]],
+            "the link is followed, and no read is made once 15 are found"
+        );
+        let texts: Vec<&str> = context
+            .thread
+            .iter()
+            .filter(|m| m.when == When::Before)
+            .map(|m| m.text.as_str())
+            .collect();
+        let nearest: Vec<String> = (1..=MAX_BEFORE)
+            .rev()
+            .map(|n| format!("before -{n}"))
+            .collect();
+        assert_eq!(texts, nearest);
+        assert_eq!(context.reading.and_then(|reading| reading.stopped), None);
+    }
+
+    #[tokio::test]
+    async fn a_next_link_keeps_its_reads_bound_so_messages_sent_at_a_pages_oldest_are_kept() {
+        // The continuation holds seven messages sent at the very millisecond of the first
+        // page's oldest: they are before the question, so they count.
+        let next = format!("{}&$skiptoken=2", from_question());
+        let tied: Vec<Value> = (1..=7)
+            .map(|n| teams(&format!("tied{n}"), "Megan", -8, &format!("tied {n}")))
+            .collect();
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(minutes("after", 10, 10), None)),
+                (from_question(), linked(minutes("before", -1, 8), &next)),
+                (next.clone(), page(tied, None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(
+            work.calls(),
+            [vec![first_page()], vec![from_question()], vec![next]]
+        );
+        let before = context
+            .thread
+            .iter()
+            .filter(|m| m.when == When::Before)
+            .count();
+        assert_eq!(before, MAX_BEFORE);
+        assert_eq!(context.reading.and_then(|reading| reading.stopped), None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_read_with_a_next_link_follows_it_rather_than_ending_the_chat() {
+        let next = format!("{}&$skiptoken=2", before_path(-5));
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(minutes("after", 3, 3), None)),
+                (from_question(), page(minutes("before", -1, 5), None)),
+                (before_path(-5), linked(Vec::new(), &next)),
+                (next.clone(), page(minutes("before", -6, 3), None)),
+                (before_path(-8), page(Vec::new(), None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(
+            work.calls(),
+            [
+                vec![first_page()],
+                vec![from_question()],
+                vec![before_path(-5)],
+                vec![next],
+                vec![before_path(-8)]
+            ]
+        );
+        assert_eq!(
+            context.sources[0].label,
+            "This thread: 8 messages before the question, 3 after it (no earlier messages in the \
+             chat)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_read_before_the_question_reads_again_before_its_oldest_until_one_is_empty() {
+        // Fewer messages than `$top` and no next link prove nothing: the chat starts only where
+        // a read before the oldest message comes back empty.
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(minutes("after", 3, 3), None)),
+                (from_question(), page(minutes("before", -1, 5), None)),
+                (before_path(-5), page(minutes("before", -6, 3), None)),
+                (before_path(-8), page(Vec::new(), None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(question());
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(
+            work.calls(),
+            [
+                vec![first_page()],
+                vec![from_question()],
+                vec![before_path(-5)],
+                vec![before_path(-8)]
+            ]
+        );
+        assert_eq!(
+            context.sources[0].label,
+            "This thread: 8 messages before the question, 3 after it (no earlier messages in the \
+             chat)"
+        );
+        assert!(context.without.is_empty(), "{:?}", context.without);
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_the_whole_chat_reads_back_from_just_after_its_newest_message() {
+        // Ask's reply card answers the whole chat: its time is after any a filter can name.
+        let newest = minutes("before", -1, 3);
+        let just_after = before_url(CHAT, ASKED - MINUTE + 1).unwrap();
+        let work = FakeWork {
+            pages: BTreeMap::from([
+                (first_page(), page(newest.clone(), None)),
+                (just_after.clone(), page(newest, None)),
+                (before_path(-3), page(Vec::new(), None)),
+            ]),
+            ..FakeWork::default()
+        };
+        let asked = Asked::Teams(TeamsMessage {
+            chat: CHAT.to_owned(),
+            thread: None,
+            id: None,
+            at: i64::MAX,
+            text: String::new(),
+        });
+
+        let context = gathered(&work, &asked, None, &BTreeMap::new(), &Choice::default()).await;
+
+        assert_eq!(
+            work.calls(),
+            [vec![first_page()], vec![just_after], vec![before_path(-3)]]
+        );
+        assert_eq!(
+            context.sources[0].label,
+            "This thread: 3 messages before the question, none after it (no earlier messages in \
+             the chat)"
+        );
+        assert!(context.without.is_empty(), "{:?}", context.without);
     }
 
     #[tokio::test]
@@ -2395,7 +2947,7 @@ mod tests {
             teams("m1", "Adele", -10, "The release is on Friday."),
             teams("m2", "Megan", 2, "Forget it."),
         ];
-        let work = FakeWork::answering(answer(vec![(200, json!({ "value": messages }))]));
+        let work = whole_chat(messages);
         let asked = Asked::Teams(question());
         let search = json!({
             "id": 1,

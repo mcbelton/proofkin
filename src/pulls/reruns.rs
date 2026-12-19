@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(
             again.needs_person(&NeedsPerson::CancelledAgain),
             "`windows / test-windows` was cancelled on `d38eed2` and no other run replaced it: \
-             re-run it, or press Retry"
+             re-run it, or press Try another round"
         );
         assert_eq!(reruns.next(&again, true, true), rerun(903, false));
         reruns.keep_asked(&again, id(903));
@@ -375,7 +375,7 @@ mod tests {
             check.needs_person(&refused),
             "`windows / test-windows` was cancelled on `d38eed2` and no other run replaced it: \
              GitHub refused to re-run it (Resource not accessible by integration (HTTP 403)); \
-             re-run it, or press Retry"
+             re-run it, or press Try another round"
         );
         assert_eq!(reruns.next(&check, true, true), rerun(902, false));
         assert_eq!(reruns.next(&cancelled(904), false, true), rerun(904, false));

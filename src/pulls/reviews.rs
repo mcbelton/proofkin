@@ -849,8 +849,9 @@ impl MaintenanceRounds {
     }
 
     /// What failed checks `checks` on `head` wait for, when they wait for a person. Once the
-    /// rounds are used up, it says how they were used and what Retry does, or that a person
-    /// pushes a fix once the head's Retry is used (#1680).
+    /// rounds are used up, it says how they were used and what the card's button does, or that
+    /// a person pushes a fix once the head's Retry is used; both name the button by its card's
+    /// words, [`super::TRY_ANOTHER_ROUND`] (#1680, #2979).
     pub(crate) fn ci_person_wait(&self, head: &str, checks: &[String]) -> String {
         if !self.exhausted() {
             return "a person to fix CI".to_owned();
@@ -865,13 +866,15 @@ impl MaintenanceRounds {
         if self.can_ask_ci(head) {
             let failed = if checks.len() == 1 { "failed" } else { "fail" };
             format!(
-                "a person: {used} and {named} {failed} on `{short}`; Retry starts one more CI fix"
+                "a person: {used} and {named} {failed} on `{short}`; {} starts one more CI fix",
+                super::TRY_ANOTHER_ROUND
             )
         } else {
             let fails = if checks.len() == 1 { "fails" } else { "fail" };
             format!(
                 "a person to push a fix: {used}, and {named} still {fails} on `{short}` after \
-                 the CI fix Retry started"
+                 the CI fix {} started",
+                super::TRY_ANOTHER_ROUND
             )
         }
     }
@@ -1438,7 +1441,7 @@ mod tests {
         assert_eq!(
             rounds.ci_person_wait(&head, &test),
             "a person: its 3 rounds are used up (review rounds 2, CI fixes 1) and `test` \
-             failed on `bbbbbbb`; Retry starts one more CI fix"
+             failed on `bbbbbbb`; Try another round starts one more CI fix"
         );
         assert!(rounds.can_ask_ci(&head));
         assert!(rounds.ask_ci(&head).requested);
@@ -1451,8 +1454,50 @@ mod tests {
         assert_eq!(
             rounds.ci_person_wait(&head, &test),
             "a person to push a fix: its 4 rounds are used up (review rounds 2, CI fixes 2), \
-             and `test` still fails on `bbbbbbb` after the CI fix Retry started"
+             and `test` still fails on `bbbbbbb` after the CI fix Try another round started"
         );
+    }
+
+    /// Issue #2979: both used-up statuses name the card's button, Try another round, not a Retry
+    /// the card doesn't show: the one that says it starts one more CI fix, and the one that says
+    /// a person pushes a fix once that CI fix failed.
+    #[test]
+    fn the_used_up_status_names_the_cards_try_another_round_button() {
+        let mut rounds = MaintenanceRounds::default();
+        rounds.sync(&ReviewThreads {
+            rounds: (1..=2)
+                .map(|n| ReviewRound {
+                    id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                    tried: vec![format!("earlier-{n}")],
+                })
+                .collect(),
+            ci_heads: vec!["a".repeat(40)],
+            ..ReviewThreads::default()
+        });
+        let head = "b".repeat(40);
+        let test = ["test".to_owned()];
+        assert!(rounds.exhausted() && rounds.can_ask_ci(&head));
+        let status = rounds.ci_person_wait(&head, &test);
+        assert!(status.contains("rounds are used up"), "{status}");
+        let names = format!("{} starts one more CI fix", crate::pulls::TRY_ANOTHER_ROUND);
+        assert!(status.contains(&names), "{status}");
+        assert!(status.contains("Try another round"), "{status}");
+        assert!(!status.contains("Retry"), "{status}");
+
+        rounds.ask_ci(&head);
+        let retry = rounds.ci_retries.get_mut(&head).unwrap();
+        (retry.done, retry.needs_person) = (true, true);
+        rounds.end_ci(&head, false);
+        let status = rounds.ci_person_wait(&head, &test);
+        assert!(status.starts_with("a person to push a fix: "), "{status}");
+        assert!(status.contains("rounds are used up"), "{status}");
+        let names = format!(
+            "after the CI fix {} started",
+            crate::pulls::TRY_ANOTHER_ROUND
+        );
+        assert!(status.ends_with(&names), "{status}");
+        assert!(status.contains("Try another round"), "{status}");
+        assert!(!status.contains("Retry"), "{status}");
     }
 
     /// Issue #1680: once the rounds are used up, a CI fix Retry started whose every try stopped
