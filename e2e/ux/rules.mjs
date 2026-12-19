@@ -86,8 +86,6 @@ known("The conversation lists' Pin, Rename, Archive, Delete and Restore are 18.8
   /^button\.btn\.link "(Pin|Rename|Archive|Delete|Restore)" in #(chat-conversations|chat-shelf-list|develop-sessions)$/, at(CONVERSATIONS));
 known("The conversation lists' Pin, Rename, Archive, Delete and Restore are 18.8 px tall text links", 1, "axe",
   /^button\[data-focus="[0-9a-f]+:(pin|rename|archive|delete|restore)"\]$/, at(CONVERSATIONS));
-known("Show archived conversations is a 22.8 px tall text link", 2, "target-size",
-  'button#chat-archived.btn.link "Show archived conversations', at(["Conversation", MEMORY[2]], PHONE));
 known("Change how long conversations are kept is a 15 px tall link", 2, "target-size",
   'a "Change how long conversations are kept" in #chat-list', at(["Conversation", "Next steps in Microsoft 365: editing a draft", ...MEMORY.slice(1)], PHONE));
 known("What it remembers: each item's actions and quoted question are 18.8 px tall text links", 2, "target-size",

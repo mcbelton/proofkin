@@ -872,6 +872,8 @@ textarea { resize: vertical; }
 .chat-list h2 { margin: 0; font-size: 14px; }
 .chat-list h3 { margin: 0 0 4px; font-size: 13px; color: var(--muted); }
 .chat-list .chat-new { align-self: stretch; }
+/* Show archived conversations: a text link, its target still 24 px tall (WCAG 2.5.8). */
+.chat-list #chat-archived { min-height: 24px; }
 .chat-search, .chat-rename { display: flex; flex-direction: column; gap: 4px; }
 .chat-search label, .chat-rename label { font-size: 13px; font-weight: 600; }
 .chat-search input, .chat-rename input {
