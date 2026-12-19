@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-QUEUE-UNATTENDED-3115",
+      "area": "pull-requests",
+      "claim": "Under the strict merge queue, a pull request the boss watches without its peer (as in a run resumed while its peer is gone) joins its repository's merge queue once ready, and merges only in its turn: while another pull request is before it, it waits unmerged in its place, its card saying which. In its turn the boss reads the base branch again right before the try, and doesn't merge a head whose passing CI ran on an older main: it merges main in through GitHub's Update branch, the pull request keeps its place while CI runs on the merge, and the boss merges that new head once its CI passed. It leaves the queue once merged (issue #3115).",
+      "tests": [
+        "pull_reviews::a_pull_request_without_its_peer_merges_in_its_turn_and_only_on_ci_from_the_latest_main"
+      ]
+    }
+  ]
+}

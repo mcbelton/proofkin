@@ -1302,7 +1302,7 @@
               <button type="button" role="switch" class="merge-switch" id="plan-merge-queue" aria-checked="false" aria-describedby="plan-merge-queue-state plan-merge-queue-why plan-merge-queue-hint" aria-disabled="true">One at a time (merge queue)</button>
               <p class="small merge-state" id="plan-merge-queue-state" aria-live="polite">Loading…</p>
               <p class="small merge-state" id="plan-merge-queue-why"></p>
-              <p class="muted small" id="plan-merge-queue-hint">On: each pull request is brought up to date with main and merges only after its CI passes again. This is slower, but two pull requests can't break main together. Off: each merges as soon as its CI passes. This is faster, but pull requests that pass at the same time can conflict or break main.</p>
+              <p class="muted small" id="plan-merge-queue-hint">On: each pull request is brought up to date with main and merges only after its CI passes again. This is slower, but two pull requests can't break main together. Off: each merges as soon as its CI passes. This is faster, but pull requests that pass at the same time can conflict or break main. GitHub's merge API pins only a pull request's head, not main, so someone merging by hand right before the boss can still slip in: turn on "Require branches to be up to date before merging" in the base branch's protection rules so GitHub refuses those merges too.</p>
               <p class="form-error" id="plan-merge-queue-error" role="alert"></p>
             </div>
             <div class="merge-part">

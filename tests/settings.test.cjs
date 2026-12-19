@@ -1465,7 +1465,10 @@ async function mergingCases() {
     "On: the boss merges a plan's pull request with your GitHub account once its CI passes and its sign-offs are approved. Off: you merge them on GitHub.");
   const costs = words($("#plan-merge-queue-hint"));
   assert.match(costs, /^On: each pull request is brought up to date with main and merges only after its CI passes again\. This is slower, but two pull requests can't break main together\./);
-  assert.match(costs, /Off: each merges as soon as its CI passes\. This is faster, but pull requests that pass at the same time can conflict or break main\.$/);
+  assert.match(costs, /Off: each merges as soon as its CI passes\. This is faster, but pull requests that pass at the same time can conflict or break main\. /);
+  // GitHub's merge API pins only the head: the hint recommends the branch protection that makes
+  // the base check atomic (#3115).
+  assert.match(costs, /pins only a pull request's head, not main.*turn on "Require branches to be up to date before merging" in the base branch's protection rules/);
   assert.match(words($("#plan-merge-freeze-hint")), /^For a release\. Pull requests stay ready, and none merges until you turn this off\./);
 
   // Now: automatic merges off, so the merge queue (on) is aria-disabled, never disabled, so it

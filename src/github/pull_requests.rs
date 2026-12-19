@@ -342,7 +342,13 @@ impl GithubCredentials {
                 }
             }
         }
-        check_plan_pull_clean(pr, false, false)?;
+        let behind = seen.behind_ok
+            && pr["mergeStateStatus"].as_str() == Some("BEHIND")
+            && pr["mergeable"].as_str() == Some("MERGEABLE")
+            && pr["isDraft"].as_bool() == Some(false);
+        if !behind {
+            check_plan_pull_clean(pr, false, false)?;
+        }
         // Without branch protection GitHub reports a head clean before its CI starts.
         if !crate::pulls::ci_started(pr) {
             return Ok(UnattendedPull::Waiting(format!(
@@ -1303,6 +1309,10 @@ pub(crate) struct UnattendedSeen {
     pub(crate) bare: Option<(String, std::time::Instant)>,
     /// How CI stands on its head, which its step's card shows (#1399).
     pub(crate) ci: Option<crate::protocol::Ci>,
+    /// Set by the caller under the strict merge queue: a head GitHub reports `BEHIND` its base
+    /// branch, as when branch protection requires branches to be up to date, is otherwise
+    /// ready, and the queue brings it up to date in its turn (#3115).
+    pub(crate) behind_ok: bool,
 }
 
 /// How CI stands on the head of pull request `pr` (as
