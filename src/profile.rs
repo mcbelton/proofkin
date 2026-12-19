@@ -2729,10 +2729,12 @@ impl Profile {
     /// its agents: its own, its agent factory's released ones and its plugins'. A step in a
     /// linked repository's folder may also name the skills the repository keeps.
     pub fn skills(&self) -> crate::skills::Skills {
+        let owner = self.clone();
         crate::skills::Skills::new(self.dir.join("skills"))
             .with_plugins(self.plugins().skills())
             .with_plugin_agents(self.plugins().agents())
             .with_factory(crate::factory::FactoryStore::of(self))
+            .with_factory_owner(move || Ok(owner.identity()?.public().to_string()))
             .with_linked_repos(self.repos_path())
     }
 

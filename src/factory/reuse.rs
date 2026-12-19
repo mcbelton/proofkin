@@ -372,25 +372,11 @@ pub fn find(store: &FactoryStore, owner_id: &str, goal: &Goal) -> Result<Found> 
         };
         match offered.kept {
             Ok(kept) => {
-                let fit = fit_of(goal, bp, chosen(&kept.report));
-                if !fit.relevant {
-                    continue;
+                let evidence = evidence_of(&kept.report, owner_id);
+                let version = offered.version.as_deref().unwrap_or_default();
+                if let Some(m) = match_of(goal, &name, version, bp, &kept, evidence) {
+                    matches.push(m);
                 }
-                matches.push((
-                    fit.score,
-                    Match {
-                        agent: name,
-                        version: offered.version.unwrap_or_default(),
-                        title: bp.title.clone(),
-                        standing: kept.standing,
-                        publisher: kept.publisher,
-                        fit: fit.score / goal.needs.len() as f64,
-                        covered: fit.covered,
-                        gaps: fit.gaps,
-                        evidence: evidence_of(&kept.report, owner_id),
-                        notes: kept.notes,
-                    },
-                ));
             }
             Err(why) => {
                 if fit_of(goal, bp, None).relevant {
@@ -403,14 +389,7 @@ pub fn find(store: &FactoryStore, owner_id: &str, goal: &Goal) -> Result<Found> 
             }
         }
     }
-    matches.sort_by(|(a_score, a), (b_score, b)| {
-        b_score
-            .total_cmp(a_score)
-            .then(a.standing.cmp(&b.standing))
-            .then(b.evidence.pass_rate.total_cmp(&a.evidence.pass_rate))
-            .then(a.agent.cmp(&b.agent))
-    });
-    let matches: Vec<Match> = matches.into_iter().map(|(_, m)| m).collect();
+    matches.sort_by(ranked);
     let exact: Vec<&Match> = matches.iter().filter(|m| m.exact()).collect();
     let (outcome, picked) = match exact.as_slice() {
         [one] => (
@@ -430,6 +409,134 @@ pub fn find(store: &FactoryStore, owner_id: &str, goal: &Goal) -> Result<Found> 
         matches,
         passed_over,
     })
+}
+
+/// How [`find`] ranks two matches of a goal: the better fit first, then the usable, then the
+/// higher pass rate, then by name.
+pub fn ranked(a: &Match, b: &Match) -> std::cmp::Ordering {
+    b.fit
+        .total_cmp(&a.fit)
+        .then(a.standing.cmp(&b.standing))
+        .then(b.evidence.pass_rate.total_cmp(&a.evidence.pass_rate))
+        .then(a.agent.cmp(&b.agent))
+}
+
+/// How release `version` of agent `name`, of blueprint `bp`, standing as `kept` says, fits
+/// `goal`: `None` when it says none of its needs.
+fn match_of(
+    goal: &Goal,
+    name: &str,
+    version: &str,
+    bp: &Blueprint,
+    kept: &Kept,
+    evidence: EvalEvidence,
+) -> Option<Match> {
+    let fit = fit_of(goal, bp, chosen(&kept.report));
+    fit.relevant.then(|| Match {
+        agent: name.to_owned(),
+        version: version.to_owned(),
+        title: bp.title.clone(),
+        standing: kept.standing,
+        publisher: kept.publisher.clone(),
+        fit: fit.score / goal.needs.len() as f64,
+        covered: fit.covered,
+        gaps: fit.gaps,
+        evidence,
+        notes: kept.notes.clone(),
+    })
+}
+
+/// A release the owner may use now: [`Standing::Usable`] (released, signed by the owner's
+/// key, on a report the owner's agent signed), with the report it stands on.
+#[derive(Debug, Clone)]
+pub struct Usable {
+    pub agent: String,
+    pub version: String,
+    pub blueprint: Blueprint,
+    kept: Kept,
+    evidence: EvalEvidence,
+}
+
+impl Usable {
+    /// The evaluation report it stands on: one this owner's agent signed.
+    pub fn report(&self) -> &Evaluation {
+        &self.kept.report
+    }
+
+    /// What stands before its use, though it is usable: a deprecation.
+    pub fn notes(&self) -> &[String] {
+        &self.kept.notes
+    }
+
+    /// How it fits `goal`, as [`find`] weighs it: `None` when it says none of its needs.
+    pub fn fit(&self, goal: &Goal) -> Option<Match> {
+        match_of(
+            goal,
+            &self.agent,
+            &self.version,
+            &self.blueprint,
+            &self.kept,
+            self.evidence.clone(),
+        )
+    }
+}
+
+/// Release `version` of agent `name`, if the owner whose identity key is `owner_id` may use
+/// it by these rules (#3046): [`Standing::Usable`]. Otherwise why not, as [`find`] passes it
+/// over: unknown, retired, not verified, not authorized here (rejected, waiting for a sign-off
+/// or signed by another key), or an import that rests on its publisher's report, not an
+/// evaluation here.
+pub fn usable_release(
+    store: &FactoryStore,
+    owner_id: &str,
+    name: &str,
+    version: &str,
+) -> std::result::Result<Usable, String> {
+    let state = match store.state(name) {
+        Ok(Some(state)) => state,
+        Ok(None) => return Err(format!("there is no factory agent '{name}'")),
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    if state.state == Lifecycle::Retired {
+        return Err(format!("{name} is retired"));
+    }
+    let offered = of_release(store, owner_id, &state, version);
+    let kept = offered.kept?;
+    if kept.standing != Standing::Usable {
+        return Err(kept.notes.join("; "));
+    }
+    let blueprint = offered
+        .blueprint
+        .ok_or_else(|| format!("the blueprint of release {version} can't be read"))?;
+    Ok(Usable {
+        agent: name.to_owned(),
+        version: version.to_owned(),
+        blueprint,
+        evidence: evidence_of(&kept.report, owner_id),
+        kept,
+    })
+}
+
+/// The factory's usable agents, by name: each active agent whose active release the owner
+/// whose identity key is `owner_id` may use now ([`usable_release`]), with nothing before its
+/// use. Drafts, imports not evaluated here, releases another key signed, deprecated and
+/// retired agents and releases that don't verify are left out.
+pub fn usable(store: &FactoryStore, owner_id: &str) -> Result<Vec<Usable>> {
+    let mut found = Vec::new();
+    for name in store.names()? {
+        let Ok(Some(state)) = store.state(&name) else {
+            continue;
+        };
+        let (Lifecycle::Active, Some(version)) = (state.state, &state.active_version) else {
+            continue;
+        };
+        if let Ok(release) = usable_release(store, owner_id, &name, version)
+            && release.notes().is_empty()
+        {
+            found.push(release);
+        }
+    }
+    Ok(found)
 }
 
 /// The goal a new draft says, so its matches are offered before it is made: its template's
@@ -514,6 +621,7 @@ struct Offered {
     kept: Result<Kept, String>,
 }
 
+#[derive(Debug, Clone)]
 struct Kept {
     standing: Standing,
     publisher: Option<String>,
@@ -1238,7 +1346,7 @@ fn stem(word: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::factory::catalog::ImportAsk;
     use crate::factory::release::tests::Fixture;
@@ -1247,6 +1355,42 @@ mod tests {
 
     const EXTRACTS: &str = "Extract revenue, operating margin and free cash flow with the page";
     const FLAGS: &str = "Flag risks with the sentence that supports them";
+
+    /// A factory, in the folder kept with it, whose owner (the key given) imported alice's
+    /// `fin-analyst` 1.0.0 and released it here on alice's report alone, signed off but not
+    /// evaluated here.
+    pub(crate) fn imported_on_publishers_report() -> (tempfile::TempDir, FactoryStore, SecretKey) {
+        let publisher = Fixture::new();
+        released(&publisher);
+        let files = catalog::bundle_files(&publisher.store, "fin-analyst", "1.0.0").unwrap();
+        let bundle = crate::protocol::Bundle {
+            agent: "fin-analyst".into(),
+            version: "1.0.0".into(),
+            files: files
+                .into_iter()
+                .map(|(path, bytes)| (path, data_encoding::BASE64.encode(&bytes)))
+                .collect(),
+        };
+        let ask = ImportAsk {
+            publisher: "alice".into(),
+            publisher_id: publisher.owner.public().to_string(),
+            accept_publisher_report: true,
+            by: "dana".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(dir.path().join("factory"));
+        let key = SecretKey::generate();
+        let local = catalog::import(&store, "dana", &key, bundle, &ask)
+            .unwrap()
+            .release
+            .unwrap();
+        if local.state == ReleaseState::PendingApproval {
+            let report = release::report_of(&store, "fin-analyst", "1.0.0").unwrap();
+            let yes = release::own_answer("dana", &key, &local, &report, true, "ok").unwrap();
+            release::answer(&store, "fin-analyst", "1.0.0", yes).unwrap();
+        }
+        (dir, store, key)
+    }
 
     /// The fixture's draft released with the owner its only approver, and signed off.
     fn released(fixture: &Fixture) -> Evaluation {

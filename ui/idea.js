@@ -871,8 +871,9 @@ function ideaPlanCheckFixes(p) {
 /** The check of the first stage's plan, as the plan editor shows a plan's. */
 function ideaShowPlanCheck(check) {
   const box = $("#idea-preview-check");
-  // What its model steps run on and cost (#2269), after what the check found.
-  const estimate = check.error ? [] : planCheckEstimate(check.estimate);
+  // What its model steps run on and cost (#2269), after what the check found, then the factory
+  // release each step's agent= runs, or why it is unavailable (#3048).
+  const estimate = check.error ? [] : [...planCheckEstimate(check.estimate), ...planAgentReleases(check.agents, box)];
   if (check.error) {
     box.replaceChildren(el("p", { class: "bad", text: `Can't run yet: ${check.error}` }));
   } else if (!check.problems?.length) {

@@ -481,6 +481,7 @@ mod tests {
             images: Vec::new(),
             offers: Vec::new(),
             questions: Vec::new(),
+            agents: Default::default(),
         }
     }
 

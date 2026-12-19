@@ -59,6 +59,19 @@ fn pinned(state: DeployState, delegate: bool, budgets: Budgets) -> Pinned {
         routes: Vec::new(),
         delegate,
         access: Access::ReadOnly,
+        release: release("1.2.0"),
+    }
+}
+
+/// Release `version` of fin-analyst, as alice released it.
+fn release(version: &str) -> proofkin::plan::AgentRelease {
+    proofkin::plan::AgentRelease {
+        name: "fin-analyst".into(),
+        version: version.into(),
+        manifest_sha256: "ab".repeat(32),
+        signer: "alice".into(),
+        signer_id: "11".repeat(32),
+        imported: None,
     }
 }
 
@@ -276,6 +289,68 @@ async fn a_deployed_worker_runs_its_release_on_every_task_at_the_access_it_asks_
     let done = entries.iter().find(|e| e.outcome == Outcome::Done).unwrap();
     assert_eq!(done.agent.as_deref(), Some("fin-analyst@1.2.0"));
     assert_eq!(done.attempts, Some(1));
+    assert_eq!(
+        model.calls.lock().unwrap().len(),
+        1,
+        "refused tasks ran no model"
+    );
+}
+
+/// #3048: a task pinned to a factory release is recorded with it, name, version and
+/// provenance, in the deployed worker's signed evidence; one pinned to another release is
+/// refused before any model call, naming both, so it never runs on another release.
+#[tokio::test]
+async fn a_deployed_worker_signs_the_pinned_release_it_ran_and_refuses_another() {
+    let model = Arc::new(Model::default());
+    let w = world(
+        Deployed::fixed(pinned(DeployState::Running, false, Budgets::default())),
+        model.clone(),
+    )
+    .await;
+    let id = w.worker.id();
+    let mut task =
+        LlmTask::new(Provider::Copilot, "Extract the revenue from q3.md.").in_share("reports");
+    task.agent = Some("fin-analyst@1.2.0".into());
+    task.release = Some(release("1.2.0"));
+    let done = w.bob.delegate_verified(id, task.clone()).await.unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    let evidence = done.evidence.unwrap();
+    assert_eq!(evidence.agent.as_deref(), Some("fin-analyst@1.2.0"));
+    assert_eq!(evidence.release, Some(release("1.2.0")), "signed with it");
+
+    let mut other = task.clone();
+    other.release = Some(release("1.1.0"));
+    other.agent = Some("fin-analyst@1.1.0".into());
+    let why = refused(&w.bob, id, other).await;
+    assert!(
+        why.contains(
+            "runs only its deployed release fin-analyst@1.2.0, not agent release fin-analyst@1.1.0"
+        ),
+        "{why}"
+    );
+    // The same name and version from another manifest or signer is another release too: it
+    // isn't run, nor credited in the worker's evidence.
+    for change in [
+        (|r: &mut proofkin::plan::AgentRelease| r.manifest_sha256 = "cd".repeat(32))
+            as fn(&mut proofkin::plan::AgentRelease),
+        |r| r.signer_id = "22".repeat(32),
+    ] {
+        let mut forged = task.clone();
+        let mut asked = release("1.2.0");
+        change(&mut asked);
+        forged.release = Some(asked);
+        let why = refused(&w.bob, id, forged).await;
+        assert!(
+            why.contains("runs only its deployed release fin-analyst@1.2.0 (manifest abababababab")
+                && why.contains("not agent release fin-analyst@1.2.0 ("),
+            "{why}"
+        );
+    }
+    // A release that isn't the agent the task acts as is refused too.
+    let mut mismatched = task;
+    mismatched.agent = Some("fin-analyst".into());
+    let why = refused(&w.bob, id, mismatched).await;
+    assert!(why.contains("doesn't match the agent it acts as"), "{why}");
     assert_eq!(
         model.calls.lock().unwrap().len(),
         1,

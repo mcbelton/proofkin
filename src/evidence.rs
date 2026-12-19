@@ -435,6 +435,12 @@ pub struct Evidence {
     /// sign as before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The factory release the work was done as, with where it came from (its manifest's
+    /// hash, who released it and, when imported, from which pool): set only when the step was
+    /// pinned to it (`agent=name@version`, #3048) and [`Evidence::agent`] is its label (absent
+    /// otherwise, so other records sign as before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<crate::plan::AgentRelease>,
     /// The boss's model, not the owner, answered this sign-off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegated: bool,
@@ -494,6 +500,7 @@ impl Evidence {
             team: None,
             context: Vec::new(),
             agent: None,
+            release: None,
             delegated: false,
             model: None,
             pull_request: None,

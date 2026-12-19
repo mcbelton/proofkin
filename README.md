@@ -8189,6 +8189,29 @@ proofkin factory retire fin-analyst --reason "replaced" --profile alice   # --pu
 - Plans use the active release as `agent=NAME` (or a fixed one as `agent=NAME@1.2.0`); the
   plan check warns about a deprecated agent and names its replacement, and refuses a retired
   one.
+- A step pinned to a release (`agent=NAME@1.2.0`, or with `agent=NAME` the release active
+  when its run starts) runs exactly that one: the plan check shows a pinned release with its
+  manifest and who released it, and the run checks it again before the step is sent. If it
+  was retired, no longer verifies or changed since the run started, or the member is a
+  deployment running another release, the step fails naming the release; it never runs on
+  another one. The step's signed evidence records the release (name, version, manifest hash,
+  who released it, and for an imported agent its publisher), and a result whose evidence
+  names another agent or release fails the step.
+- Drafting a plan, and checking one in the plan editor, **recommends** a proven agent (active,
+  its active release released, verified, signed by the owner's key and evaluated by the
+  owner's agent; never another key's release or an import on its publisher's report alone)
+  for each model step without `agent=` that it fits by Lead's matching rules and
+  whose folder gives what it needs: the check's and the draft's `agents`. Each
+  recommendation names the agent and release, says why it matches and lists the folder
+  access, MCP servers, checks and Microsoft 365 sources it needs. The plan editor's API
+  accepts one (`POST /api/plans/agents/accept` writes `agent=NAME@VERSION` on the step),
+  changes it to another agent that suits the step (`/change`) or declines it (`/decline`
+  stops recommending that agent for the step's words). An `agent=` you wrote is never
+  replaced (see [Using factory agents](docs/agent-factory.md#10-using-factory-agents)). The
+  plan check shows each recommendation on its step, under **Factory agents** (in the
+  Builder, on the step's card), with **Accept**, **Change agent…** and **Decline**; a step
+  with its own `agent=` shows the release it runs instead, or why that release is
+  unavailable, there and in New from an idea's preview.
 - A **deployment** is a digital worker named after the agent that runs one release, in the
   folders you pick (at most the access it asks for, with only the MCP servers and tools it
   asks for). It needs at least one folder you share (its own data folder doesn't count):

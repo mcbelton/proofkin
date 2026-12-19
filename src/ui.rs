@@ -79,6 +79,7 @@ mod models;
 mod ops;
 mod peer_names;
 mod peers;
+mod plan_agents;
 mod plan_controls;
 mod plan_images;
 mod plan_priority;
@@ -222,6 +223,7 @@ const APP_JS: &str = concat!(
     include_str!("../ui/app/45-playbooks.js"),
     include_str!("../ui/app/46-plan-editor-page.js"),
     include_str!("../ui/app/47-plan-keep.js"),
+    include_str!("../ui/app/48-plan-agents.js"),
     include_str!("../ui/app/50-health.js"),
     include_str!("../ui/app/52-sharing.js"),
     include_str!("../ui/app/55-github.js"),
@@ -2639,6 +2641,19 @@ async fn start_inner(
             post(knowledge_shares::keep).delete(knowledge_shares::drop_received),
         )
         .route("/api/plans/check", post(check_plan))
+        .route("/api/plans/agents", post(plan_agents::plan_agents))
+        .route(
+            "/api/plans/agents/accept",
+            post(plan_agents::accept_plan_agent),
+        )
+        .route(
+            "/api/plans/agents/change",
+            post(plan_agents::change_plan_agent),
+        )
+        .route(
+            "/api/plans/agents/decline",
+            post(plan_agents::decline_plan_agent),
+        )
         .route("/api/plans/conventions", post(apply_plan_conventions))
         .route(
             "/api/plans/draft",

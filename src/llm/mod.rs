@@ -251,6 +251,13 @@ pub struct LlmTask {
     /// workers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The factory release the task's plan step is pinned to (`agent=name@version`, #3048),
+    /// as its requester checked it before sending: [`LlmTask::agent`] is its label. The worker
+    /// refuses the task if it runs another release of its own, and its signed evidence
+    /// records this one ([`crate::evidence::Evidence::release`]). Older requesters don't send
+    /// it, so their records sign as before; older workers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<crate::plan::AgentRelease>,
     /// The skills the task's step follows, as its requester resolved them (`skill=` on a plan
     /// step, and its agent's): with any, the worker leaves out the skill its owner saved for
     /// the folder (see [`crate::repo_skill`]). Older requesters don't send them.
@@ -435,6 +442,7 @@ impl LlmTask {
             record_pull_request_checks: false,
             record_ci_times: false,
             agent: None,
+            release: None,
             skills: Vec::new(),
             skill_sections: Vec::new(),
             shared: Vec::new(),

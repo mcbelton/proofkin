@@ -79,6 +79,7 @@ use crate::workiq::context::{ClientWork, GROUNDING_FALLBACK_NOTE, WorkContext};
 use crate::workiq::notice::Notifier;
 
 mod absences;
+pub mod agent_picks;
 mod away;
 mod checking;
 mod controls;
@@ -103,6 +104,7 @@ mod placement;
 pub mod priority;
 mod prompts;
 mod pull_requests;
+pub mod releases;
 mod remakes;
 mod restarts;
 mod review_fixes;
@@ -142,6 +144,7 @@ pub use priority::{
 pub(crate) use prompts::cut_text;
 pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_with};
 pub(crate) use pull_requests::{pr_ask, pr_branch_sources, pr_sources};
+pub use releases::AgentRelease;
 pub(crate) use restarts::tasks_at_peers;
 pub use restarts::{RESTART_RESEND_WINDOW, RestartFn, RestartNotes, StepRestart};
 pub use review_fixes::FIX_ROUNDS;
@@ -1888,6 +1891,10 @@ pub struct RunContext {
     pub lessons: crate::repo_lessons::Trace,
     /// The boss's profile for its own runs, not team runs it leads for a peer.
     pub owner_profile: Option<crate::profile::Profile>,
+    /// The skills, with the factory, its pinned steps' releases are resolved with and checked
+    /// again with before each is sent (#3048), when it has no `owner_profile`: a team run's,
+    /// its leader's profile's, which prepared its plan.
+    pub skills: Option<crate::skills::Skills>,
     /// How the boss waits for CI on a ready head before it merges it (tests shorten it).
     #[doc(hidden)]
     pub merge_checks: crate::pulls::ChecksWait,
@@ -2324,7 +2331,12 @@ mod tests {
         f.release(&second.id, None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let kb = KnowledgeBase::new(dir.path().join("kb"));
-        let skills = Skills::new(dir.path().join("skills")).with_factory(f.store.clone());
+        let skills = Skills::new(dir.path().join("skills"))
+            .with_factory(f.store.clone())
+            .with_factory_owner({
+                let id = f.owner.public().to_string();
+                move || Ok(id.clone())
+            });
         assert!(
             skills
                 .agents()

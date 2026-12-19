@@ -1315,6 +1315,7 @@ async fn run_plan_here(
         },
         lessons: Default::default(),
         owner_profile: Some(shared.info.profile.clone()),
+        skills: None,
         merge_checks: Default::default(),
         // Each step's images are kept under its task's id (#1401).
         images: crate::plan::StepImages::new(
@@ -2078,5 +2079,208 @@ mod tests {
         assert!(agent.release_kept_steps(&[7, 8]).is_empty());
         agent.shutdown().await;
         server.stopped().await.unwrap();
+    }
+
+    /// The release of the owner's factory agent the plan tests below recommend.
+    const PIN: &str = "fin-analyst@1.0.0";
+
+    /// The boss's web UI with `fin-analyst` 1.0.0 released and proven in its owner's factory
+    /// (no MCP server, read-only access), and peer `analyst` connected, sharing its read-only
+    /// `data` folder, whose model records the tasks it runs.
+    async fn factory_boss() -> (
+        super::super::images::tests::Boss,
+        crate::factory::release::tests::Fixture,
+        super::super::images::tests::Peer,
+        Arc<super::super::images::tests::Recorder>,
+    ) {
+        use super::super::images::tests::{Recorder, boss, model};
+        let boss = boss().await;
+        let store = crate::factory::FactoryStore::of(&boss.server.shared.info.profile);
+        let mut factory = crate::factory::release::tests::Fixture::in_store(store);
+        // Its owner, the boss, signs the release and its evaluation: usable here (#3046).
+        factory.owner = boss.server.shared.info.profile.identity().unwrap();
+        let evaluated = factory.evaluated(
+            |v| {
+                v["approvers"] = json!([]);
+                v["capabilities"]["mcp"] = json!([]);
+                v["model"]["needs_mcp"] = json!(false);
+            },
+            false,
+        );
+        factory.release(&evaluated.id, None).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let analyst = boss
+            .peer("analyst", recorder.clone(), vec![model("gpt-6-sol", false)])
+            .await;
+        (boss, factory, analyst, recorder)
+    }
+
+    /// Plan step task `id`'s record in its evidence run, once the run has ended and is saved.
+    async fn recorded(
+        boss: &super::super::images::tests::Boss,
+        id: u64,
+    ) -> crate::runs::StepRecord {
+        let s = &boss.server.shared;
+        let runs = s.info.profile.runs_dir();
+        let saved = || {
+            let task = s.tasks.lock().unwrap().iter().find(|t| t.id == id).cloned();
+            let task = task.expect("the step's task");
+            let run = RunRecord::load(&runs, task.run.as_deref()?).ok()?;
+            run.steps
+                .into_iter()
+                .find(|r| Some(&r.step.id) == task.step.as_ref())
+        };
+        until("the step's run is saved", || saved().is_some()).await;
+        saved().unwrap()
+    }
+
+    /// Issue #3048, end to end: a proven factory release suits a plan step, `POST
+    /// /api/plans/agents` recommends it and `POST /api/plans/agents/accept` pins it as
+    /// `agent=fin-analyst@1.0.0`. The plan check previews that release, with its provenance;
+    /// the run (`POST /api/plans`) sends the step's task as it, with its instructions; and the
+    /// step's signed task evidence credits exactly that release: its name, version, manifest
+    /// and releaser.
+    #[tokio::test]
+    async fn an_accepted_factory_agent_is_pinned_previewed_run_and_credited_in_the_evidence() {
+        let (boss, factory, analyst, model) = factory_boss().await;
+        let text =
+            "a @analyst Extract the operating margin from the quarterly reports and flag risks";
+        let (status, picks) = boss
+            .post("/api/plans/agents", json!({ "text": text }))
+            .await;
+        assert_eq!(status, 200, "{picks}");
+        let pick = &picks["recommendations"][0];
+        assert_eq!(
+            (&pick["step"], &pick["pin"]),
+            (&json!("a"), &json!(PIN)),
+            "{picks}"
+        );
+        assert_eq!(
+            pick["why"][2], "Folder data gives what it needs: read-only access.",
+            "{picks}"
+        );
+        assert_eq!(pick["needs"]["access"], "read-only");
+
+        let accept = json!({ "text": text, "step": "a", "agent": PIN });
+        let (status, accepted) = boss.post("/api/plans/agents/accept", accept).await;
+        assert_eq!(status, 200, "{accepted}");
+        let pinned = accepted["text"].as_str().unwrap().to_owned();
+        let plan = Plan::parse(&pinned).unwrap();
+        assert_eq!(plan.steps[0].agent.as_deref(), Some(PIN), "{pinned}");
+        assert_eq!(
+            plan.steps[0].own_text(),
+            Plan::parse(text).unwrap().steps[0].own_text()
+        );
+        assert_eq!(accepted["recommendations"], json!([]), "{accepted}");
+        assert_eq!(accepted["kept"][0]["release"], "1.0.0", "{accepted}");
+
+        // The preview shows the release the store has, as the run will resolve it.
+        let stored = crate::factory::release::load(&factory.store, "fin-analyst", "1.0.0").unwrap();
+        let release = crate::plan::AgentRelease::of(&stored);
+        assert_eq!(release.signer, "alice");
+        let (status, checked) = boss
+            .post("/api/plans/check", json!({ "text": pinned }))
+            .await;
+        assert_eq!(status, 200, "{checked}");
+        assert_eq!(checked["ok"], true, "{checked}");
+        let previewed: Vec<&Value> = checked["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["code"] == "agent-release")
+            .collect();
+        let line = format!("it runs agent release {PIN} ({})", release.provenance());
+        assert_eq!(previewed.len(), 1, "{checked}");
+        assert_eq!(
+            (&previewed[0]["step"], &previewed[0]["message"]),
+            (&json!("a"), &json!(line))
+        );
+        assert_eq!(
+            checked["agents"]["kept"][0]["release"], "1.0.0",
+            "{checked}"
+        );
+
+        let (status, started) = boss.post("/api/plans", json!({ "text": pinned })).await;
+        assert_eq!(status, 200, "{started}");
+        let step = recorded(&boss, started["steps"]["a"].as_u64().unwrap()).await;
+        assert_eq!(step.step.agent.as_deref(), Some(PIN));
+        let StepState::Done {
+            evidence: Some(evidence),
+            verified,
+            ..
+        } = &step.state
+        else {
+            panic!("{:?}", step.state);
+        };
+        assert!(*verified, "signed by its member for its output");
+        assert_eq!(evidence.agent.as_deref(), Some(PIN));
+        let credited = evidence.release.as_ref().expect("the release it ran as");
+        assert_eq!(credited, &release);
+        assert_eq!(
+            (credited.name.as_str(), credited.version.as_str()),
+            ("fin-analyst", "1.0.0")
+        );
+        assert_eq!(credited.manifest_sha256, stored.manifest_sha256);
+        assert_eq!(credited.provenance(), release.provenance());
+
+        let ran = model.got.lock().unwrap().clone();
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].agent.as_deref(), Some(PIN));
+        assert_eq!(ran[0].release.as_ref(), Some(&release));
+        assert!(
+            ran[0].prompt.contains("You analyze financial reports"),
+            "with the release's instructions: {}",
+            ran[0].prompt
+        );
+        analyst.agent.shutdown().await;
+        boss.agent.shutdown().await;
+    }
+
+    /// Issue #3048: a step no proven factory agent suits is recommended none, and accepting one
+    /// for it is refused; the plan check previews no release, the step runs as no agent, and
+    /// its signed task evidence credits none.
+    #[tokio::test]
+    async fn a_step_no_factory_agent_suits_runs_as_no_agent_and_its_evidence_credits_none() {
+        let (boss, _factory, analyst, model) = factory_boss().await;
+        let text = "a @analyst Rename the build script";
+        let (status, picks) = boss
+            .post("/api/plans/agents", json!({ "text": text }))
+            .await;
+        assert_eq!(status, 200, "{picks}");
+        assert_eq!(picks, json!({ "recommendations": [], "kept": [] }));
+        let accept = json!({ "text": text, "step": "a", "agent": PIN });
+        let (status, refused) = boss.post("/api/plans/agents/accept", accept).await;
+        assert_eq!(status, 409, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains("no proven agent suits it now"), "{error}");
+
+        let (status, checked) = boss.post("/api/plans/check", json!({ "text": text })).await;
+        assert_eq!(status, 200, "{checked}");
+        assert_eq!(checked["ok"], true, "{checked}");
+        let problems = checked["problems"].as_array().unwrap();
+        assert!(
+            problems.iter().all(|p| p["code"] != "agent-release"),
+            "{checked}"
+        );
+
+        let (status, started) = boss.post("/api/plans", json!({ "text": text })).await;
+        assert_eq!(status, 200, "{started}");
+        let step = recorded(&boss, started["steps"]["a"].as_u64().unwrap()).await;
+        assert_eq!(step.step.agent, None);
+        let StepState::Done {
+            evidence: Some(evidence),
+            verified,
+            ..
+        } = &step.state
+        else {
+            panic!("{:?}", step.state);
+        };
+        assert!(*verified, "signed by its member for its output");
+        assert_eq!((&evidence.agent, &evidence.release), (&None, &None));
+        let ran = model.got.lock().unwrap().clone();
+        assert_eq!(ran.len(), 1);
+        assert_eq!((&ran[0].agent, &ran[0].release), (&None, &None));
+        analyst.agent.shutdown().await;
+        boss.agent.shutdown().await;
     }
 }

@@ -228,6 +228,28 @@ two of either, a word that is neither a model's name nor an effort, or a kind gi
   the round's checkout of the pull request has them, where the peer running the round offers
   them ([pull request rounds](model-policy.md#pull-request-rounds)).
 
+## Recommended Factory agents
+
+Beside the conventions, the plan check and the drafter recommend a proven
+[Factory agent](agent-factory.md#recommended-agents-in-plans) for a model step it suits
+([#3048](https://github.com/mcbelton/proofkin/issues/3048)), with the matching rules Lead
+uses ([#3046](https://github.com/mcbelton/proofkin/issues/3046)). It does so when a plan is
+created and when it is edited.
+
+- Each recommendation says why the step matches and which access the agent's release asks
+  for (folder access, MCP servers, checks and Microsoft 365 sources). **Accept** it to write
+  `agent=name@version` on the step, **Change** it to pick another proven agent that suits
+  the step, or **Decline** it to keep the step as it is.
+- A step that already has an `agent=` is never recommended another one. A step with no
+  match gets no recommendation.
+- A pinned release is the one the preview shows and the one that runs. The run rechecks that
+  it is still eligible and never substitutes another: an unavailable release is reported on
+  the plan check and the step's card with the reason, and the step doesn't start.
+- A step's `agent=` that sets a model is already treated as having one, as in
+  [The owner's models](#the-owners-models), so an accepted agent needs no `model=` fix.
+- The step's signed task evidence names the release it ran as: the agent, its version, the
+  release's manifest hash and who released it.
+
 ## Steps that need their machine
 
 A step a model runs, pinned to a peer on your allowlist (`build @w1:app Build it`), doesn't

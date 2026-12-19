@@ -7,6 +7,10 @@
 //! goal becomes a [`DraftSuggestion`]: a name, a purpose and requirements, prefilled for a
 //! draft the owner may create (see [`draft_blueprint`]). Matching reads the factory; it never
 //! changes it, grants access, releases or deploys anything.
+//!
+//! Plans recommend agents for their steps by the same rules (#3048,
+//! [`crate::plan::agent_picks`]): only [`reuse::usable`] releases, weighed as [`reuse`] weighs
+//! them, and why one fits is said as here ([`fit_with`]).
 
 use std::collections::BTreeSet;
 
@@ -169,6 +173,12 @@ fn fit_of(store: &FactoryStore, m: &Match, needs: usize) -> Fit {
     let purpose = release::blueprint_of(store, &m.agent, &m.version)
         .map(|bp| bp.purpose)
         .unwrap_or_default();
+    fit_with(m, &purpose, needs)
+}
+
+/// Match `m`, of a release whose purpose is `purpose`, of a goal of `needs` needs, as a lead
+/// session shows it: why it fits says the same wherever it is recommended.
+pub fn fit_with(m: &Match, purpose: &str, needs: usize) -> Fit {
     let standing = match m.standing {
         Standing::Usable => "usable",
         Standing::NeedsApproval => "needs-approval",
@@ -197,7 +207,7 @@ fn fit_of(store: &FactoryStore, m: &Match, needs: usize) -> Fit {
         agent: m.agent.clone(),
         version: m.version.clone(),
         title: m.title.clone(),
-        purpose,
+        purpose: purpose.to_owned(),
         standing: standing.into(),
         usable: usable(m),
         covered,

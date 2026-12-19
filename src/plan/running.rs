@@ -37,6 +37,7 @@ use super::pull_requests::{
     PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask, pr_branch,
     pr_branch_sources, pr_sources, reviewers_for, signoff_steps, sources_rely_on_ci,
 };
+use super::releases;
 use super::remakes;
 use super::restarts::Restarts;
 use super::review_fixes::{self, FIX_ROUNDS};
@@ -1051,6 +1052,18 @@ pub(crate) async fn run_plan_reporting(
             Box::new(resolved)
         });
     let plan = resolved.as_deref().unwrap_or(plan);
+    // The factory releases its pinned steps run as (#3048), as the run starts: each is checked
+    // again before its step is sent, and never swapped for another.
+    let skills = (ctx.owner_profile.as_ref().map(|p| p.skills()))
+        .or_else(|| ctx.skills.clone())
+        .map(Box::new);
+    let planned_releases: HashMap<String, releases::AgentRelease> = match skills.as_deref() {
+        Some(skills) => (plan.steps.iter())
+            .filter_map(|s| Some((s.id.clone(), releases::resolve(skills, s).ok()??)))
+            .collect(),
+        None => HashMap::new(),
+    };
+    let mut sent_releases: HashMap<String, releases::AgentRelease> = HashMap::new();
     // Its owner's squads as saved when each step is placed, not as they were when it started
     // (#1943): a member added since takes its next steps, and one removed takes none.
     let live = LiveSquads::new(
@@ -2412,6 +2425,21 @@ pub(crate) async fn run_plan_reporting(
                         changed = true;
                         continue;
                     }
+                    let release = match releases::recheck(
+                        skills.as_deref(),
+                        step,
+                        &peer,
+                        planned_releases.get(&step.id),
+                    ) {
+                        Ok(release) => release,
+                        Err(why) => {
+                            let state = StepState::failed(Some(peer.name), why);
+                            on_update(&step.id, &state, None);
+                            states.insert(step.id.clone(), state);
+                            changed = true;
+                            continue;
+                        }
+                    };
                     // The owner's knowledge goes to this peer only within its sharing scope
                     // (#1551), or once the owner approves it beyond it: until then the step
                     // waits, and what is refused is left out of its prompt. Only the step is
@@ -2568,6 +2596,16 @@ pub(crate) async fn run_plan_reporting(
                     };
                     // The agent it acts as: a factory agent by its release (prepare() names it).
                     task.agent = step.agent.clone().filter(|_| !step.is_workiq());
+                    // The release it is pinned to, as just checked: its member records it.
+                    match &release {
+                        Some(release) => {
+                            sent_releases.insert(step.id.clone(), release.clone());
+                        }
+                        None => {
+                            sent_releases.remove(&step.id);
+                        }
+                    }
+                    task.release = release;
                     // With skills of its own, the worker leaves out its folder's; its
                     // repository's skills take the place of those of the same name.
                     task.skills = step.skills.clone();
@@ -3976,7 +4014,9 @@ pub(crate) async fn run_plan_reporting(
                         }
                         state
                     }
-                    Ok(delivered) => match proposal_problem(plan, step, &delivered) {
+                    Ok(delivered) => match proposal_problem(plan, step, &delivered)
+                        .or_else(|| releases::substituted(step, sent_releases.get(&id), &delivered))
+                    {
                         Some(why) => StepState::failed(Some(peer), why),
                         None => StepState::from_delivered(peer, step, delivered),
                     },

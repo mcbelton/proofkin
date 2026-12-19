@@ -8679,6 +8679,28 @@ fn the_plan_check_shows_each_model_steps_model_effort_and_premium_requests_and_t
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #3048: the plan check shows each model step's recommended factory agent on its step,
+/// with why it suits the step and what it needs; Accept writes agent=name@version, Change
+/// agent… writes another agent that suits it, Decline writes nothing, and a refusal shows in the
+/// agent's words and keeps the plan. A step nothing suits shows nothing, and a step with its own
+/// agent= gets no actions but shows the release it runs or why that release is unavailable, in
+/// the composer, the plan editor's builder and New from an idea's preview
+/// (tests/plan_agents.test.cjs, run in node).
+#[test]
+fn plan_steps_offer_factory_agents_to_accept_change_or_decline_and_show_their_releases() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_agents.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the plan agents tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Runs one case of tests/plan_card.test.cjs (#1171) in node.
 fn plan_card_case(case: &str) {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plan_card.test.cjs");

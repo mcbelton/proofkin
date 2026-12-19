@@ -865,6 +865,9 @@ pub struct Drafted {
     /// for the owner to answer (#2277): the questions the model asked after the plan, and those
     /// of the placeholders it left, taken out of the plan. Empty when nothing is open.
     pub questions: Vec<String>,
+    /// The proven factory agents its model steps could act as, and the steps whose `agent=`
+    /// it keeps (#3048): the owner accepts, changes or declines each on the page.
+    pub agents: crate::plan::agent_picks::Picks,
 }
 
 impl Drafted {
@@ -1815,6 +1818,20 @@ pub(crate) async fn write(
             tracker::guard_problems(profile, plan, &available.peers, &available.squads).await,
         );
     }
+    // The proven factory agents its model steps could act as (#3048).
+    let agents = match (parsed.as_ref(), &available.profile) {
+        (Ok(plan), Some(profile)) => {
+            let store = crate::factory::store::FactoryStore::of(profile);
+            crate::plan::agent_picks::recommend(
+                plan,
+                &crate::plan::agent_picks::candidates_of(profile, &store),
+                &available.peers,
+                &crate::plan::agent_picks::Declines::of(&store),
+            )
+            .with_releases(&profile.skills())
+        }
+        _ => Default::default(),
+    };
     let mut problems = with_offers(
         available.problems(parsed),
         &plan,
@@ -1853,6 +1870,7 @@ pub(crate) async fn write(
         goal_chars: request.goal.trim().chars().count(),
         images: Vec::new(),
         questions,
+        agents,
     })
 }
 

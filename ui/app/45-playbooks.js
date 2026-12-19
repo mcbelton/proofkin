@@ -515,8 +515,10 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
   const problems = res.problems.filter((p) => !p.info);
   const ready = el("p", { class: "ok", text: `✓ Ready to run: ${nOf(res.steps, "step")}, ${nOf(res.claims, "claim")}` });
   const estimate = planCheckEstimate(res.estimate);
+  // The factory agents its model steps act as or are recommended (#3048), last.
+  const agents = planCheckAgents(res.agents, input, box);
   if (!res.problems.length) {
-    box.replaceChildren(ready, ...estimate);
+    box.replaceChildren(ready, ...estimate, ...agents);
     return true;
   }
   box.replaceChildren(
@@ -525,7 +527,7 @@ async function checkPlan(text, box = $("#plan-problems"), input = $("#composer-i
       el("strong", { text: `${p.error ? "Error" : "Warning"}${p.step ? ` (step ${p.step})` : ""}: ` }), p.message,
       planCheckFixes(p, (f) => fixButton(f, input, box)), planCheckDetails(p))),
       ...notes.map(planCheckInfo)),
-    ...estimate);
+    ...estimate, ...agents);
   return res.ok;
 }
 
