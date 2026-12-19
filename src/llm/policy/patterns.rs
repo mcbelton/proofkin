@@ -26,6 +26,18 @@ const ASSIGNMENTS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "??="];
 /// The commands whose pattern [`spans`] finds.
 const SEARCHES: &[&str] = &["rg", "grep", "findstr", "select-string", "sls"];
 
+/// The commands that run code they read or are given, which may define any command (`. ./x.ps1`
+/// with `function rg`).
+const LOADERS: &[&str] = &[
+    ".",
+    "source",
+    "import-module",
+    "ipmo",
+    "invoke-expression",
+    "iex",
+    "eval",
+];
+
 /// PowerShell's keywords and commands that run the `{ ... }` after them in PowerShell.
 const BLOCK_RUNNERS: &[&str] = &[
     "%",
@@ -115,7 +127,8 @@ const GREP_LONG: &[&str] = &[
     "regexp",
 ];
 
-/// An argument of a shell command, as a shell splits it at unquoted whitespace and commas.
+/// An argument of a shell command, as a shell splits it at unquoted whitespace, and on Windows,
+/// where the shell is PowerShell, at unquoted commas.
 struct Arg {
     /// Where it is in the command, its quotes too.
     span: Range<usize>,
@@ -127,12 +140,19 @@ struct Arg {
     listed: bool,
     /// Whether a shell may split it otherwise than this reads it: an escaped (`` `' ``, `\"`)
     /// or curly quote, one left open, a quote over several lines (a here-string, or one a
-    /// comment opens), a `"` that PowerShell may pass on unescaped, or a subexpression (`$(...)`,
-    /// `${...}`) that runs or reads something of its own.
+    /// comment opens), a `"` that PowerShell may pass on unescaped (`"a"" \x ""b"` too), a
+    /// subexpression (`$(...)`, `${...}`) that runs or reads something of its own, or in a POSIX
+    /// shell a backslash outside quotes, which it takes out with what it escapes (`--fi\le`,
+    /// `x\ -e`).
     unsure: bool,
     /// Whether a shell may expand it into other words: it has a wildcard (`*`, `?`, `[`) or a
     /// variable (`$`) outside quotes.
     expands: bool,
+    /// Whether a shell may make it other arguments, or an option, so that the arguments of a
+    /// program take other roles than this reads: a variable (`$x`, in double quotes too, which
+    /// PowerShell may pass on with its quotes), a PowerShell splat or array (`@x`), or in a
+    /// POSIX shell a wildcard where it starts (`*`, `-*`), which may match a name such as `-f`.
+    moves: bool,
 }
 
 /// A part of a command that runs as a command of its own: between `;`, `|`, `&`, parentheses,
@@ -146,6 +166,9 @@ struct Segment {
     /// `{ ... }` handed to a command as a word holds (`cmd /c {rg x}`), which another shell may
     /// read.
     opaque: bool,
+    /// Whether it is a redirection's target: opened by `<` or `>`, or by the `&` or `|` right
+    /// after one (`2>&1`, `>|x`).
+    redirect: bool,
     args: Vec<Arg>,
 }
 
@@ -155,8 +178,9 @@ struct Segment {
 /// them isn't read as a path. The files those commands search and the pattern files they read
 /// (`-f`, `/G:`) are in none. Best effort, as the check it serves: a part of the command that
 /// this may read otherwise than its shell ([`Arg::unsure`], [`Segment::opaque`], PowerShell's
-/// `--%`, a here-document) has none, nor a command that may make a search something else
-/// ([`redefines`]).
+/// `--%`, a here-document) has none, nor a search whose arguments may take other roles than
+/// this reads ([`Arg::moves`], [`continues`]), one that may be another program ([`invoked`]),
+/// nor a command that may make a search something else ([`redefines`]).
 pub(super) fn spans(text: &str) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
     // A here-document's lines are what a command reads, not commands of their own.
@@ -167,7 +191,7 @@ pub(super) fn spans(text: &str) -> Vec<Range<usize>> {
     if redefines(&segments) {
         return spans;
     }
-    for segment in &segments {
+    for (i, segment) in segments.iter().enumerate() {
         let args = &segment.args;
         if segment.opaque
             || args.is_empty()
@@ -175,11 +199,17 @@ pub(super) fn spans(text: &str) -> Vec<Range<usize>> {
         {
             continue;
         }
-        let found = match command(&args[0]).as_str() {
-            "rg" => searched(args, RG_SHORT, RG_LONG),
-            "grep" => searched(args, GREP_SHORT, GREP_LONG),
-            "findstr" => findstr(args),
-            "select-string" | "sls" => select_string(args),
+        // A program's arguments may take other roles by what a shell passes it; a cmdlet's
+        // only by a splat.
+        let moved = args.iter().skip(1).any(|arg| arg.moves) || continues(&segments, i);
+        let splat = args.iter().skip(1).any(|arg| arg.lead == '@');
+        let found = match invoked(segment, text).as_deref() {
+            Some("rg" | "grep" | "findstr") if moved => Vec::new(),
+            Some("rg") => searched(args, RG_SHORT, RG_LONG),
+            Some("grep") => searched(args, GREP_SHORT, GREP_LONG),
+            Some("findstr") => findstr(args),
+            Some("select-string" | "sls") if splat => Vec::new(),
+            Some("select-string" | "sls") => select_string(args),
             _ => operands(segment),
         };
         let found = found.into_iter().filter_map(|i| args.get(i));
@@ -190,14 +220,16 @@ pub(super) fn spans(text: &str) -> Vec<Range<usize>> {
 
 /// Whether `word`, a word of a shell command without its quotes, is a regex rather than a path
 /// from the drive's root on Windows: a class's or a word boundary's escape (`\s`, `\S`, `\d`,
-/// `\w`, `\b`) and then what only a regex has after it (`\s+`, `\d*`, `\w?`), with no `..` that
-/// would lead out of the folder it names (`\s+\..\Windows`). `\Windows\win.ini` is a path.
+/// `\w`, `\b`) and then what only a regex has after it (`\s+`, `\d{2}`, `\w|`), with no `..` that
+/// would lead out of the folder it names (`\s+\..\Windows`), nor a wildcard (`*`, `?`, `[`) that
+/// may match a path (`\w*\win.ini`). `\Windows\win.ini` is a path.
 pub(super) fn regex_word(word: &str) -> bool {
     let mut chars = word.chars();
     chars.next() == Some('\\')
         && chars.next().is_some_and(|c| "sSdwb".contains(c))
-        && chars.next().is_some_and(|c| "+*?[](){}|^$".contains(c))
+        && chars.next().is_some_and(|c| "+](){}|^$".contains(c))
         && !word.contains("..")
+        && !word.contains(['*', '?', '['])
 }
 
 /// The parts of the shell command `text` ([`Segment`]) and their arguments, with `'` and `"`
@@ -206,6 +238,7 @@ fn segments(text: &str) -> Vec<Segment> {
     let mut segments = vec![Segment {
         opener: None,
         opaque: false,
+        redirect: false,
         args: Vec::new(),
     }];
     // For each `{` still open, whether the parts in it are opaque.
@@ -214,9 +247,12 @@ fn segments(text: &str) -> Vec<Segment> {
     let mut quote = None;
     for (at, c) in text.char_indices() {
         let end = at + c.len_utf8();
+        let variable = c == '$'
+            && text[end..].starts_with(|n: char| n.is_alphanumeric() || "_{(@*#?!$".contains(n));
         if let Some(open) = quote {
             let current = arg.as_mut().expect("a quote is in an argument");
             current.span.end = end;
+            current.moves |= open == '"' && variable;
             if c == open {
                 quote = None;
             } else {
@@ -225,7 +261,9 @@ fn segments(text: &str) -> Vec<Segment> {
             continue;
         }
         let boundary = BOUNDARIES.contains(c);
-        if !(boundary || c == ',' || c.is_whitespace()) {
+        // A POSIX shell keeps a comma in its word (`-e,`).
+        let comma = cfg!(windows) && c == ',';
+        if !(boundary || comma || c.is_whitespace()) {
             let current = arg.get_or_insert_with(|| Arg {
                 span: at..end,
                 text: String::new(),
@@ -233,42 +271,52 @@ fn segments(text: &str) -> Vec<Segment> {
                 listed: false,
                 unsure: false,
                 expands: false,
+                moves: false,
             });
             current.span.end = end;
             if matches!(c, '\'' | '"') {
                 quote = Some(c);
             } else {
-                current.expands |= "*?[$".contains(c);
+                let wildcard = "*?[".contains(c);
+                let starts = !current.text.chars().any(|first| first != '-');
+                current.expands |= wildcard || c == '$';
+                current.moves |= variable
+                    || (c == '@' && current.text.is_empty())
+                    || (!cfg!(windows) && wildcard && starts);
+                current.unsure |= !cfg!(windows) && c == '\\';
                 current.text.push(c);
             }
             continue;
         }
         let segment = segments.last_mut().expect("there is a segment");
         segment.args.extend(arg.take());
-        if c == ','
-            && let Some(last) = segment.args.last_mut()
-        {
+        if comma && let Some(last) = segment.args.last_mut() {
             last.listed = true;
         }
         if boundary {
+            let redirect = matches!(c, '<' | '>')
+                || (matches!(c, '&' | '|') && text[..at].ends_with(['<', '>']));
             let opaque = opens_opaque(&text[..at], c, segment, &mut braces);
             segments.push(Segment {
                 opener: Some(c),
                 opaque,
+                redirect,
                 args: Vec::new(),
             });
         }
     }
     let segment = segments.last_mut().expect("there is a segment");
     if let Some(mut last) = arg.take() {
-        last.unsure = quote.is_some();
+        last.unsure |= quote.is_some();
         segment.args.push(last);
     }
     for arg in segments.iter_mut().flat_map(|segment| &mut segment.args) {
         let raw = &text[arg.span.clone()];
         arg.unsure |= raw.contains(['`', '\n', '\r'])
             || raw.contains(CURLY_QUOTES)
-            || ["\\\"", "\\'", "$(", "${"].iter().any(|s| raw.contains(s))
+            || ["\\\"", "\\'", "$(", "${", "\"\""]
+                .iter()
+                .any(|s| raw.contains(s))
             || arg.text.contains('"');
     }
     segments
@@ -292,6 +340,8 @@ fn opens_opaque(before: &str, c: char, segment: &Segment, braces: &mut Vec<bool>
         }
         ')' | '<' | '>' => true,
         '\n' | '\r' => outer || before.trim_end().ends_with(['\\', '`', ',']),
+        // A redirection's `&` or `|` (`>&rg`, `>|rg`) opens its target, no command.
+        '&' | '|' if before.ends_with(['<', '>']) => true,
         _ => outer || escaped,
     }
 }
@@ -316,10 +366,18 @@ fn runs_block(segment: &Segment) -> bool {
 }
 
 /// Whether the command may make one of [`SEARCHES`] run something else: it names one after a
-/// command's name (`function rg`, `Set-Alias rg gc`, `alias grep=cat`), or defines one as a
-/// POSIX shell's function (`rg() { ...; }`).
+/// command's name (`function rg`, `Set-Alias rg gc`, `alias grep=cat`), defines one as a POSIX
+/// shell's function (`rg() { ...; }`), changes `PATH`, where the shell finds a program
+/// (`$env:PATH = ".;$env:PATH"`, `PATH=.:$PATH`, `SetEnvironmentVariable('Path', ...)`), or
+/// runs code that may define one ([`LOADERS`]).
 fn redefines(segments: &[Segment]) -> bool {
     let search = |word: &str| SEARCHES.contains(&word.strip_suffix(".exe").unwrap_or(word));
+    let path = |lower: &str| {
+        lower.split(',').any(|word| word == "path")
+            || ["path=", "path+=", "env:path"]
+                .iter()
+                .any(|s| lower.contains(s))
+    };
     segments.iter().enumerate().any(|(i, segment)| {
         let named = segment.args.iter().skip(1).any(|arg| {
             let lower = arg.text.to_lowercase();
@@ -330,7 +388,15 @@ fn redefines(segments: &[Segment]) -> bool {
             && segments
                 .get(i + 1)
                 .is_some_and(|next| next.opener == Some('('));
-        named || defined
+        let paths = segment
+            .args
+            .iter()
+            .any(|arg| path(&arg.text.to_lowercase()));
+        let loads = segment
+            .args
+            .first()
+            .is_some_and(|first| LOADERS.contains(&command(first).as_str()));
+        named || defined || paths || loads
     })
 }
 
@@ -376,6 +442,35 @@ fn command(arg: &Arg) -> String {
     let lower = arg.text.to_lowercase();
     let name = lower.rsplit(['\\', '/']).next().unwrap_or_default();
     name.strip_suffix(".exe").unwrap_or(name).to_owned()
+}
+
+/// The name of the command that `segment` of the shell command `text` surely runs ([`command`]):
+/// one named bare, as the shell finds it in `PATH` (`rg`, `rg.exe`), not a program in a folder
+/// (`./rg`, `C:\tools\rg.exe`), which may be any program, and run rather than a string
+/// (`gc @('rg', ...)`): with quotes only after `&` (`& 'rg'`).
+fn invoked(segment: &Segment, text: &str) -> Option<String> {
+    let first = segment.args.first()?;
+    let quoted = text[first.span.clone()].contains(['\'', '"']);
+    let bare = !first.text.contains(['\\', '/']);
+    (bare && (!quoted || segment.opener == Some('&'))).then(|| command(first))
+}
+
+/// Whether the arguments of the command in `segments[i]` may go on past where that part ends:
+/// into a value in parentheses or braces that the shell passes on as arguments (`rg x ('-f') p`,
+/// `rg x {-f,p}`), or past a redirection's target (`rg x >out -f p`).
+fn continues(segments: &[Segment], i: usize) -> bool {
+    for next in &segments[i + 1..] {
+        if matches!(next.opener, Some('(' | '{')) {
+            return true;
+        }
+        if !next.redirect {
+            return false;
+        }
+        if next.args.len() > 1 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Which of `args`, an `rg` or `grep` command's, hold its pattern: the values of `-e` and
@@ -449,9 +544,13 @@ fn findstr(args: &[Arg]) -> Vec<usize> {
 
 /// Which of `args`, a `Select-String` command's, hold the value of its `-Pattern` (`-Patt` and
 /// longer, as PowerShell takes a parameter's name), with each item of a list (`'\d+', '\s'`).
+/// None after `--`, past which PowerShell reads no parameter's name.
 fn select_string(args: &[Arg]) -> Vec<usize> {
     let mut found = Vec::new();
     for (i, arg) in args.iter().enumerate().skip(1) {
+        if arg.lead == '-' && arg.text == "--" {
+            break;
+        }
         let lower = arg.text.to_lowercase();
         let (name, attached) = lower
             .split_once(':')
@@ -480,20 +579,25 @@ mod tests {
 
     #[test]
     fn finds_the_pattern_of_each_command_that_takes_one() {
+        // A POSIX shell keeps a comma in its word.
+        let list = if cfg!(windows) {
+            vec![r"'\d+'", r"'\s'"]
+        } else {
+            vec![r"'\d+',"]
+        };
         for (command, expected) in [
-            (
-                r"Select-String -Pattern '\d+', '\s' notes.txt",
-                vec![r"'\d+'", r"'\s'"],
-            ),
+            (r"Select-String -Pattern '\d+', '\s' notes.txt", list),
             (r"sls -patt:'\d' x", vec![r"-patt:'\d'"]),
             (r"rg -n 'fn \w+_idle' src", vec![r"'fn \w+_idle'"]),
             (r"rg -g '*.rs' -e '\(' -e x src", vec![r"'\('", "x"]),
             (r"rg --regexp='\(' -- src", vec![r"--regexp='\('"]),
             (r"grep -ie '\.x' src", vec![r"'\.x'"]),
-            (r"C:\tools\GREP.EXE -A 3 '\.x' src", vec![r"'\.x'"]),
-            (r#"findstr /R /S "\.x \(" *.rs"#, vec![r#""\.x \(""#]),
+            (r"GREP.EXE -A 3 '\.x' src", vec![r"'\.x'"]),
+            (r"& 'rg' '\.x' src", vec![r"'\.x'"]),
+            (r"rg '\.x' src 2>&1 > out.txt", vec![r"'\.x'"]),
+            (r#"findstr /R /S "\.x \(" src/*.rs"#, vec![r#""\.x \(""#]),
             (
-                r#"findstr /C:"\.x" /ic:"\y" *.rs"#,
+                r#"findstr /C:"\.x" /ic:"\y" src/*.rs"#,
                 vec![r#"/C:"\.x""#, r#"/ic:"\y""#],
             ),
             (r"x | rg -n '\w+' src", vec![r"'\w+'"]),
@@ -520,7 +624,7 @@ mod tests {
 
     #[test]
     fn files_pattern_files_and_quoting_it_may_misread_hold_no_pattern() {
-        for command in [
+        let commands = [
             r"rg -f pats.txt \x",
             r"grep --file=pats.txt \x",
             r#"findstr /G:"\x" /R \y"#,
@@ -548,8 +652,38 @@ mod tests {
             // What a shell may expand into other words.
             "rg /etc/pass* src",
             "rg $p src",
-        ] {
+            // What may give the arguments of a search other roles: a variable, a splat, a
+            // value in parentheses or braces, words past a redirection's target, and past `--`
+            // a `-Pattern` that is no parameter's name.
+            r"grep -m $opts '\x'",
+            r"grep '\x' $a pats.txt",
+            r#"rg '\x' "$a" pats.txt"#,
+            r"rg @a '\x'",
+            r"rg '\x' ('-f') pats.txt",
+            r"rg '\x' {-f,pats.txt}",
+            r"rg '\x' >out -f pats.txt",
+            r"Select-String -- -Pattern '\x'",
+            // Doubled quotes, which PowerShell may pass on as quotes.
+            r#"rg "a"" \x ""b c" src"#,
+        ];
+        for command in commands {
             assert_eq!(patterns(command), Vec::<&str>::new(), "{command}");
+        }
+        if !cfg!(windows) {
+            // A POSIX shell takes out a backslash and what it escapes, keeps a comma in its
+            // word, and may match a name such as `-f` where a word starts with a wildcard.
+            for command in [
+                r"rg -e x\ -e '\y'",
+                r"grep -e, '\x'",
+                r"grep --fi\le '\x'",
+                r"grep '\x' *",
+            ] {
+                let found = patterns(command);
+                assert!(
+                    !found.iter().any(|p| p.contains(r"\x") || p.contains(r"\y")),
+                    "{command}: {found:?}"
+                );
+            }
         }
     }
 
@@ -580,6 +714,20 @@ mod tests {
             r#"$x cat -- -match "\x""#,
             r"& $x -split '\x'",
             r"cmd /c type $(echo) -split '\x'",
+            // A redirection's `&` or `|`, a string rather than a command, a program in a folder,
+            // and what may change which program a name runs.
+            r"cat >&rg '\x'",
+            r"cat >|rg '\x'",
+            r"gc @('rg', '\x')",
+            r#"gc ("rg", '\x')"#,
+            r"./rg '\x'",
+            r"/usr/bin/rg '\x'",
+            r"C:\tools\rg.exe '\x'",
+            r#"$env:PATH = ".;$env:PATH"; rg '\x'"#,
+            r"PATH=.:$PATH; rg '\x'",
+            r"[Environment]::SetEnvironmentVariable('Path', '.'); rg '\x'",
+            r". ./x.ps1; rg '\x'",
+            r"iex $s; rg '\x'",
         ];
         if cfg!(windows) {
             // PowerShell holds a `{ ... }` at a statement's start as a value, which it may pipe
@@ -597,7 +745,7 @@ mod tests {
 
     #[test]
     fn a_regex_escape_then_a_regex_character_is_no_path() {
-        for word in [r"\s+", r"\S*", r"\d+_x", r"\w?", r"\b$", r"\s|", r"\s+\.\d"] {
+        for word in [r"\s+", r"\d+_x", r"\w{2}", r"\b$", r"\s|", r"\s+\.\d"] {
             assert!(regex_word(word), "{word}");
         }
         for word in [
@@ -610,6 +758,10 @@ mod tests {
             r"\s+\..\Windows\win.ini",
             r"\d*/../x",
             r"\w+\...",
+            r"\w*\win.ini",
+            r"\S*",
+            r"\w?",
+            r"\d+[0-9]",
         ] {
             assert!(!regex_word(word), "{word}");
         }

@@ -836,7 +836,8 @@ impl Workspace {
     /// own ([`proofkin_word_refusal`]) and `profiles` beside one ([`profiles_word_refusal`]),
     /// not obfuscated ones, so it is no sandbox. A word in a regex pattern ([`patterns::spans`])
     /// isn't checked as a path, nor on Windows one that starts as only a regex does
-    /// ([`patterns::regex_word`], `\s+`), which Windows would read from the drive's root.
+    /// ([`patterns::regex_word`], `\s+`), which Windows would read from the drive's root, while
+    /// nothing by its name is there ([`Self::names_nothing`]).
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
@@ -888,7 +889,7 @@ impl Workspace {
             .filter(|(at, _)| !regexes.iter().any(|regex| regex.contains(at)))
             .map(|(_, t)| t)
             .filter(|t| !t.starts_with('-'))
-            .filter(|t| !(cfg!(windows) && (t.starts_with('/') || patterns::regex_word(t))))
+            .filter(|t| !(cfg!(windows) && (t.starts_with('/') || self.names_nothing(t))))
             .filter(|t| !["/dev/null", "/dev/stdout", "/dev/stderr", "nul"].contains(t))
             .find_map(|t| {
                 if t == "~" {
@@ -897,6 +898,13 @@ impl Workspace {
                     self.check_read(t)
                 }
             })
+    }
+
+    /// Whether `word`, a word of a shell command, is a regex ([`patterns::regex_word`]) that
+    /// names nothing at the root of the workspace's drive, where Windows would read it from: so
+    /// that a command that reads it as a file (`rg -f '\s+'`, `gc '\s+'`) reads none.
+    fn names_nothing(&self, word: &str) -> bool {
+        patterns::regex_word(word) && matches!(self.root.join(word).try_exists(), Ok(false))
     }
 
     /// `path` relative to the workspace, after resolving `..` and symlinks.
@@ -1599,6 +1607,10 @@ pub(crate) mod tests {
             format!("grep --fil '{secret}' src"),
             format!("alias rg=cat; rg '{secret}'"),
             format!("rg --files '{secret}'"),
+            format!("./rg '{secret}'"),
+            format!("grep -m $opts '{secret}'"),
+            format!("cat >&rg '{secret}'"),
+            format!("rg '{secret}' >out -f pats.txt"),
         ];
         // PowerShell's operators are operators only where PowerShell is the shell: a POSIX
         // shell runs `$x -replace ...` as the command in `$x`.
@@ -1632,7 +1644,7 @@ pub(crate) mod tests {
             r"rg -n '\.unwrap\(' src",
             r"grep -e '\bfoo\b' src/main.rs",
             r#"findstr /R "\.x\>" src\main.rs"#,
-            r"echo \s+ \d*",
+            r"echo \s+ \d+",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
@@ -1653,6 +1665,11 @@ pub(crate) mod tests {
             r"cmd /c {rg 'x \Windows\win.ini '}",
             r"$y = cmd /c type -split '\Windows\win.ini'",
             "cat x,\nrg \\Windows\\win.ini",
+            // A wildcard may match a path from the root, a quoted name is a string, and past
+            // `--` `-Pattern` is no parameter's name.
+            r"Get-Content '\w*\win.ini'",
+            r"Get-Content @('rg', '\Windows\win.ini')",
+            r"Select-String -- -Pattern '\Windows\win.ini'",
         ] {
             let why = w.check_command(bad).unwrap_or_default();
             assert!(why.contains("is outside the workspace"), "{bad}: {why}");

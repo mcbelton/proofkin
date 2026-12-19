@@ -1245,14 +1245,21 @@ The path check skips a word that is a regex pattern: Select-String's `-Pattern` 
 pattern argument of `rg`, `grep` and `findstr`, and on Windows, where the shell is PowerShell,
 the operand of `-replace`, `-match`, `-notmatch` and `-split` (and their `-c` and `-i` forms)
 in an expression such as `$x -replace '\s+', ' '`. On Windows a word that starts with a regex
-escape (`\s`, `\S`, `\d`, `\w`, `\b`) followed by regex characters (`+*?[](){}|^$`) and has no
-`..` isn't taken for a path from the drive's root either (issue #3220). A real root path such
-as `\Windows\win.ini`, the files those commands search and the pattern files they read (`-f`,
-`/G:`) are still checked. So is every word of a command the check may read otherwise than its
-shell: one with a here-document or here-string, a quote over several lines, an escaped quote or
-separator, a line that goes on to the next, a redirection's target, a `{ ... }` handed to
-another command as text, an option name cut short, a pattern a shell may expand (`*`, `$p`), or
-one that names a search command as an argument, as `function rg` or `Set-Alias rg gc` do.
+escape (`\s`, `\S`, `\d`, `\w`, `\b`) followed by regex characters (`+](){}|^$`), with no `..`
+and no wildcard (`*`, `?`, `[`), isn't taken for a path from the drive's root either while
+nothing by that name is there (issue #3220). A real root path such as `\Windows\win.ini`, a
+wildcard such as `\w*\win.ini`, the files those commands search and the pattern files they read
+(`-f`, `/G:`) are still checked. So is every word of a command the check may read otherwise than
+its shell: one with a here-document or here-string, a quote over several lines, an escaped or
+doubled quote, an escaped separator, a line that goes on to the next, a redirection's target or
+its `&` (`>&rg`), a `{ ... }` handed to another command as text, an option name cut short, a
+pattern a shell may expand (`*`, `$p`), a search whose arguments a variable, splat, value in
+parentheses or words past a redirection may give other roles (`grep -m $opts x`), a search
+named in quotes rather than run (`gc @('rg', ...)`) or by a folder (`./rg`), Select-String's
+`-Pattern` after `--`, and one that names a search command as an argument, as `function rg` or
+`Set-Alias rg gc` do, changes `PATH` or loads code (`. ./x.ps1`, `iex`). On Linux and macOS a
+backslash outside quotes or a wildcard that starts a word does too, and a comma stays in its
+word.
 
 When a served task finishes, fails, is cancelled, runs out of time, or the agent stops,
 the agent ends leftover processes that started during the task and are still working in
