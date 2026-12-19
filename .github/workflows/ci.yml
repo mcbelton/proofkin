@@ -24,8 +24,40 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # scripts/ci_machine.py posts the machine's latest sample as the `ci / machine` status.
+      statuses: write
     steps:
       - uses: actions/checkout@v7
+      # The runner froze or shut down in the evidence step about one run in ten from 12-17
+      # (#3190): no log at all, or "The runner has received a shutdown signal" while the test
+      # binaries built. It runs out of memory: the library's unit-test build (`proofkin` lib
+      # test) takes up to 10 GB while the library itself takes 6 GB, and the runner has
+      # 15.7 GB of memory and 3 GB of swap. So: give it 16 GB more swap, on the disk, which has
+      # room (the build then used up to 4.1 GB of it); remove toolchains this job doesn't use
+      # (about 25 GB, in the background); and sample the machine all along
+      # (scripts/ci_machine.py). It posts its latest sample every minute as the `ci / machine`
+      # status, so a run that still loses its runner leaves it on the commit.
+      - name: Make room and watch the machine
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MACHINE_STATUS_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          df -h / "$GITHUB_WORKSPACE"
+          if sudo fallocate -l 16G /ci-swap && sudo chmod 600 /ci-swap \
+            && sudo mkswap /ci-swap > /dev/null && sudo swapon /ci-swap; then
+            echo "Added 16 GB of swap."
+          else
+            echo "::warning::couldn't add swap: the test build may run out of memory (#3190)"
+          fi
+          free -m
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
+          # The watcher spawns nothing, so its protection isn't inherited by any build or test.
+          nohup python3 scripts/ci_machine.py watch --log "$RUNNER_TEMP/machine.log" \
+            > /dev/null 2>&1 &
+          echo -1000 | sudo tee "/proc/$!/oom_score_adj" > /dev/null || true
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -83,6 +115,22 @@ jobs:
           done
           show_sources
           exit 1
+      # When memory and half the swap run out, earlyoom ends the biggest build or test process
+      # (rustc, the linker, a test binary), so the run fails with a log rather than the machine
+      # stopping (#3190). It leaves the runner's own processes alone by name, and the runner
+      # gives its steps' processes a higher OOM score (500) than its own, so the kernel, too,
+      # ends a build or test first. Without earlyoom the job runs on, unguarded.
+      - name: Guard memory
+        run: |
+          if ! sudo apt-get install -y earlyoom > /dev/null 2>&1; then
+            echo "::warning::earlyoom didn't install: the job runs without its memory guard"
+            exit 0
+          fi
+          sudo systemctl stop earlyoom || true
+          sudo nohup earlyoom -m 4 -s 50 -r 60 \
+            --prefer '^(rustc|cc|cc1|ld|ld\.lld|rust-lld|mold|.+-[0-9a-f]{6,})$' \
+            --avoid '^(Runner\.Listener|Runner\.Worker|python3|earlyoom|systemd.*|sshd|hosted-compute.*)$' \
+            > "$RUNNER_TEMP/earlyoom.log" 2>&1 &
       # fmt, clippy and tests, each result matched to a claim in evidence/claims.json.
       # It took 14.6 to 18.8 minutes on main on 2026-12-12, and #2407's run hit the old 20.
       - name: Evidence (gates, tests, claims)
@@ -91,6 +139,18 @@ jobs:
       - name: Show test failures
         if: failure() || cancelled()
         run: tail -n 120 target/evidence/logs/test.log || true
+      # The least memory and disk the job left, and any process ended for memory (#3190).
+      - name: Machine report
+        if: always()
+        run: |
+          mkdir -p target/evidence
+          python3 scripts/ci_machine.py report --log "$RUNNER_TEMP/machine.log" \
+            | tee target/evidence/machine.md
+          cp "$RUNNER_TEMP/machine.log" target/evidence/machine.log 2> /dev/null || true
+          grep -h 'sending SIG[A-Z]* to process' "$RUNNER_TEMP/earlyoom.log" 2> /dev/null \
+            || echo "earlyoom ended no process."
+          sudo dmesg | grep -iE 'out of memory|oom-kill|killed process' \
+            || echo "The kernel ended no process for lack of memory."
       - name: Upload evidence report
         if: always()
         uses: actions/upload-artifact@v7
