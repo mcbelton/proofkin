@@ -830,30 +830,29 @@ impl Merges {
     }
 
     /// Takes a queued pull request out of its queue when its step's progress shows it no
-    /// longer waits only for its turn: it waits for a person, or a round changes its head
-    /// (a CI fix, review changes, or a conflict update the boss didn't ask for). It joins
-    /// again at the end once ready. While its base is merged in, it keeps its place. One that
-    /// leaves to fix its failing CI while under suspicion of breaking a batch is named as the
-    /// one that breaks it (#3041).
+    /// longer waits only for its turn and won't be ready soon at the place it has: it waits
+    /// for a person, or a round fixes its failing CI. It joins again at the end once ready.
+    /// Any other round of its agent's, merging its base in (asked by the boss or not) or
+    /// addressing reviews, keeps its place, stepping aside meanwhile (#3041). One that leaves
+    /// to fix its failing CI while under suspicion of breaking a batch is named as the one that
+    /// breaks it.
     pub(super) fn observe(&mut self, step: &str, progress: &Progress) {
         let Some(pull) = self.pulls.get_mut(step) else {
             return;
         };
-        let Some(queued) = &pull.queued else {
+        if pull.queued.is_none() {
             return;
-        };
-        let updating = queued.updating.is_some();
+        }
         let round = progress.pull_round.as_ref().map(|round| &round.kind);
         // Its round fixes failing CI, or is about to.
         let ci_fix = matches!(round, Some(RoundKind::Ci)) || progress.ci == Some(Ci::Failing);
-        let fix_round = matches!(round, Some(RoundKind::Ci | RoundKind::Review));
+        let working = matches!(
+            progress.phase,
+            Phase::Running | Phase::Checking | Phase::Committing
+        );
         let leaves = progress.waiting == Some(Waiting::Person)
-            || fix_round
-            || (!updating
-                && matches!(
-                    progress.phase,
-                    Phase::Running | Phase::Checking | Phase::Committing
-                ));
+            || matches!(round, Some(RoundKind::Ci))
+            || (ci_fix && working && !progress.merging);
         if leaves {
             pull.queued = None;
             if ci_fix {
@@ -1437,10 +1436,9 @@ impl Merges {
             .filter(|_| ready(progress).is_some());
         progress.main_failing = failing.map(Box::new);
         // In GitHub's merge queue, its place in the boss's own queue no longer says where it is.
-        // Out of the queue, it says which batch or train it was found to break (#3041).
-        let broke = pull
-            .queued
-            .is_none()
+        // Out of the queue, until ready again, it says which batch or train it was found to
+        // break (#3041).
+        let broke = (pull.queued.is_none() && ready(progress).is_none())
             .then(|| self.queue.queues.broke_by(&self.queue.run, step))
             .flatten()
             .map(merge_queue::broke_words);
@@ -3337,7 +3335,7 @@ struct BatchLead {
 }
 
 impl BatchLead {
-    /// Leads the batch, then deletes its branch and ends it in the queues: its pull requests
+    /// Leads the batch, then ends it in the queues and deletes its branch: its pull requests
     /// that didn't merge take their turns again, alone after an error. Its merges hold this
     /// agent busy from the first on, and so does its end (#1800).
     async fn run(self) {
@@ -3349,23 +3347,13 @@ impl BatchLead {
                 .map(|creds| (host, creds)),
             Err(error) => Err(error),
         };
-        let led = match creds {
-            Ok((host, creds)) => {
-                let led = self.lead(creds.as_ref(), host, &mut section).await;
-                if section.is_none() {
-                    section = Some(self.agent.run_section().await);
-                }
-                let branch = batch.branch();
-                if let Err(error) = creds.delete_batch_branch(&batch.slug, &branch).await {
-                    eprintln!("could not delete {branch}: {error:#}");
-                }
-                led
-            }
-            Err(error) => Err(error),
+        let (led, creds) = match creds {
+            Ok((host, creds)) => (
+                self.lead(creds.as_ref(), host, &mut section).await,
+                Some(creds),
+            ),
+            Err(error) => (Err(error), None),
         };
-        if section.is_none() {
-            section = Some(self.agent.run_section().await);
-        }
         let end = led.unwrap_or_else(|error| {
             if self.cancelled.requested() || self.stopped.requested() {
                 return BatchEnd::default();
@@ -3379,8 +3367,20 @@ impl BatchLead {
                 ..BatchEnd::default()
             }
         });
+        // Its end, a failure that splits it above all, is recorded before its branch is
+        // deleted: a member that leaves for its CI fix meanwhile is named as the one that
+        // breaks it (#3041).
         if let Err(error) = merge_queue::end_batch(&self.path, batch, &end) {
             eprintln!("could not update the merge queue: {error:#}");
+        }
+        if section.is_none() {
+            section = Some(self.agent.run_section().await);
+        }
+        if let Some(creds) = &creds {
+            let branch = batch.branch();
+            if let Err(error) = creds.delete_batch_branch(&batch.slug, &branch).await {
+                eprintln!("could not delete {branch}: {error:#}");
+            }
         }
         drop(section);
     }
@@ -4992,6 +4992,52 @@ mod tests {
         assert_eq!(merges.queue.turn("a", 4), Turn::Alone);
     }
 
+    /// Issue #3041: a round of its agent's other than a CI fix keeps the pull request's place,
+    /// stepping aside meanwhile: one addressing review comments, from its start to CI on what it
+    /// pushed, and one merging main in for a conflict its agent found before the boss asked. A
+    /// round fixing its failing CI takes it out of its queue.
+    #[test]
+    fn a_review_round_or_a_conflict_round_its_agent_starts_keeps_its_place_but_a_ci_fix_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        let mut merges = queued_merges(&path, &["a"]);
+        merges
+            .queue
+            .join(queue_entry_of("acme/rounds", 5, "a", "a0"));
+        let review = Progress {
+            ci: Some(Ci::Passing),
+            ..Progress::new(Phase::Running, "addressing review comments")
+        };
+        let pushed = Progress {
+            ci: Some(Ci::Pending),
+            waiting: Some(Waiting::Github),
+            pull_round: Some(crate::retro::PullRound::review(true)),
+            ..Progress::new(Phase::PullRequest, "waiting for CI on its review changes")
+        };
+        let conflict = Progress {
+            ci: Some(Ci::Passing),
+            merging: true,
+            ..Progress::new(Phase::Running, "resolving its conflict with main")
+        };
+        for (round, waits) in [
+            (review, Waits::Other),
+            (pushed, Waits::Ci),
+            (conflict, Waits::Other),
+        ] {
+            merges.observe("a", &round);
+            assert!(merges.queue.contains("a"), "{}", round.text);
+            merges.mark_waits(&BTreeMap::from([("a".to_owned(), running(round))]));
+            assert_eq!(waits_of(&merges, "a"), Some(waits));
+        }
+        let fixing = Progress {
+            ci: Some(Ci::Failing),
+            ..Progress::new(Phase::Running, "fixing CI")
+        };
+        merges.observe("a", &fixing);
+        assert!(!merges.queue.contains("a"));
+        assert!(merges.pulls["a"].queued.is_none());
+    }
+
     /// Issue #3041: a pull request that steps aside for its conflict round holds no one up, so
     /// however long the round takes, it keeps its place. Only CI on its merge counts against
     /// the hour it may keep its place while it is first.
@@ -5103,6 +5149,12 @@ mod tests {
                 train.n
             ))
         );
+        // Ready again but held for repositories that land first: its card says why.
+        let held = "waiting for acme/first to land first".to_owned();
+        merges.pulls.get_mut("a").unwrap().landing = Some(held.clone());
+        let mut card = ready_at(slug, 5, "a1");
+        merges.show_note("a", &mut card);
+        assert_eq!(card.merge_queue, Some(held));
         let Turn::Lead(batch) = merges.queue.turn("b", 4) else {
             panic!("no batch");
         };
@@ -5420,11 +5472,17 @@ mod tests {
     /// Once CI passed on the train in the queues at `path`, its first's plan joins it again as
     /// `ready`: what the host was asked until then.
     async fn joins_once_passed(path: &Path, host: &TrainHost, ready: Entry) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !merge_queue::read_all(path)
             .batches
             .first()
             .is_some_and(|batch| batch.passed)
         {
+            assert!(
+                Instant::now() < deadline,
+                "CI never passed on the train; the host was asked {:?}",
+                host.asked()
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let asked = host.asked();

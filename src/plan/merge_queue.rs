@@ -907,10 +907,13 @@ impl Queues {
     }
 
     /// Whether the step's pull request still has its turn alone in its repository's queue
-    /// (#3042): it is queued, no batch is tested there, and only pull requests that are held or
-    /// stepped aside are before it (#3041).
+    /// (#3042): it is queued and waits for nothing else, no batch is tested there, and only
+    /// pull requests that are held or stepped aside are before it (#3041).
     pub fn has_turn(&self, run: &str, step: &str) -> bool {
-        let Some(me) = self.entry(run, step) else {
+        let Some(me) = self
+            .entry(run, step)
+            .filter(|me| me.in_line() && me.waits.is_none())
+        else {
             return false;
         };
         !self.batches.iter().any(|batch| batch.repo == me.repo)
@@ -989,6 +992,18 @@ impl Queues {
             .iter()
             .find(|split| split.repo == repo)
             .map_or(size, |split| split.size.min(size));
+        // One in line behind another lost the turn it took alone (#3041), even if no attempt
+        // of its is left to find out: it may be tested with others again.
+        let first = self
+            .entries
+            .iter()
+            .position(|entry| entry.repo == repo && entry.in_line());
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if entry.repo == repo && entry.in_line() && entry.alone_turn && Some(index) != first {
+                entry.alone = false;
+                entry.alone_turn = false;
+            }
+        }
         // Held pull requests keep their places, and the others go before them (#1879); so do
         // those that stepped aside (#3041).
         let line: Vec<&Entry> = self
@@ -1083,6 +1098,21 @@ impl Queues {
             first.head.clone_from(&found.head);
         }
         kept.passed |= batch.passed;
+        // One before its members, held or stepped aside as it was made, is back in line: it has
+        // its place back, before them (#3041).
+        let last = kept
+            .unmerged()
+            .iter()
+            .filter_map(|member| entries.iter().position(|e| e.is(&member.run, &member.step)))
+            .max();
+        if let Some(back) = last.and_then(|last| {
+            entries[..last]
+                .iter()
+                .filter(|entry| entry.repo == kept.repo && entry.in_line())
+                .find(|entry| !kept.has(&entry.run, &entry.step))
+        }) {
+            return Err(format!("#{} is back in line before it", back.number));
+        }
         for (index, member) in kept.members.iter().enumerate().skip(kept.merged) {
             let entry = entries.iter().find(|e| e.is(&member.run, &member.step));
             // A train's first is tested at the head CI runs on; it may merge once it is ready
@@ -1102,6 +1132,10 @@ impl Queues {
                         "#{} waits for more than CI on its head",
                         member.number
                     ));
+                }
+                // The others were ready as they joined it, and wait for nothing but their turn.
+                Some(entry) if entry.waits.is_some() => {
+                    return Err(format!("#{} is no longer ready", member.number));
                 }
                 Some(entry) if entry.head.as_deref() == Some(member.head.as_str()) => {}
                 Some(_) => return Err(format!("#{} has a new head", member.number)),
@@ -1477,6 +1511,7 @@ mod tests {
         // Behind main: its agent merges main in, and resolves a conflict.
         set_waits(&path, "a", Some(Waits::Update));
         let queues = read_all(&path);
+        assert!(!queues.has_turn("r1", "a"), "#5 stepped aside");
         assert!(queues.has_turn("r1", "b"), "#5 stepped aside");
         assert_eq!(
             place(&queues.entries, "r1", "b").as_deref(),
@@ -1558,6 +1593,14 @@ mod tests {
         join(&path, ready(5, "a").with_head(&tested, "p2p/a")).unwrap();
         assert!(train_first_ready(&path, &train));
         assert!(keep_batch(&path, &train, Stage::Merging).unwrap().is_ok());
+        // One after it that is no longer ready stops it too.
+        set_waits(&path, "b", Some(Waits::Other));
+        assert_eq!(
+            keep_batch(&path, &train, Stage::Merging).unwrap(),
+            Err("#9 is no longer ready".to_owned())
+        );
+        set_waits(&path, "b", None);
+        assert!(keep_batch(&path, &train, Stage::Merging).unwrap().is_ok());
         // Ready at another head, or waiting for more than CI: the train stops.
         join(&path, ready(5, "a").with_head(&"e".repeat(40), "p2p/a")).unwrap();
         assert!(!train_first_ready(&path, &train));
@@ -1613,6 +1656,45 @@ mod tests {
         let batch = led(&path, "d", 4);
         assert!(!batch.train);
         assert_eq!(numbers(&batch), [9, 7, 3]);
+    }
+
+    /// Issue #3041: one that stepped aside and is back in line has its place back from those
+    /// that went on meanwhile. One that took its turn alone and is behind it again may ride
+    /// its train, even when no attempt of its own is left to find out it lost its turn; a
+    /// batch made behind it stops.
+    #[test]
+    fn one_back_in_line_takes_its_place_back_from_the_turn_or_batch_that_went_on_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        for (number, step) in [(5, "a"), (9, "b"), (7, "c")] {
+            join(&path, ready(number, step)).unwrap();
+        }
+        set_trigger(&path, APP, None).unwrap();
+        assert_eq!(turn(&path, "r1", "a", 1).unwrap().1, Turn::Alone);
+        set_waits(&path, "a", Some(Waits::Update));
+        assert_eq!(turn(&path, "r1", "b", 1).unwrap().1, Turn::Alone);
+        // #9's attempt found it behind main, and its update ended it; ready again, it is back.
+        set_waits(&path, "b", Some(Waits::Update));
+        set_waits(&path, "b", None);
+        set_waits(&path, "a", Some(Waits::Ci));
+        let train = led(&path, "c", 4);
+        assert!(train.train);
+        assert_eq!(numbers(&train), [5, 9, 7]);
+        // A batch made while the first stepped aside stops once it is back in line.
+        let other = dir.path().join("other.json");
+        for (number, step) in [(5, "a"), (9, "b"), (7, "c")] {
+            join(&other, ready(number, step)).unwrap();
+        }
+        set_trigger(&other, APP, None).unwrap();
+        set_waits(&other, "a", Some(Waits::Other));
+        let batch = led(&other, "b", 4);
+        assert_eq!(numbers(&batch), [9, 7]);
+        assert!(keep_batch(&other, &batch, Stage::Testing).unwrap().is_ok());
+        set_waits(&other, "a", None);
+        assert_eq!(
+            keep_batch(&other, &batch, Stage::Testing).unwrap(),
+            Err("#5 is back in line before it".to_owned())
+        );
     }
 
     /// Issue #3041: the first needs a conflict round while the next is ready. The first steps

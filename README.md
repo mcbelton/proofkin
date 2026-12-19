@@ -4128,8 +4128,10 @@ and the shared CI runs.
   ready ones in queue order, with one CI run. The first one keeps its place. When CI passes
   on the train and the first one merges at the head that was tested, those after it merge on
   the train's passing CI, in queue order, without a CI run of their own on the new main. If
-  the first one's head changes, it fails, or it waits for more than CI, the train no longer
-  counts and the pull requests are tested again. A failing train is split as a failing
+  the first one's head changes, it fails, or it waits for more than CI, or one after it is no
+  longer ready, the train no longer counts and the pull requests are tested again; a batch
+  or train made while one before it stepped aside stops once that one is back in line. A
+  failing train is split as a failing
   batch is, and the card of the pull request that breaks it says **it broke train …**. A
   train needs CI on the batch branches, as below.
 - **CI must run on batch branches.** The boss reads the repository's GitHub Actions

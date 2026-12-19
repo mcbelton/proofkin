@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PR-MERGE-QUEUE-PLACE-BACK-3041",
+      "area": "pull-requests",
+      "claim": "A pull request that stepped aside and is back in line has its place back from those that went on meanwhile: one that took its turn alone and is behind it again may ride its train, even when no merge attempt of its own is left to find out it lost its turn, and a batch made behind it stops before merging another member.",
+      "tests": [
+        "lib::plan::merge_queue::one_back_in_line_takes_its_place_back_from_the_turn_or_batch_that_went_on_meanwhile"
+      ]
+    },
+    {
+      "id": "PR-MERGE-QUEUE-ROUNDS-KEEP-PLACE-3041",
+      "area": "pull-requests",
+      "claim": "A queued pull request keeps its place, stepping aside, while its agent runs a round other than a CI fix: a review round, from its start to CI on what it pushed, or a conflict round its agent started before the boss asked. A round fixing its failing CI takes it out of the queue.",
+      "tests": [
+        "lib::plan::merges::a_review_round_or_a_conflict_round_its_agent_starts_keeps_its_place_but_a_ci_fix_leaves"
+      ]
+    }
+  ]
+}
