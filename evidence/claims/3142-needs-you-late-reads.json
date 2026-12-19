@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "NEEDS-YOU-LATE-READS-3142",
+      "area": "web ui",
+      "claim": "The Needs you strip's status line (#3142) doesn't announce what waited before the page read it: with live updates paused before GET /api/state answers, the tasks held for Resume join the baseline unsaid when Resume draws them; when GET /api/inbox answers but GET /api/inbox/runs fails, the sign-offs and practice drafts the runs bring join it unsaid once the runs are read. Only what enters after them is announced.",
+      "tests": [
+        "ui::the_needs_you_status_does_not_announce_tasks_held_by_pause_before_the_first_state",
+        "ui::the_needs_you_status_adds_inbox_runs_read_late_without_announcing_them"
+      ]
+    }
+  ]
+}

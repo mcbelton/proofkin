@@ -271,10 +271,12 @@ const sortBy = async (id, value) => {
 };
 const entry = (id) => $(`#pane-find-sections [data-section="${id}"]`);
 
-/** The Tasks pane as index.html has it, with the find bar on it and the sections set up. */
+/** The Tasks pane as index.html has it, with the find bar on it and the sections set up, and
+ * the Needs you strip's status line, which the page keeps outside the panes. */
 function pane(win, storage) {
   body.replaceChildren();
   mount(index, "section", 'class="tasks-panel pane" id="tasks-pane"');
+  mount(index, "p", 'class="visually-hidden" id="needs-you-status"');
   S.paneSectionsInit({ win, storage, profile: "work" });
   return S.paneFind({ win, storage, profile: "work", now: () => NOW });
 }
