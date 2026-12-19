@@ -1159,12 +1159,13 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   now** is offered for it (see below). Other failed steps have no `now`.
 - While a run goes on, `POST /api/runs/{id}/steps/{step}/retry-now` tries its failed step
   again now, in the run (#2962): the step runs again from the work its member kept, with
-  twice the timeout that cancelled it, and the steps skipped behind it wait again. Its
-  answer has the `timeout_secs` that cancelled it and the `next_timeout_secs` it runs with.
+  twice the timeout that cancelled it, and the steps skipped behind it wait again. It
+  answers once the run has taken the step and kept that, with the `timeout_secs` that
+  cancelled it and the `next_timeout_secs` it runs with.
   It is refused with an `error` that says why and a `reason`: `not_timed_out` or
   `no_progress` (400) for a step that failed another way or made no progress first,
-  `run_ended` (409) once the run has stopped (resume it then), and 404 for a run there
-  isn't.
+  `run_ended` (409) once the run has stopped, or stops before it takes the step (resume it
+  then), and 404 for a run there isn't.
 - `GET /api/state` lists the automatic resumes still pending (`auto_resumes`: the `run`,
   when it is due as `due_unix`, `try_number` of `tries`, and the `reason` it stopped) and,
   for each run that resumes another or is resumed, saved or still going, what it

@@ -157,7 +157,35 @@ async function refusedCases() {
   assert.equal(error(), said);
 }
 
-offeredCases().then(notOfferedCases).then(refusedCases).then(() => {
+async function lastActionAndNewerWordCases() {
+  // On an automatic resume's card, Try again now is its only action: once it is gone, the
+  // focus goes to the card itself.
+  plan(retry("automatic", { now: true, automatic_n: 1, automatic_of: 2 }));
+  sandbox.stepRetryErrors.clear();
+  answer = () => ({ status: 200, body: { message: "Trying step close again now, from its kept work, with timeout=150m." } });
+  nowButton().focus();
+  await fire(nowButton(), "click");
+  assert.equal(nowButton(), null);
+  assert.equal(document.activeElement, card());
+
+  // The agent's newer word on the step while it asks, offering it again, is kept as it is.
+  plan(retry("offer", { now: true }));
+  let send;
+  const fetchBefore = sandbox.fetch;
+  sandbox.fetch = (p, options = {}) => new Promise((resolve) => {
+    send = () => resolve(fetchBefore(p, options));
+  });
+  const asking = fire(nowButton(), "click");
+  await new Promise((resolve) => setImmediate(resolve));
+  sandbox.state.tasks[1] = { ...sandbox.state.tasks[1], retry: retry("offer", { now: true }) };
+  send();
+  await asking;
+  sandbox.fetch = fetchBefore;
+  assert.equal(sandbox.state.tasks[1].retry.now, true);
+  assert.equal(nowButton().textContent, "Try again now, with twice the time");
+}
+
+offeredCases().then(notOfferedCases).then(refusedCases).then(lastActionAndNewerWordCases).then(() => {
   console.log("ok: Try again now shows for a step its timeout cancelled after progress, asks the agent, and shows its refusal");
 }, (err) => {
   console.error(err);

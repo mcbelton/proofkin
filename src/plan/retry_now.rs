@@ -224,6 +224,13 @@ impl Retried {
 
 type KeepRetries = Arc<dyn Fn(&Retries, &[String]) + Send + Sync>;
 
+/// A step asked to be tried again now, with where its run answers: what it is tried again
+/// with, once that is kept, or why not.
+pub(super) type Asked = (
+    String,
+    tokio::sync::oneshot::Sender<Result<Retried, NotEligible>>,
+);
+
 /// A plan run's [`Retries`]: its owner asks to try a step again now, its runner does it. Each
 /// change is handed to the function [`RunRetries::set_keep`] gave, with the steps it made wait
 /// again, if any, so both are kept at once.
@@ -232,8 +239,8 @@ pub struct RunRetries {
     tx: Arc<tokio::sync::watch::Sender<Retries>>,
     changing: Arc<Mutex<()>>,
     keep: Arc<Mutex<Option<KeepRetries>>>,
-    /// The steps asked to be tried again now, not taken yet.
-    asks: Arc<Mutex<Vec<String>>>,
+    /// The steps asked to be tried again now, not taken yet; none once its run takes no more.
+    asks: Arc<Mutex<Option<Vec<Asked>>>>,
 }
 
 impl std::fmt::Debug for RunRetries {
@@ -255,7 +262,7 @@ impl RunRetries {
             tx: Arc::new(tokio::sync::watch::Sender::new(retries)),
             changing: Arc::default(),
             keep: Arc::default(),
-            asks: Arc::default(),
+            asks: Arc::new(Mutex::new(Some(Vec::new()))),
         }
     }
 
@@ -274,15 +281,48 @@ impl RunRetries {
     }
 
     /// Asks its run to try step `id` again now: the run does it if the step is eligible then
-    /// (see [`eligible`]).
-    pub fn ask(&self, id: &str) {
-        self.asks.lock().unwrap().push(id.to_owned());
+    /// (see [`eligible`]). Answered once the run took it: what it is tried again with, that
+    /// kept, or why not; [`NotEligible::RunEnded`] once the run takes no more asks.
+    pub async fn ask(&self, id: &str) -> Result<Retried, NotEligible> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        {
+            let mut asks = self.asks.lock().unwrap();
+            let Some(asks) = asks.as_mut() else {
+                return Err(NotEligible::RunEnded);
+            };
+            asks.push((id.to_owned(), answer));
+        }
         self.tx.send_modify(|_| {});
+        answered.await.unwrap_or(Err(NotEligible::RunEnded))
     }
 
     /// The steps asked to be tried again now, once.
-    pub(super) fn take_asks(&self) -> Vec<String> {
-        std::mem::take(&mut *self.asks.lock().unwrap())
+    pub(super) fn take_asks(&self) -> Vec<Asked> {
+        self.asks
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Its run takes no more asks, if none waits to be taken: true then. Each asked later is
+    /// refused, its run having ended.
+    pub(super) fn close_if_none_asked(&self) -> bool {
+        let mut asks = self.asks.lock().unwrap();
+        if asks.as_ref().is_some_and(|asks| !asks.is_empty()) {
+            return false;
+        }
+        *asks = None;
+        true
+    }
+
+    /// Its run takes no more asks: those not taken yet are refused, its run having ended.
+    pub(super) fn close(&self) {
+        let left = self.asks.lock().unwrap().take();
+        for (_, answer) in left.into_iter().flatten() {
+            let _ = answer.send(Err(NotEligible::RunEnded));
+        }
     }
 
     /// Step `id`'s attempt its timeout cancelled did `work`.
@@ -315,5 +355,59 @@ impl RunRetries {
     /// Step `id`, tried again now, if it was.
     pub fn of(&self, id: &str) -> Option<Retried> {
         self.tx.borrow().retried.get(id).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Asks `retries` to try step `id` again now, in the background, once the ask waits.
+    async fn asking(
+        retries: &RunRetries,
+        id: &'static str,
+    ) -> tokio::task::JoinHandle<Result<Retried, NotEligible>> {
+        let asked = retries.clone();
+        let task = tokio::spawn(async move { asked.ask(id).await });
+        while !retries
+            .asks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|asks| asks.iter().any(|(step, _)| step == id))
+        {
+            tokio::task::yield_now().await;
+        }
+        task
+    }
+
+    /// Issue #2962: an ask to try a step again now is answered only once its run took it, with
+    /// what the run says; the run doesn't stop taking asks while one waits, and one it didn't
+    /// take before it stopped, or made after, is refused as its run ended.
+    #[tokio::test]
+    async fn an_ask_is_answered_by_its_run_or_refused_once_the_run_takes_no_more() {
+        let retries = RunRetries::default();
+        let first = asking(&retries, "a").await;
+        assert!(!retries.close_if_none_asked(), "a waits to be taken");
+        let tried = Retried {
+            cut_at: 60,
+            timeout: 120,
+            work: CutWork::default(),
+            taken_back: vec!["c".into()],
+        };
+        let [(step, answer)] = <[Asked; 1]>::try_from(retries.take_asks()).unwrap();
+        assert_eq!(step, "a");
+        answer.send(Ok(tried.clone())).unwrap();
+        assert_eq!(first.await.unwrap(), Ok(tried));
+
+        let left = asking(&retries, "b").await;
+        retries.close();
+        assert_eq!(left.await.unwrap(), Err(NotEligible::RunEnded));
+        assert_eq!(retries.ask("b").await, Err(NotEligible::RunEnded));
+
+        let idle = RunRetries::default();
+        assert!(idle.close_if_none_asked());
+        assert_eq!(idle.ask("a").await, Err(NotEligible::RunEnded));
+        assert!(idle.take_asks().is_empty());
     }
 }

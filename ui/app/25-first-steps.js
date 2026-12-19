@@ -482,13 +482,16 @@ async function retryStepNow(t, choice) {
   const key = `now:${run}:${t.step}`;
   if (stepRetryRequests.has(key)) return;
   const focused = document.activeElement?.getAttribute?.("data-step-retry") === key;
-  // The focus stays on the button, or on the card's other action once it is gone.
+  // The focus stays on the button, or on the card's other action once it is gone, or else
+  // on the card itself.
   const refocus = () => {
     if (!focused) return;
     const card = document.getElementById(`task-${t.id}`);
     (card?.querySelector(`[data-step-retry="${CSS.escape(key)}"]`)
-      ?? card?.querySelector("[data-step-retry]"))?.focus();
+      ?? card?.querySelector("[data-step-retry]") ?? card)?.focus();
   };
+  // The retry this asks about: a newer word from the agent on the step is kept as it is.
+  const asked = choice.retry;
   stepRetryRequests.add(key);
   stepRetryErrors.delete(t.id);
   renderTasks();
@@ -498,7 +501,7 @@ async function retryStepNow(t, choice) {
     const result = await api(path, { method: "POST" });
     // Until the agent's next word on the step: it isn't offered again.
     for (const s of state.tasks ?? []) {
-      if (s.id === t.id && s.retry) s.retry = { ...s.retry, now: false };
+      if (s.id === t.id && s.retry && s.retry === asked) s.retry = { ...s.retry, now: false };
     }
     toast(result?.message ?? `Trying step ${t.step} again now, with twice its time.`);
   } catch (err) {

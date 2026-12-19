@@ -12030,6 +12030,18 @@ impl RetryNowRun {
         found.unwrap_or_else(|_| panic!("{id}'s retry never became as wanted"))
     }
 
+    /// Step `id`'s card.
+    async fn card(&self, id: &str) -> Value {
+        let state = self.page.call("GET", "/api/state", None).await.json();
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["plan"] == self.plan["plan"] && t["step"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no card for step {id}"))
+    }
+
     async fn retry_now(&self, run: &str, step: &str) -> Response {
         let path = format!("/api/runs/{run}/steps/{step}/retry-now");
         self.page.call("POST", &path, None).await
@@ -12086,6 +12098,12 @@ async fn try_again_now_runs_a_timed_out_step_again_in_its_run() {
     })
     .await;
     assert_eq!(run.retry("slow", Value::is_null).await, Value::Null);
+    // Their cards no longer show how they ended, as Pause and Move to… take them then.
+    for id in ["slow", "then"] {
+        let card = run.card(id).await;
+        assert_eq!(card["finished_ms"], Value::Null, "{card}");
+        assert_eq!(card["output"], Value::Null, "{card}");
+    }
     let queued = run.page.call("GET", &queued_path, None).await.json();
     assert_eq!(queued["queued"], Value::Null, "{queued}");
 
@@ -12128,6 +12146,17 @@ async fn try_again_now_refuses_a_failed_check_and_an_ended_run() {
         why.contains("step broken can't be tried again now: it didn't time out"),
         "{why}"
     );
+    // A run still kept as going whose runner here has ended, as while it ends or the boss
+    // restarts, has no record yet: it is refused as ended, not as a run there isn't.
+    let mut ghost = run.kept();
+    ghost["run_id"] = json!("ghost-run");
+    ghost["steps"] = json!({});
+    let ghost_path = run.profile.runs_in_progress_dir().join("ghost.json");
+    std::fs::write(&ghost_path, serde_json::to_vec(&ghost).unwrap()).unwrap();
+    let ended = run.retry_now("ghost-run", "slow").await;
+    std::fs::remove_file(&ghost_path).unwrap();
+    assert_eq!(ended.status, 409, "{}", ended.body);
+    assert_eq!(ended.json()["reason"], "run_ended", "{}", ended.body);
 
     run.back.store(true, Ordering::SeqCst);
     saved_resume_run(&run.page, 1).await;

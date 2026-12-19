@@ -1520,11 +1520,15 @@ pub(crate) async fn run_plan_reporting(
         }
         // Its owner tried failed steps again now (#2962): each that is eligible then waits
         // again, with the steps skipped behind it, and goes on from its work with twice the
-        // time its last attempt had.
-        for id in ctx.retries.take_asks() {
+        // time its last attempt had. Each ask is answered once that is kept, or with why not.
+        for (id, answer) in ctx.retries.take_asks() {
             let retries = ctx.retries.now();
-            let Ok(retried) = retry_now::retry(plan, &mut states, &retries, &id) else {
-                continue;
+            let retried = match retry_now::retry(plan, &mut states, &retries, &id) {
+                Ok(retried) => retried,
+                Err(why) => {
+                    let _ = answer.send(Err(why));
+                    continue;
+                }
             };
             if let Some(original) = plan.steps.iter().find(|step| step.id == id) {
                 let peer = retried.work.peer.clone();
@@ -1533,10 +1537,11 @@ pub(crate) async fn run_plan_reporting(
             let again: Vec<String> = std::iter::once(id.clone())
                 .chain(retried.taken_back.iter().cloned())
                 .collect();
-            ctx.retries.retried(&id, retried);
+            ctx.retries.retried(&id, retried.clone());
             for step in again {
                 on_update(&step, &StepState::Waiting, None);
             }
+            let _ = answer.send(Ok(retried));
         }
         // Skip steps whose prerequisites failed; start steps whose prerequisites are done.
         let mut changed = true;
@@ -3283,6 +3288,10 @@ pub(crate) async fn run_plan_reporting(
                 .values()
                 .any(|state| matches!(state, StepState::Waiting));
         if running.is_empty() && !waiting && !held && !merges.recording() {
+            // A step its owner asked to try again now meanwhile is taken first (#2962).
+            if !ctx.retries.close_if_none_asked() {
+                continue 'run;
+            }
             break;
         }
         // A squad step held back on its member's machine for long moves, if another can run it.
@@ -4430,6 +4439,8 @@ pub(crate) async fn run_plan_reporting(
             }
         }
     }
+    // Its owner can't try its steps again now once it no longer runs them (#2962).
+    ctx.retries.close();
     // A step still made again from its kept work ends as it did before, that work kept for
     // another resume (#2176).
     for (id, before) in holder_waits.remakes.unfinished() {
@@ -5250,13 +5261,14 @@ mod tests {
             "the branch keeping its work is named after it"
         );
 
-        retries.ask("a");
+        let asked = retries.ask("a").await.expect("a is tried again");
         until(&mut seen, &mut states, "a, c and d wait again", |s| {
             ["a", "c", "d"].iter().all(|id| is(s, id, waiting))
         })
         .await;
         assert!(is(&states, "e", skipped), "x failed too: {:?}", states["e"]);
         let tried = retries.of("a").expect("a is tried again");
+        assert_eq!(asked, tried, "its ask is answered with what is kept");
         assert_eq!((tried.cut_at, tried.timeout), (1, 2));
         assert_eq!(tried.taken_back, ["c", "d"]);
         until(&mut seen, &mut states, "a runs again", |s| {
