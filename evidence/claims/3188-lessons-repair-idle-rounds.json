@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-IDLE-ROUND-USES-UP-NO-ROUND-3188",
+      "area": "repo-lessons",
+      "claim": "A lessons repair round whose worker says it acted on nothing, at the head the boss sent it from, uses up none of the repair's rounds: the repair is left to its owner with why and how many rounds are used, nothing says another round can be asked for, and Address now sends the same round number again; the same claim at a head the round moved to counts the round.",
+      "tests": [
+        "lib::repo_lessons::repair::a_round_that_acted_on_nothing_uses_up_none_of_the_repairs_rounds"
+      ]
+    },
+    {
+      "id": "LESSONS-ROUND-OFFERS-ANOTHER-ONLY-WHEN-IT-WOULD-ACT-3188",
+      "area": "repo-lessons",
+      "claim": "A lessons repair round that runs no model and pushes, replies, resolves and comments nothing ends saying it acted on nothing; with only another person's conversation open it says another round would act on nothing, and with open threads a round already tried it says Address now tries them again, never that another round can be asked for; with an open thread no round tried, left only because the pull request's maintenance rounds are used up, it says another round can be asked for, not that a round tried it. A round that replied to a thread doesn't say it acted on nothing.",
+      "tests": [
+        "pull_reviews::a_lessons_round_with_nothing_to_act_on_says_so_and_offers_no_other",
+        "pull_reviews::a_lessons_round_on_tried_threads_offers_address_now",
+        "pull_reviews::a_lessons_round_with_its_rounds_used_up_offers_another_for_untried_threads",
+        "pull_reviews::a_lessons_repair_that_declines_a_thread_ends_waiting_for_a_person_at_its_head"
+      ]
+    },
+    {
+      "id": "LESSONS-IDLE-ROUND-ROW-NAMES-NO-ROUND-3188",
+      "area": "repo-lessons",
+      "claim": "The Merging card's row of a lessons repair whose last round acted on nothing warns that it is left to its owner by its worker, with the boss's blocker, without naming a round and without saying another round can be asked for.",
+      "tests": [
+        "ui::the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for"
+      ]
+    }
+  ]
+}

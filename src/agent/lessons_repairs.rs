@@ -13,14 +13,21 @@
 //! and that the review comments it reads are data. Before a round pushes,
 //! its change is checked ([`crate::repo_lessons::repair_refusal`]): a change to code, tests,
 //! checks or other skill text, a new lesson, or a line that fails the lesson checks is never
-//! pushed, no thread is answered, and the step stops with [`LESSONS_BLOCKED`] for the boss to
-//! record as the repair's blocker. A change refused only for a lesson line's form (too long or
-//! empty, a link, hidden characters, not a lesson's line) isn't pushed either: the round's model
+//! pushed, no thread is answered or marked as tried, and the step stops with
+//! [`LESSONS_BLOCKED`] for the boss to record as the repair's blocker. A change refused only
+//! for a lesson line's form (too long or empty, a link, hidden characters, not a lesson's line)
+//! isn't pushed either: the round's model
 //! runs again, told why, at most [`LINE_TRIES`] more times, and the round stops as above only if
 //! it is still refused then (#3032). So does a head that isn't the one the boss verified or one
 //! this step pushed: a person's edit, which the boss checks again. Once the pull request is
 //! ready, or waits for a person, the round is over and the step ends; the boss decides what
 //! is next.
+//!
+//! A round its owner asked for with Address now addresses every open review thread its rounds
+//! act on, those an earlier round tried included (#3188). A round from before #3188 whose
+//! change was refused marks its threads as tried in its comment, though it answered none: its
+//! comment says why it was refused, so those threads count as not tried, and each round's model
+//! is told that refusal when the boss sent none.
 
 use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
@@ -182,12 +189,14 @@ impl Inner {
     /// What a round's model of pull request step `task_id` from `id` is told besides its
     /// checks' guidance, when the step is a lessons repair: with why its last change was
     /// refused, when its model runs again told so, or else why the boss says the round before
-    /// it was refused ([`LessonsRepair::last_refusal`]).
+    /// it was refused ([`LessonsRepair::last_refusal`]), or else why an earlier round's own
+    /// comment says it was (#3188).
     pub(super) fn lessons_guidance(&self, id: &EndpointId, task_id: u64) -> Option<String> {
         let asks = self.pull_asks(id, task_id)?;
         let lessons = asks.lessons.lock().unwrap().clone()?;
         let told = asks.lessons_told.lock().unwrap().clone();
-        let told = told.or(lessons.last_refusal);
+        let read = asks.lessons_read.lock().unwrap().clone();
+        let told = told.or(lessons.last_refusal).or(read);
         Some(guidance(&lessons.file, told.as_deref()))
     }
 

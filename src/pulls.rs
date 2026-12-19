@@ -292,6 +292,12 @@ pub struct LessonsRepair {
     /// from bosses before #3032.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refusal: Option<String>,
+    /// Its owner asked for this round now, with Address now on its row (#3188): as Address
+    /// review comments does for a pull request step (#1388), it addresses every open review
+    /// thread its rounds act on, those an earlier round tried included. Workers before #3188
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
 }
 
 /// How a worker's lessons repair that refused its round's change says why, after
@@ -308,9 +314,32 @@ pub const LESSONS_BLOCKED: &str = "lessons repair blocked: ";
 /// pull request to its owner until someone pushes to it.
 const LESSONS_WAITS: &str = "lessons repair waits for a person at ";
 
-/// What a lessons repair's round that waits for a person at `head`, because of `why`, answers.
-pub fn lessons_waits(head: &str, why: &str) -> String {
-    format!("{LESSONS_WAITS}{head}: {why}")
+/// What a worker's lessons repair round that waits for a person says when another round would
+/// act on nothing (#3188), instead of offering one.
+pub const LESSONS_NOTHING: &str = "another round would act on nothing: it has no open review \
+     thread, failed check or conflict left that its rounds act on";
+
+/// How a worker's lessons repair round that waits for a person says it acted on nothing
+/// (#3188), before why it waits ([`lessons_waits`]): it ran no round, pushed nothing and posted
+/// nothing, so the boss counts it as none of the repair's rounds. Bosses before #3188 show it
+/// as part of why it waits.
+const LESSONS_IDLE: &str = "its round acted on nothing: ";
+
+/// What a lessons repair's round that waits for a person at `head`, because of `why`, answers;
+/// `idle`: it acted on nothing ([`LESSONS_IDLE`]).
+pub fn lessons_waits(head: &str, why: &str, idle: bool) -> String {
+    let idle = if idle { LESSONS_IDLE } else { "" };
+    format!("{LESSONS_WAITS}{head}: {idle}{why}")
+}
+
+/// Whether a lessons repair round's reason to wait for a person, `why`, as
+/// [`lessons_waited`] reads it, says the round acted on nothing (#3188), and the reason
+/// without that.
+pub fn lessons_idle(why: &str) -> (bool, &str) {
+    match why.strip_prefix(LESSONS_IDLE) {
+        Some(rest) => (true, rest),
+        None => (false, why),
+    }
 }
 
 /// The head and the reason of a lessons repair's round that waits for a person, as `said`

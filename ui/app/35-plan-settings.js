@@ -471,8 +471,10 @@ function lessonsRepairNodes(p) {
     : r.away_unix ? ` · ${r.worker} keeps it running, waiting for the boss to come back (since ${stamp(r.away_unix * 1000)})`
     : r.rejoined_unix ? ` · rejoined after the boss restarted, ${stamp(r.rejoined_unix * 1000)}`
     : "";
+  // A last round that acted on nothing used up no round (#3188): its blocker says how many did.
+  const after = r.idle ? "" : ` after ${round.toLowerCase()}`;
   const status = blocked
-    ? [el("strong", { text: "Warning: " }), `left to you after ${round.toLowerCase()} by ${r.worker}: ${r.blocker ?? "the boss stopped repairing it"}`]
+    ? [el("strong", { text: "Warning: " }), `left to you${after} by ${r.worker}: ${r.blocker ?? "the boss stopped repairing it"}`]
     : [({
       assigned: `${round}: sent to ${r.worker}, since ${since}`,
       running: `${round}: ${r.worker} repairing it${said}`,

@@ -734,6 +734,10 @@ pub(super) async fn resolve(api: &GhApi, thread: &str) -> Result<()> {
 pub(crate) struct ReviewRound {
     id: String,
     tried: Vec<String>,
+    /// Why its lessons repair's change was refused and not pushed, as its comment says
+    /// (#3188): it answered none of the threads it lists as tried.
+    #[serde(skip)]
+    refused: Option<String>,
 }
 
 impl ReviewRound {
@@ -744,7 +748,8 @@ impl ReviewRound {
             .strip_prefix(MARKER)?
             .strip_suffix(" -->")?;
         let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
-        let round: Self = serde_json::from_slice(&bytes).ok()?;
+        let mut round: Self = serde_json::from_slice(&bytes).ok()?;
+        round.refused = lessons_refusal(body);
         (!round.tried.is_empty() && uuid::Uuid::parse_str(&round.id).is_ok()).then_some(round)
     }
 
@@ -752,6 +757,15 @@ impl ReviewRound {
         let bytes = serde_json::to_vec(self).expect("a round's ids serialize");
         format!("{MARKER}{} -->", BASE64URL_NOPAD.encode(&bytes))
     }
+}
+
+/// Why a lessons repair round's change was refused and not pushed, as its comment `body` says
+/// after [`super::LESSONS_BLOCKED`] and [`super::LESSONS_REFUSED`], to the end of that line.
+fn lessons_refusal(body: &str) -> Option<String> {
+    let said = format!("{}{}", super::LESSONS_BLOCKED, super::LESSONS_REFUSED);
+    let at = body.find(&said)?;
+    let why = body[at + said.len()..].lines().next().unwrap_or_default();
+    Some(why.trim().to_owned()).filter(|why| !why.is_empty())
 }
 
 #[derive(Default)]
@@ -772,6 +786,9 @@ pub(crate) struct MaintenanceRounds {
     review_retries: HashMap<Vec<String>, RetryRound>,
     pub(crate) loaded: bool,
     pub(crate) ready: HashSet<String>,
+    /// Why the latest review round of a lessons repair whose comment says its change was
+    /// refused and not pushed was refused (#3188), unless a review round came after it.
+    refused: Option<String>,
 }
 
 type RoundLock = tokio::sync::Mutex<MaintenanceRounds>;
@@ -804,8 +821,19 @@ impl MaintenanceRounds {
 
     fn remember(&mut self, round: &ReviewRound) {
         if self.ids.insert(round.id.clone()) {
-            self.tried.extend(round.tried.iter().cloned());
+            // A lessons repair round whose change was refused answered none of its threads,
+            // though its comment lists them (#3188): the next round tries them again.
+            if round.refused.is_none() {
+                self.tried.extend(round.tried.iter().cloned());
+            }
+            self.refused.clone_from(&round.refused);
         }
+    }
+
+    /// Why the latest review round of a lessons repair was refused and not pushed, as its
+    /// comment says (#3188), unless a review round came after it.
+    pub(crate) fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
     }
 
     pub(crate) fn exhausted(&self) -> bool {
@@ -981,6 +1009,7 @@ impl MaintenanceRounds {
         let round = ReviewRound {
             id: uuid::Uuid::new_v4().simple().to_string(),
             tried,
+            refused: None,
         };
         self.remember(&round);
         round
@@ -1428,6 +1457,7 @@ mod tests {
                 .map(|n| ReviewRound {
                     id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
                     tried: vec![format!("earlier-{n}")],
+                    refused: None,
                 })
                 .collect(),
             ci_heads: vec![earlier],
@@ -1467,6 +1497,7 @@ mod tests {
                 .map(|n| ReviewRound {
                     id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
                     tried: vec![format!("earlier-{n}")],
+                    refused: None,
                 })
                 .collect(),
             ci_heads: vec!["a".repeat(40)],
@@ -1484,6 +1515,52 @@ mod tests {
         assert_eq!(rounds.ci_round(), "CI fix 2, asked for");
         rounds.ask_ci(&head);
         assert!(rounds.can_fix_ci(&head) && !rounds.can_ask_ci(&head));
+    }
+
+    /// #3188: a lessons repair round whose comment says its change was refused and not pushed
+    /// lists its threads as tried, though it answered none: they count as not tried, and the
+    /// refusal is read from its comment, until a review round comes after it. Another round's
+    /// threads stay tried.
+    #[test]
+    fn a_refused_lessons_rounds_comment_leaves_its_threads_untried() {
+        let marker = |n: u32, tried: &ReviewThread| {
+            ReviewRound {
+                id: format!("f40a476a9f6b41a19cf8a7b3a5f5c2d{n}"),
+                tried: vec![tried.latest().to_owned()],
+                refused: None,
+            }
+            .marker()
+        };
+        let (link, wrong) = (
+            thread_by("link", &[Some("writer")]),
+            thread_by("wrong", &[Some("alice")]),
+        );
+        let refusal = "lesson 4's new line has 412 characters; the limit is 300";
+        let refused = format!(
+            "review comments need a person: {}{}{refusal}\n\nBased on `abc`.\n\n{}",
+            crate::pulls::LESSONS_BLOCKED,
+            crate::pulls::LESSONS_REFUSED,
+            marker(2, &link)
+        );
+        let read = |bodies: &[String]| {
+            let mut rounds = MaintenanceRounds::default();
+            rounds.sync(&ReviewThreads {
+                rounds: bodies
+                    .iter()
+                    .map(|body| ReviewRound::from_comment(body).unwrap())
+                    .collect(),
+                ..ReviewThreads::default()
+            });
+            rounds
+        };
+        let rounds = read(&[marker(1, &wrong), refused.clone()]);
+        assert!(!rounds.tried(&link) && rounds.tried(&wrong));
+        assert_eq!(rounds.refused(), Some(refusal));
+        assert!(!rounds.exhausted());
+
+        let later = read(&[refused, marker(3, &wrong)]);
+        assert!(!later.tried(&link) && later.tried(&wrong));
+        assert_eq!(later.refused(), None);
     }
 
     /// Issue #1588: the round whose try stopped after it replied to some of its threads goes

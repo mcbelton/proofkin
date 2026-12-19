@@ -449,6 +449,9 @@ updated as the worker reports:
 - **Bounded.** At most 5 rounds for each pull request. After a round that leaves its head as it
   was, the boss waits 30 minutes before the next; a second such round in a row stops it until
   someone else pushes to it. Then the feed says once why the boss stopped, and leaves it to you.
+- **A round that acts on nothing isn't counted** (#3188). A round with no open review thread
+  it acts on, CI green and no conflict ends without a commit or a reply, and doesn't use up
+  one of the 5 rounds.
 - **No worker?** The pull request waits, and the feed says why (#2854), once until that changes. It names each
   connected peer that shares a folder linked to the repository with the first condition it
   misses: it isn't yours, runs a release older than v0.56.22, is paused, doesn't serve Copilot,
@@ -477,7 +480,10 @@ updated as the worker reports:
   that isn't yours but misses nothing else runs it only once you confirm it: it then pushes to
   the lessons pull request's branch with its own GitHub account, under the same lessons-only
   checks and merge gate, and the confirmation is audited. Its own peer must also count your
-  boss as its owner's, or it refuses the round, and the row says so.
+  boss as its owner's, or it refuses the round, and the row says so. It addresses every open
+  review thread, including those an earlier round tried, as **Address review comments** does
+  for a [pull request step](pull-request-steps.md), and tells the round the last refusal when
+  one is known (#3188).
 - **Address now… on Settings › Merging** (#2854, #2889). A lessons pull request's row has
   **Address now…** while it needs a repair (`repair_needed` in `/api/lessons/pulls`), isn't
   held, has no round sent or running, and the boss hasn't stopped after its 5 rounds. It says
@@ -552,9 +558,20 @@ worker:
   Peers and allowlist**, and says what marking grants: account-backed MCP offers, and linked
   repositories' folders without a GitHub check. Confirming for this round marks nothing.
 
+**Address now…** is you asking for a round now, so the round addresses every open review
+thread, those an earlier round tried included (#3188). When a refusal of an earlier round is
+known, the round is told it.
+
 The round counts as one of the pull request's 5 rounds, and the row then shows it as an
-automatic one does. Nothing else changes: the lessons-only scope, attribution and line checks;
-no lesson is ever added; only the threads the worker addressed are resolved; the merge
+automatic one does. A round that acts on nothing (no open thread it acts on, CI green, no
+conflict) ends without using up a round.
+
+The row says you can ask for another round only when a round would act on something.
+Otherwise it says why not, for example: *its 2 open review threads its rounds act on were each
+tried by a round already: Address now… tries them again*, or *another round would act on
+nothing*. **Address now…** stays on the row, since GitHub may have changed since, and a round
+that still acts on nothing uses up none of the 5. Nothing else changes: the lessons-only
+scope, attribution and line checks; no lesson is ever added; only the threads the worker addressed are resolved; the merge
 setting stays (under `ask` you approve the final head); and no second pull request opens. A
 hold still stops the round.
 
@@ -601,7 +618,14 @@ ones that are right, reply with reasons, and resolve only the threads they fixed
   naming the files or the lesson and its limit, as the repair's blocker. It leaves the pull
   request to you until someone pushes to it. The next round, automatic or **Address now**, is
   told the last refusal, so it doesn't repeat the mistake, and the row shows it: *lesson 4's new
-  line has 412 characters; the limit is 300*.
+  line has 412 characters; the limit is 300*. Its comment marks none of its threads as tried
+  (#3188), so the next round addresses them again. A refused round from before #3188 marked
+  them tried: its comment says *lessons repair blocked: its round's change wasn't pushed: …*,
+  and the worker reads that, counts those threads as not tried, and tells the next round's
+  model that refusal when the boss recorded none.
+- **Address now addresses every open thread** (#3188). A round you ask for with **Address
+  now** addresses every open review thread its rounds act on, those an earlier round tried or
+  declined included, as **Address review comments** does for a pull request step.
 - **The boss's own `proofkin` status isn't a failed check.** The worker's refusal is written as
   the `proofkin` commit status on the head. The boss leaves that status out when it counts
   failed GitHub checks, in the row's reason and in what a round is told to fix, so a refused
@@ -613,6 +637,20 @@ ones that are right, reply with reasons, and resolve only the threads they fixed
   thread the worker declined with its reason or a check it couldn't fix, the worker ends its
   round at that head, and the boss leaves the pull request to you with the worker's reason
   until someone pushes to it.
+- **A round that acts on nothing uses up no round** (#3188). A round that runs no model,
+  pushes nothing, replies to no thread, posts no comment and re-runs or starts no CI, and ends
+  at the head the boss sent it from, doesn't count toward the repair's 5 rounds. The row says
+  so, with how many rounds are used, for example *bob's round acted on nothing and changed
+  nothing, so it used up none of the repair's rounds (0 of 5 used)*. Rounds already used up
+  stay counted.
+- **Another round is offered only when it would act on something** (#3188). When the round
+  waits for you, the row says what another round would do. If a round already tried each open
+  thread its rounds act on, it says *its 2 open review threads its rounds act on were each
+  tried by a round already: Address now… tries them again*. If some are left untried only
+  because the worker's own rounds on the pull request are used up, it says *you can ask for
+  another round*. If no open thread, failed check or conflict is
+  left for a round to act on, such as when the only open conversation is another person's, it
+  says *another round would act on nothing*, and never *you can ask for another round*.
 
 #### A repair round outlives a boss restart
 

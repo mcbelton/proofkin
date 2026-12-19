@@ -2077,6 +2077,14 @@ async function lessonsCases() {
   assert.match(status.className, /\bwarn-text\b/);
   assert.equal(words(verified), "Verified head b2b2b2b2b2b2 · 1 of 2 rounds in a row left it as it was");
   assert.equal(approval, null, "left to its owner: no approval to say");
+
+  // A round that acted on nothing used up no round (#3188): its row doesn't name one.
+  const blocker = "bob's round acted on nothing and changed nothing, so it used up none of the repair's rounds (0 of 5 used); it waits for you: waiting for 1 unresolved conversation; another round would act on nothing: it has no open review thread, failed check or conflict left that its rounds act on";
+  pulls = repaired(0, { round: 0, state: "blocked", idle: true, blocker });
+  await S.loadLessonsPulls();
+  [status] = repairOf("app");
+  assert.equal(words(status), `Warning: left to you by bob: ${blocker}`);
+  assert.doesNotMatch(words(status), /you can ask for another round/);
   pulls = saved;
   await S.loadLessonsPulls();
   assert.equal(list.querySelector("[data-lessons-repair]"), null, "none without an assignment");

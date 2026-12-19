@@ -1115,12 +1115,13 @@ impl Inner {
         };
         let mut retry_requested = false;
         // Its owner asked it to address its review comments (#1388), until a review poll
-        // takes the ask; and whether its card last offered that.
-        let mut address_requested = false;
+        // takes the ask; and whether its card last offered that. A lessons repair round its
+        // owner asked for with Address now asks so from the start (#3188).
+        let mut address_requested = ask.lessons.as_ref().is_some_and(|lessons| lessons.asked);
         let mut address_sent = false;
         // A lessons repair the boss sends with the refusal of its last round's change (#3032)
-        // addresses its review threads again, as Address review comments does: the refused
-        // round's comment marks the threads it tried, though it answered none.
+        // addresses its review threads again, as Address review comments does: a refused
+        // round's comment from before #3188 marks the threads it tried, though it answered none.
         let mut lessons_retry = ask
             .lessons
             .as_ref()
@@ -1387,6 +1388,9 @@ impl Inner {
             };
             if let Some(snapshot) = &mut snapshot {
                 rounds.sync(snapshot);
+                if ask.lessons.is_some() {
+                    *asks.lessons_read.lock().unwrap() = rounds.refused().map(str::to_owned);
+                }
                 // Rounds act only on comments from those the requester and the folder's owner
                 // chose; a person acts on the rest (#1213).
                 if !ask.comments_off {
@@ -1412,6 +1416,9 @@ impl Inner {
             let mut pushed = None;
             let mut waiting: Vec<(String, Waiting)> = Vec::new();
             let mut can_retry = false;
+            // Whether the review poll is what offers another round (#3188): its open threads
+            // the rounds act on were each tried, and a round asked for tries them again.
+            let mut review_retry = false;
             // Whether a round ran in this look: what it read before is old by its end.
             let mut round_ran = false;
             // The boss's merge queue asks for the base merged in, though nothing conflicts.
@@ -1604,7 +1611,10 @@ impl Inner {
                 };
                 match polled {
                     Ok(ReviewPoll::NoChange) => {}
-                    Ok(ReviewPoll::NeedsPerson) => can_retry = true,
+                    Ok(ReviewPoll::NeedsPerson) => {
+                        can_retry = true;
+                        review_retry = true;
+                    }
                     Ok(ReviewPoll::Pushed(commit)) => {
                         pushed_round = Some((commit.clone(), "Address review comments".into()));
                         pushed = Some(commit);
@@ -1721,6 +1731,7 @@ impl Inner {
                                 fixing
                             }
                             CiRound::Reran(name, rerun) => {
+                                asks.acted.store(true, Ordering::SeqCst);
                                 pushed_round = Some((head.clone(), rerun.note(&name)));
                                 rounds.record_ci_rerun(&head, &name, rerun);
                                 last_wait.clear();
@@ -1829,6 +1840,7 @@ impl Inner {
                         );
                         match started.await {
                             CiStart::Pushed(commit) => {
+                                asks.acted.store(true, Ordering::SeqCst);
                                 pushed_round = Some((commit.clone(), "Start CI again".to_owned()));
                                 approvals_watch.pushed(&commit);
                                 head = commit;
@@ -1836,6 +1848,7 @@ impl Inner {
                                 continue;
                             }
                             CiStart::Queued => {
+                                asks.acted.store(true, Ordering::SeqCst);
                                 // The head stays: what it queued gets the whole wait to start,
                                 // as an empty commit's CI does.
                                 head_seen = Some((tip.commit.clone(), tokio::time::Instant::now()));
@@ -2070,6 +2083,7 @@ impl Inner {
                     )
                     .await;
                 if found.reran {
+                    asks.acted.store(true, Ordering::SeqCst);
                     pushed_round = Some((tip.commit.clone(), format!("re-ran `{}`", check.name)));
                 }
                 cancelled = Some(found);
@@ -2321,9 +2335,39 @@ impl Inner {
                 // Why its Azure Boards work item isn't linked: a branch policy may need it.
                 notes.extend(unlinked.clone());
                 let mut note = notes.join("; ");
-                // Once the rounds are used up, what it says of the failed check names Retry.
-                if can_retry && !ci_names_retry && !cancelled_retry {
+                // What its owner can ask a lessons repair for (#3188): its row offers another
+                // round only where one acts on something, and otherwise says why not. Threads a
+                // round left untried only because the rounds are used up aren't tried.
+                let tried = match &snapshot {
+                    Some(reviews)
+                        if review_retry
+                            && reviews.candidates.iter().all(|thread| rounds.tried(thread)) =>
+                    {
+                        reviews.candidates.len() + reviews.replied.len()
+                    }
+                    _ => 0,
+                };
+                if ask.lessons.is_some() && tried > 0 {
+                    let threads = if tried == 1 {
+                        "its open review thread its rounds act on was".to_owned()
+                    } else {
+                        format!("its {tried} open review threads its rounds act on were each")
+                    };
+                    note.push_str(&format!(
+                        "; {threads} tried by a round already: Address now… tries them again"
+                    ));
+                } else if can_retry && !ci_names_retry && !cancelled_retry {
+                    // Once the rounds are used up, what it says of the failed check names Retry.
                     note.push_str("; you can ask for another round");
+                } else if ask.lessons.is_some()
+                    && kind == Waiting::Person
+                    && snapshot.is_some()
+                    && !can_retry
+                    && !ci_names_retry
+                    && !cancelled_retry
+                    && !run_ci
+                {
+                    note.push_str(&format!("; {}", crate::pulls::LESSONS_NOTHING));
                 }
                 // The threads no round acts on, for a person to (#1213).
                 let held: Vec<crate::protocol::HeldReview> = match &snapshot {
@@ -2382,9 +2426,17 @@ impl Inner {
                     if let Some(why) = asks.lessons_stopped.lock().unwrap().clone() {
                         bail!("{}{why}", crate::pulls::LESSONS_BLOCKED);
                     }
+                    // A round that posted, pushed and re-ran nothing, at the head the boss
+                    // verified, used up none of the repair's rounds (#3188).
+                    let idle = !asks.acted.load(Ordering::SeqCst)
+                        && ask
+                            .lessons
+                            .as_ref()
+                            .is_some_and(|lessons| lessons.head == tip.commit);
                     return Ok(FollowEnd::Repaired(crate::pulls::lessons_waits(
                         &tip.commit,
                         &last_wait,
+                        idle,
                     )));
                 }
                 continue;
@@ -2565,6 +2617,9 @@ impl Inner {
         round: crate::retro::PullRound,
         fact: Option<crate::repo_lessons::Observed>,
     ) {
+        if let Some(asks) = self.pull_asks(id, task_id) {
+            asks.acted.store(true, Ordering::SeqCst);
+        }
         self.send_progress(
             id,
             task_id,
@@ -2823,10 +2878,12 @@ impl Inner {
                     .set(&tip.commit, CommitStatus::Failure, &summary)
                     .await;
                 // A round whose every try stopped so doesn't count, unless it pushed or replied
-                // before it stopped: its comment doesn't mark its threads as tried. A fix it
-                // pushed is still a development fact (#1550).
+                // before it stopped: its comment doesn't mark its threads as tried. Nor does a
+                // lessons repair round whose change wasn't pushed (#3188): it answered none of
+                // them. A fix it pushed is still a development fact (#1550).
                 let posted = kept.as_ref().is_some_and(KeptRound::posted);
-                let count = posted || Stop::of(&error).is_none();
+                let lessons_blocked = format!("{error:#}").contains(crate::pulls::LESSONS_BLOCKED);
+                let count = posted || (Stop::of(&error).is_none() && !lessons_blocked);
                 let (based_on, pushed, fact) = match kept {
                     Some(kept) => {
                         let tip = kept.tip().cloned().filter(|_| kept.pushed);
