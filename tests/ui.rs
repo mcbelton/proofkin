@@ -12265,6 +12265,258 @@ async fn retry_offers_queue_when_no_automatic_resume_follows() {
     run.stop().await;
 }
 
+/// A worker's provider that reports an edit of `src/lib.rs` as each task starts, then, for a
+/// step whose text says HANG, goes on until `back` is set (#2962).
+struct EditsThenHangs(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl Executor for EditsThenHangs {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.execute_with_activity(task, ctx, None).await
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        _: &TaskContext,
+        activity: Option<&proofkin::llm::ActivityReporter>,
+    ) -> anyhow::Result<Ran> {
+        if let Some(activity) = activity {
+            activity.record(None, |summary| {
+                summary.tool_calls = 1;
+                summary.edits = 1;
+                summary.files.push("src/lib.rs".into());
+            });
+        }
+        while task.prompt.contains("HANG") && !self.0.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(Ran::new("done", None))
+    }
+}
+
+/// A boss's run of plan `text` at `worker`, whose steps that say HANG go on until `back` is
+/// set, for Try again now (#2962).
+struct RetryNowRun {
+    _home: tempfile::TempDir,
+    profile: Profile,
+    page: ChatPage,
+    server: ui::UiServer,
+    worker: Agent,
+    back: Arc<std::sync::atomic::AtomicBool>,
+    plan: Value,
+    id: String,
+}
+
+impl RetryNowRun {
+    async fn start(text: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = EditsThenHangs(back.clone());
+        let (worker, _) =
+            auto_resume_worker(&profile, "worker", SecretKey::generate(), provider).await;
+        let (page, server) = signoff_page(profile.clone(), None).await;
+        connect_resume_worker(&page, "worker", &worker).await;
+        let text = format!("retro: off\n{text}");
+        let plan = page
+            .call("POST", "/api/plans", Some(json!({ "text": text })))
+            .await;
+        assert_eq!(plan.status, 200, "{}", plan.body);
+        let mut run = Self {
+            _home: home,
+            profile,
+            page,
+            server,
+            worker,
+            back,
+            plan: plan.json(),
+            id: String::new(),
+        };
+        wait_until("the run is kept", || run.kept()["run_id"].is_string()).await;
+        run.id = run.kept()["run_id"].as_str().unwrap().to_owned();
+        run
+    }
+
+    /// The run's checkpoint, as the boss keeps it while the run goes on.
+    fn kept(&self) -> Value {
+        let progress = self
+            .profile
+            .runs_in_progress_dir()
+            .join(format!("{}.json", self.plan["plan"]));
+        std::fs::read(progress)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Step `id`'s retry on its card, once `wanted` holds for it.
+    async fn retry(&self, id: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let found = tokio::time::timeout(wait(), async {
+            loop {
+                let state = self.page.call("GET", "/api/state", None).await.json();
+                let retry = state["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["plan"] == self.plan["plan"] && t["step"] == id)
+                    .map(|t| t["retry"].clone())
+                    .unwrap_or_default();
+                if wanted(&retry) {
+                    return retry;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("{id}'s retry never became as wanted"))
+    }
+
+    /// Step `id`'s card.
+    async fn card(&self, id: &str) -> Value {
+        let state = self.page.call("GET", "/api/state", None).await.json();
+        state["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["plan"] == self.plan["plan"] && t["step"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no card for step {id}"))
+    }
+
+    async fn retry_now(&self, run: &str, step: &str) -> Response {
+        let path = format!("/api/runs/{run}/steps/{step}/retry-now");
+        self.page.call("POST", &path, None).await
+    }
+
+    async fn stop(self) {
+        self.back.store(true, Ordering::SeqCst);
+        self.page.agent.shutdown().await;
+        self.server.stopped().await.unwrap();
+        self.worker.shutdown().await;
+    }
+}
+
+/// Issue #2962: a step its timeout cancelled after it made an edit, while an independent step
+/// goes on, has Try again now on its card, a resume queued for it too. Asked, it runs again in
+/// its run with twice its time, the step skipped behind it waits again, and the queued resume
+/// that named only it is cancelled; the run ends once all are done.
+#[tokio::test]
+async fn try_again_now_runs_a_timed_out_step_again_in_its_run() {
+    let run = RetryNowRun::start(
+        "slow @worker:app timeout=2s Build it HANG\nthen after slow @worker:app Then\n\
+         hold @worker:app Hold on HANG",
+    )
+    .await;
+    wait_until("slow timed out and then was skipped", || {
+        let kept = run.kept();
+        kept["finished"]["slow"]["status"] == "failed"
+            && kept["finished"]["then"]["status"] == "skipped"
+    })
+    .await;
+    let offered = run.retry("slow", |retry| retry["now"] == true).await;
+    assert_eq!(offered["timeout_secs"], 2, "{offered}");
+    // A resume queued for it first (#2961) still offers it, and no longer runs it once tried.
+    let queued_path = format!("/api/runs/{}/queued-resume", run.id);
+    let ask = json!({ "steps": { "slow": { "how": "again" } } });
+    let queued = run.page.call("POST", &queued_path, Some(ask)).await;
+    assert_eq!(queued.status, 200, "{}", queued.body);
+    run.retry("slow", |retry| {
+        retry["kind"] == "queued" && retry["now"] == true
+    })
+    .await;
+
+    let tried = run.retry_now(&run.id, "slow").await;
+    assert_eq!(tried.status, 200, "{}", tried.body);
+    let tried = tried.json();
+    assert_eq!(tried["timeout_secs"], 2, "{tried}");
+    assert_eq!(tried["next_timeout_secs"], 4, "{tried}");
+    wait_until("slow and then wait again", || {
+        let kept = run.kept();
+        let finished = &kept["finished"];
+        kept["run_id"] == run.id.as_str()
+            && finished.get("slow").is_none()
+            && finished.get("then").is_none()
+    })
+    .await;
+    assert_eq!(run.retry("slow", Value::is_null).await, Value::Null);
+    // Their cards no longer show how they ended, as Pause and Move to… take them then.
+    for id in ["slow", "then"] {
+        let card = run.card(id).await;
+        assert_eq!(card["finished_ms"], Value::Null, "{card}");
+        assert_eq!(card["output"], Value::Null, "{card}");
+    }
+    let queued = run.page.call("GET", &queued_path, None).await.json();
+    assert_eq!(queued["queued"], Value::Null, "{queued}");
+
+    run.back.store(true, Ordering::SeqCst);
+    let runs = saved_resume_run(&run.page, 1).await;
+    assert_eq!(runs[0]["id"], run.id.as_str());
+    let record = proofkin::runs::RunRecord::load(&run.profile.runs_dir(), &run.id).unwrap();
+    let done =
+        |s: &proofkin::runs::StepRecord| matches!(s.state, proofkin::plan::StepState::Done { .. });
+    assert!(record.steps.iter().all(done), "{}", record.verdict_line());
+    run.stop().await;
+}
+
+/// Issue #2962: Try again now isn't offered for a step that failed a check, and is refused for
+/// it with the reason; once the run has ended, it is refused for a step its timeout cancelled
+/// too, saying the run ended, and for a run there isn't.
+#[tokio::test]
+async fn try_again_now_refuses_a_failed_check_and_an_ended_run() {
+    let run = RetryNowRun::start(
+        "slow @worker:app timeout=2s Build it HANG\n\
+         broken @worker:app verify=broken attempts=1 Check it\nhold @worker:app Hold on HANG",
+    )
+    .await;
+    wait_until("slow timed out and broken failed its check", || {
+        let kept = run.kept();
+        kept["finished"]["slow"]["status"] == "failed"
+            && kept["finished"]["broken"]["status"] == "failed"
+    })
+    .await;
+    run.retry("slow", |retry| retry["now"] == true).await;
+    let broken = run.retry("broken", |retry| retry.is_object()).await;
+    assert_eq!(broken.get("now"), None, "{broken}");
+
+    let refused = run.retry_now(&run.id, "broken").await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    let refused = refused.json();
+    assert_eq!(refused["reason"], "not_timed_out", "{refused}");
+    let why = refused["error"].as_str().unwrap();
+    assert!(
+        why.contains("step broken can't be tried again now: it didn't time out"),
+        "{why}"
+    );
+    // A run still kept as going whose runner here has ended, as while it ends or the boss
+    // restarts, has no record yet: it is refused as ended, not as a run there isn't.
+    let mut ghost = run.kept();
+    ghost["run_id"] = json!("ghost-run");
+    ghost["steps"] = json!({});
+    let ghost_path = run.profile.runs_in_progress_dir().join("ghost.json");
+    std::fs::write(&ghost_path, serde_json::to_vec(&ghost).unwrap()).unwrap();
+    let ended = run.retry_now("ghost-run", "slow").await;
+    std::fs::remove_file(&ghost_path).unwrap();
+    assert_eq!(ended.status, 409, "{}", ended.body);
+    assert_eq!(ended.json()["reason"], "run_ended", "{}", ended.body);
+
+    run.back.store(true, Ordering::SeqCst);
+    saved_resume_run(&run.page, 1).await;
+    let ended = run.retry_now(&run.id, "slow").await;
+    assert_eq!(ended.status, 409, "{}", ended.body);
+    let ended = ended.json();
+    assert_eq!(ended["reason"], "run_ended", "{ended}");
+    let why = ended["error"].as_str().unwrap();
+    assert!(why.contains("its run already ended"), "{why}");
+    let missing = run.retry_now("nope", "slow").await;
+    assert_eq!(missing.status, 404, "{}", missing.body);
+    run.stop().await;
+}
+
 /// Resume requests for one stopped run that arrive at once start one run: each other request
 /// is refused with 409, naming the run, and the state links the stopped run to that one only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -21999,6 +22251,27 @@ fn a_failed_step_says_how_it_goes_on_while_its_run_goes_on_and_leaves_needs_you(
         .arg(&cases)
         .output()
         .expect("node must be installed to run the queued retry tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Try again now (#2962): a failed step whose run goes on, which its timeout cancelled after
+/// it made progress (`retry.now`), offers Try again now, with twice its time, next to Try
+/// again when the run stops; it POSTs /api/runs/ID/steps/STEP/retry-now, busy meanwhile, and
+/// shows the agent's refusal on the card in its words. A step that failed its check doesn't
+/// offer it. The cases (tests/retry_now.test.cjs) run in node on the small fake page of
+/// tests/fake-page.cjs.
+#[test]
+fn try_again_now_shows_for_a_timed_out_step_asks_the_agent_and_shows_its_refusal() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/retry_now.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Try again now tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

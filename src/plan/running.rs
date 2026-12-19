@@ -40,6 +40,7 @@ use super::pull_requests::{
 use super::releases;
 use super::remakes;
 use super::restarts::Restarts;
+use super::retry_now::{self, CutWork};
 use super::review_fixes::{self, FIX_ROUNDS};
 use super::rework::{
     Rework, changes_asked, choose_approver, redoable, review_note, rework_progress, rework_targets,
@@ -404,6 +405,25 @@ impl Handoff {
 /// How long a squad step waits on its member for the machine's memory, disk, processors or
 /// task budget before it moves to another member.
 const RESOURCE_WAIT_MOVE: Duration = Duration::from_secs(30 * 60);
+
+/// Step `step`, tried again now (#2962), goes to `peer`, the member holding the work its
+/// timeout cut short, while that member can take it, as a step the boss moved to a member of
+/// its squad does; a pinned step goes to its peer anyway.
+fn retry_on_member(
+    plan: &Plan,
+    step: &Step,
+    targets: &Moves,
+    states: &BTreeMap<String, StepState>,
+    routes: &mut HashMap<String, StepRoute>,
+    peer: String,
+) {
+    if let Target::Squad(squad) = &routed(plan, step, targets, states).target {
+        routes.entry(step.id.clone()).or_default().member = Some(RoundMember {
+            squad: squad.clone(),
+            peer,
+        });
+    }
+}
 
 /// A squad step sent to a member, while it may wait there for the member's machine: since
 /// when, why, and how to take it back so it moves (see [`unless_moved`]).
@@ -1273,6 +1293,10 @@ pub(crate) async fn run_plan_reporting(
     // Steps its timeout cancelled while they merged their base branch in (#1943) or ran their
     // checks (#2004), run again once with more time.
     let mut timeout_resumes: Box<TimeoutResumes> = Box::default();
+    // What each running step's attempt did as its member last said, and the id of the task
+    // it went as: what its timeout cuts short is kept, so it can be tried again now (#2962).
+    let mut made: Box<HashMap<String, CutWork>> = Box::default();
+    let mut task_ids: Box<HashMap<String, u64>> = Box::default();
     // How to stop each running step to move it (#1309), and the open pull request each pull
     // request step follows, as its peer last said.
     let mut stops: Box<HashMap<String, tokio::sync::oneshot::Sender<String>>> = Box::default();
@@ -1354,6 +1378,23 @@ pub(crate) async fn run_plan_reporting(
     let mut shares = Box::new(Shares::new(agent, ctx));
     let minute = ctx.fallback_minute.unwrap_or(Duration::from_secs(60));
     let mut move_changes = ctx.moves.subscribe();
+    // Its owner trying a failed step again now wakes it (#2962).
+    let mut retry_changes = ctx.retries.subscribe();
+    // A step tried again now before a restart goes on from its work where that is (#2962).
+    for (id, retried) in ctx.retries.now().retried {
+        if !states.get(&id).is_some_and(StepState::finished)
+            && let Some(original) = plan.steps.iter().find(|step| step.id == id)
+        {
+            retry_on_member(
+                plan,
+                original,
+                &targets,
+                &states,
+                &mut routes,
+                retried.work.peer,
+            );
+        }
+    }
     'run: loop {
         // Its plan's pauses and waits may have changed what its waiting steps' time goes to.
         ctx.ledger.tick();
@@ -1477,6 +1518,31 @@ pub(crate) async fn run_plan_reporting(
                 }
             }
         }
+        // Its owner tried failed steps again now (#2962): each that is eligible then waits
+        // again, with the steps skipped behind it, and goes on from its work with twice the
+        // time its last attempt had. Each ask is answered once that is kept, or with why not.
+        for (id, answer) in ctx.retries.take_asks() {
+            let retries = ctx.retries.now();
+            let retried = match retry_now::retry(plan, &mut states, &retries, &id) {
+                Ok(retried) => retried,
+                Err(why) => {
+                    let _ = answer.send(Err(why));
+                    continue;
+                }
+            };
+            if let Some(original) = plan.steps.iter().find(|step| step.id == id) {
+                let peer = retried.work.peer.clone();
+                retry_on_member(plan, original, &targets, &states, &mut routes, peer);
+            }
+            let again: Vec<String> = std::iter::once(id.clone())
+                .chain(retried.taken_back.iter().cloned())
+                .collect();
+            ctx.retries.retried(&id, retried.clone());
+            for step in again {
+                on_update(&step, &StepState::Waiting, None);
+            }
+            let _ = answer.send(Ok(retried));
+        }
         // Skip steps whose prerequisites failed; start steps whose prerequisites are done.
         let mut changed = true;
         while changed {
@@ -1511,6 +1577,12 @@ pub(crate) async fn run_plan_reporting(
                 // running its checks (#2004).
                 if let Some(secs) = timeout_resumes.timeout(&original.id) {
                     routed_step.to_mut().timeout = Some(secs);
+                }
+                // Tried again now with twice the time its last attempt had (#2962), or more if it
+                // ran again with more since.
+                if let Some(retried) = ctx.retries.of(&original.id) {
+                    let more = timeout_resumes.timeout(&original.id).unwrap_or(0);
+                    routed_step.to_mut().timeout = Some(retried.timeout.max(more));
                 }
                 let step = &**routed_step;
                 if let Some(dep) = step.after.iter().find(|d| {
@@ -1625,6 +1697,7 @@ pub(crate) async fn run_plan_reporting(
                     states.insert(id.clone(), state);
                     ctx.retro.started(&id, &peer);
                     ctx.ledger.placed(&id, &peer, Some(sent.task_id));
+                    task_ids.insert(id.clone(), sent.task_id);
                     let report = ctx.retro.clone().reporting(id.clone(), progress_tx.clone());
                     let report = ctx.ledger.watching(&id, report);
                     // The boss follows it itself: its timeout counts from now (#1629), but for
@@ -1774,6 +1847,7 @@ pub(crate) async fn run_plan_reporting(
                     ctx.retro.started(&id, &peer_name);
                     ctx.retro.resumed(&id);
                     ctx.ledger.placed(&id, &peer_name, Some(sent_task));
+                    task_ids.insert(id.clone(), sent_task);
                     let work: Work = if stops_to_move(step) {
                         let (stop, stopped) = tokio::sync::oneshot::channel();
                         stops.insert(id.clone(), stop);
@@ -2771,6 +2845,12 @@ pub(crate) async fn run_plan_reporting(
                         }
                         task.patch = kept.patch.clone().or(task.patch.take());
                     }
+                    // Tried again now (#2962): it goes on from the work its timeout cut short.
+                    if rework.is_none()
+                        && let Some(retried) = ctx.retries.of(&step.id)
+                    {
+                        task.prompt = format!("{}\n\n{}", task.prompt, retried.prompt());
+                    }
                     // Of `.proofkin/`, the earlier work it starts from may change the files the
                     // steps that made it changed and named, as the plan allowed them to (#2795,
                     // #2899): never those of the plan's other steps, nor names their own work
@@ -3116,11 +3196,14 @@ pub(crate) async fn run_plan_reporting(
                     .map(|why| format!("moved here: {why}"))
                     .or(again);
                 let more_time = timeout_resumes.note(&step.id);
+                // Tried again now, its timeout having cut it short (#2962).
+                let tried_again = ctx.retries.of(&step.id).map(|retried| retried.note());
                 // Sent again after this agent restarted, its peer having stopped it (#1991).
                 let restarted = restarts.note(&step.id);
                 let parts: Vec<String> = [
                     moved_by,
                     handed,
+                    tried_again,
                     more_time,
                     restarted,
                     said,
@@ -3148,6 +3231,9 @@ pub(crate) async fn run_plan_reporting(
                 let id = step.id.clone();
                 ctx.retro.started(&id, &peer_name);
                 ctx.ledger.placed(&id, &peer_name, sent_task);
+                if let Some(task) = sent_task {
+                    task_ids.insert(id.clone(), task);
+                }
                 let label = step.is_workiq().then(|| {
                     let run = ctx
                         .run_id
@@ -3202,6 +3288,10 @@ pub(crate) async fn run_plan_reporting(
                 .values()
                 .any(|state| matches!(state, StepState::Waiting));
         if running.is_empty() && !waiting && !held && !merges.recording() {
+            // A step its owner asked to try again now meanwhile is taken first (#2962).
+            if !ctx.retries.close_if_none_asked() {
+                continue 'run;
+            }
             break;
         }
         // A squad step held back on its member's machine for long moves, if another can run it.
@@ -3550,6 +3640,7 @@ pub(crate) async fn run_plan_reporting(
                 () = interruption.wait() => Woke::Stopped,
                 Ok(()) = pause_changes.changed() => Woke::Changed,
                 Ok(()) = move_changes.changed() => Woke::Changed,
+                Ok(()) = retry_changes.changed() => Woke::Changed,
                 () = tokio::time::sleep(Duration::from_secs(1).min(minute)),
                     if waiting || machine_waiting || pin_waits.any() => Woke::Changed,
                 () = tokio::time::sleep(CLOCK_LOOK), if ticking => Woke::Changed,
@@ -3610,6 +3701,9 @@ pub(crate) async fn run_plan_reporting(
                 round_waits.ended(&id, progress_rx.len());
                 let clock = clocks.remove(&id);
                 stops.remove(&id);
+                // What its attempt did, kept if its timeout cut it short (#2962).
+                let did = made.remove(&id);
+                let task_id = task_ids.remove(&id);
                 // Its task ended: a move hands on what its next task asks for (#1519).
                 pull_asks.remove(&id);
                 let handover = handovers.remove(&id);
@@ -4089,6 +4183,11 @@ pub(crate) async fn run_plan_reporting(
                     (Some(more), Some(note)) => Some(format!("{more}; {note}")),
                     (more, note) => more.or(note),
                 };
+                // And that its owner tried it again now (#2962).
+                let note = match (ctx.retries.of(&id).map(|retried| retried.note()), note) {
+                    (Some(again), Some(note)) => Some(format!("{again}; {note}")),
+                    (again, note) => again.or(note),
+                };
                 // And that it was sent again after this agent restarted (#1991).
                 let note = match (restarts.note(&id), note) {
                     (Some(again), Some(note)) => Some(format!("{again}; {note}")),
@@ -4152,6 +4251,24 @@ pub(crate) async fn run_plan_reporting(
                         }
                     }
                 }
+                // Its timeout cut it short after it made progress: what it made is kept, so its
+                // owner can try it again now (#2962).
+                if let StepState::Failed {
+                    peer: Some(peer),
+                    error,
+                    ..
+                } = &state
+                    && original.availability.is_none()
+                    && super::TimedOut::of_error(error).is_some()
+                    && let Some(did) = did
+                {
+                    let work = CutWork {
+                        peer: peer.clone(),
+                        task_id,
+                        ..did
+                    };
+                    ctx.retries.cut(&id, work);
+                }
                 on_update(&id, &state, None);
                 states.insert(id, state);
                 // A step ended: squads go by what its checks did, and by runs saved since.
@@ -4209,6 +4326,17 @@ pub(crate) async fn run_plan_reporting(
                 // the waits count every report the run takes in.
                 round_waits.saw(&id, &progress);
                 if let Some(StepState::Running { peer, .. }) = states.get(&id) {
+                    // What its attempt did so far, kept if its timeout cuts it short (#2962).
+                    if let Some(activity) = &progress.activity {
+                        let did = made.entry(id.clone()).or_default();
+                        did.peer.clone_from(peer);
+                        did.edits = did.edits.max(activity.edits);
+                        for file in &activity.files {
+                            if !did.files.contains(file) {
+                                did.files.push(file.clone());
+                            }
+                        }
+                    }
                     // Queued at its member for its folder: the card says who uses it (#1286).
                     if let Some(folder) = queued_folder(&progress)
                         && let Some(info) = agent.peers().into_iter().find(|p| &p.name == peer)
@@ -4311,6 +4439,8 @@ pub(crate) async fn run_plan_reporting(
             }
         }
     }
+    // Its owner can't try its steps again now once it no longer runs them (#2962).
+    ctx.retries.close();
     // A step still made again from its kept work ends as it did before, that work kept for
     // another resume (#2176).
     for (id, before) in holder_waits.remakes.unfinished() {
@@ -5065,6 +5195,122 @@ mod tests {
             "run_plan_with's future takes {size} bytes, over its limit of \
              {PLAN_RUN_FUTURE_LIMIT}: keep what the run holds across an await on the heap"
         );
+    }
+
+    /// Issue #2962: a step its timeout cancelled after it made progress is tried again now, in
+    /// its run, while the run goes on: it and the steps skipped behind it, down the chain, wait
+    /// again; a step skipped behind another failed step too stays skipped. It goes to the
+    /// member that kept its work, with twice its timeout, its card saying so.
+    #[tokio::test]
+    async fn a_timed_out_step_is_tried_again_now_in_its_run_with_twice_its_timeout() {
+        let agent = boss_with(
+            r#"{ "name": "w", "trust": { "own": true },
+                 "hello": { "capabilities": ["copilot"],
+                            "shares": [{ "name": "app", "access": "workspace-write" }] },
+                 "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 8 }],
+                 "steps": {
+                     "a": { "progress": { "phase": "running", "text": "Editing",
+                         "activity": { "tool_calls": 4, "edits": 3, "files": ["src/lib.rs"],
+                                       "idle_secs": 0 } } },
+                     "x": { "result": { "ok": false, "output": "it broke" } } } }"#,
+        )
+        .await;
+        let plan = Plan::parse(
+            "a @w:app timeout=1s Build it\nb @w:app Keep going\nx @w:app Other\n\
+             c after a @w:app Then\nd after c @w:app Then more\ne after a,x @w:app Both",
+        )
+        .unwrap();
+        let retries = crate::plan::RunRetries::default();
+        let (updates, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let run = {
+            let (agent, retries) = (agent.clone(), retries.clone());
+            tokio::spawn(async move {
+                let ctx = RunContext {
+                    retries,
+                    ..RunContext::default()
+                };
+                run_plan_with(&agent, &SquadStore::default(), &plan, &ctx, |id, state| {
+                    let _ = updates.send((id.to_owned(), state.clone()));
+                })
+                .await;
+            })
+        };
+        let mut states: HashMap<String, StepState> = HashMap::new();
+        let failed = |states: &HashMap<String, StepState>, id: &str, timeout: &str| {
+            matches!(states.get(id), Some(StepState::Failed { error, .. })
+                if error.starts_with(&format!("cancelled: it took longer than its timeout={timeout}")))
+        };
+        let is = |states: &HashMap<String, StepState>, id: &str, want: fn(&StepState) -> bool| {
+            states.get(id).is_some_and(want)
+        };
+        let skipped: fn(&StepState) -> bool = |s| matches!(s, StepState::Skipped { .. });
+        let waiting: fn(&StepState) -> bool = |s| matches!(s, StepState::Waiting);
+        let running: fn(&StepState) -> bool = |s| matches!(s, StepState::Running { .. });
+        until(
+            &mut seen,
+            &mut states,
+            "a times out, c, d and e are skipped",
+            |s| failed(s, "a", "1s") && ["c", "d", "e"].iter().all(|id| is(s, id, skipped)),
+        )
+        .await;
+        let cut = retries.now().cut["a"].clone();
+        assert_eq!((cut.peer.as_str(), cut.edits), ("w", 3));
+        assert_eq!(cut.files, ["src/lib.rs"]);
+        assert!(
+            cut.task_id.is_some(),
+            "the branch keeping its work is named after it"
+        );
+
+        let asked = retries.ask("a").await.expect("a is tried again");
+        until(&mut seen, &mut states, "a, c and d wait again", |s| {
+            ["a", "c", "d"].iter().all(|id| is(s, id, waiting))
+        })
+        .await;
+        assert!(is(&states, "e", skipped), "x failed too: {:?}", states["e"]);
+        let tried = retries.of("a").expect("a is tried again");
+        assert_eq!(asked, tried, "its ask is answered with what is kept");
+        assert_eq!((tried.cut_at, tried.timeout), (1, 2));
+        assert_eq!(tried.taken_back, ["c", "d"]);
+        until(&mut seen, &mut states, "a runs again", |s| {
+            is(s, "a", running)
+        })
+        .await;
+        let StepState::Running {
+            peer,
+            progress: Some(progress),
+        } = &states["a"]
+        else {
+            panic!("{:?}", states["a"]);
+        };
+        assert_eq!(peer, "w");
+        let note = "tried again now with timeout=2s: its timeout=1s cut it short after 3 edits";
+        assert!(progress.text.contains(note), "{}", progress.text);
+        until(
+            &mut seen,
+            &mut states,
+            "a times out again with twice its timeout",
+            |s| failed(s, "a", "2s"),
+        )
+        .await;
+        run.abort();
+        agent.shutdown().await;
+    }
+
+    /// Takes in the steps' states `seen` into `states` until `wanted` holds for them.
+    async fn until(
+        seen: &mut tokio::sync::mpsc::UnboundedReceiver<(String, StepState)>,
+        states: &mut HashMap<String, StepState>,
+        what: &str,
+        wanted: impl Fn(&HashMap<String, StepState>) -> bool,
+    ) {
+        let taken = tokio::time::timeout(Duration::from_secs(60), async {
+            while !wanted(states) {
+                let (id, state) = seen.recv().await.expect("the run goes on");
+                states.insert(id, state);
+            }
+        })
+        .await;
+        assert!(taken.is_ok(), "{what}: {states:#?}");
     }
 
     /// Runs plan `text` on `agent` in the background: what each step's card says, as it

@@ -56,6 +56,9 @@ pub(super) struct Going {
     /// For a run that resumes another: what it resumes, and how (an automatic resume's try).
     #[serde(default)]
     pub(super) resumes: Option<super::Resuming>,
+    /// What its steps' timeouts cut short, and the steps tried again now (#2962).
+    #[serde(default)]
+    pub(super) retries: crate::plan::Retries,
 }
 
 pub(super) fn going(progress_dir: &Path, id: &str) -> Option<Going> {
@@ -203,6 +206,25 @@ pub(super) fn send_back(
 pub fn cancel(profile: &Profile, id: &str) -> Result<bool> {
     let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     remove(profile, id)
+}
+
+/// Takes steps `steps` of run `id`, tried again now in the run (#2962), out of the resume
+/// queued for it: it is cancelled once it names no other step. True if it changed.
+pub fn without(profile: &Profile, id: &str, steps: &[String]) -> Result<bool> {
+    let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut queued) = queued(profile, id)? else {
+        return Ok(false);
+    };
+    let before = queued.ask.steps.len();
+    queued.ask.steps.retain(|step, _| !steps.contains(step));
+    if queued.ask.steps.len() == before {
+        return Ok(false);
+    }
+    if queued.ask.steps.is_empty() {
+        return remove(profile, id);
+    }
+    crate::store::write_atomic(&path(profile, id), &serde_json::to_vec(&queued)?)?;
+    Ok(true)
 }
 
 fn remove(profile: &Profile, id: &str) -> Result<bool> {
@@ -356,5 +378,36 @@ mod tests {
         });
         assert_eq!(to_make(&profile, &cancelled).unwrap(), None);
         assert!(!file.exists());
+    }
+
+    /// Issue #2962: a step tried again now in its run leaves the resume queued for that run,
+    /// which still resumes the run's other steps it names, and is cancelled once it names none.
+    #[test]
+    fn a_step_tried_again_now_leaves_the_resume_queued_for_its_run() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let ask: Ask = serde_json::from_value(json!({
+            "steps": { "a": { "how": "again" }, "b": { "how": "again" } },
+            "note": "go on",
+        }))
+        .unwrap();
+        let queued = QueuedResume {
+            run: "r1".into(),
+            ask,
+            queued_unix: 1,
+        };
+        let file = path(&profile, "r1");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(&queued).unwrap()).unwrap();
+
+        assert!(!without(&profile, "r1", &["c".into()]).unwrap());
+        assert!(!without(&profile, "r0", &["a".into()]).unwrap());
+        assert!(without(&profile, "r1", &["a".into(), "c".into()]).unwrap());
+        let left = super::queued(&profile, "r1").unwrap().unwrap().ask;
+        assert_eq!(left.steps.keys().collect::<Vec<_>>(), ["b"]);
+        assert_eq!(left.note.as_deref(), Some("go on"));
+
+        assert!(without(&profile, "r1", &["b".into()]).unwrap());
+        assert!(!file.exists(), "it names no step left: cancelled");
     }
 }
