@@ -137,6 +137,9 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             t.progress = None;
             t.waiting_since_ms = None;
             t.last_round = None;
+            // One that ended, tried again now (#2962), no longer shows its end.
+            t.finished_ms = None;
+            t.output = None;
             if matches!(t.approval_wait, Some(ApprovalWait::Answer { .. })) {
                 t.approval_wait = None;
             }

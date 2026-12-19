@@ -1,8 +1,10 @@
 //! `GET`, `POST` and `DELETE /api/runs/{id}/queued-resume` (#2961): the resume an owner queues
 //! for a run still going, which the boss makes once the run's last running step ends (see
-//! [`crate::resume::queued`]).
+//! [`crate::resume::queued`]). And `POST /api/runs/{id}/steps/{step}/retry-now` (#2962): a
+//! failed step tried again now, in its run still going.
 
 use super::*;
+use crate::plan::NotEligible;
 use crate::resume::queued::{self, Refused};
 
 fn missing(id: &str) -> ApiError {
@@ -74,6 +76,50 @@ pub(super) async fn cancel_queued_resume(
     s.send(json!({ "type": "runs" }));
     show_retries(&s, &id);
     Ok(Json(json!({ "cancelled": true })))
+}
+
+/// `POST /api/runs/{id}/steps/{step}/retry-now` (#2962): tries failed step `step` of run `id`
+/// again now, while the run goes on: it runs again from the work its member kept, with twice
+/// the timeout that cancelled it, and the steps skipped behind it wait again. Answered once
+/// its run took that and kept it. Refused, with the reason, for a step its timeout didn't
+/// cancel or that made no progress first (400), a run that has ended or whose runner here no
+/// longer takes it (409) and a run there isn't (404).
+pub(super) async fn retry_step_now(
+    State(s): State<AppState>,
+    Path((id, step)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    crate::profile::validate_name(&id).map_err(|_| missing(&id))?;
+    let profile = s.profile_now();
+    let refusal = |why: NotEligible| {
+        let status = match why {
+            NotEligible::RunEnded => StatusCode::CONFLICT,
+            NotEligible::NotTimedOut | NotEligible::NoProgress => StatusCode::BAD_REQUEST,
+        };
+        let error = format!("step {step} can't be tried again now: {why}");
+        (status, Json(json!({ "error": error, "reason": why })))
+    };
+    crate::resume::retries::retry_now(&profile, &id, &step).map_err(|why| {
+        if why == NotEligible::RunEnded && !profile.runs_dir().join(&id).join("run.json").is_file()
+        {
+            return missing(&id);
+        }
+        refusal(why)
+    })?;
+    // Its run is kept as going, but its runner here has ended.
+    let retries = s.run_retries.lock().unwrap().get(&id).cloned();
+    let retries = retries.ok_or_else(|| refusal(NotEligible::RunEnded))?;
+    let retried = retries.ask(&step).await.map_err(refusal)?;
+    let next = retried.timeout;
+    Ok(Json(json!({
+        "run": id,
+        "step": step,
+        "timeout_secs": retried.cut_at,
+        "next_timeout_secs": next,
+        "message": format!(
+            "Trying step {step} again now, from its kept work, with timeout={}.",
+            crate::plan::timeout_text(next)
+        ),
+    })))
 }
 
 /// Shows on each failed step's card of run `id`, while it goes on, what happens next to it

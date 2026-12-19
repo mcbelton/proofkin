@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "STEP-RETRY-NOW-ASKS-2962",
+      "area": "plans",
+      "claim": "Asking a run to try a failed step again now (issue #2962) is answered only once the run's runner took the ask: with what the step is tried again with, after that is kept in the run's checkpoint, or with why not. The runner doesn't stop taking asks while one waits to be taken; an ask it didn't take before it stopped, or one made after, is refused as run_ended, so POST /api/runs/{id}/steps/{step}/retry-now never answers 200 for a step its run won't try again.",
+      "tests": [
+        "lib::plan::retry_now::an_ask_is_answered_by_its_run_or_refused_once_the_run_takes_no_more",
+        "lib::plan::running::a_timed_out_step_is_tried_again_now_in_its_run_with_twice_its_timeout"
+      ]
+    }
+  ]
+}
