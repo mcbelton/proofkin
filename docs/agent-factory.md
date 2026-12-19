@@ -445,6 +445,43 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
   folders it is deployed to.
 - **By other agents**: a deployed agent is a peer, so editor agents hand it work with MCP
   `delegate` or A2A `SendMessage` naming it as the peer, like any other.
+- **From Lead**: a lead session's **Suggest an agent for this work** matches the work the
+  owner describes by the reuse rules of #3046: the one release that covers it, with what it
+  covers; the candidates to choose from, with their gaps, when not exactly one does; or a new
+  agent prefilled from the goal when none fits. The owner uses one (its plan step), creates the
+  draft or dismisses it, confirming the first two; none of it grants, releases or deploys
+  anything (see [An agent for the work](develop-sessions.md#an-agent-for-the-work)).
+
+#### From Lead
+
+([#3047](https://github.com/mcbelton/proofkin/issues/3047))
+
+In the Lead tab, **Suggest an agent for this work** checks the factory for the work you
+described ([the Lead page](develop-sessions.md#factory-agents-a-lead-recommends)):
+
+- **The matching rules** are those of
+  [#3046](https://github.com/mcbelton/proofkin/issues/3046) (`factory::reuse`). Each sentence
+  of the goal is a need. A need is covered by the requirements of a release that say it (at
+  most three together), so its eval cases prove it; only its purpose saying it, or saying it in
+  part, is a gap. One release of each agent is weighed: its active release, else an import not
+  released here yet, else its newest. A release is **usable** when this owner's agent evaluated
+  it and the owner authorized it; an import needs an evaluation here, or the owner's sign-off,
+  first. Retired agents, releases that don't verify and releases this owner didn't authorize
+  (another key's, rejected or waiting for a sign-off) are never offered.
+- **Reuse.** When exactly one usable release covers every need with no caveat (a deprecation is
+  one), it is recommended with what it covers and the evaluation its release passed.
+- **A choice.** When several cover the goal, or none wholly, none is picked: the candidates are
+  ranked by how much they cover, each with its gaps and what stands before its use. The owner
+  uses one that may be used now, or drafts a new agent.
+- **A gap.** If none fits, it offers a draft prefilled from the goal, made as in
+  [templates and drafts](#2-templates-and-drafts), so you needn't start over.
+- **Your choice.** You can use an agent, dismiss the suggestion or confirm the draft.
+  Dismissing changes nothing but the suggestion, and the conversation goes on.
+- **Confirmation first.** It creates no draft and assigns no work without your confirmation.
+  Using an agent checks its release again by the same rules first. It never grants access,
+  releases or deploys by itself; those stay yours, as in
+  [releases and approvals](#8-releases-and-approvals) and
+  [deployments](#9-deployments-canary-and-rollback).
 
 ### 11. Observability, budgets and drift
 

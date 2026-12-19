@@ -357,7 +357,8 @@ function renderFactoryOverview() {
   const written = !draft ? (agent?.imported ? `by ${agent.imported.publisher}, who published it to you` : "elsewhere: it has no draft here")
     : provenance.source === "model"
       ? `by ${providerLabel(provenance.provider)}'s model${provenance.model ? ` (${provenance.model})` : ""} from your words${provenance.template ? `, with template ${provenance.template}` : ""}`
-      : provenance.source === "template" ? `from template ${provenance.template}` : "from a file";
+      : provenance.source === "template" ? `from template ${provenance.template}`
+        : provenance.source === "lead" ? "in Lead, from your goal" : "from a file";
   const deployed = agent?.deployments ?? [];
   const facts = el("dl", { class: "facts" },
     el("dt", { text: "Purpose" }), el("dd", { text: bp.purpose ?? "" }),

@@ -233,6 +233,7 @@ mod tests {
             archived_ms: None,
             deleted_ms: None,
             watch: None,
+            factory: Default::default(),
         }
     }
 

@@ -37,6 +37,7 @@
   <script src="/plans-graph.js?v={{version}}" defer></script>
   <script src="/plans-view.js?v={{version}}" defer></script>
   <script src="/develop.js?v={{version}}" defer></script>
+  <script src="/develop-factory.js?v={{version}}" defer></script>
   <script src="/docs.js?v={{version}}" defer></script>
   <script src="/idea.js?v={{version}}" defer></script>
   <script src="/repo-skill.js?v={{version}}" defer></script>
@@ -372,6 +373,15 @@
                       <li>Files issues, runs and resumes plans, and reviews pull requests for you.</li>
                       <li>Its sessions are listed beside the conversation.</li>
                     </ul>
+                    <div class="develop-about-part" id="develop-factory-hint">
+                      <h4>An agent for the work</h4>
+                      <ul class="develop-about-list">
+                        <li>Suggest an agent for this work matches your latest message with your Factory's agents, by its reuse rules.</li>
+                        <li>When several may fit, you choose one; when none fits, it offers a new agent drafted from your words.</li>
+                        <li>Nothing changes until you choose: using an agent or creating a draft asks first.</li>
+                        <li>Neither grants access, or releases or deploys anything.</li>
+                      </ul>
+                    </div>
                   </section>
                   <section class="form-section" aria-labelledby="develop-about-where-h">
                     <div class="form-section-head">
@@ -531,6 +541,10 @@
           <div class="develop-made" id="develop-made" hidden>
             <h3 id="develop-made-h">What it made</h3>
             <ul class="develop-chips" id="develop-made-list" aria-labelledby="develop-made-h"></ul>
+          </div>
+          <div class="develop-factory" id="develop-factory" hidden>
+            <button type="button" class="btn small" id="develop-factory-suggest" aria-describedby="develop-factory-hint" data-icon="sparkle">Suggest an agent for this work</button>
+            <p class="form-error" id="develop-factory-error" role="alert"></p>
           </div>
           <div class="develop-turn" id="develop-turn">
             <p class="develop-turn-line">
@@ -3057,6 +3071,29 @@
         <div class="dialog-actions">
           <button type="button" class="btn" id="factory-new-cancel">Cancel</button>
           <button type="submit" class="btn primary" id="factory-new-submit" data-icon="sparkle">Create draft</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="develop-factory-dialog" aria-labelledby="develop-factory-h" data-discard="this draft">
+    <form method="dialog" id="develop-factory-form" novalidate>
+      <h2 id="develop-factory-h">Create a draft agent?</h2>
+      <p class="muted small">A new agent, prefilled from your words. Creating it adds a draft only, with read-only access: nothing is evaluated, released or deployed, and you check and evaluate it before it works.</p>
+      <h3 class="small">What it is for</h3>
+      <p class="small" id="develop-factory-purpose"></p>
+      <h3 class="small">What it must do</h3>
+      <ul class="develop-resume-steps" id="develop-factory-requirements"></ul>
+      <div class="field">
+        <label for="develop-factory-name">Name</label>
+        <input id="develop-factory-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" aria-describedby="develop-factory-name-hint develop-factory-dialog-error">
+        <span class="muted small" id="develop-factory-name-hint">How plans name it, for example fin-analyst. Use letters, digits, '-', '_' and '.'.</span>
+      </div>
+      <div class="dialog-footer">
+        <p class="form-error" id="develop-factory-dialog-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="develop-factory-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="develop-factory-submit" data-icon="sparkle">Create draft</button>
         </div>
       </div>
     </form>

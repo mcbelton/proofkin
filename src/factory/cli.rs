@@ -1380,6 +1380,7 @@ fn provenance_text(draft: &Draft) -> String {
             }
         ),
         "template" => "from a template".into(),
+        "lead" => "in Lead, from your goal".into(),
         other => format!("from {other}"),
     };
     if let Some(template) = &p.template {
