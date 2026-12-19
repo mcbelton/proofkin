@@ -559,7 +559,11 @@ document an exact text for them.
 **GitHub event subscriptions.** With `--profile`, `proofkin doctor` also has an `events` row
 for each linked repository, and for each other one the running agent's parts hold (#2522). The
 running agent keeps its subscriptions in the profile's `github-events.json`; doctor reads them
-only while that same agent process runs. A repository whose subscription isn't running is
+only while that same agent process runs. The boss holds one forward for each repository and
+relays the events a worker's step needs over the peer channel
+([#2803](https://github.com/mcbelton/proofkin/issues/2803), [GitHub events](github-events.md)),
+and a row says `listening` only once the forward has printed its ready line (30 seconds to do
+so, else the row says it looks instead; a late line counts from then). A repository whose subscription isn't running is
 checked here: whether gh has its webhook extension, and whether the repository's account is an
 admin of it, as `gh webhook forward` needs.
 
@@ -571,6 +575,9 @@ admin of it, as `gh webhook forward` needs.
 | `looks every 60 s instead: gh webhook forward works only on github.com, not GitHub Enterprise` (GHE.com), or `it's on Azure Repos, …` | `OK` | Nothing: its parts look instead |
 | `looks every 60 s instead: its subscription hasn't started (…)`: no part needs it now, or the agent isn't running | `OK` | Nothing: it listens once a plan, a follow or the Inbox needs it |
 | `looks every 60 s instead: its subscription ended, and it connects again soon (…)` | `OK` | Nothing: it reconnects by itself |
+| `looks every 60 s instead: its subscription started but isn't forwarding events yet (…)`: gh hasn't printed its ready line within 30 s | `OK` | Nothing: it listens from the moment gh says it forwards |
+| `looks every 60 s instead: another agent holds this repository's webhook forward, and GitHub allows only one; it tries again every 10 minutes (…)`: `Hook already exists` | `OK` | Nothing, or stop the other agent's forward if this one should listen: it tries again about every 10 minutes, give or take 30 s, never a day later |
+| `the boss holds this repository's webhook forward and sends this agent's pull request steps their events; …` (on a worker) | `OK` | Nothing: the boss's forward listens for its steps |
 
 `GET /api/plans/github-events` gives the same, from the agent's own subscriptions, and
 Settings' GitHub events card reads it as `events` on `GET /api/repo-accounts` (a list of the
@@ -579,8 +586,15 @@ same rows):
 "heard": {"check_suite": 3}, "holders": 1, "reconnects": 1}, {"repo": "github.com/acme/lib",
 "state": "looking", "why": "no_extension", "says": "gh has no webhook extension", "fix": "gh
 extension install cli/gh-webhook", "holders": 1, "reconnects": 0}]}`. `why` is one of
-`no_extension`, `no_right`, `ghe_com`, `azure_repos`, `disconnected` or `not_started`; `since` is
-in seconds since 1970.
+`no_extension`, `no_right`, `ghe_com`, `azure_repos`, `disconnected`, `not_started`,
+`not_ready` (gh hasn't said it forwards within 30 s, or its daily renewal's new forward
+hasn't yet), `held_elsewhere` (another agent holds
+the repository's forward) or `relayed` (the boss holds it and sends this worker's pull request
+steps their events: its hello says `"relays_events": true`, and it sends a step's events and
+whether its forward listens as `pull_events` messages,
+[#2803](https://github.com/mcbelton/proofkin/issues/2803)); `since` is
+in seconds since 1970. When another agent holds the forward (`Hook already exists`), the row is
+`looking` with that as its `says`.
 
 The tests: `lib::setup::doctor_shows_each_linked_repositorys_event_subscription_or_why_it_looks`
 checks doctor's row in each state,

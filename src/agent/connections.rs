@@ -15,9 +15,9 @@ use super::devbox_wakes::Hold;
 use super::tasks::clean_stop_reason;
 use super::{
     DISCONNECT_GRACE, Delivered, Departure, Event, HELLO_WAIT, HOLD_ALERTS_FOR, Inner, Outage,
-    PauseSource, PeerHandle, PeerLoad, REPAIR_WAIT, RecentResult, SETTLE_WAIT, Served, ServedTask,
-    TaskKey, TaskStop, is_plan_step, is_repair, lead, peer_control, peer_reviews, peer_upgrade,
-    stopped_on_purpose,
+    PauseSource, PeerHandle, PeerLoad, PullAsks, REPAIR_WAIT, RecentResult, SETTLE_WAIT, Served,
+    ServedTask, TaskKey, TaskStop, is_plan_step, is_repair, lead, peer_control, peer_reviews,
+    peer_upgrade, stopped_on_purpose,
 };
 use crate::check_slots::machine_id;
 use crate::evidence::sha256_hex;
@@ -1227,6 +1227,21 @@ impl Inner {
         );
     }
 
+    /// Says task `task_id`'s pull request step, whose asks are `asks`, found its pull request at
+    /// `head` (#2803): each progress it reports from now on says so, and a new head goes at
+    /// once with its last progress, sent again as only a log goes, so a boss that relays its
+    /// events follows the head before CI passes.
+    pub(super) fn report_head(&self, peer: &EndpointId, task_id: u64, asks: &PullAsks, head: &str) {
+        {
+            let mut kept = asks.head.lock().unwrap();
+            if kept.as_deref() == Some(head) {
+                return;
+            }
+            *kept = Some(head.into());
+        }
+        self.resend_with(peer, task_id, None);
+    }
+
     /// Reports task `task_id`'s current attempt's activity log once more if it logged anything
     /// since its last progress (#2783), such as its model's last edits, which its live report
     /// holds back for a while: before its task ends, stopped or not.
@@ -1292,6 +1307,10 @@ impl Inner {
                 }
                 if progress.ci.is_none() {
                     progress.ci = *asks.ci.lock().unwrap();
+                }
+                // And its pull request's head, as of its last poll, never an older one's.
+                if let Some(head) = asks.head.lock().unwrap().clone() {
+                    progress.head = Some(head);
                 }
                 // A round merging its base branch in says so all along (#1943).
                 progress.merging |= asks.merging.load(Ordering::SeqCst);
@@ -1566,6 +1585,7 @@ async fn run_connection(
         images: inner.executor.is_some(),
         ranks: true,
         reviews: inner.reviews_for(&peer_id),
+        relays_events: inner.github_events.is_some(),
         recovery: inner.recovery,
         os: Some(std::env::consts::OS.to_owned()),
         display_name: inner.display_name.lock().unwrap().clone(),
@@ -1610,6 +1630,7 @@ async fn run_connection(
         images,
         ranks,
         reviews,
+        relays_events,
         recovery,
         os,
         display_name,
@@ -1681,6 +1702,7 @@ async fn run_connection(
         repo_connects,
         images,
         ranks,
+        relays_events,
         queue: Vec::new(),
         reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
@@ -2048,6 +2070,18 @@ async fn run_connection(
                     {
                         asks.address_reviews.store(true, Ordering::SeqCst);
                         asks.wake.notify_one();
+                    }
+                }
+                Message::PullEvents {
+                    task_id,
+                    listening,
+                    events,
+                    reread,
+                } => {
+                    let asks = (inner.served.lock().unwrap().pulls.get(&(peer_id, task_id)))
+                        .map(|(_, _, asks)| asks.clone());
+                    if let Some(asks) = asks {
+                        asks.relay.heard(listening, &events, reread);
                     }
                 }
                 Message::TaskResult {
@@ -2588,6 +2622,7 @@ pub(super) mod tests {
                 repo_connects: false,
                 images: false,
                 ranks: false,
+                relays_events: false,
                 queue: Vec::new(),
                 reviews: Vec::new(),
                 context_conn: None,

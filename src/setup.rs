@@ -399,6 +399,17 @@ fn github_events_row(
         RepoStatus::new(row.repo.clone(), status, row.holders, row.reconnects)
     };
     match (extension, admin) {
+        // Another agent's forward listens for it: this one's gh and account don't matter.
+        _ if matches!(
+            row.status,
+            Status::Looking {
+                why: Why::Relayed,
+                ..
+            }
+        ) =>
+        {
+            row
+        }
         (Ok(false), _) => looking(Why::NoExtension, None),
         (Err(e), _) => looking(
             Why::NotStarted,
@@ -457,6 +468,18 @@ fn github_events_line(row: &crate::github_events::RepoStatus) -> String {
             };
             let since = crate::runs::utc(*since);
             (true, format!("listening since {since} UTC; {heard}"))
+        }
+        Status::Looking {
+            why: Why::Relayed,
+            detail,
+        } => {
+            let said = Why::Relayed.says().to_owned();
+            (
+                true,
+                detail
+                    .as_ref()
+                    .map_or(said.clone(), |d| format!("{said} ({d})")),
+            )
         }
         Status::Looking { why, detail } => {
             let mut said = format!(

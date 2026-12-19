@@ -7,6 +7,7 @@ use iroh::EndpointId;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::chat::live_context;
+use super::event_relay::EventRelay;
 use super::{
     Agent, Delivered, Event, Inner, LeadCall, PeerGone, PendingTask, is_plan_step, pause,
     peer_control, peer_upgrade,
@@ -103,6 +104,43 @@ impl CancelOnDrop {
         self.send_to_peer(Message::PullAddressReviews {
             task_id: self.task_id,
         })
+    }
+
+    /// The relay of this pull request step's GitHub events to its peer (#2803), once its first
+    /// `progress` names its pull request: none for a task this agent runs itself, while it
+    /// doesn't relay events, or for a peer whose hello doesn't say it takes them
+    /// (`relays_events`): an older one starts its own forward, and GitHub lets a repository
+    /// have one.
+    fn event_relay(&self, progress: &Progress) -> Option<EventRelay> {
+        progress.pull.as_ref()?;
+        let hub = self.inner.github_events.as_ref()?;
+        if self.peer == self.inner.endpoint.id() {
+            return None;
+        }
+        let takes = (self.inner.peers.lock().unwrap().get(&self.peer))
+            .is_some_and(|peer| peer.relays_events);
+        if !takes {
+            return None;
+        }
+        let (branch, head) = {
+            let pending = self.inner.pending.lock().unwrap();
+            match pending
+                .get(&self.task_id)
+                .and_then(|task| task.request.as_ref())
+            {
+                Some(Message::TaskRequest { task, .. }) => match &task.pull_request {
+                    Some(ask) => (Some(ask.branch.clone()), Some(ask.commit.clone())),
+                    None => (None, None),
+                },
+                _ => (None, None),
+            }
+        };
+        EventRelay::start(hub, progress, branch.as_deref(), head.as_deref())
+    }
+
+    /// Sends the peer what `relay` has for its pull request step.
+    fn send_events(&self, relay: &mut EventRelay) -> bool {
+        self.send_to_peer(relay.message(self.task_id))
     }
 
     /// Tells this agent's owner in the feed what the peer's pull request step says for it
@@ -373,11 +411,25 @@ impl Delegation {
         let mut hand_over = self.hand_over.take();
         let mut handing: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let logs = self.logs;
+        // Its pull request's GitHub events, which this agent's forward hears for its peer
+        // (#2803), and how often it tells the peer again whether that forward listens.
+        let mut relay: Option<EventRelay> = None;
+        let mut relay_again = tokio::time::interval(crate::protocol::PULL_EVENTS_EVERY);
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => break result,
                 Some(progress) = self.progress.recv() => {
                     watch = watch.or_else(|| keep(&progress));
+                    match &relay {
+                        Some(relay) => relay.saw(&progress),
+                        None => {
+                            relay = self.guard.event_relay(&progress);
+                            if let Some(relay) = &mut relay {
+                                self.guard.send_events(relay);
+                                relay_again.reset();
+                            }
+                        }
+                    }
                     self.guard.pull_notice(&progress);
                     if logs || !progress.log_only {
                         on_progress(progress);
@@ -417,6 +469,16 @@ impl Delegation {
                     paused_ever |= paused;
                     if paused_ever {
                         self.guard.send_pull_pause(paused);
+                    }
+                }
+                () = EventRelay::woken(relay.as_ref()) => {
+                    if let Some(relay) = &mut relay {
+                        self.guard.send_events(relay);
+                    }
+                }
+                _ = relay_again.tick(), if relay.is_some() => {
+                    if let Some(relay) = &mut relay {
+                        self.guard.send_events(relay);
                     }
                 }
                 stop = async { hand_over.as_mut().unwrap().await }, if hand_over.is_some() => {
