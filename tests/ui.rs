@@ -39351,6 +39351,30 @@ fn the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_declin
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// Issue #2623: a change that waits for the owner's sign-off offers "Approve and always allow
+/// <action> in <repo> for 30 days", in the agent's words, only where the agent offers it (never
+/// for an approval, nor while its handler practices), never ticked. Ticked, its sign-off sends
+/// `always` and the toast says until when the standing approval allows what; a tick on a change
+/// that changed since doesn't carry over, and a grant the agent refused shows on the card in its
+/// words. Settings › Inbox › Standing approvals lists those that still stand, each with what it
+/// allows, where, its handler, when it was granted and ends, and how often it was used, and its
+/// Revoke: at once, saying "Revoking…" and holding the others meanwhile, then the agent's list,
+/// focus on the next Revoke; one already gone shows the agent's refusal inline and the list read
+/// again; a digital worker's agent shows none (tests/inbox_standing.test.cjs, run in node).
+#[test]
+fn a_sign_off_offers_a_standing_approval_only_where_the_agent_does_and_settings_revokes_it() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inbox_standing.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the Inbox's web UI tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// Issue #2188: Settings › Inbox › Inbox actions lists the owner's handlers as GET
 /// /api/inbox/actions answers, each with its kind, whether it is on, whether it practices or is
 /// live, where it takes requests, what it covers, its actions with their policies, when auto

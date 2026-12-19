@@ -1764,6 +1764,23 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-request .inbox-proposal-exact { margin-top: 0; }
 .inbox-request :is(.inbox-proposal-exact, .inbox-run-notes) > summary { width: max-content; max-width: 100%; padding: 3px 0; color: var(--muted); font-weight: 400; }
 .inbox-proposal-exact pre { margin: 4px 0 0; max-height: 16rem; overscroll-behavior: contain; }
+/* Trust labels (#2623): practice or live, a draft and who gets it, an AI's, what an approval is
+   bound to. Words and an icon, each in an element of its own, never color alone. */
+.trust-label {
+  display: flex; align-items: flex-start; gap: 6px; width: fit-content; max-width: 100%; margin: 0;
+  padding: 2px 8px; border: 1px solid currentColor; border-radius: var(--radius-sm);
+  font-size: 12.5px; font-weight: 600; line-height: 18px; overflow-wrap: anywhere;
+}
+.trust-label svg { flex: none; width: 14px; height: 14px; margin-top: 2px; }
+.trust-label code { font-weight: 400; overflow-wrap: anywhere; }
+.trust-practice { background: var(--info-soft); color: var(--info); }
+.trust-live { background: var(--warn-soft); color: var(--warn); }
+.trust-draft, .trust-ai { background: var(--surface-2); color: var(--text); border-style: dashed; }
+.trust-bound { background: var(--surface); color: var(--text); font-weight: 400; }
+.task-actions .trust-label { flex-basis: 100%; }
+@media (forced-colors: active) {
+  .trust-label { forced-color-adjust: auto; border-color: CanvasText; }
+}
 .inbox-request .inbox-run-notes { margin-top: 0; font-size: 12.5px; }
 .inbox-run-notes ul { margin: 2px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
 .inbox-answer-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -1822,6 +1839,25 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-assigned-warnings { display: flex; flex-direction: column; gap: 4px; }
 .inbox-assigned-warnings:empty { display: none; }
 .inbox-assigned-warnings p { margin: 0; overflow-wrap: anywhere; }
+/* The standing approvals (#2623), after the assigned work: each a row of what it allows, where
+   and until when, its Revoke at the end. */
+.inbox-standing-approvals { gap: 6px; margin-top: 8px; padding: 12px 14px; }
+.inbox-standing-approvals[hidden] { display: none; }
+.inbox-standing-approvals h4 { margin: 0; }
+.inbox-standing-about { margin: 0; overflow-wrap: anywhere; }
+#inbox-standing-error:empty { display: none; }
+.inbox-standing-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.inbox-standing-item { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.inbox-standing-text { flex: 1 1 16rem; min-width: 0; }
+.inbox-standing-text p { margin: 0; overflow-wrap: anywhere; }
+.inbox-standing-what { font-weight: 600; }
+.inbox-standing-item > .btn.small { flex: none; margin-top: 0; }
+/* A sign-off's "Approve and always allow …" (#2623), never ticked until the owner ticks it, and
+   what it does under it. */
+.inbox-standing-offer { display: flex; flex-direction: column; gap: 2px; }
+.inbox-standing-offer .check { min-height: 24px; align-items: center; font-weight: 400; overflow-wrap: anywhere; }
+.inbox-standing-offer .check input[type=checkbox] { flex: none; width: 24px; height: 24px; margin: 0; accent-color: var(--accent); }
+.inbox-standing-offer p { margin: 0; overflow-wrap: anywhere; }
 .inbox-channel-standin { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .inbox-channel-standin > .btn { flex: none; }
 .inbox-channel-standin > p { flex: 1 1 12rem; min-width: 0; }

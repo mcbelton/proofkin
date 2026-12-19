@@ -150,6 +150,15 @@ const picking = (call) => {
   return assert.fail(`no answer for ${call}`);
 };
 const HUMAN = "Your organization may require a human reviewer, and an automatic approval isn't one: check its rules before you rely on it.";
+// Where a handler's real posts go, as GET /api/inbox/actions says it (#2623): before the
+// dialog's changes, and after them.
+const WHERE = `Teams (reply), as Ada (ada@acme.test); ${APP} (review, approve), as ada`;
+const NOW = "Teams (reply), as Ada (ada@acme.test)";
+/// Waits, a turn at a time, until `done()` holds.
+async function until(done) {
+  for (let turn = 0; turn < 50 && !done(); turn += 1) await tick();
+  assert.ok(done(), "it came to pass");
+}
 // #2189's pull request reviews, as GET /api/inbox/actions lists the built-in handler: what a
 // handler made from it starts with, and its own settings at their defaults.
 const PR_REVIEW = {
@@ -647,7 +656,7 @@ const PR_REVIEW = {
   const reviewing = {
     kind: "pr-review", builtin: "pr-review", about: "", on: true, mode: "practice", places: [], actions: PR_REVIEW.actions, auto: "away",
     follow: PR_REVIEW.follow, budget: made.budget, settings: { max_lines: 800, tone: "friendly", squad: "devboxes" },
-    about_shown: PR_REVIEW.about,
+    about_shown: PR_REVIEW.about, destination: WHERE,
     settings_shown: [
       { name: "size limit", value: "800 lines and 60 files" }, { name: "squad", value: "#devboxes" },
       { name: "reviews", value: "3 times a day at most" }, { name: "tone", value: "friendly" },
@@ -658,6 +667,8 @@ const PR_REVIEW = {
   assert.deepEqual(requests.splice(0), [`POST /api/inbox/actions ${JSON.stringify({ ...made, settings: { ...made.settings, squad: "devboxes" } })}`]);
   assert.equal(dialog.open, false);
   assert.deepEqual(head("pr-review"), ["pr-review", "On", "Practice", "Built in: pr-review"]);
+  assert.equal(words(card("pr-review").querySelector('[data-trust="practice"]')), "PRACTICE – nothing is sent");
+  assert.equal(card("pr-review").querySelector('[data-trust="practice"]').children[0].localName, "svg", "words and an icon");
   const reviewFacts = facts("pr-review");
   assert.deepEqual([reviewFacts.Mode, reviewFacts.Places, reviewFacts.Actions], [
     "Practice: it drafts every change for you to grade", "Everywhere the Inbox reads", "Reply in Teams: auto; Review: auto; Approve: ask",
@@ -680,22 +691,49 @@ const PR_REVIEW = {
   await type($("#inbox-handler-reviews"), "2");
   await type($("#inbox-handler-squad"), "");
   const live = {
-    ...reviewing, mode: "live", places: ["one-on-one", "group-chats", "channels", "mail"],
+    ...reviewing, mode: "live", places: ["one-on-one", "group-chats", "channels", "mail"], destination: NOW,
     settings: { max_lines: 800, max_reviews_per_day: 2, tone: "friendly" },
     settings_shown: [
       { name: "size limit", value: "800 lines and 60 files" }, { name: "squad", value: "each repository's, by its plan conventions" },
       { name: "reviews", value: "2 times a day at most" }, { name: "tone", value: "friendly" },
     ],
   };
-  answer = () => ({ body: { handler: live, notice: null, handlers: handlers([live], { builtins: [PR_REVIEW] }) } });
-  await fire(form, "submit");
   const livening = {
     about: "", on: true, mode: "live", places: ["one-on-one", "group-chats", "channels", "mail"], instructions: "", skills: [], mcp: {},
     actions: made.actions, auto: "away", follow: made.follow, budget: made.budget,
     settings: { max_lines: 800, max_files: null, max_reviews_per_day: 2, tone: "friendly", squad: null },
   };
-  assert.deepEqual(requests.splice(0), [`PUT /api/inbox/actions/pr-review ${JSON.stringify(livening)}`]);
+  // Taking it live asks first (#2623), naming where its real posts go, as its card had them;
+  // it can't be undone, so Cancel has the focus. Cancelled, nothing is sent and the dialog
+  // stays open as it was.
+  let saving = fire(form, "submit");
+  await until(() => $("#confirm-dialog").open);
+  assert.equal(words($("#confirm-h")), "Take the handler pr-review live?");
+  assert.equal(words($("#confirm-body")),
+    `Live, what it makes is posted for real, not drafted for practice: ${WHERE}. A post can't be taken back. To try it first, keep it in practice.`);
+  assert.equal(words($("#confirm-ok")), "Take pr-review live");
+  assert.equal(document.activeElement, $("#confirm-cancel"));
+  confirmWith(false);
+  await saving;
+  assert.deepEqual(requests, []);
+  assert.equal(dialog.open, true);
+  // Confirmed, it sends that destination. Where the agent's differs, the dialog's own changes
+  // having changed it, it asks again with the agent's, and sends that once confirmed.
+  answer = () => ({ status: 409, body: { error: "where its posts go changed: confirm it again", field: "destination", destination: NOW } });
+  saving = fire(form, "submit");
+  await until(() => $("#confirm-dialog").open);
+  confirmWith(true);
+  await until(() => requests.length === 1 && $("#confirm-dialog").open);
+  assert.deepEqual(requests.splice(0), [`PUT /api/inbox/actions/pr-review ${JSON.stringify({ ...livening, destination: WHERE })}`]);
+  assert.equal(words($("#confirm-body")),
+    `Where it posts changed since you looked. Live, what it makes is posted for real, not drafted for practice: ${NOW}. A post can't be taken back. To try it first, keep it in practice.`);
+  answer = () => ({ body: { handler: live, notice: null, handlers: handlers([live], { builtins: [PR_REVIEW] }) } });
+  confirmWith(true);
+  await saving;
+  assert.deepEqual(requests.splice(0), [`PUT /api/inbox/actions/pr-review ${JSON.stringify({ ...livening, destination: NOW })}`]);
   assert.deepEqual(head("pr-review"), ["pr-review", "On", "Built in: pr-review"]);
+  assert.equal(words(card("pr-review").querySelector('[data-trust="live"]')), `LIVE – posts to ${NOW}`);
+  assert.equal(card("pr-review").querySelector('[data-trust="practice"]'), null);
   assert.equal(facts("pr-review").Places, "Your 1:1 chats in Teams, group and meeting chats in Teams, Teams channels and your mail");
   assert.equal(facts("pr-review").Reviews, "2 times a day at most");
   toasts.length = 0;

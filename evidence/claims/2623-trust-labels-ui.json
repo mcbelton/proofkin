@@ -1,0 +1,67 @@
+{
+  "claims": [
+    {
+      "id": "UI-APPROVAL-BOUND-SHOWN-2623",
+      "area": "web UI",
+      "claim": "Where the owner approves, the card says what the approval is bound to, in a label of its own that the button's description names (#2623, docs/ux-guidelines.md 8.5): \"Approves exactly head <sha>\" on an Inbox sign-off on a pull request and on Try the merge again, \"Approves exactly this text, to <where>, for <who>\" on an Inbox send and a chat action's Send. The page sends back the digest the card showed, and an approval refused with \"reason\": \"changed\" says \"Changed since you looked — review again\" before the agent's words, and the Inbox card offers no Retry of it, even where its digest is unchanged, as when its pull request moved; Try the merge again then asks anew rather than repeating the refused request.",
+      "tests": [
+        "ui::the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo",
+        "ui::chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once",
+        "ui::try_the_merge_again_shows_only_on_a_merge_left_to_its_owner"
+      ]
+    },
+    {
+      "id": "UI-PRACTICE-LIVE-AND-AI-LABELS-2623",
+      "area": "web UI",
+      "claim": "Practice and live look different, and a draft unlike a sent item, in words and an icon, each label an element of its own outside the drafted text (#2623, docs/ux-guidelines.md 8.5 and 8.9): an Inbox draft says \"PRACTICE – nothing is sent\" or \"LIVE – posts as <account>\", \"Draft – nothing sent\" with who gets it, and the AI label it posts with; a change made says \"Posted by <label> for you\" and when; a chat action's draft says \"AI draft – nothing sent\" and who gets it; a handler's card says \"PRACTICE – nothing is sent\" or \"LIVE – posts to <where>\". A change waiting while its handler practices has no sign-off and says to take the handler live.",
+      "tests": [
+        "ui::the_inbox_panel_shows_each_requests_follows_and_runs_to_grade_sign_off_decline_and_undo",
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows",
+        "ui::chat_answers_offer_next_steps_as_cards_that_sign_off_exactly_the_change_shown_once"
+      ]
+    },
+    {
+      "id": "UI-GOING-LIVE-ASKS-FIRST-2623",
+      "area": "web UI",
+      "claim": "Taking a handler live in Settings › Inbox asks first, naming where its real posts go, and opens on Cancel (#2623): Cancel sends nothing; confirming sends the destination shown, and when the agent refuses it as changed since, the page asks again with where its posts go now and sends that. The handler's card then says it is live and where it posts.",
+      "tests": [
+        "ui::inbox_actions_settings_add_change_and_remove_handlers_with_their_policies_and_follows"
+      ]
+    },
+    {
+      "id": "UI-STANDING-APPROVAL-OFFER-AND-REVOKE-2623",
+      "area": "web UI",
+      "claim": "An Inbox sign-off card shows \"Approve and always allow <action> in <repo> for 30 days\" only where the agent offers it (never on an approval, nor while its handler practices), never ticked, with what it does under it (#2623, docs/ux-guidelines.md 8.4). Ticked, the sign-off sends `always`, and the toast says until when the standing approval allows what; a tick on a change that changed since doesn't carry over, and a grant the agent refused after the sign-off shows on the card in its words. Settings › Inbox › Standing approvals lists each that still stands with its action, repository, handler, when it was granted and ends, and its uses, and a Revoke that takes effect at once, without a question: it says \"Revoking…\" meanwhile, then shows the agent's list, focus on the next Revoke; a refusal shows inline in the agent's words with the list read again.",
+      "tests": [
+        "ui::a_sign_off_offers_a_standing_approval_only_where_the_agent_does_and_settings_revokes_it"
+      ]
+    },
+    {
+      "id": "UX-RULES-13-14-GATE-2623",
+      "area": "web UI",
+      "claim": "Rules 13 (AI, draft, practice and live labels) and 14 (a stale approval refused) of #2565 gate the UX check (#2623, e2e/ux/rules.mjs). Rule 13 runs on every screen (e2e/ux/trust-labels.mjs) and fails a trust label without words or an icon, of a kind the page doesn't draw, or inside the drafted text; an Inbox card that waits on the owner without a PRACTICE or LIVE label, with both, or without a draft label; a next step's draft without a draft label; a practice, live or draft label in other words; and a practice card's sign-off that can be pressed. Rule 14 watches every screen (e2e/ux/stale-approvals.mjs): when the agent refuses an approval with 409 and \"reason\": \"changed\", it fails unless an alert says \"Changed since you looked — review again\" and the card offers no Retry of it; Next steps in Microsoft 365 and the new screen Inbox: a sign-off refused as changed (its sign-off offering a standing approval, ticked, then refused, its card showing the change as it is now, unticked) fail too when nothing was refused. The screen Settings: Inbox, standing approvals holds the list with Revoke to the check. The self-test proves each check catches its fault on a small page and passes the page without it, and that rule 14's watch records only refusals as changed.",
+      "live": [
+        {
+          "check": "e2e/tests/self-test.spec.mjs trust labels (rule 13)*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/self-test.spec.mjs stale approvals (rule 14)*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Inbox: a sign-off refused as changed*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Settings: Inbox, standing approvals*",
+          "needs": "PROOFKIN_UX_CHECK"
+        },
+        {
+          "check": "e2e/tests/screens.spec.mjs Next steps in Microsoft 365*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

@@ -161,10 +161,12 @@ impl std::fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 pub(super) fn conflict(why: impl ToString) -> ApiError {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({ "error": why.to_string() })),
-    )
+    let why = why.to_string();
+    // A draft changed since its card showed it: the page says to review it again (#2623).
+    if why == CHANGED {
+        return super::changed_since(why);
+    }
+    (StatusCode::CONFLICT, Json(json!({ "error": why })))
 }
 
 pub(super) fn not_found(what: &str) -> ApiError {
@@ -281,7 +283,7 @@ fn signed_off(
         return Err(conflict(Missing::Gone.describe()));
     }
     draft(&found).map_err(|refusal| conflict(refusal.to_string()))?;
-    if found.digest() != digest {
+    if found.sign_off_of(Some(digest)).is_err() {
         return Err(conflict(CHANGED));
     }
     Ok((conversation, found))
@@ -902,14 +904,17 @@ pub(super) async fn dismiss(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MakeBody {
-    /// The digest of the change, as the action's card showed it.
-    digest: String,
+    /// The digest of the change, as the action's card showed it. One that names none is
+    /// refused as changed since its card showed it (#2623).
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 /// `POST /api/chat/conversations/{id}/actions/{action}/make`: the card's button. The owner
 /// signs off exactly the change its card showed, by its digest, and it is made once (see
 /// [`make_once`], and [`super::chat_tools::make_once`] for a card of the owner's other tools);
-/// answers how it ended.
+/// answers how it ended. A digest that is missing, or that isn't the change's now, is refused
+/// with `"reason": "changed"` (see [`crate::approval_bound`]).
 pub(super) async fn make(
     State(s): State<AppState>,
     Path((id, action)): Path<(String, String)>,
@@ -918,6 +923,11 @@ pub(super) async fn make(
     let Json(MakeBody { digest }) = body.map_err(|_| {
         bad_request("Give the digest of the change you sign off, as its card shows it.")
     })?;
+    let Some(digest) = digest.filter(|digest| !digest.trim().is_empty()) else {
+        return Err(super::changed_since(
+            "Give the digest of the change you sign off, as its card shows it.",
+        ));
+    };
     // Made in a task of its own: a page that goes away meanwhile doesn't stop it halfway, so
     // how it ended is always kept.
     let made = if super::chat_tools::holds(&s, &id, &action) {
@@ -1006,7 +1016,7 @@ async fn make_once(
     // Kept as being made before it is sent: it is sent once, as signed off, and never again.
     let (_, making) = change_action(&s, &id, &action, |found| {
         draft(found)?;
-        if found.digest() != digest {
+        if found.sign_off_of(Some(&digest)).is_err() {
             return Err(Refusal::Conflict(CHANGED.into()));
         }
         found.state = Status::Making;

@@ -1530,7 +1530,11 @@ fn run_inbox_action(command: InboxActionCommand) -> Result<()> {
 fn follow_refused(e: anyhow::Error) -> anyhow::Error {
     match e.downcast_ref::<actions::Refusal>() {
         Some(actions::Refusal::Bad(field, why)) => anyhow!("--{field}: {why}"),
-        Some(actions::Refusal::Unknown(why) | actions::Refusal::Conflict(why)) => {
+        Some(
+            actions::Refusal::Unknown(why)
+            | actions::Refusal::Conflict(why)
+            | actions::Refusal::Changed(why),
+        ) => {
             anyhow!("{why} (proofkin inbox action follows list lists them)")
         }
         None => e,

@@ -711,7 +711,7 @@ proposal about no repository goes by the policy for the rest.
 | --- | --- |
 | `off` | Nothing. Its model isn't offered the action there, and a proposal of an action turned off since its run says it was off |
 | `practice` | The action drafts the exact change it would make, for you to grade, as the stand-in's [places practice](stand-in.md#practicing-in-a-place-before-going-live) does: **good**, **small edits** (with the text as you edited it) or **wrong** (with a note if you want). Nothing is made |
-| `ask` | The exact change waits for your sign-off, as Chat's actions do. You can edit its text first. Signing off names the change's SHA-256, so a change that is no longer the one you were shown is refused. Then exactly that change is made, once. You can decline it instead |
+| `ask` | The exact change waits for your sign-off, as Chat's actions do. You can edit its text first. Signing off names the change's SHA-256, so a change that is no longer the one you were shown is refused. Then exactly that change is made, once. You can decline it instead. A [standing approval](#standing-approvals) you granted signs it off for you |
 | `auto` | The change is made at once, within the handler's limits. Where they don't let it, it asks you instead, saying why. A handler with all three legs of [the Rule of Two](#the-rule-of-two) acts as `ask` |
 
 Each proposal goes by the policy of the moment Proofkin acts on it, right after its run, so a
@@ -783,6 +783,49 @@ An approval is in your name, so approving stays yours:
   approval off.*, as Proofkin's automatic approvals do, so that readers and audits can tell it
   from a person's. One you signed off says *Approved by Alice Smith, who signed this approval
   off in their Inbox.* The handler's text comes after.
+
+### Standing approvals
+
+A change that waits for your sign-off may offer **Approve and always allow *action* in
+*repository* for 30 days** next to its sign-off ([#2623](https://github.com/mcbelton/proofkin/issues/2623)).
+It is never ticked for you. Signing off that way makes this change, then grants a **standing
+approval**: for the next 30 days, a change of the same handler's same action in the same
+repository that would wait for your sign-off at `ask` is made at once instead, as one signed
+off by that standing approval. Its proposal and its audit record say so, naming the standing
+approval and the day it ends.
+
+A standing approval covers one handler, one action and one repository, never a pattern. The
+server alone decides whether a card offers one, and it never offers or grants one for:
+
+- **a merge to the default branch:** an approval lets its pull request merge, and a plan may
+  ship one, so `approve` and `plan` always wait for you;
+- **a new audience:** a reply (Teams or mail), a change that acts in another repository than
+  its own, goes to people by name, or mentions someone (`@name`, or Azure DevOps' `@<id>`, in
+  its title, its text or the texts it posts on a pull request's lines);
+- **wider access:** a change in no repository, a handler that is off or removed, an action not
+  at `ask` there (a standing approval never stands in for `practice`, `off`, or an `auto` that
+  asks you instead), a handler with the untrusted and private legs of
+  [the Rule of Two](#the-rule-of-two), or a proposal its built-in handler says waits for you.
+
+The run's API says why a card can't offer one (its `standing.why`). Each use checks it again,
+from the file as it is then: the handler, the action, the repository, that it hasn't ended, and
+all the rules above. A
+standing approval you revoke is refused on its very next use, and one granted again for the
+same action and repository replaces the old one, for 30 days from then. A change it makes
+still goes by everything else `ask` goes by, such as its handler's Work IQ budget, and is made
+once. Standing approvals are kept in `inbox/standing.json`, readable by you only; the API below
+lists them, each with when it was granted, when it ends and how often it was used, and revokes
+them.
+
+On the page, the card shows the checkbox under its sign-off's binding, only where the agent
+offers it, with what it allows under it; a change that changed since you ticked it counts as
+unticked, so a sign-off refused as changed never grants one. Signed off ticked, a toast says
+until when it is allowed, or the card says why none was granted. **Settings › Inbox ›
+Standing approvals** lists those that still stand: each one's action and repository, its
+handler, when it was granted, when it ends and how often it was used, and **Revoke**. Revoke
+asks nothing (the next change like it simply waits for your sign-off again): it takes effect
+at once, the list shows those left, and a toast says so; one already gone says so under the
+heading, and the list is read again.
 
 ### The Rule of Two
 
@@ -1776,7 +1819,16 @@ reviewer. `POST` and `PUT` take a handler's settings as `GET` answers them: `PUT
 the fields it is given. `mode` is `practice` or `live`; `places` a list of places, or `null`
 for everywhere; and `settings`, an object of a built-in handler's own settings, changes only
 those it names, `null` putting one back at its default (`{"settings": {"max_lines": 800,
-"tone": null}}`). A handler `POST` makes from a built-in (`builtin`) starts with its mode,
+"tone": null}}`). Each handler `GET` answers also carries `destination`: where its real posts
+go once it is live, and as whom, in words, such as "Teams (reply), as Ada Lovelace
+(ada@contoso.com); github.com/contoso-labs/widgets (review, approve), as ada". Only actions at
+`ask` or `auto` post, and a repository action only in a connected repository. Going live posts
+for real, so a `PUT` that takes a practicing handler live must confirm where its real posts
+go: `destination`, as you were shown it. Without it the change is refused (400); with one that
+no longer matches, because its actions or your accounts changed since, it is refused too
+(409). Either refusal changes nothing and answers `{"error", "field": "destination",
+"destination"}` with where its posts go now, so you can check it and confirm again. Other
+changes, and going back to practice, need no confirmation. A handler `POST` makes from a built-in (`builtin`) starts with its mode,
 actions and follow, with what the body gives set over them. `POST
 /api/inbox/actions/rule-of-two` takes the body `POST /api/inbox/actions` takes, its `kind`
 optional, and answers the handler's legs of the Rule of Two without adding it: `{"untrusted",
@@ -1785,15 +1837,26 @@ optional, and answers the handler's legs of the Rule of Two without adding it: `
 `rule_of_two`.
 
 A run's proposals show what Proofkin did with each (`acted`), with the SHA-256 of a drafted
-change (`digest`), and for a change made, whether it can be undone (`undo`: `can`, and `why`
-when it can't). You answer a proposal with these routes, `n` counting the run's proposals from
-1:
+change (`digest`), what its sign-off is bound to (`bound`: for a change on a pull request,
+`{"kind": "head", "head", "digest"}`, the head its card showed; for any other, `{"kind":
+"send", "text", "destination", "audience", "digest"}`, its exact words, where it goes and who
+gets it), whether it is practice (`practice`: a practice draft waits for your grade, or for
+your sign-off while its handler practices, and nothing of it is ever sent), for a live one,
+the account it posts as (`posts_as`: your Microsoft 365 account for a Teams reply or a mail,
+the repository's account for the rest), for a change that waits for your sign-off, whether a
+[standing approval](#standing-approvals) may be granted with it (`standing`: `{"offer": true,
+"action", "repo", "days", "label"}`, or `{"offer": false, "never", "why"}`, `never` being
+`merge`, `new-audience` or `wider-access`; never offered while its handler practices), and
+for a change made, whether it can be undone (`undo`: `can`, and `why` when it can't). Signing
+off a change while its handler practices is refused (409), and nothing is sent: take the
+handler live first. You answer a proposal with these routes, `n` counting the run's proposals
+from 1:
 
 | Route | What it does |
 | --- | --- |
 | `POST /api/inbox/runs/{run}/proposals/{n}/grade` | Grades a practice draft, `{"grade", "text", "note"}`: `good`, `small-edits` with the text as you edited it, or `wrong` with your note if you want one. Grading it again replaces the grade |
 | `POST /api/inbox/runs/{run}/proposals/{n}/edit` | Edits a change that waits for your sign-off, `{"title", "text"}`, each given replacing what it has (a title only for an issue or a work item to file). Its SHA-256 changes with it |
-| `POST /api/inbox/runs/{run}/proposals/{n}/sign-off` | Signs off the change you were shown, named by its SHA-256, `{"digest"}`, and makes exactly that change, once |
+| `POST /api/inbox/runs/{run}/proposals/{n}/sign-off` | Signs off the change you were shown, named by its SHA-256, `{"digest"}`, and makes exactly that change, once. A digest that is missing (400, `field` `digest`) or no longer the change's, say because it was edited (409), is refused with `"reason": "changed"`: review it again. So is a change on a pull request whose head moved since its card showed it (409): the server reads the head again just before, makes nothing, and ends the change as not made, its handler running on the request again for the new head where its action does so. With `"always": true`, it also grants the [standing approval](#standing-approvals) the card offered, answered as `standing`; one the server doesn't allow is refused first (409), signing nothing off, and a sign-off refused as changed grants none |
 | `POST /api/inbox/runs/{run}/proposals/{n}/decline` | Declines a change that waits for your sign-off: nothing of it is made |
 | `POST /api/inbox/runs/{run}/proposals/{n}/undo` | Undoes a change made, where its host allows (see [Undo](#undo)). The answer gives the proposal as it ended |
 
@@ -1804,6 +1867,15 @@ anything but a practice draft, answering a change that doesn't wait for your sig
 tried, declined or undone already), signing off a change other than the one waiting, such as
 one edited since you were shown it, or one whose handler has no Work IQ calls left today, and
 undoing a change that made nothing, was undone already, or whose host doesn't let it be undone.
+A sign-off of a change whose pull request moved since you were shown it is refused with 409 too,
+making nothing, but the change then ends as not made, as the sign-off table above says.
+
+Your standing approvals have routes of their own (see [Standing approvals](#standing-approvals)):
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/inbox/standing-approvals` | Those that still stand, those that end first first: `{"standing": [{"id", "handler", "action", "repo", "granted_ms", "expires_ms", "run", "proposal", "used", "last_used_ms"}], "days"}` |
+| `DELETE /api/inbox/standing-approvals/{id}` | Revokes one at once: from its next use on, changes wait for your sign-off again. Answers it as `revoked`, with those that still stand. One that isn't there, or ended, is refused with 404 |
 
 The follows have routes of their own:
 
@@ -2024,15 +2096,27 @@ Under them, **What your handlers did** with it:
   stands, what it acts on, the policy it went by and why, its text, and its **Exact change**,
   folded, with the SHA-256 a sign-off names. A model drafted both from what other people wrote,
   so each zero-width or text direction character in them shows as a marker such as
-  `⟨U+202E⟩`:
+  `⟨U+202E⟩`. Its labels, words and an icon each in an element of their own, say which it is:
+  "PRACTICE – nothing is sent", or "LIVE – posts as *account*" on a draft that posts once you
+  sign it off; "Draft – nothing sent" and who it goes to; "AI draft" with the label it posts
+  with; and once made, "Posted by *handler* for you" and when. A handler's card in Settings
+  says "PRACTICE – nothing is sent" or "LIVE – posts to *where*" too, and taking a handler live
+  asks first, naming where its real posts go (and asks again if that changed since you were
+  shown it):
   - a **practice draft**: **Grade…** grades it good, with small edits to its text, or wrong
-    with a note;
+    with a note. A change that would wait for your sign-off while its handler practices says
+    so, and its button stays off until you take the handler live;
   - a change that **waits for your sign-off**: **Edit…** changes its text (and an issue's or a
     work item's title) in its place, **Decline** drops it, and its button (**Post the reply**,
     **Send the reply**, **Post the comment**, **Post the review**, **Approve**, **Start the
-    plan** or **File it**) signs off exactly the change shown and makes it, once. A sign-off
-    refused, for a change edited elsewhere since you were shown it, says why and shows the
-    change as it is now, to sign off again. A sign-off the agent couldn't take, while the change
+    plan** or **File it**) signs off exactly the change shown and makes it, once. Beside it,
+    the card says what that sign-off is bound to: "Approves exactly head *SHA*" on a pull
+    request, or "Approves exactly this text, to *where*, for *who*". A sign-off
+    refused, for a change edited elsewhere or a pull request pushed to since you were shown
+    it, says "Changed since you looked — review again", offers no **Retry**, and shows the
+    change as it is now: an edited one to sign off again, and one whose pull request moved as
+    not made, nothing of it posted or approved, its handler running on the request again for
+    the new head where its action does so. A sign-off the agent couldn't take, while the change
     still waits as you were shown it, shows its error with **Retry** beside it, which signs off
     the same change, by the same SHA-256, again;
   - a change **tried and failed**: why, and no Retry, as Proofkin never tries a change twice;
@@ -2161,12 +2245,13 @@ Kept, on the owner's machine only:
 | Handlers' policy changes: for each change of a handler's actions and their policies or of when `auto` acts, who made it (you, or Proofkin), when, from where (web UI, CLI or automatic), the policies before and after, and the change it restored, if any ([#2622](https://github.com/mcbelton/proofkin/issues/2622); see [Settings history](web-ui.md#settings-history)) | Showing what changed, and Restore previous value | `settings-history.json`: an owner-only file in the owner's profile, with the stand-in's and the allowlist's changes; never sent to peers or a model | The last 20 changes of each handler's policies: each new one past them drops the oldest | The owner only |
 | The assigned-work handler's settings: whether it takes work in work repositories only, the owner's own names on each host, and the members allowed to run the plans of each repository's work | Telling which issues and work items are the owner's work, and where their plans may run ([Work items](#work-items)) | `inbox/assigned-work.json`, in the profile's owner-only `inbox` folder, which the owner writes, or changes with `proofkin inbox assigned-work set` and the web UI. Only the members allowed for a repository go to a model: the owner's own, which drafts a plan there and is told to run its steps on them | Until the owner changes or removes it | The owner only |
 | Handlers' runs: the handler, the request's ID and revision, when it ran and the triage it ran on, how it ended, each proposal (the action, what it acts on, its repository, the policy there, its title and text: secrets redacted, the text cut to 4,000 characters; for one a built-in decided itself, where it acts, with the texts it posts on a pull request's lines: secrets redacted), what was dropped of the model's answer and what the rules left out, each with why, the model's summary and why (each cut to 1,000 characters), the model and the calls it used; each handler's calls and follows' looks today; and the requests a handler's built-in couldn't read, each with its handler, revision and triage, when it last couldn't and how many times in a row | Showing what the handlers proposed, and why; keeping each handler to its daily budget; having a request that can't be read wait, so that it doesn't hold up the others | `inbox/runs.json`: an owner-only file in the owner's profile | The stand-in log's retention period, counted from the run, or from when a request couldn't be read; a run on that request ends its wait. The agent removes older runs when it starts and once a day | The owner only |
-| What became of each proposal by its policy: how far it got (`off`, `practice`, `asking`, `declined`, `making`, `done`, `failed`, `uncertain`, `undoing` or `undone`), the policy it went by and why, when; the exact change its action drafted (where it acts, with the AI label and the texts it posts on a pull request's lines, its title and text: secrets redacted, the title cut to 300 characters and the text to 4,000, or a plan's to 64,000); the owner's grade of a practice draft (the grade, when, the text as they edited it, their note); their sign-off (the change's SHA-256, when); how it ended (when, in a line, a link to what it made, and the IDs of what it made, even when it was made only in part: the message, comment, review, vote and thread, issue or work item); and how undoing it ended | Practice drafts to grade, sign-offs of the exact change, making each change once, and undoing it | `inbox/runs.json`, with its run, as above | As its run | The owner only |
+| What became of each proposal by its policy: how far it got (`off`, `practice`, `asking`, `declined`, `making`, `done`, `failed`, `uncertain`, `undoing` or `undone`), the policy it went by and why, when; the exact change its action drafted (where it acts, with the AI label and the texts it posts on a pull request's lines, its title and text: secrets redacted, the title cut to 300 characters and the text to 4,000, or a plan's to 64,000); the owner's grade of a practice draft (the grade, when, the text as they edited it, their note); their sign-off (the change's SHA-256, when, and the ID of the [standing approval](#standing-approvals) that signed it off, if one did); how it ended (when, in a line, a link to what it made, and the IDs of what it made, even when it was made only in part: the message, comment, review, vote and thread, issue or work item); and how undoing it ended | Practice drafts to grade, sign-offs of the exact change, making each change once, and undoing it | `inbox/runs.json`, with its run, as above | As its run | The owner only |
 | Follows: each one's ID, its handler and request, what it follows (a pull request, issue or work item by its repository and number; a mail or Teams message by its ID, with its conversation, chat or channel, and when it was asked), until when, how often it looks, how long and how many runs at most, its runs and looks, when it started, last looked, looks next and stops at the latest, where it stands and why (secrets redacted, cut to 500 characters), what its last look saw (facts only, such as states, commit IDs, counts and times, each cut to 100 characters), its failed looks in a row, whether it listens and how many times it connected, your Teams user ID, what showed it was done (the fact, or for a condition of your own, the model's evidence, which may quote what a look read: secrets redacted, cut to 500 characters), and its note's run; for a follow-through of the assigned-work handler, its plan's repository, number and run, and its pull request's number once found; never what a message or a pull request says but that evidence | Following what a request named until it is done, across restarts | `inbox/follows.json`: an owner-only file in the owner's profile | While it follows, then the stand-in log's retention period from when it ended. The agent removes older ones when it starts and once a day | The owner only |
 | [Pull request reviews](#pull-request-reviews): each review of a pull request at a head (its repository, number and head), the IDs of the requests that wait on it, when it started, where it runs (its squad and folder), its plan and run, the lines its head changes (paths and line numbers), and how it ended: its verdict, its summary (cut to 1,000 characters) and its findings (each a file, a line and what to change, cut to 2,000 characters; 20 at most), with how many it couldn't place, the member and model that reviewed, or why it failed; the handler's own threads still open when it started (where its host has each, its file and line, and what the handler said there) and whether the review found each fixed, with why one still holds; when Proofkin looks at a clean one's required checks next; the pull requests reviewed as many times today as the handler reviews one a day, with the requests that wait on them until midnight; and for each review that failed, its pull request and when it started, which count on that day's reviews | Waiting for a review, reviewing each head once, keeping to the daily limit, and posting what it found | `inbox/reviews.json`: an owner-only file in the owner's profile, 200 reviews at most, and 200 failed ones | The stand-in log's retention period, counted from when the review started; a day's limit until midnight. The agent removes older ones when it starts and once a day | The owner only |
 | Repository questions' answers: each answer to a request at a revision (the request's ID and revision, the repository, when it started, where it runs (its squad and folder), its plan and run, and its own ID), and how it ended: the answer (secrets redacted, cut to 3,000 characters), the files it cites (10 at most), the member and model that answered, and the files of a change it returned that Proofkin refused; or why it failed | Waiting for an answer, starting each once, and replying with it | `inbox/questions.json`: an owner-only file in the owner's profile, 200 answers at most | The stand-in log's retention period, counted from when the answer started. The agent removes older ones when it starts and once a day | The owner only |
 | Handlers' runs in the audit log: the handler's kind, the request's and the run's IDs, how it ended, the names of the actions proposed, the model, its model and Work IQ calls, and the repositories whose readers it read with their accounts; never what the request or a proposal says | Accountability for what the handlers did with the owner's model and accounts | The agent's audit log (`audit.jsonl`), shown by `proofkin audit` and the web UI's audit log; sent to the audit sink, when one is set, with the owner as the requester | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
-| Handlers' changes in the audit log, each one made, tried or undone, signed off or on its own: the handler's kind, the request's and the run's IDs, the proposal's number, the action and what it acted on (in Proofkin's words, such as a pull request's repository and number), its repository, whether it was made on its own or signed off, how it ended, the change's SHA-256 and a link to what it made; never what it says | Accountability for what was done in the owner's name | The agent's audit log (`audit.jsonl`), as above | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
+| Handlers' changes in the audit log, each one made, tried or undone, signed off or on its own: the handler's kind, the request's and the run's IDs, the proposal's number, the action and what it acted on (in Proofkin's words, such as a pull request's repository and number), its repository, whether it was made on its own or signed off (by the owner, or by a standing approval, named by its ID), how it ended, the change's SHA-256 and a link to what it made; never what it says | Accountability for what was done in the owner's name | The agent's audit log (`audit.jsonl`), as above | Append-only: Proofkin doesn't remove audit records | The owner, and whoever reads the audit sink |
+| [Standing approvals](#standing-approvals): each one's ID, its handler, action and repository, when it was granted and ends, the run and proposal whose sign-off granted it, how many times it signed a change off and when it last did | Making a change the owner always allows, for 30 days, and revoking it | `inbox/standing.json`: an owner-only file in the owner's profile; never sent to peers or a model | Until it ends (30 days after it was granted) or the owner revokes it: the next read or write after that drops it | The owner only |
 
 The `inbox` folder is owner-only (0700 on Unix), and each file in it is written atomically,
 owner-only, under a lock.

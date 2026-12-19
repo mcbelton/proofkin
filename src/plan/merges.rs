@@ -959,9 +959,14 @@ impl Merges {
                 continue;
             };
             // Its owner asked the boss to try a merge it left to them again (#1132): the note
-            // goes, and the boss checks and merges the pull request below as it would have.
-            if ctx.pauses.take_merge_retry(&step.id)
+            // goes, and the boss checks and merges the pull request below as it would have. An
+            // ask for a head its card showed is for that head alone (#2623): once the ready head
+            // moved on, the ask goes, and the owner reviews the new head.
+            if let Some(asked) = ctx.pauses.take_merge_retry(&step.id)
                 && let Some(ready) = ready(progress)
+                && asked
+                    .as_deref()
+                    .is_none_or(|head| head.eq_ignore_ascii_case(&ready.head))
                 && pull
                     .sent
                     .merge_attempts
@@ -4053,14 +4058,21 @@ pub(super) async fn watch_without_peer(
     // run has taken the step's result in (#1800).
     let (merged, by_boss, creds, _merging) = loop {
         let started = SystemTime::now();
-        // Its owner asked the boss to try a merge it left to them again (#1132).
-        if ctx.pauses.take_merge_retry(&step.id) {
+        // Its owner asked the boss to try a merge it left to them again (#1132), of the head
+        // its card showed if it named one (#2623).
+        if let Some(asked) = ctx.pauses.take_merge_retry(&step.id) {
+            let asked_for = |head: &str| {
+                asked
+                    .as_deref()
+                    .is_none_or(|asked| asked.eq_ignore_ascii_case(head))
+            };
             let left = sent
                 .merge_attempts
                 .iter()
-                .filter(|(_, note)| !note.is_empty());
+                .filter(|(head, note)| !note.is_empty() && asked_for(head));
             released.extend(left.map(|(head, _)| head.clone()));
-            sent.merge_attempts.retain(|_, note| note.is_empty());
+            sent.merge_attempts
+                .retain(|head, note| note.is_empty() || !asked_for(head));
             keep(ctx, &step.id, &sent);
         }
         let line = repo_line(host, slug);

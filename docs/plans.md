@@ -1351,10 +1351,16 @@ to have the boss merge it anyway.
   refused the merge at 20:46 (base branch was modified; tried 4 times): …*, followed by
   GitHub's last answer. The step then waits for a person, from that time.
 - **Try the merge again.** A step whose merge the boss left to you shows **Try the merge
-  again** on its card. Use it, `proofkin pr merge <number|url> --profile boss` (this needs
-  the boss's web UI running) or `POST /api/pr/merge` with `{"pr": "1115"}`: the boss checks
-  the pull request and merges it as it would have done itself, with the same audit record
-  and comment. You can still merge it on GitHub.
+  again** on its card. Use it, `proofkin pr merge <number|url> --head <sha> --profile boss`
+  (this needs the boss's web UI running) or `POST /api/pr/merge` with
+  `{"pr": "1115", "head": "<sha>"}`: the boss checks the pull request and merges it as it
+  would have done itself, with the same audit record and comment. You can still merge it on
+  GitHub. The ask is bound to the head you looked at (the card sends the head it shows, and
+  says "Approves exactly head *SHA*" beside the button): one
+  that is missing or that isn't the pull request's head now is refused (409, with
+  `"reason": "changed"` and the head now, which the card shows as "Changed since you looked
+  — review again"), and the boss merges only that head, so a push
+  after your ask is left to you again.
 - **One merge at a time per repository.** The boss's merges into one repository never
   overlap, across its plans: the next starts once the one before it finished, and checks
   its pull request again, waiting for GitHub to compute its mergeability against the new

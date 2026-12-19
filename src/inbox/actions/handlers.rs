@@ -1344,7 +1344,9 @@ impl Handlers {
     }
 
     /// The handlers, and what a handler can be given, as the web UI's API and `proofkin inbox
-    /// action list --json` answer them: each handler (see [`Handler::to_json`]), each action
+    /// action list --json` answer them: each handler (see [`Handler::to_json`]) with where its
+    /// real posts go once it is live (`destination`, see [`super::live::Live::destination`]),
+    /// each action
     /// with what it does and its policy when none is given, the policies, the places it may
     /// take requests in (see [`Where`]), the built-in handlers `builtins`, each with what a
     /// handler made from it starts with (its mode, actions and follow, and its own settings at
@@ -1352,10 +1354,17 @@ impl Handlers {
     /// whether its auto acts only while the owner is away; and what forbids automatic approvals
     /// for `profile`, if anything does.
     pub fn to_json(&self, profile: &Profile, builtins: &[Arc<dyn BuiltIn>]) -> Value {
+        let live = super::live::Live::of(profile).ok();
         let handlers: Vec<Value> = self
             .handlers
             .iter()
-            .map(|handler| handler.to_json(builtins))
+            .map(|handler| {
+                let mut value = handler.to_json(builtins);
+                if let Some(live) = &live {
+                    value["destination"] = json!(live.destination(handler));
+                }
+                value
+            })
             .collect();
         let actions: Vec<Value> = ActionKind::ALL
             .iter()
@@ -1481,6 +1490,29 @@ pub fn set_by(
     origin: &Origin,
 ) -> std::result::Result<Saved, Refused> {
     set_with(profile, kind, |_| Ok(change), builtins, origin)
+}
+
+/// As [`set_by`], for the owner's own change, from the web UI: one that takes a practicing
+/// handler live is refused, under the `destination` field with an
+/// [`Unconfirmed`](super::live::Unconfirmed), unless `confirmed` names where its real posts go
+/// then, as [`super::live::Live::destination`] words it (see [`super::live::check_confirmed`]).
+pub fn set_confirmed_by(
+    profile: &Profile,
+    kind: &str,
+    change: HandlerChange,
+    confirmed: Option<&str>,
+    builtins: &[Arc<dyn BuiltIn>],
+    origin: &Origin,
+) -> std::result::Result<Saved, Refused> {
+    let live = super::live::Live::of(profile).map_err(|e| ("destination", e))?;
+    let checked = |current: &Handler| {
+        let after = change.clone().applied(current.clone());
+        let after = after.clone().tidied(live.accounts()).unwrap_or(after);
+        super::live::check_confirmed(current, &after, &live, confirmed)
+            .map_err(|e| ("destination", anyhow::Error::new(e)))?;
+        Ok(change)
+    };
+    set_with(profile, kind, checked, builtins, origin)
 }
 
 /// As [`set_by`], with the change `change` makes of the handler as it is now, under the

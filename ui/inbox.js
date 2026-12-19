@@ -212,11 +212,21 @@ const inboxState = {
   assignedForms: new Map(),
   /** The button that opened the assigned-work settings dialog. */
   assignedOpener: null,
+  /** The proposals whose "Approve and always allow …" the owner ticked (#2623), by key: the
+   * SHA-256 of the change it was ticked on, so a change that changed since shows it unticked. */
+  always: new Map(),
+  /** GET /api/inbox/standing-approvals's answer: { standing, days }; null until it loads. Why
+   * it couldn't be read or a standing approval revoked, in the agent's words; the standing
+   * approvals whose Revoke runs, by id. */
+  standing: null,
+  standingError: "",
+  revoking: new Set(),
   /** Answers older than the last request are dropped. */
   seq: 0,
   reposSeq: 0,
   handlersSeq: 0,
   assignedSeq: 0,
+  standingSeq: 0,
 };
 
 /** Where requests stand, in the order the panel lists them, each with its chip's status (the
@@ -2531,6 +2541,7 @@ function inboxProposalSaid(run, p, acted, key) {
       return said(...wholeWords(inboxSentence(notes.join("; "))));
     }
     case "asking":
+      if (acted.practice) return said("Its handler practices now, so nothing of it is sent: take the handler live to sign it off.");
       return said("Nothing is made until you sign it off: then exactly this change is made, once.");
     case "making":
       return said("Being made, once: nothing makes it again.");
@@ -2563,6 +2574,30 @@ function inboxProposalSaid(run, p, acted, key) {
     default:
       return said(...wholeWords(inboxSentence(ended?.text || acted.why || "")));
   }
+}
+
+/** The trust labels of proposal `acted`'s card (#2623), each words and an icon in an element of
+ * its own: on a draft, whether its handler practices, so nothing of it is sent, or is live, so
+ * its sign-off posts as the account named; that it is a draft, nothing sent yet, and who gets
+ * it; and the AI label its post carries. On a change made, who posted it for the owner, when.
+ * None for a proposal not acted on, or one that ended otherwise. */
+function inboxProposalLabels(acted) {
+  if (!acted) return null;
+  const label = acted.change?.at?.label;
+  if (acted.status === "done") {
+    return label ? trustLabel("ai", [...wholeWords(`Posted by ${label} for you, `), stamp((acted.ended?.at ?? acted.at) * 1000)]) : null;
+  }
+  if (!["practice", "asking"].includes(acted.status)) return null;
+  const bound = acted.bound;
+  const audience = bound?.kind === "send" && bound.audience?.length ? `for ${bound.audience.join(", ")}` : `to ${acted.change?.target ?? ""}`;
+  let mode;
+  if (acted.status === "practice" || acted.practice) mode = trustLabel("practice", "PRACTICE – nothing is sent");
+  else mode = trustLabel("live", wholeWords(acted.posts_as ? `LIVE – posts as ${acted.posts_as}` : "LIVE – posts for real once you sign it off"));
+  return [
+    mode,
+    trustLabel("draft", wholeWords(`Draft – nothing sent · ${audience}`)),
+    label ? trustLabel("ai", wholeWords(`AI draft: it posts with the label ${label}`)) : null,
+  ];
 }
 
 /** Exactly the change a proposal's action drafted, folded: what it acts on, where exactly, its
@@ -2614,12 +2649,15 @@ function inboxProposalNode(run, p, n) {
       ...inboxStatusParts(look.chip, look.text)),
     el("p", { class: "inbox-proposal-target" }, ...wholeWords([inboxCapital(p.target), p.repo ? `in ${p.repo}` : null].filter(Boolean).join(" · "))),
     el("p", { class: "muted small" }, ...wholeWords(inboxPolicyWords(p, acted))),
+    inboxProposalLabels(acted),
     form?.kind === "edit" ? null : el("div", { class: "inbox-proposal-change" },
       title ? el("p", { class: "inbox-proposal-change-title" }, el("span", { class: "muted", text: "Title: " }), ...wholeWords(title)) : null,
       // Focusable, so that a long text scrolls from the keyboard too. Drafted from what other
       // people wrote: each hidden character shows as a marker (#2624).
       el("pre", { class: "inbox-proposal-text", tabindex: "0" }, mdShow(text ?? "", { untrusted: true }))),
     inboxProposalSaid(run, p, acted, key),
+    acted?.status === "asking" && !acted.practice ? approvalBound(acted.bound, { id: `${id}-bound` }) : null,
+    inboxStandingOffer(run, p, n),
     p.context?.line ? el("p", { class: "muted small inbox-proposal-used", id: `${id}-used` }, ...wholeWords(p.context.line)) : null,
     change && !form ? inboxExactChange(key, change, acted.digest) : null,
     form?.kind === "grade" ? inboxDraftGradeForm(run, p, n, form) : null,
@@ -2660,7 +2698,8 @@ function inboxProposalButtons(run, p, n, form) {
       }),
       button("decline", busy === "decline" ? "Declining…" : "Decline", { "data-icon": "reject", onclick: () => inboxDecline(run, p, n) }),
       button("sign", busy === "sign-off" ? verb.doing : verb.sign, {
-        class: "btn small primary inbox-sign-off", "data-icon": verb.icon, disabled: Boolean(form) || !acted.digest,
+        class: "btn small primary inbox-sign-off", "data-icon": verb.icon, disabled: Boolean(form) || !acted.digest || Boolean(acted.practice),
+        "aria-describedby": acted.bound && !acted.practice ? `${id}-h ${id}-bound` : `${id}-h`,
         title: "Signs off exactly the change shown, and makes it, once", onclick: () => inboxSignOff(run, p, n),
       }));
   }
@@ -2973,10 +3012,11 @@ async function inboxSaveEdit(run, p, n) {
  * with `body`: its button says so meanwhile, and the card then shows how it ended. A refusal
  * shows on the card in the agent's words, with the runs read again: its change may have changed,
  * or been answered in another tab. It carries an idempotency key (#2670): `retry`'s, so Retry
- * sends the same answer as the same request, else a new one. */
+ * sends the same answer as the same request, else a new one. Returns the agent's answer, or
+ * null when it refused or wasn't asked. */
 async function inboxAnswer(run, p, n, answer, body = null, retry = null) {
   const key = `${run.id}-${n}`;
-  if (inboxState.answering.has(key)) return;
+  if (inboxState.answering.has(key)) return null;
   inboxState.answering.set(key, answer);
   inboxState.answerErrors.delete(key);
   renderInbox();
@@ -2988,10 +3028,16 @@ async function inboxAnswer(run, p, n, answer, body = null, retry = null) {
     const answered = await api(inboxProposalPath(run.id, n, answer), options);
     inboxState.retries.delete(key);
     inboxKeepRun(answered.run);
+    if (answer === "sign-off" && body?.always) inboxStandingGranted(key, answered);
+    return answered;
   } catch (err) {
-    inboxState.answerErrors.set(key, err.message);
-    inboxState.retries.set(key, { answer, body, key: idempotency });
+    inboxState.answerErrors.set(key, approvalRefusal(err));
+    // An approval refused as changed since its card showed it is never sent again as it was
+    // (#2623): the owner looks at it again first.
+    if (err?.body?.reason === "changed") inboxState.retries.delete(key);
+    else inboxState.retries.set(key, { answer, body, key: idempotency });
     await inboxReloadRuns();
+    return null;
   } finally {
     inboxState.answering.delete(key);
     renderInbox();
@@ -3004,7 +3050,7 @@ async function inboxAnswer(run, p, n, answer, body = null, retry = null) {
 function inboxRetryApplies(p, retry) {
   const acted = p.acted ?? null;
   if (retry.answer === "undo") return acted?.status === "done" && Boolean(acted.undo?.can);
-  if (retry.answer === "sign-off" && retry.body?.digest !== acted?.digest) return false;
+  if (retry.answer === "sign-off" && retry.body?.digest !== (acted?.bound?.digest ?? acted?.digest)) return false;
   return acted?.status === "asking";
 }
 
@@ -3024,12 +3070,69 @@ function inboxRetryButton(run, p, n) {
     }, busy ? "Retrying…" : "Retry"), Boolean(busy), true));
 }
 
-/** Signs off exactly the change proposal `p`'s card shows, by its SHA-256, and the agent makes
- * it, once. */
-function inboxSignOff(run, p, n) {
-  const digest = p.acted?.digest;
-  if (!digest || p.acted?.status !== "asking" || inboxState.answerForms.has(`${run.id}-${n}`)) return null;
-  return inboxAnswer(run, p, n, "sign-off", { digest });
+/** Whether proposal `p` may be signed off with a standing approval granted too (#2623): it
+ * waits for the owner's sign-off, its handler is live, and the agent offers one for it. Only
+ * the agent decides: never for a merge, a new audience or wider access. */
+function inboxStandingOffered(p) {
+  const acted = p.acted ?? null;
+  return acted?.status === "asking" && !acted.practice && acted.standing?.offer === true && Boolean(acted.standing.label);
+}
+
+/** Whether the owner ticked proposal `p`'s "Approve and always allow …", on the change it shows
+ * now: one ticked on a change that changed since counts as unticked. */
+function inboxAlwaysTicked(key, p) {
+  const ticked = inboxState.always.get(key);
+  return ticked !== undefined && ticked === (p.acted?.bound?.digest ?? p.acted?.digest) && inboxStandingOffered(p);
+}
+
+/** Proposal `p`'s "Approve and always allow <action> in <repo> for 30 days" (#2623), in the
+ * agent's words, never ticked until the owner ticks it, and what it does under it; none where
+ * the agent doesn't offer it. */
+function inboxStandingOffer(run, p, n) {
+  if (!inboxStandingOffered(p)) return null;
+  const key = `${run.id}-${n}`;
+  const id = `inbox-p-${key}`;
+  const busy = inboxState.answering.has(key);
+  const box = el("input", {
+    type: "checkbox", id: `${id}-always`, class: "inbox-always", "data-inbox-focus": `${key}-always`,
+    "data-inbox-fallback": `${key}-said`, checked: inboxAlwaysTicked(key, p), "aria-describedby": `${id}-always-hint`,
+    onchange: (e) => {
+      if (e.currentTarget.checked) inboxState.always.set(key, p.acted.bound?.digest ?? p.acted.digest);
+      else inboxState.always.delete(key);
+    },
+  });
+  if (busy) inboxHold(box, true);
+  const standing = p.acted.standing;
+  return el("div", { class: "inbox-standing-offer" },
+    el("label", { class: "check" }, box, el("span", {}, ...wholeWords(standing.label))),
+    el("p", { class: "muted small", id: `${id}-always-hint` }, ...wholeWords(
+      `Then this handler makes ${standing.action} changes in ${standing.repo} without asking you, for ${standing.days} days, `
+      + "unless one goes to someone new or reads more. Revoke it any time in Settings › Inbox.")));
+}
+
+/** Signs off exactly the change proposal `p`'s card shows, by the digest its card showed (what
+ * its sign-off is bound to, #2623), and the agent makes it, once. None while its handler
+ * practices. With its "Approve and always allow …" ticked, the sign-off grants that standing
+ * approval too: the toast says until when, and a grant the agent refused shows on the card. */
+async function inboxSignOff(run, p, n) {
+  const key = `${run.id}-${n}`;
+  const digest = p.acted?.bound?.digest ?? p.acted?.digest;
+  if (!digest || p.acted?.status !== "asking" || p.acted.practice || inboxState.answerForms.has(key)) return null;
+  return inboxAnswer(run, p, n, "sign-off", inboxAlwaysTicked(key, p) ? { digest, always: true } : { digest });
+}
+
+/** What became of the standing approval proposal `key`'s sign-off asked for, by the agent's
+ * answer `answered`: the toast says until when it allows what, and a grant the agent refused
+ * shows on the card, in its words. */
+function inboxStandingGranted(key, answered) {
+  inboxState.always.delete(key);
+  const granted = answered.standing ?? null;
+  if (granted?.error) {
+    inboxState.answerErrors.set(key, `Signed off, but no standing approval was granted: ${granted.error}`);
+  } else if (granted) {
+    toast(`Signed off, and ${granted.action} in ${granted.repo} is allowed until ${stamp(granted.expires_ms)}`);
+    loadInboxStanding().catch(() => {});
+  }
 }
 
 /** Declines the change proposal `p` waits for the owner's sign-off with: nothing of it is made. */
@@ -3446,6 +3549,102 @@ function inboxCapital(text) {
   return said.charAt(0).toLocaleUpperCase() + said.slice(1);
 }
 
+/** Loads the owner's standing approvals (#2623) into Settings › Inbox › Standing approvals. A
+ * digital worker's agent has none: its owner's agent has the Inbox. */
+async function loadInboxStanding() {
+  const seq = ++inboxState.standingSeq;
+  try {
+    const answer = await api("/api/inbox/standing-approvals");
+    if (seq !== inboxState.standingSeq) return;
+    inboxState.standing = answer;
+    inboxState.standingError = "";
+  } catch (err) {
+    if (seq !== inboxState.standingSeq) return;
+    if (err.status === 403) inboxState.available = false;
+    else inboxState.standingError = `The standing approvals can't be read: ${err.message}`;
+  }
+  renderInboxStanding();
+}
+
+/** Draws Settings › Inbox › Standing approvals: each one that still stands, with what it
+ * allows, where, when it ends and how often it was used, and its Revoke; and its error. Focus
+ * that was on a Revoke goes back to it drawn again. */
+function renderInboxStanding() {
+  const list = $("#inbox-standing");
+  if (!list) return;
+  $("#inbox-standing-section").hidden = !inboxState.available;
+  $("#inbox-standing-error").textContent = inboxState.standingError;
+  const answer = inboxState.standing;
+  if (!answer) {
+    if (inboxState.standingError) list.replaceChildren();
+    return;
+  }
+  const active = document.activeElement;
+  const kept = list.contains(active) ? active.dataset.inboxFocus : null;
+  const standing = answer.standing ?? [];
+  list.replaceChildren(...standing.map(inboxStandingItem), ...(standing.length ? [] : [el("li", {
+    class: "empty muted small",
+    text: "None. Tick “Approve and always allow …” as you sign off a change to make the next ones like it without asking.",
+  })]));
+  if (kept) list.querySelector(`[data-inbox-focus="${kept}"]`)?.focus();
+}
+
+/** Standing approval `a`'s row: what it allows and where, which handler has it, when it was
+ * granted and ends, how often it was used, and its Revoke. */
+function inboxStandingItem(a) {
+  const id = `inbox-standing-${a.id}`;
+  const busy = inboxState.revoking.has(a.id);
+  const action = inboxAction(a.action)?.name ?? inboxCapital(a.action);
+  const used = a.used ? `used ${a.used} ${a.used === 1 ? "time" : "times"}, last ${stamp(a.last_used_ms)}` : "not used yet";
+  return el("li", { class: "inbox-standing-item", "data-standing-approval": a.id },
+    el("div", { class: "inbox-standing-text" },
+      el("p", { class: "inbox-standing-what", id: `${id}-h` }, ...wholeWords(`${action} in ${a.repo}`)),
+      el("p", { class: "muted small" }, ...wholeWords(
+        `Handler ${a.handler} · granted ${stamp(a.granted_ms)} · ends ${stamp(a.expires_ms)} · ${used}`))),
+    inboxHold(el("button", {
+      type: "button", class: "btn small", "data-icon": "reject", "data-inbox-focus": `standing-${a.id}-revoke`,
+      "aria-describedby": `${id}-h`, onclick: () => revokeInboxStanding(a),
+    }, busy ? "Revoking…" : "Revoke"), inboxState.revoking.size > 0, busy));
+}
+
+/** Revokes standing approval `a` at once: from its next use on, the changes it allowed wait for
+ * the owner's sign-off again. The list then shows those that still stand, focus on the next
+ * one's Revoke (else the section's heading); a refusal shows under the heading, in the agent's
+ * words, with the list read again. */
+async function revokeInboxStanding(a) {
+  if (inboxState.revoking.size) return;
+  inboxState.revoking.add(a.id);
+  inboxState.standingError = "";
+  renderInboxStanding();
+  const held = $("#inbox-standing")?.contains(document.activeElement) ? document.activeElement : null;
+  const at = (inboxState.standing?.standing ?? []).findIndex((s) => s.id === a.id);
+  let next = null;
+  try {
+    const answer = await api(`/api/inbox/standing-approvals/${encodeURIComponent(a.id)}`, { method: "DELETE" });
+    inboxState.standingSeq += 1;
+    inboxState.standing = answer;
+    const left = answer.standing ?? [];
+    next = left[Math.min(Math.max(at, 0), left.length - 1)] ?? null;
+    toast(`Revoked: ${a.action} in ${a.repo} waits for your sign-off again`);
+  } catch (err) {
+    inboxState.standingError = `It wasn't revoked: ${err.message}`;
+    if (err.status === 404) {
+      const error = inboxState.standingError;
+      await loadInboxStanding();
+      inboxState.standingError = error;
+    }
+  } finally {
+    inboxState.revoking.delete(a.id);
+    renderInboxStanding();
+  }
+  // Focus moves only from the Revoke that was drawn away, not from where the owner went since.
+  const now = document.activeElement;
+  if (now && now !== document.body && now !== held) return;
+  const target = next && !inboxState.standingError
+    ? $(`#inbox-standing [data-inbox-focus="standing-${next.id}-revoke"]`) : null;
+  (target ?? $("#inbox-standing-h"))?.focus();
+}
+
 /** Loads the handlers, and what a handler can be given, into Settings › Inbox. A digital
  * worker's agent refuses them: the card says it has no Inbox. */
 async function loadInboxHandlers() {
@@ -3616,6 +3815,13 @@ function inboxHandlerFollows(h) {
     el("ul", { class: "inbox-follows", role: "list", "aria-labelledby": id }, ...follows.map((f) => inboxFollowNode(f, "settings"))));
 }
 
+/** Whether handler `h` only practices or is live, as a trust label on its card (#2623): live,
+ * where its real posts go and as whom, as the agent says it. */
+function inboxHandlerModeLabel(h) {
+  if (h.mode === "practice") return trustLabel("practice", "PRACTICE – nothing is sent");
+  return h.destination ? trustLabel("live", wholeWords(`LIVE – posts to ${h.destination}`)) : null;
+}
+
 /** Handler `h`'s card: its kind, whether it is on and the built-in it is, what it covers, its
  * Rule of Two's legs, what it does, then Change…, Turn off (or on) and Remove, and what it
  * follows now. */
@@ -3628,6 +3834,7 @@ function inboxHandlerItem(h) {
       el("span", { class: h.on ? "badge ok" : "badge neutral", text: h.on ? "On" : "Off" }),
       h.mode === "practice" ? el("span", { class: "badge neutral", text: "Practice" }) : null,
       h.builtin ? el("span", { class: "badge neutral" }, ...wholeWords(`Built in: ${h.builtin}`)) : null),
+    inboxHandlerModeLabel(h),
     h.about_shown ? el("p", { class: "inbox-handler-about" }, ...wholeWords(h.about_shown)) : null,
     inboxHandlerLegs(h, id),
     inboxHandlerFacts(h),
@@ -4480,7 +4687,9 @@ function inboxHandlerDraft() {
 
 /** Adds the dialog's handler, or saves the one it changes: its button says "Saving…"
  * meanwhile; a refusal shows under the field the agent names, in its words, keeping what was
- * typed. Saved, the card shows it, and what the agent said of approving on its own. */
+ * typed. Saved, the card shows it, and what the agent said of approving on its own. Taking a
+ * handler from practice to live asks first, naming where its real posts go, and sends that
+ * `destination` (#2623): where the agent's differs by then, it asks again with the agent's. */
 async function submitInboxHandler(e) {
   e.preventDefault();
   const save = $("#inbox-handler-save");
@@ -4489,20 +4698,49 @@ async function submitInboxHandler(e) {
   const body = inboxHandlerBody();
   if (!body) return;
   const editing = inboxState.handlerEditing;
-  try {
-    const answer = await busyButton(save, "Saving…", () => (editing
-      ? api(`/api/inbox/actions/${encodeURIComponent(editing.kind)}`, { method: "PUT", body: JSON.stringify(body) })
-      : api("/api/inbox/actions", { method: "POST", body: JSON.stringify(body) })));
-    inboxState.handlers = answer.handlers;
-    inboxState.handlersError = "";
-    inboxState.handlerNotice = answer.notice ?? "";
-    inboxState.handlerSaved = answer.handler.kind;
-    renderInboxHandlers();
-    $("#inbox-handler-dialog").close();
-    toast(editing ? `Saved the handler ${answer.handler.kind}` : `Added the handler ${answer.handler.kind}`);
-  } catch (err) {
-    inboxHandlerShowError(err);
+  const goesLive = Boolean(editing) && editing.mode === "practice" && body.mode === "live";
+  if (goesLive) {
+    if (!await inboxConfirmLive(editing.kind, editing.destination, false)) return;
+    body.destination = editing.destination ?? "";
   }
+  for (;;) {
+    try {
+      const answer = await busyButton(save, "Saving…", () => (editing
+        ? api(`/api/inbox/actions/${encodeURIComponent(editing.kind)}`, { method: "PUT", body: JSON.stringify(body) })
+        : api("/api/inbox/actions", { method: "POST", body: JSON.stringify(body) })));
+      inboxState.handlers = answer.handlers;
+      inboxState.handlersError = "";
+      inboxState.handlerNotice = answer.notice ?? "";
+      inboxState.handlerSaved = answer.handler.kind;
+      renderInboxHandlers();
+      $("#inbox-handler-dialog").close();
+      toast(editing ? `Saved the handler ${answer.handler.kind}` : `Added the handler ${answer.handler.kind}`);
+    } catch (err) {
+      const now = err.body?.field === "destination" ? err.body.destination : null;
+      if (goesLive && typeof now === "string" && now !== body.destination) {
+        if (!await inboxConfirmLive(editing.kind, now, Boolean(body.destination))) return;
+        body.destination = now;
+        continue;
+      }
+      inboxHandlerShowError(err);
+    }
+    return;
+  }
+}
+
+/** Asks before handler `kind` goes live (#2623): its changes then post for real, as the
+ * accounts `destination` names, and a post can't be taken back. `changed` says where they go
+ * changed since its card showed it. Resolves true once confirmed. */
+function inboxConfirmLive(kind, destination, changed) {
+  const where = destination || "nowhere yet: none of its actions is at ask or auto";
+  return confirmDialog({
+    title: `Take the handler ${kind} live?`,
+    body: `${changed ? "Where it posts changed since you looked. " : ""}Live, what it makes is posted for real, not drafted for practice: `
+      + `${where}. A post can't be taken back. To try it first, keep it in practice.`,
+    confirm: `Take ${kind} live`,
+    irreversible: true,
+    focusFallback: () => $("#inbox-handler-save"),
+  });
 }
 
 // ---------- the assigned-work handler: Settings › Inbox › Inbox actions (#2193) ----------

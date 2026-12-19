@@ -393,21 +393,39 @@ pub(super) async fn pull_request_approvals(
 
 /// Asks the boss to try again the merge of pull request `pr` (its number or URL) it left
 /// to its owner (#1132): it checks the pull request and merges it as it would have done
-/// itself. A 409 if the boss hasn't left that merge to its owner.
+/// itself. A 409 if the boss hasn't left that merge to its owner. The ask names the head its
+/// card showed (`head`): one that names none, or a head that isn't the pull request's ready
+/// head now, is refused with `"reason": "changed"` (#2623, see [`crate::approval_bound`]).
 pub(super) async fn merge_pull_request(
     State(s): State<AppState>,
-    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<MergePullRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
     let (plan, step) = pull_request_step(&s, &ask.pr)?;
-    let message = retry_merge(&s, plan, &step)?;
+    let message = retry_merge(&s, plan, &step, ask.head.as_deref())?;
     Ok(Json(json!({ "message": message })))
 }
 
+/// An ask to try a merge left to its owner again: pull request `pr`, of the head its card
+/// showed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MergePullRequest {
+    pr: String,
+    #[serde(default)]
+    head: Option<String>,
+}
+
 /// Asks the boss to try again the merge of pull request step `step` of running plan `plan`
-/// that it left to its owner: what to tell the owner, or a 404 for a plan that isn't running
-/// here or an unknown step, and a 409 when the boss hasn't left that merge to its owner.
-fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiError> {
+/// that it left to its owner, of head `head`, as its card showed it: what to tell the owner,
+/// or a 404 for a plan that isn't running here or an unknown step, and a 409 when the boss
+/// hasn't left that merge to its owner, or when `head` is missing or isn't its ready head now.
+fn retry_merge(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    head: Option<&str>,
+) -> Result<String, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let control = shared
         .plans
@@ -420,15 +438,18 @@ fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiErro
         .steps
         .get(step)
         .ok_or_else(|| not_found(format!("plan {plan} has no step {step}")))?;
-    let pull = shared
+    let left = shared
         .tasks
         .lock()
         .unwrap()
         .iter()
         .find(|t| t.id == task && t.pull_request && t.finished_ms.is_none())
         .filter(|t| t.progress.as_ref().is_some_and(|p| p.merge_left))
-        .and_then(|t| t.pull.clone());
-    let Some(pull) = pull else {
+        .and_then(|t| {
+            let ready = t.progress.as_ref()?.ready_pull_request.as_ref();
+            Some((t.pull.clone()?, ready.map(|ready| ready.head.clone())))
+        });
+    let Some((pull, ready)) = left else {
         return Err((
             StatusCode::CONFLICT,
             Json(json!({
@@ -436,10 +457,32 @@ fn retry_merge(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiErro
             })),
         ));
     };
-    control.pauses.retry_merge(step);
+    let number = pull.number;
+    let Some(ready) = ready else {
+        return Err(super::changed_since(format!(
+            "{}: pull request #{number} has no head ready to merge now",
+            crate::approval_bound::CHANGED_SINCE
+        )));
+    };
+    match crate::approval_bound::check(&ready, head) {
+        Ok(()) => {}
+        Err(crate::approval_bound::Stale::Missing) => {
+            return Err(super::changed_since(format!(
+                "name the head of pull request #{number} you merge, as its card shows it (or \
+                 --head of proofkin pr merge): its head is {ready} now"
+            )));
+        }
+        Err(crate::approval_bound::Stale::Changed) => {
+            return Err(super::changed_since(format!(
+                "{}: pull request #{number}'s head is {ready} now, not {}",
+                crate::approval_bound::CHANGED_SINCE,
+                head.unwrap_or_default().trim()
+            )));
+        }
+    }
+    control.pauses.retry_merge_of(step, &ready);
     Ok(format!(
-        "Asked the boss to check pull request #{} and merge it again.",
-        pull.number
+        "Asked the boss to check pull request #{number} and merge it again."
     ))
 }
 
@@ -2103,16 +2146,21 @@ mod tests {
         });
         card.progress = Some(crate::protocol::Progress::default());
         s.tasks.lock().unwrap().push(card);
-        let ask = |pr: &str| {
+        let shown = "c".repeat(40);
+        let ask_at = |pr: &str, head: Option<&str>| {
             let s = s.clone();
-            let pr = pr.to_owned();
+            let ask = MergePullRequest {
+                pr: pr.to_owned(),
+                head: head.map(str::to_owned),
+            };
             async move {
-                match merge_pull_request(State(s), Ok(Json(HoldPullRequest { pr }))).await {
+                match merge_pull_request(State(s), Ok(Json(ask))).await {
                     Ok(Json(answer)) => (200, answer),
                     Err((status, Json(error))) => (status.as_u16(), error),
                 }
             }
         };
+        let ask = |pr: &str| ask_at(pr, Some(&shown));
 
         let (status, answer) = ask(url).await;
         assert_eq!(status, 409, "{answer}");
@@ -2120,12 +2168,19 @@ mod tests {
             answer["error"],
             "the boss hasn't left the merge of step ship to you"
         );
-        assert!(!pauses.take_merge_retry("ship"));
+        assert!(pauses.take_merge_retry("ship").is_none());
         assert_eq!(ask("1116").await.0, 404);
         assert_eq!(ask("nope").await.0, 400);
 
         for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
-            t.progress.as_mut().unwrap().merge_left = true;
+            let progress = t.progress.as_mut().unwrap();
+            progress.merge_left = true;
+            progress.ready_pull_request = Some(crate::protocol::ReadyPullRequest {
+                url: url.to_owned(),
+                number: 1115,
+                head: shown.clone(),
+                without_ci: None,
+            });
         }
         let (status, answer) = ask("1115").await;
         assert_eq!(status, 200, "{answer}");
@@ -2133,25 +2188,149 @@ mod tests {
             answer["message"],
             "Asked the boss to check pull request #1115 and merge it again."
         );
-        assert!(pauses.take_merge_retry("ship"), "the boss takes the ask");
-        assert!(!pauses.take_merge_retry("ship"), "once");
+        let taken = pauses.take_merge_retry("ship");
+        assert_eq!(taken, Some(Some(shown.clone())), "the boss takes the ask");
+        assert!(pauses.take_merge_retry("ship").is_none(), "once");
         // `proofkin pr merge` asks the running web UI the same.
-        let said = merge_pull_in_running_ui(&profile, url).await.unwrap();
+        let said = merge_pull_in_running_ui(&profile, url, Some(&shown))
+            .await
+            .unwrap();
         assert_eq!(
             said.as_deref(),
             Some("Asked the boss to check pull request #1115 and merge it again.")
         );
-        assert!(pauses.take_merge_retry("ship"));
+        assert!(pauses.take_merge_retry("ship").is_some());
         for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
             t.progress.as_mut().unwrap().merge_left = false;
         }
-        let refused = merge_pull_in_running_ui(&profile, "1115")
+        let refused = merge_pull_in_running_ui(&profile, "1115", Some(&shown))
             .await
             .unwrap_err();
         assert_eq!(
             refused.to_string(),
             "the boss hasn't left the merge of step ship to you"
         );
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// A merge left to its owner is approved for the head its card showed (#2623): once the
+    /// pull request's ready head changed, that ask is refused as changed since the owner looked,
+    /// and so is one naming no head, both with `"reason": "changed"`, asking nothing of the
+    /// boss. The head it shows now is accepted.
+    #[tokio::test]
+    async fn a_changed_head_refuses_the_merge_approval() {
+        use crate::agent::AgentConfig;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let server = start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile: profile.clone(),
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s = server.shared.clone();
+        let plan = Plan::parse("ship @worker Ship it").unwrap();
+        let pauses = crate::plan::RunPauses::new(Default::default());
+        s.plans.lock().unwrap().insert(
+            5,
+            PlanControl {
+                pauses: pauses.clone(),
+                moves: crate::plan::RunMoves::new(Default::default()),
+                plan: Arc::new(plan.clone()),
+                steps: HashMap::from([("ship".to_owned(), 77)]),
+                run: "run-5".to_owned(),
+                resumes: None,
+                title: "Ship it".to_owned(),
+                repo: None,
+                changed: Default::default(),
+                written: Arc::new(plan),
+                waits_for: Vec::new(),
+                wait_repo: None,
+                order: Default::default(),
+            },
+        );
+        let url = "https://github.com/acme/app/pull/1115";
+        let (shown, now) = ("c".repeat(40), "d".repeat(40));
+        let mut card = task(77, "running", Some(5));
+        card.step = Some("ship".to_owned());
+        card.pull_request = true;
+        card.pull = Some(crate::pulls::retry::PullRef {
+            number: 1115,
+            url: url.to_owned(),
+        });
+        let mut progress = crate::protocol::Progress {
+            merge_left: true,
+            ..Default::default()
+        };
+        progress.ready_pull_request = Some(crate::protocol::ReadyPullRequest {
+            url: url.to_owned(),
+            number: 1115,
+            head: now.clone(),
+            without_ci: None,
+        });
+        card.progress = Some(progress);
+        s.tasks.lock().unwrap().push(card);
+        let ask = |head: Option<&str>| {
+            let s = s.clone();
+            let ask = MergePullRequest {
+                pr: "1115".to_owned(),
+                head: head.map(str::to_owned),
+            };
+            async move {
+                match merge_pull_request(State(s), Ok(Json(ask))).await {
+                    Ok(Json(answer)) => (200, answer),
+                    Err((status, Json(error))) => (status.as_u16(), error),
+                }
+            }
+        };
+
+        let (status, stale) = ask(Some(&shown)).await;
+        assert_eq!(
+            (status, &stale["reason"]),
+            (409, &json!("changed")),
+            "{stale}"
+        );
+        let error = stale["error"].as_str().unwrap_or_default();
+        assert!(
+            error.starts_with(crate::approval_bound::CHANGED_SINCE) && error.contains(&now),
+            "{error}"
+        );
+        let (status, unnamed) = ask(None).await;
+        assert_eq!(
+            (status, &unnamed["reason"]),
+            (409, &json!("changed")),
+            "{unnamed}"
+        );
+        assert!(
+            pauses.take_merge_retry("ship").is_none(),
+            "nothing was asked"
+        );
+        let refused = merge_pull_in_running_ui(&profile, url, None)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains(&now), "{refused}");
+
+        let (status, answer) = ask(Some(&now.to_uppercase())).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(pauses.take_merge_retry("ship"), Some(Some(now.clone())));
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

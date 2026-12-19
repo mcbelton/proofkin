@@ -57,6 +57,47 @@ const ICONS = {
   download: ["M12 4v12", "M7 11l5 5 5-5", "M5 20h14"],
 };
 
+/** A trust label (#2623, docs/ux-guidelines.md 8.5 and 8.9): whether a card only practices or
+ * acts live, that it is a draft and who it goes to, that an AI wrote it, or what its approval
+ * is bound to. Words and an icon in an element of its own, never color alone and never part of
+ * the drafted text, so that text can't imitate or hide it. `kind` is practice, live, draft, ai
+ * or bound; `parts` its words (text or nodes). */
+function trustLabel(kind, parts, attrs = {}) {
+  const paths = {
+    practice: ["M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0z", "M5.6 5.6l12.8 12.8"],
+    live: ["M12 12h.01", "M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7", "M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"],
+    draft: ["M4 20h4L19 9l-4-4L4 16z", "M13 7l4 4"],
+    ai: ["M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z", "M19 15v4M17 17h4"],
+    bound: ["M6 11h12v9H6z", "M8 11V7a4 4 0 0 1 8 0v4"],
+  }[kind] ?? [];
+  return el("p", { class: `trust-label trust-${kind}`, "data-trust": kind, ...attrs }, icon(paths), el("span", {}, ...[parts].flat()));
+}
+
+/** What an approval is bound to (#2623), as its card's data says (`bound`), in a trust label:
+ * the head SHA a sign-off or a merge approves, or that a send approves exactly its text, where
+ * it goes and who gets it. A new push or any change to them refuses the approval. None
+ * without a binding. */
+function approvalBound(bound, attrs = {}) {
+  if (!bound) return null;
+  if (bound.kind === "head") {
+    return trustLabel("bound", ["Approves exactly head ", el("code", { class: "mono", text: String(bound.head ?? "") }),
+      ": a newer push needs a new look"], attrs);
+  }
+  const to = bound.destination ? [", to ", ...wholeWords(bound.destination)] : [];
+  const who = bound.audience?.length ? [", for ", ...wholeWords(bound.audience.join(", "))] : [];
+  return trustLabel("bound", ["Approves exactly this text", ...to, ...who, ": any change needs a new look"], attrs);
+}
+
+/** What the page says of a refused approval `err` (#2623): one the server refused as changed
+ * since its card showed it (`"reason": "changed"`) says "Changed since you looked — review
+ * again", with the server's own words after it; any other, the server's words. */
+function approvalRefusal(err) {
+  const changed = "Changed since you looked — review again";
+  const why = String(err?.message ?? "");
+  if (err?.body?.reason !== "changed" || why.startsWith(changed)) return why;
+  return why ? `${changed}: ${why}` : changed;
+}
+
 // ---------- theme ----------
 const THEME_KEY = "p2pagents-theme";
 const media = window.matchMedia("(prefers-color-scheme: dark)");

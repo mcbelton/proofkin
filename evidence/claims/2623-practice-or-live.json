@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-PRACTICE-DRAFT-SENDS-NOTHING",
+      "area": "inbox",
+      "claim": "A practice draft is never sent, whatever the client asks (#2623, src/inbox/actions/policies.rs, src/inbox/actions/live.rs). A change that waits for the owner's sign-off while its handler is live counts as practice once the handler goes back to practice: signing it off is refused as a conflict, saying its handler practices, and nothing is posted or recorded as done. A practice draft of the handler's next run can't be signed off either. Taken live again, the change that waited is posted once signed off.",
+      "tests": [
+        "lib::inbox::actions::acting::a_practice_draft_sends_nothing_even_when_it_is_signed_off"
+      ]
+    },
+    {
+      "id": "INBOX-LIVE-DRAFT-POSTS-AS",
+      "area": "inbox",
+      "claim": "A live draft names the account it posts as (#2623, src/inbox/actions/live.rs; the API's runs carry it as acted.posts_as, with acted.practice): the owner's Microsoft 365 account for a Teams reply, its repository's connected account for a review, in any case of the repository's name, and none in a repository that isn't connected, where it isn't made.",
+      "tests": [
+        "lib::inbox::actions::live::a_live_draft_names_the_account_it_posts_as"
+      ]
+    },
+    {
+      "id": "INBOX-GOING-LIVE-CONFIRMS-THE-DESTINATION",
+      "area": "inbox",
+      "claim": "A handler goes live only once the owner confirmed where its real posts go, as they were shown it (#2623, src/inbox/actions/live.rs, src/ui/inbox.rs). The handlers API answers each handler's destination: each place its actions at ask or auto post to, with the account it posts as. A PUT that takes a practicing handler live without a destination, or with a blank one, is refused (400, field destination); with one shown before its actions changed it is refused too (409); each refusal answers the current destination and changes nothing. With the current destination, spaces aside, it goes live and is kept live. Changes to a live handler, and going back to practice, need no confirmation.",
+      "tests": [
+        "lib::inbox::actions::live::going_live_needs_the_destination_as_it_is_now",
+        "inbox::going_live_through_the_api_is_refused_unless_the_current_destination_is_confirmed",
+        "inbox::the_pr_review_handlers_settings_and_follows_are_changed_through_the_api"
+      ]
+    }
+  ]
+}

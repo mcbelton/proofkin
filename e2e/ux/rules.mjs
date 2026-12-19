@@ -14,7 +14,9 @@
 /** The rules of #2565 the screens check runs, by number. Rules 8 and 9 (the dialogs) run in the
  * `dialogs` project (tests/dialog-contract.spec.mjs). Rules 5 and 11 (the live data) run in the
  * `live-data` project (tests/live-data.spec.mjs, ux/live-data.mjs). Rule 12 runs on the screen
- * that shows the request from outside, whose text is hostile (ux/untrusted.mjs). */
+ * that shows the request from outside, whose text is hostile (ux/untrusted.mjs). Rule 13 runs on
+ * every screen's trust labels (ux/trust-labels.mjs), and rule 14 on every screen where the agent
+ * refuses an approval as changed (ux/stale-approvals.mjs). */
 export const RULES = {
   1: { title: "axe's WCAG 2.2 AA and best-practice rules", mode: "gate" },
   2: { title: "targets at least 24 × 24 px, or spaced apart (WCAG 2.5.8)", mode: "gate" },
@@ -33,6 +35,14 @@ export const RULES = {
   },
   12: {
     title: "text from a request renders inert: nothing sent to another host, hidden characters marked, a CSP with img-src 'self' data:",
+    mode: "gate",
+  },
+  13: {
+    title: "AI, draft, practice and live labels: words and an icon, outside the drafted text, on each card that waits on you, and a practice draft never signed off",
+    mode: "gate",
+  },
+  14: {
+    title: "a stale approval is refused: the page says Changed since you looked — review again, and offers no Retry of it",
     mode: "gate",
   },
   15: { title: "every screen at 390 × 844 px", mode: "gate" },
@@ -155,7 +165,7 @@ known("Documents on a phone: the review form spills past the dialog, the branch 
 known("Documents on a phone: the review form spills past the dialog, the branch field wraps and a path breaks", 15, "word-break",
   "p#docs-review-hint.muted.small ", at(["Documents: a README with a table"], PHONE));
 
-/** The rule `finding` is at `width` px: its own (rules 1 to 3, 5, 7, 11 and 12), or 15 for a
+/** The rule `finding` is at `width` px: its own (rules 1 to 3, 5, 7 and 11 to 14), or 15 for a
  * check from before #2565 at the phone's width. */
 export function ruleOf(finding, width) {
   if (finding.rule) return finding.rule;

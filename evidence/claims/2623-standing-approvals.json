@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "STANDING-APPROVAL-SCOPED-2623",
+      "area": "inbox",
+      "claim": "A standing approval (docs/ux-guidelines.md 8.4), granted with the owner's own sign-off of a change whose card offered \"Approve and always allow <action> in <repo> for 30 days\", covers one handler's action in one repository: a later change of that action there that would wait at ask is made at once, marked as signed off by it in the run and the audit log, and its uses are counted. Another action or repository still waits. Each use reads it again, so a revoked one is refused on its very next use, and one is refused 30 days after it was granted. A change a standing approval made can't grant another.",
+      "tests": [
+        "lib::inbox::actions::policies::standing::a_standing_approval_makes_its_action_in_its_repository_until_revoked_or_it_ends"
+      ]
+    },
+    {
+      "id": "STANDING-APPROVAL-NEVER-2623",
+      "area": "inbox",
+      "claim": "The server decides whether a sign-off card offers a standing approval, and never offers or grants one for a merge to the default branch (approve, plan), a new audience (a reply, a change acting in another repository, going to people by name or mentioning @someone, or Azure DevOps' @<id>, in its title, text or line comments; an email address or code isn't a mention) or wider access (no repository or a pattern, a handler removed, off, not at ask, or with the Rule of Two's untrusted and private legs, or a proposal its built-in says waits). Such a card says why, and granting one is refused even after the owner's sign-off, keeping nothing.",
+      "tests": [
+        "lib::inbox::actions::policies::standing::standing_approvals_are_never_offered_or_granted_for_a_merge_a_new_audience_or_wider_access"
+      ]
+    },
+    {
+      "id": "STANDING-APPROVAL-API-2623",
+      "area": "inbox",
+      "claim": "Through the web UI's API, a run's card waiting for a sign-off says whether a standing approval may be granted with it (`acted.standing`: the offer and its label, or `never` and why); a sign-off with `always` that the server doesn't allow is refused (409) before anything is signed off, and a non-boolean `always` is 400. GET /api/inbox/standing-approvals lists those that still stand with their scope and their end, 30 days after they were granted, and DELETE /api/inbox/standing-approvals/{id} revokes one at once (404 once gone). Only the owner's session reaches them.",
+      "tests": [
+        "inbox::standing_approvals_are_offered_listed_and_revoked_through_the_inbox_api"
+      ]
+    }
+  ]
+}

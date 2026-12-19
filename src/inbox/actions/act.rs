@@ -103,6 +103,15 @@ pub trait Action: Send + Sync {
         None
     }
 
+    /// What making `change` would come to, without making anything, once what its sign-off is
+    /// bound to moved since it was drafted (#2623, see [`Change::bound`]): a pull request whose
+    /// head isn't the one it names, as its host says now ([`Made::Again`] where its handler
+    /// then runs on the request again, else [`Made::Failed`]). None while it is still that one,
+    /// or when its host can't say: making it checks again.
+    async fn moved(&self, _acting: &Acting<'_>, _change: &Change) -> Option<Made> {
+        None
+    }
+
     /// Makes `change`, exactly as it is, once, and says how that ended. `automatic` when no
     /// person signed it off: an approval then says it is automated (#1209).
     async fn make(&self, acting: &Acting<'_>, change: &Change, automatic: bool) -> Made;
@@ -189,6 +198,29 @@ impl Change {
     pub fn digest(&self) -> String {
         let value = serde_json::to_value(self).unwrap_or(Value::Null);
         crate::workiq::changes::digest_of(&value)
+    }
+
+    /// What a sign-off of it is bound to, as its card shows it (#2623, see
+    /// [`crate::approval_bound`]): the head SHA of a pull request it approves or reviews, else
+    /// its exact text, where it goes (its target, and where exactly: the chat, channel, mail or
+    /// repository it names) and who gets it (the mail's sender it alone answers). Either way the
+    /// digest sent back is [`Change::digest`], which covers all of them.
+    pub fn bound(&self) -> Value {
+        let digest = self.digest();
+        if let Some(head) = self.at_str("head") {
+            return crate::approval_bound::head(head, &digest);
+        }
+        let place = ["chat", "channel", "thread", "mail", "repo", "file"]
+            .iter()
+            .filter_map(|key| self.at_str(key).map(|value| format!("{key} {value}")))
+            .collect::<Vec<_>>();
+        let destination = if place.is_empty() {
+            self.target.clone()
+        } else {
+            format!("{} ({})", self.target, place.join(", "))
+        };
+        let audience: Vec<String> = self.at_str("to").map(str::to_owned).into_iter().collect();
+        crate::approval_bound::send(&self.text, &destination, &audience, &digest)
     }
 
     /// The text at `key` of where it acts.
