@@ -90,9 +90,10 @@ them as they are.
 
 The find's matches apply on top of the filters. **Select failed** and **Clear finished** act
 on the cards shown: while some are hidden, the head says so ("Clears the 2 finished shown; 3
-more are hidden and stay", "1 failed hidden"), Select failed ticks only the failed cards shown
-and says how many more are hidden, and Clear finished clears only the done and cancelled
-cards shown, at once, with an **Undo** that says how many more are hidden and stay, for ten
+more are hidden and stay", "1 failed hidden"), Select failed ticks only the cards shown whose
+status is Failed (not those that timed out or lost contact) and says how many more are hidden,
+and Clear finished clears only the done and cancelled cards shown, keeping those that failed,
+timed out or lost contact, at once, with an **Undo** that says how many more are hidden and stay, for ten
 minutes. **Clear selected** clears what you ticked, the same way.
 
 ## Links to a card

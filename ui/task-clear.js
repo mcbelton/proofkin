@@ -1,6 +1,7 @@
 // Proofkin web UI: picking finished plans and tasks in Tasks and clearing only those
 // (DELETE /api/tasks with their IDs), next to Clear finished, which clears the done and
-// cancelled ones and keeps the failed ones. Each finished card has a checkbox; once one is
+// cancelled ones and keeps the failed, timed-out and lost-contact ones alike, as the agent says
+// of each task (its clear_keeps, #3118). Each finished card has a checkbox; once one is
 // ticked, a bar offers Clear selected (N), Select failed and Select all finished. A plan and
 // the runs that resume it are one card, with one checkbox on its outer card, and clear
 // together (ui/plan-family.js). While the section's filters or the pane's find hide some cards
@@ -18,20 +19,23 @@ let taskClearBusy = false;
 
 const taskClearGoing = (t) => t.status === "running" || t.status === "waiting";
 
-/** How `tasks` (a task, or a plan's steps) ended: failed when one failed, else cancelled
- * when one was cancelled, else done. */
-function taskClearStatus(tasks) {
-  if (tasks.some((t) => t.status === "failed")) return "failed";
-  if (tasks.some((t) => t.status === "cancelled")) return "cancelled";
-  return "done";
+/** How `tasks` (a task, or a plan's steps) ended, as { status, keeps }: `status` in the
+ * closed set (#2620, statusOfTask), the worst of failed, timed_out, lost_contact and
+ * cancelled one of them ended in, else done; `keeps` whether Clear finished keeps it, which
+ * the agent says of each task as clear_keeps (#3118: it ended Failed, Timed out or Lost
+ * contact), true when it says so of one of them. */
+function taskClearEnd(tasks) {
+  const states = new Set(tasks.map(statusOfTask));
+  const status = ["failed", "timed_out", "lost_contact", "cancelled"].find((s) => states.has(s)) ?? "done";
+  return { status, keeps: tasks.some((t) => t.clear_keeps === true) };
 }
 
 /** What Tasks can clear of `tasks`: each task on its own that has ended and each plan (or
  * team run this agent leads) whose steps all have, in list order, as { key, kind, id,
- * status, started_ms, lead, plans }. A plan and the runs that resume it (see planFamilies)
- * are one item, keyed by its first plan, with all their plans (`plans`): finished once none
- * of them goes on, it ended as its newest run did. Running and waiting ones, and a plan
- * that goes on, can't. */
+ * status, keeps, started_ms, lead, plans } (`status` and `keeps` as taskClearEnd says). A
+ * plan and the runs that resume it (see planFamilies) are one item, keyed by its first plan,
+ * with all their plans (`plans`): finished once none of them goes on, it ended as its newest
+ * run did. Running and waiting ones, and a plan that goes on, can't. */
 function taskClearItems(tasks) {
   const families = planFamilies(tasks);
   const items = [];
@@ -39,7 +43,7 @@ function taskClearItems(tasks) {
   for (const t of tasks) {
     if (t.plan == null) {
       if (!taskClearGoing(t)) {
-        items.push({ key: `task:${t.id}`, kind: "task", id: t.id, status: taskClearStatus([t]), started_ms: t.started_ms, lead: null, plans: [] });
+        items.push({ key: `task:${t.id}`, kind: "task", id: t.id, ...taskClearEnd([t]), started_ms: t.started_ms, lead: null, plans: [] });
       }
       continue;
     }
@@ -52,7 +56,7 @@ function taskClearItems(tasks) {
     if (taskClearContinuedIn(families, plans) != null) continue;
     const steps = families.get(root).steps;
     items.push({
-      key: `plan:${root}`, kind: "plan", id: root, status: taskClearStatus(planFamilyNewest(families, root).steps),
+      key: `plan:${root}`, kind: "plan", id: root, ...taskClearEnd(planFamilyNewest(families, root).steps),
       started_ms: steps[0].started_ms, lead: steps.find((s) => s.for_peer)?.for_peer ?? null, plans,
     });
   }
@@ -60,17 +64,19 @@ function taskClearItems(tasks) {
 }
 
 /** What Clear finished clears of `tasks`, as the agent does without a body: the items of
- * taskClearItems that didn't fail. Failed ones (a task that failed, a plan whose family's
- * newest run did) stay until they are picked and cleared. */
+ * taskClearItems it doesn't keep. Those it keeps (a task that ended Failed, Timed out or Lost
+ * contact, a plan whose family's newest run has such a step) stay until they are picked and
+ * cleared. */
 function taskClearFinished(tasks) {
-  return taskClearItems(tasks).filter((i) => i.status !== "failed");
+  return taskClearItems(tasks).filter((i) => !i.keeps);
 }
 
 /** Why Clear finished is disabled while nothing can be cleared. */
 const TASK_CLEAR_NOTHING = "Nothing finished to clear: plans that run, wait or are being resumed stay";
 
-/** The families in `tasks` whose earlier run failed and that a resume still going takes up:
- * their first plan's id → the plan going on from it. They can't be cleared until it ends. */
+/** The families in `tasks` whose earlier run Clear finished would keep (it failed, timed out
+ * or lost contact) and that a resume still going takes up: their first plan's id → the plan
+ * going on from it. They can't be cleared until it ends. */
 function taskClearResumed(tasks) {
   const families = planFamilies(tasks);
   const found = new Map();
@@ -78,7 +84,7 @@ function taskClearResumed(tasks) {
     if (p.id !== p.root || !p.children.length) continue;
     const plans = planFamilyMembers(families, p.id);
     const newest = planFamilyNewest(families, p.id);
-    const failed = plans.some((id) => id !== newest.id && families.get(id).steps.some((s) => s.status === "failed"));
+    const failed = plans.some((id) => id !== newest.id && families.get(id).steps.some((s) => s.clear_keeps === true));
     if (failed && newest.steps.some(taskClearGoing)) found.set(p.id, newest.id);
   }
   return found;
@@ -112,9 +118,10 @@ function taskClearKept(tasks) {
 
 /** The Tasks head: Clear finished, aria-disabled with the reason while nothing can be cleared
  * (#2670: it keeps the focus, and pressed, does nothing), and how many failed plans and tasks
- * are kept, with Select failed. While filters or the find hide some cards (`shown`, the keys
- * of those shown; null shows all), both count only the cards shown and say how many more the
- * filters hide. While it clears, it stays busy as it is. */
+ * are kept, with Select failed: Failed ones only, as their chips say, not those that timed out
+ * or lost contact, which it keeps too (#3118). While filters or the find hide some cards
+ * (`shown`, the keys of those shown; null shows all), both count only the cards shown and say
+ * how many more the filters hide. While it clears, it stays busy as it is. */
 function renderTaskClearHead(tasks, shown = null) {
   const button = $("#clear-tasks-btn");
   const finished = taskClearFinished(tasks);
@@ -194,7 +201,7 @@ function taskClearName(item) {
     : item.lead ? `the team run for ${item.lead}'s team step` : `the plan started ${stamp(item.started_ms)}`;
   const resumes = item.plans.length - 1;
   const along = resumes > 0 ? ` with the ${resumes === 1 ? "run" : `${resumes} runs`} that resume it` : "";
-  return `Select ${what}${along} (${item.status}) to clear`;
+  return `Select ${what}${along} (${statusEntry(item.status).word.toLowerCase()}) to clear`;
 }
 
 /** Puts a checkbox on the title line of each finished card in `list` (the list renderTasks
@@ -320,8 +327,8 @@ async function taskClearSend(button, body, refused) {
 }
 
 /** Clear finished while filters or the find hide some cards: clears at once only the finished
- * ones shown (`shown`, their keys), with Undo, saying how many the filters hide (#2672); failed
- * ones stay, as Clear finished always keeps them. */
+ * ones shown (`shown`, their keys), with Undo, saying how many the filters hide (#2672); those
+ * Clear finished always keeps (failed, timed out or lost contact) stay. */
 async function taskClearShownFinished(shown) {
   const finished = taskClearFinished(state.tasks);
   const picked = new Set(finished.filter((i) => shown.has(i.key)).map((i) => i.key));

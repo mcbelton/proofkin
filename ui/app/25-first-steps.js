@@ -2642,12 +2642,13 @@ async function clearTasks() {
   // Nothing finished to clear: it says why, and does nothing (#2670).
   const button = $("#clear-tasks-btn");
   if (button.getAttribute("aria-disabled") === "true") return undefined;
-  // Recoverable: it clears at once and offers Undo (#2672). Failed plans and tasks stay until
-  // they are picked and cleared, and running ones and evidence runs stay.
+  // Recoverable: it clears at once and offers Undo (#2672). Plans and tasks that failed, timed
+  // out or lost contact stay until they are picked and cleared (#3118), and running ones and
+  // evidence runs stay.
   const res = await taskClearSend(button, null, (message) => toast(message, "error"));
   if (!res) return undefined;
   state.tasks = res.tasks;
   renderTasks();
-  return taskClearUndo(res, `Cleared ${res.cleared} finished task${res.cleared === 1 ? "" : "s"}; failed ones stay`);
+  return taskClearUndo(res, `Cleared ${res.cleared} finished task${res.cleared === 1 ? "" : "s"}; failed, timed-out and lost-contact ones stay`);
 }
 

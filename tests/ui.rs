@@ -17970,9 +17970,10 @@ fn running_task_cards_show_activity_and_warn_after_ten_minutes_without_events() 
 /// focus and the screen reader's status, with the button busy (aria-disabled, never disabled)
 /// meanwhile; it offers an inline Undo that brings them back, showing a refusal by it; a refusal
 /// to clear shows inline and keeps the picks; Clear finished clears the done and cancelled ones,
-/// is aria-disabled saying why while none can go and says the
-/// failed ones stay until they are picked; the head counts the failed ones and offers Select
-/// failed; a failed plan a going resume takes up has no checkbox, and once something is
+/// is aria-disabled saying why while none can go and says in its Undo that those that failed,
+/// timed out or lost contact stay until they are picked, keeping them alike as the agent's
+/// clear_keeps says (#3118); the head counts the Failed ones only and
+/// offers Select failed, which picks only them; a failed plan a going resume takes up has no checkbox, and once something is
 /// selected the bar says where it's resumed, to clear it with that run; a plan and the runs that resume it clear together, from one
 /// checkbox on its outer card (tests/task_clear.test.cjs, run in node).
 #[test]
