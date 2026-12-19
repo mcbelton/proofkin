@@ -29,11 +29,16 @@
 //! real failures [`observe`]d, each with a drafted regression case to [`improve`] it from.
 //! Before a new draft, [`reuse`] finds the agents already here that fit the owner's goal.
 //! Lead sessions ask [`matching`] which agent fits work the owner describes, by
-//! [`reuse`]'s rules (#3046), or what a new one would be.
+//! [`reuse`]'s rules (#3046), or what a new one would be. What a release did in a time
+//! window, from the boss's runs, ledgers and evaluations, is its [`work`], and the time it
+//! saved is measured against its owner's [`baselines`]; [`work_view`] picks the release and
+//! window the owner asks for and words them for `proofkin factory work` and
+//! `proofkin factory baseline`.
 
 use std::fmt;
 
 pub mod adversarial;
+pub mod baselines;
 pub mod blueprint;
 pub mod build;
 pub mod capabilities;
@@ -61,6 +66,8 @@ pub mod signoff;
 pub mod store;
 pub mod telemetry;
 pub mod templates;
+pub mod work;
+pub mod work_view;
 
 pub use blueprint::{Blueprint, Catalog, Problem};
 pub use store::FactoryStore;

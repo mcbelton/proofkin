@@ -4810,6 +4810,9 @@ async fn every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store(
         "/api/factory/agents/{name}",
         "/api/factory/evaluations/{id}",
         "/api/factory/agents/{name}/releases/{version}",
+        "/api/factory/agents/{name}/releases/{version}/work",
+        "/api/factory/agents/{name}/releases/{version}/baselines",
+        "/api/factory/agents/{name}/comparable",
         "/api/factory/agents/{name}/metrics",
         "/api/factory/catalog",
     ];
@@ -4867,6 +4870,20 @@ async fn every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store(
                     "/api/factory/agents/{name}/releases/{version}" => {
                         assert_eq!(result["version"], "1.0.1");
                         assert_eq!(result["state"], "released");
+                    }
+                    "/api/factory/agents/{name}/releases/{version}/work" => {
+                        assert_eq!(result["release"]["agent"], names[index]);
+                        assert_eq!(result["release"]["version"], "1.0.1");
+                        assert_eq!(result["activity"], "unused");
+                    }
+                    "/api/factory/agents/{name}/releases/{version}/baselines" => {
+                        assert_eq!(result["release"]["agent"], names[index]);
+                        assert_eq!(result["release"]["version"], "1.0.1");
+                        assert!(result["baseline"].is_null());
+                        assert_eq!(result["skills"], json!({}));
+                    }
+                    "/api/factory/agents/{name}/comparable" => {
+                        assert!(result["tasks"].is_array());
                     }
                     "/api/factory/agents/{name}/metrics" => {
                         assert_eq!(result["agent"], names[index]);
@@ -17865,6 +17882,7 @@ async fn the_page_follows_the_ux_guidelines() {
         "/workers.js",
         "/factory.js",
         "/factory-share.js",
+        "/factory-work.js",
         "/connect.js",
         "/tunnel.js",
         "/devices.js",
@@ -21838,6 +21856,28 @@ fn factory_find_and_new_agent_offer_the_agents_that_fit_before_a_duplicate() {
     let out = std::process::Command::new("node")
         .arg(cases)
         .arg("--reuse")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Under Releases, the work a release did in the window the owner picks (#3049): the active
+/// release's last 7 days first, another release or window asked for on its own, and dates
+/// that can't be a window refused before it asks. Timed out and Lost contact are rows of their
+/// own, what can't be told reads unknown, each count opens the records it counts, and time saved
+/// names its baseline, unknown without one. Baselines are entered, measured from picked work
+/// done without the agent (its median shown), and cleared after a confirmation; a refusal shows
+/// in the server's words, keeping what was typed. The cases (tests/factory.test.cjs --work) run
+/// in node on a fake page.
+#[test]
+fn factory_work_shows_a_releases_work_by_window_with_unknowns_evidence_and_baselines() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--work")
         .output()
         .expect("node must be installed to run the agent factory's page tests");
     let stdout = String::from_utf8_lossy(&out.stdout);

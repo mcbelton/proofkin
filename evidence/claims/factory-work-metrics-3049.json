@@ -1,0 +1,63 @@
+{
+  "claims": [
+    {
+      "id": "FAC-WORK-METRICS",
+      "area": "agent-factory",
+      "claim": "A Factory release's work in a time window (#3049) is aggregated from the boss's run records, their ledgers and the factory's evaluations. A release's task is a step whose agent is the release (name@version) or whose evidence says its deployed worker did it as the release, counted once in the run it ran in and in the window it ended in: a resumed run's reused steps and other releases' steps aren't counted. Tasks are counted by outcome in the closed status set (Done read as Passed; Timed out and Lost contact never Failed), by purpose (production, automatic retry, manual retry), and by kind (the step's own first skill, else the release's capability). Plans and runs that used it, repeated use, sign-offs a person answered and the rounds of changes they asked, manual retries, cancellations, pauses and takeovers by a person, checks by outcome, durations and recorded usage are counted, with evaluations, canaries and drift watches of the release apart from production work. Time saved is each passed task's baseline (its skill's, else the release's) minus its duration. Every count names its records; a window with no task is unused and names the runs it looked at. A run, ledger, resumed run, plan text, evaluations, release or baselines that can't be read makes the counts that need it unknown, never zero, and a gap says what is missing. The loader reads only runs that could hold the window's tasks, and the runs they resume.",
+      "tests": [
+        "lib::factory::work::a_releases_work_in_a_window_is_counted_once_with_its_evidence",
+        "lib::factory::work::a_window_without_tasks_is_unused_and_names_the_runs_it_looked_at",
+        "lib::factory::work::missing_records_make_their_counts_unknown_never_zero",
+        "lib::factory::work::the_loader_reads_the_windows_runs_and_records_what_it_cant_read"
+      ]
+    },
+    {
+      "id": "FAC-TIME-BASELINES",
+      "area": "agent-factory",
+      "claim": "The owner sets a release's time-saved baselines (#3049), for the release or one of its skills, entered as a duration or measured as the median of chosen tasks done without the agent, with who set it and when. A skill's baseline wins over the release's; with neither, there is no baseline, never a zero one. A baseline for a release that doesn't exist, a zero duration, a bad skill name, or a measured median that isn't its tasks' is refused. A measurement is refused for no tasks, a task named twice, a run that isn't there, a step that isn't done, a step done with the agent, or one without a recorded time.",
+      "tests": [
+        "lib::factory::baselines::a_skill_baseline_wins_over_the_release_one_and_none_is_never_a_default",
+        "lib::factory::baselines::baselines_are_refused_for_an_unknown_release_a_zero_or_a_median_that_isnt_its_tasks",
+        "lib::factory::baselines::a_measured_baseline_is_the_median_of_chosen_tasks_done_without_the_agent"
+      ]
+    },
+    {
+      "id": "FAC-COMPARABLE-WORK",
+      "area": "agent-factory",
+      "claim": "The work an owner may measure a release's baseline from (#3049) is each model step in the boss's runs that finished in the window without the agent and whose run recorded its time, of the skill asked for (the step's first own skill) when one is, newest first, with the median of those listed; a failed step, the agent's own step, an untimed step or one that ended outside the window isn't listed, no work has no median rather than a zero one, and a run whose ledger can't be read is named as a gap.",
+      "tests": [
+        "lib::factory::baselines::comparable_work_lists_steps_done_without_the_agent_in_the_window_with_their_median"
+      ]
+    },
+    {
+      "id": "FAC-WORK-INTERFACES",
+      "area": "agent-factory",
+      "claim": "The owner reads a release's work and sets its baselines from the CLI (proofkin factory work, proofkin factory baseline) and the web UI's API (GET .../releases/{version}/work, GET/PUT/DELETE .../releases/{version}/baselines, GET /api/factory/agents/{name}/comparable) (#3049). The release is the one named, or the agent's active one on the command line; an unknown agent or release answers 404 and no active release is refused. The window is since a time (7 days by default; 30 for comparable work) or from one time to another; both, an end without a start, or a start after the end answers 400. The work shows unknowns as unknown (null in the API) with each count's evidence refs, timed out and lost contact apart from failed, and each task's time saved with the baseline it used: its skill's, the release's as the fallback, or none, when it is unknown. A baseline is set entered or measured from tasks picked from the comparable work, for the release or a skill, and cleared; a body with both or neither, a zero, or a task done with the agent answers 400.",
+      "tests": [
+        "lib::factory::work_view::a_window_is_since_or_from_and_to_and_refused_when_it_cant_be_one",
+        "lib::factory::work_view::the_release_is_the_one_named_or_else_the_active_one",
+        "lib::factory::work_view::the_baseline_command_shows_sets_clears_and_lists_comparable_work",
+        "lib::factory::work_view::the_work_text_says_unknown_and_which_baseline_each_saving_uses",
+        "lib::ui::factory_work::the_api_reads_a_releases_work_and_sets_the_baselines_its_time_saved_uses"
+      ]
+    },
+    {
+      "id": "FAC-WORK-UI",
+      "area": "agent-factory",
+      "claim": "The owner sees a Factory release's work in the web UI (#3049), on the agent's Releases tab: they pick a release and a window (the last 24 hours, 7, 30 or 90 days, or between two dates, refused inline when it ends before it starts). It shows production work apart from retries, evaluations and canaries, Timed out and Lost contact apart from Failed, \"unknown\" for every count the server leaves unknown with its gaps, and \"unused\" for a window with no task. Each count is a button that lists the runs, plans, tasks, checks or evaluation runs it counted, each opening where it lives. Time saved shows the baseline it used, the skill's or the release's, and is unknown without one. The owner sets a baseline by entering minutes or by picking finished tasks done without the agent, whose median is shown before saving, and clears one; a refusal shows inline in the server's words and keeps what was typed. Its GET routes answer within the factory's p95 budget.",
+      "tests": [
+        "ui::factory_work_shows_a_releases_work_by_window_with_unknowns_evidence_and_baselines",
+        "factory_api::owners_release_deploy_roll_back_and_retire_factory_agents_from_the_web_ui",
+        "ui::every_factory_get_route_has_p95_under_two_seconds_on_a_populated_store"
+      ]
+    },
+    {
+      "id": "FAC-WORK-MIXED-WORKLOAD",
+      "area": "agent-factory",
+      "claim": "The Factory metrics' totals are verified against a known mixed workload (#3049): two releases of one agent over three days, one release used by three plans, with an automatic and a manual retry, a failed, a timed-out and a lost-contact task, an evaluation of each release's build, a canary, and a day with a run but no task of either release. For each release, each day and the whole span, the tasks, outcomes, purposes, plans, runs, durations, evaluations, canaries and time saved are exact; retries, evaluations and canaries stay out of the production counts; timed-out and lost-contact tasks are never failed; the empty day is unused with known zeros, while an unreadable run makes it unknown and a missing ledger makes durations and time saved unknown. Time saved is unknown for the release with no baseline, uses a skill's baseline for that skill's tasks and the release's own for tasks of a skill without one or of no skill; every known count names as many records as its value.",
+      "tests": [
+        "lib::factory::work::a_known_mixed_workloads_totals_are_exact_for_each_release_and_window"
+      ]
+    }
+  ]
+}
