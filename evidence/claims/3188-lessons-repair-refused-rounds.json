@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-REFUSED-ROUND-COMMENT-LEAVES-THREADS-UNTRIED-3188",
+      "area": "repo-lessons",
+      "claim": "A review round comment from before #3188 that says its lessons repair round's change wasn't pushed leaves the threads its marker lists as not tried, and the worker reads its refusal; a later round's comment that says no such thing clears it.",
+      "tests": [
+        "lib::pulls::reviews::a_refused_lessons_rounds_comment_leaves_its_threads_untried"
+      ]
+    },
+    {
+      "id": "LESSONS-ADDRESS-NOW-ASKS-FOR-EVERY-OPEN-THREAD-3188",
+      "area": "repo-lessons",
+      "claim": "Address now on a lessons pull request sends a round marked as asked by its owner, even after a refusal the boss didn't record, and a restart rejoins it with the same request; automatic rounds aren't marked.",
+      "tests": [
+        "lib::repo_lessons::repair::address_now_after_an_unrecorded_refusal_asks_for_every_open_thread",
+        "lib::repo_lessons::repair::lessons_next_round_told_last_refusal"
+      ]
+    },
+    {
+      "id": "LESSONS-ADDRESS-NOW-ADDRESSES-TRIED-THREADS-3188",
+      "area": "repo-lessons",
+      "claim": "An Address now round on a lessons pull request addresses every open review thread, including those earlier rounds marked as tried, in one round that pushes once and answers and resolves each; its model is told the refusal the boss recorded or, without one, the refusal an earlier round's comment says.",
+      "tests": [
+        "pull_reviews::lessons_address_now_addresses_threads_a_refused_round_marked_tried",
+        "pull_reviews::lessons_address_now_with_recorded_refusal_is_told_it"
+      ]
+    }
+  ]
+}
