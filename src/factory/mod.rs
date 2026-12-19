@@ -25,7 +25,8 @@
 //! Plans use an agent's active release (or one by version), and a [`deploy`]ment runs it
 //! as a digital worker pinned to it, after a canary, within its budgets; it can be rolled
 //! back, deprecated and retired ([`lifecycle`]), and its [`metrics`] come from its
-//! workers' audits. [`manage`] is the command line for all of it.
+//! workers' audits. [`manage`] is the command line for all of it. Before a new draft,
+//! [`reuse`] finds the agents already here that fit the owner's goal.
 
 use std::fmt;
 
@@ -48,6 +49,7 @@ pub mod memory;
 pub mod metrics;
 pub mod release;
 pub mod report;
+pub mod reuse;
 pub mod routing;
 pub mod runner;
 pub mod signoff;

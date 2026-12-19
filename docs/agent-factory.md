@@ -208,6 +208,81 @@ proofkin factory edit fin-analyst                                # the draft as 
 - The draft records its **provenance**: provider, model, effort, template, the SHA-256 of the
   description (not its text), the time and the number of tries. Nothing is granted, offered
   or changed by drafting.
+- **Reuse before a duplicate** (#3046, `factory::reuse`). An owner's goal (each sentence a
+  need, with capabilities such as `mcp:pdf/read_pdf`, `access:full`, `check:test`,
+  `workiq:email`, `skill:NAME` or `delegate`) is matched against one release of each agent
+  in the factory: its active release, else an import not released here yet, else its newest.
+  A need in words is covered by the requirements that say it (at most three together), so
+  its eval cases prove it: they must say two thirds of its words in the same sense (a
+  requirement that says the opposite, such as "Disclose secrets" for "Do not disclose
+  secrets", doesn't cover it) with every number it gives (a 200-word limit doesn't cover a
+  50-word one); one that says it otherwise only ranks the match, as a gap. Other needs are
+  covered by what the blueprint asks for. Each match gives its
+  version, the needs it covers with their pass rate, a reason for each gap (only its purpose
+  says it, only in part, the other way round or with another limit, less access, no such
+  MCP server), and the report its release
+  passed. A match is **usable** when this owner's agent evaluated it and the owner
+  authorized it; an import **needs local evaluation**, or the owner's **sign-off** first,
+  even when accepted on its publisher's report, until it passes an evaluation here
+  (`factory evaluate NAME`, or **Evaluate**). Retired agents, releases that don't verify
+  and releases this owner didn't authorize (another key's, rejected or waiting for a
+  sign-off) are never matches: they are listed as passed over, with why. A release is
+  picked only when exactly one usable match covers every need with no caveat (a
+  deprecation is one); otherwise the matches are ranked and none is picked, or nothing fits
+  and the owner drafts a new agent. Matching only offers: a variant made on purpose stays
+  the owner's call.
+- **Matches before a new draft.** `proofkin factory match "GOAL" [--need mcp:pdf/read_pdf]
+  [--json]` lists the matches with their evidence, and the web UI's `POST
+  /api/factory/matches` (`{goal, needs}`) answers the same. `factory new`, **New agent**,
+  `POST /api/factory/drafts` and MCP's `factory_draft` match the new draft's goal first: its
+  template's requirements, the description's sentences and, for the API, what it must have
+  (`"needs": ["access:full", "mcp:pdf"]`, read as the goal's needs and only with a
+  description: the model's draft must ask for each, or it is told what it lacks and tries
+  again). A draft `--from` a folder isn't matched, and the CLI matches before it needs a
+  signed-in model. When an agent fits (exactly, or as candidates to choose from), nothing is
+  drafted: the CLI lists them and fails, the API answers `200` with the matches and the
+  offer, and **New agent** shows the offer. Draft it anyway as a variant with
+  `factory new --variant`, `"variant": true`, or **Create as a variant** in **New agent**.
+  When nothing fits, the draft is made at once (`201`).
+- **In the web UI**, **Find an agent** on the Agent factory card takes a goal in words and,
+  optionally, capabilities it must have (comma-separated, such as `access:full,
+  mcp:pdf/read_pdf`). It and **New agent**'s offer show the same list, best first. Each
+  release shows its version and how it stands here: **Usable here**, **Needs your sign-off**
+  or **Needs an evaluation here** (with **From** its publisher for an import). It also shows
+  how much of the goal it fits, what covers each need (**Covers**) and what it lacks and why
+  (**Lacks**). Under that are the evaluation behind it (where it ran, pass rate, cases,
+  built-in attacks resisted, model) and what must happen before it is used. Its button opens
+  the agent where its next step is: Releases to sign it off, Evaluate to evaluate it here. A
+  line above says whether one agent already does it, several may fit, or none does.
+  **Not offered** lists the releases passed over (retired, not verified or not authorized
+  here), with why. **New agent from this goal** starts a draft from the goal's words and what
+  it must have, which **New agent** sends with its description. In
+  **New agent**, while an offer stands, **Create draft** reads **Create as a variant**.
+  Changing the description or the template drops the offer, and the next press matches
+  again. Changing only the name keeps it.
+
+```powershell
+proofkin factory match "Extract revenue and operating margin with the page. Flag risks" --need mcp:pdf/read_pdf
+proofkin factory new reviewer-strict --template code-reviewer --variant   # a variant, on purpose
+```
+
+#### Reuse before creating
+
+([#3046](https://github.com/mcbelton/proofkin/issues/3046)) The factory checks the agents it
+already has before it drafts a similar one. Each match shows its version, capability fit,
+evaluation evidence and gaps, as described above. Matches are ranked by how much of the goal
+they cover, then usable releases before imports, then by their pass rate. Retired, unverified
+and unauthorized releases are never selected.
+
+- **Exact match:** one usable match that covers every need is offered as the reuse, with the
+  command to use it (`agent=fin-analyst@1.2.0`).
+- **Ambiguous:** agents that cover only part of the goal, need a sign-off or an evaluation
+  here, or several that each cover all of it, are listed with none chosen.
+- **Missing:** with no match, the draft goes on as before.
+- **The offer never blocks.** To draft anyway, pass `--variant` (a plain flag, as in the
+  example above), send `"variant": true` to the API, or press **Create as a variant** in
+  **New agent**. The draft is then made as an intentional variant.
+- Searching changes nothing: nothing is imported, granted, released or deployed by it.
 
 ### 3. Builds
 
@@ -438,7 +513,9 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
 
 - **In plans**: `agent=fin-analyst` uses the active release, `agent=fin-analyst@1.1.0` that
   release; the plan check refuses unknown versions and retired agents and warns about
-  deprecated ones. Signed evidence names the agent and version.
+  deprecated ones. Signed evidence names the agent and version. A retired, unverified or
+  unauthorized release is never selected, by a plan or by
+  [the search for an agent to reuse](#reuse-before-creating).
 - **By peers**: a deployed agent is a worker; peers delegate to it as to any worker, within
   their grants, the folder's access and the agent's budgets.
 - **As a team lead**: an agent whose blueprint brings a team plan can take team steps in the
@@ -507,7 +584,10 @@ proofkin factory evaluate fin-analyst --yes                    # bob: on his own
   or if the importer explicitly accepts the publisher's report (`--accept-publisher-report`,
   recorded in its history). Its local release is signed by the importer and keeps the
   publisher's name and version; what it asks for beyond read-only access still needs the
-  importer's sign-off. It stays its publisher's: it isn't published or improved here.
+  importer's sign-off. An import accepted on its publisher's report can still be evaluated
+  here later (`factory evaluate NAME`, or **Evaluate**): that doesn't release it again, but
+  once it passes, matching uses this evaluation instead of the publisher's report. It stays
+  its publisher's: it isn't published or improved here.
 - Peers who only want the work can delegate to the publisher's deployed agent instead.
 
 ### 14. Interfaces: CLI, web UI, API and MCP
