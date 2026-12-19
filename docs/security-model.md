@@ -1241,6 +1241,19 @@ name of only `*`s and dots (`*`, `*.*`) matches whole sets of any folder's files
 as `.proofkin` only where the path goes on into `profiles`, and `ls src/*` still runs. Name the
 workspace's `.proofkin/` from its top, not by its absolute path.
 
+The path check skips a word that is a regex pattern: Select-String's `-Pattern` value, the
+pattern argument of `rg`, `grep` and `findstr`, and on Windows, where the shell is PowerShell,
+the operand of `-replace`, `-match`, `-notmatch` and `-split` (and their `-c` and `-i` forms)
+in an expression such as `$x -replace '\s+', ' '`. On Windows a word that starts with a regex
+escape (`\s`, `\S`, `\d`, `\w`, `\b`) followed by regex characters (`+*?[](){}|^$`) and has no
+`..` isn't taken for a path from the drive's root either (issue #3220). A real root path such
+as `\Windows\win.ini`, the files those commands search and the pattern files they read (`-f`,
+`/G:`) are still checked. So is every word of a command the check may read otherwise than its
+shell: one with a here-document or here-string, a quote over several lines, an escaped quote or
+separator, a line that goes on to the next, a redirection's target, a `{ ... }` handed to
+another command as text, an option name cut short, a pattern a shell may expand (`*`, `$p`), or
+one that names a search command as an argument, as `function rg` or `Set-Alias rg gc` do.
+
 When a served task finishes, fails, is cancelled, runs out of time, or the agent stops,
 the agent ends leftover processes that started during the task and are still working in
 its own worktree. It also ends their process trees before removing the worktree. It leaves
@@ -1269,7 +1282,10 @@ Limits to know:
 - **Without worktrees, the `.proofkin/` rule binds only the file tools and patches.** At
   `full`, a shell command may write any file in the workspace, as its sandbox allows: the
   scan of its text refuses URLs, credential files and paths outside the workspace that it
-  names, but can't tell what it writes, and Codex writes under its own sandbox. In a
+  names (not the regex pattern of `rg`, `grep`, `findstr` or `Select-String -Pattern`, nor on
+  Windows that of PowerShell's `-replace`, `-match` and `-split`, or a word that starts as only
+  a regex does, such as `\s+`, which Windows would read from the drive's root; #3220), but can't
+  tell what it writes, and Codex writes under its own sandbox. In a
   `--worktrees` folder, what they wrote is checked before the task's work is committed
   ([What tasks may do](#what-tasks-may-do)); in a folder without worktrees, it stays in the
   folder with no commit to check. However a change got there, the boss leaves you the merge
