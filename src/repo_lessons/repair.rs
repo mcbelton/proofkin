@@ -13,7 +13,9 @@
 //! changing the head ([`MAX_TRIES`], [`BACKOFF`] apart); then the boss stops, says why once,
 //! and leaves it to its owner. So does a round that ends waiting for a person, such as on a
 //! review thread its worker declined, or that its worker stopped on a rule. A commit someone
-//! else pushes starts the tries over, never the rounds.
+//! else pushes starts the tries over, never the rounds. A round that acted on nothing (#3188),
+//! posting, pushing and re-running nothing at the head it was sent from, counts as none of the
+//! rounds.
 //!
 //! Holds and the merge setting come first: a held pull request, or one of a repository whose
 //! merge is off, gets no assignment. A repaired head is checked as any head is: it merges only
@@ -231,6 +233,15 @@ pub struct Repair {
     /// pushes: the next round is told it ([`request`]), and its row says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refusal: Option<String>,
+    /// Its owner asked for its round now, with Address now (#3188): its worker addresses every
+    /// open review thread the round acts on, those an earlier round tried included.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
+    /// Its last round acted on nothing and changed nothing (#3188): it posted, pushed and
+    /// re-ran nothing at the head it was sent from, so it used up none of the rounds, and
+    /// [`round`](Self::round) counts only those before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle: bool,
     /// When its state last changed (Unix seconds).
     pub at_unix: u64,
 }
@@ -725,7 +736,7 @@ fn decide(
     let Some(asked) = asked else {
         return match mode {
             RepairMode::Automatic => match first_eligible(peers, repair.as_ref()) {
-                Some(worker) => start(repair, worker, needs, now, false),
+                Some(worker) => start(repair, worker, needs, now, false, false),
                 None => {
                     let why = no_worker(&needs.why, &candidates(peers.to_vec(), repair.as_ref()));
                     Next::Wait(why.clone(), Some(why))
@@ -787,7 +798,7 @@ fn decide(
             }
         }
     };
-    start(repair, worker, needs, now, confirmed)
+    start(repair, worker, needs, now, confirmed, true)
 }
 
 /// The first of `peers` that may repair a lessons pull request whose repair is `repair`: its
@@ -803,13 +814,14 @@ fn first_eligible(peers: &[Candidate], repair: Option<&Repair>) -> Option<Worker
 }
 
 /// Starts `repair`'s next round, which `needs`, on `worker` at `now`; `confirmed`: its owner
-/// confirmed that worker, which isn't theirs.
+/// confirmed that worker, which isn't theirs; `asked`: its owner asked for it now (#3188).
 fn start(
     repair: &mut Option<Repair>,
     worker: Worker,
     needs: &Needs,
     now: u64,
     confirmed: bool,
+    asked: bool,
 ) -> Next {
     let (round, tries) = repair.as_ref().map_or((0, 0), |r| (r.round, r.tries));
     let last_refusal = repair.as_ref().and_then(|r| r.last_refusal.clone());
@@ -828,6 +840,8 @@ fn start(
         confirmed,
         rejoined_unix: 0,
         last_refusal,
+        asked,
+        idle: false,
         at_unix: now,
     });
     Next::Send {
@@ -1103,13 +1117,16 @@ fn refusal_note(r: &Repair) -> String {
 /// What round `round` of lessons pull request `pull`'s repair asks its worker, from `head`:
 /// its pull request step's ask, and its prompt. Only what the boss saved with the round goes
 /// into it, so that a restart rejoins the round with the same request (#2848); that includes
-/// why its worker refused an earlier round's change, which the round is told (#3032).
+/// why its worker refused an earlier round's change, which the round is told (#3032), and
+/// whether its owner asked for it with Address now, which addresses every open review thread
+/// again (#3188).
 pub(crate) fn request(
     pull: &LessonsPull,
     head: &str,
     round: u32,
 ) -> (crate::pulls::PullRequestAsk, String) {
     let last_refusal = pull.repair.as_ref().and_then(|r| r.last_refusal.clone());
+    let asked = pull.repair.as_ref().is_some_and(|r| r.asked);
     let mut prompt = format!(
         "Repair lessons pull request {} on its branch {}: fix its failed checks and answer its \
          review threads, changing only the Lessons section of {}, and adding no lesson",
@@ -1153,6 +1170,7 @@ pub(crate) fn request(
             // Those it rejected left the pull request's lessons as it removed their lines.
             lessons: pull.lessons.clone(),
             last_refusal,
+            asked,
         })),
     };
     (ask, prompt)
@@ -1189,6 +1207,10 @@ pub fn ended(
                     // It waits for a person, such as on a thread it declined (#2816): that is
                     // the blocker, until someone pushes to it.
                     if let Some((head, waits)) = crate::pulls::lessons_waited(&said) {
+                        // A round that acted on nothing at the head it was sent from used up
+                        // none of the repair's rounds (#3188).
+                        let (idle, waits) = crate::pulls::lessons_idle(waits);
+                        let idle = idle && r.head == head;
                         let waits = super::line(waits);
                         if r.head != head {
                             // Its round pushed before it waited.
@@ -1196,6 +1218,18 @@ pub fn ended(
                         }
                         r.state = RepairState::Blocked;
                         r.head = head.to_owned();
+                        r.idle = idle;
+                        if idle {
+                            r.round = r.round.saturating_sub(1);
+                            r.progress = Some(format!("its round acted on nothing: {waits}"));
+                            r.blocker = Some(format!(
+                                "{}'s round acted on nothing and changed nothing, so it used up \
+                                 none of the repair's rounds ({} of {MAX_ROUNDS} used); it waits \
+                                 for you: {waits}",
+                                r.worker, r.round
+                            ));
+                            return;
+                        }
                         r.progress = Some(format!("its round waits for a person: {waits}"));
                         r.blocker = Some(format!("{}'s round waits for you: {waits}", r.worker));
                         return;
@@ -1204,6 +1238,12 @@ pub fn ended(
                     let last = said.rsplit("\n\n").next().unwrap_or_default();
                     if let Some(last) = Some(super::line(last)).filter(|last| !last.is_empty()) {
                         r.progress = Some(last);
+                    }
+                    // A round that acted on nothing at the head it was sent from, though it
+                    // ends ready, used up none of the repair's rounds either (#3188).
+                    if crate::pulls::lessons_ready_idle(&said).is_some_and(|head| head == r.head) {
+                        r.round = r.round.saturating_sub(1);
+                        r.idle = true;
                     }
                     return;
                 }
@@ -1800,9 +1840,14 @@ mod tests {
             let (ask, prompt) = workers.requests.lock().unwrap()[n].clone();
             (ask.lessons.unwrap().last_refusal, prompt)
         };
+        let asked = |workers: &FakeWorkers, n: usize| {
+            let (ask, _) = workers.requests.lock().unwrap()[n].clone();
+            ask.lessons.unwrap().asked
+        };
         let (first, prompt) = told(&workers, 0);
         assert_eq!(first, None);
         assert!(!prompt.contains("wasn't pushed"), "{prompt}");
+        assert!(!asked(&workers, 0), "an automatic round isn't asked for");
 
         let refusal = "lesson 4's new line has 412 characters; the limit is 300";
         let why = format!(
@@ -1833,6 +1878,7 @@ mod tests {
         );
         let (second, prompt) = told(&workers, 1);
         assert_eq!(second.as_deref(), Some(refusal));
+        assert!(asked(&workers, 1), "Address now asks for every open thread");
         assert!(
             prompt.ends_with(&format!(
                 ". The last round's change wasn't pushed: {refusal}. Make a change that passes \
@@ -1866,6 +1912,172 @@ mod tests {
         let (third, prompt) = told(&restarted, 1);
         assert_eq!(third, None);
         assert!(!prompt.contains("wasn't pushed"), "{prompt}");
+        assert!(
+            !asked(&restarted, 1),
+            "the next automatic round isn't asked for"
+        );
+    }
+
+    /// #3188: a round whose change was refused before the boss recorded refusals blocked the
+    /// repair with none. Address now then sends the next round, counted, asking its worker to
+    /// address every open review thread, those that round marked as tried included, with no
+    /// refusal; a restart rejoins it with the same request.
+    #[tokio::test]
+    async fn address_now_after_an_unrecorded_refusal_asks_for_every_open_thread() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let why = format!(
+            "pull request step failed: {}{}lesson 4's new line has 412 characters",
+            crate::pulls::LESSONS_BLOCKED,
+            crate::pulls::LESSONS_REFUSED
+        );
+        ended(&g.profile, &g.repo, 31, 1, Err(why), now).unwrap();
+        // As a boss before #3032 saved it: blocked, with no refusal.
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            let r = store.pull.as_mut().unwrap().repair.as_mut().unwrap();
+            r.last_refusal = None;
+        })
+        .unwrap();
+        assert_eq!(repair(&g).state, RepairState::Blocked);
+
+        let (_, answer) = address_now(&g, &github, &workers, RepairAsk::default(), now + 60).await;
+        assert_eq!(
+            answer,
+            Answer::Started {
+                worker: "laptop".into(),
+                round: 2
+            }
+        );
+        assert_eq!(repair(&g).round, 2, "its rounds count goes up by one");
+        assert!(repair(&g).asked);
+        let (ask, prompt) = workers.requests.lock().unwrap()[1].clone();
+        let lessons = ask.lessons.unwrap();
+        assert!(lessons.asked, "it addresses every open thread");
+        assert_eq!((lessons.round, lessons.last_refusal), (2, None));
+        assert!(!prompt.contains("wasn't pushed"), "{prompt}");
+
+        let restarted = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &restarted, MergeMode::Ask, now + 120).await;
+        assert_eq!(restarted.sent()[0].2, Some(101));
+        assert_eq!(
+            restarted.requests.lock().unwrap()[0],
+            workers.requests.lock().unwrap()[1]
+        );
+        assert_eq!(repair(&g).round, 2);
+    }
+
+    /// #3188: a round that acted on nothing, at the head it was sent from, ends without using up
+    /// one of the repair's rounds: the repair is left to its owner with why, its rounds count
+    /// stays where it was, and nothing says another round can be asked for. Address now then
+    /// sends the same round number again. A worker's claim that its round acted on nothing at
+    /// a head it moved to counts the round as any other.
+    #[tokio::test]
+    async fn a_round_that_acted_on_nothing_uses_up_none_of_the_repairs_rounds() {
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        let branch = opened(&g, &github, now).await;
+        github.ready(31, "threads");
+        let workers = FakeWorkers::with(&["laptop"]);
+        tend(&g, &github, &workers, MergeMode::Ask, now).await;
+        let head = repair(&g).head;
+        let waits = format!(
+            "waiting for 1 unresolved conversation; {}",
+            crate::pulls::LESSONS_NOTHING
+        );
+        let said = format!(
+            "Lessons pull request #31 repaired for the boss: {URL}\n\n{}",
+            crate::pulls::lessons_waits(&head, &waits, true)
+        );
+        ended(&g.profile, &g.repo, 31, 1, Ok(said), now + 60).unwrap();
+        let idle = repair(&g);
+        assert_eq!(
+            (idle.state, idle.round, idle.idle, idle.head.as_str()),
+            (RepairState::Blocked, 0, true, head.as_str())
+        );
+        let blocker = idle.blocker.unwrap();
+        assert_eq!(
+            blocker,
+            format!(
+                "laptop's round acted on nothing and changed nothing, so it used up none of the \
+                 repair's rounds (0 of {MAX_ROUNDS} used); it waits for you: {waits}"
+            )
+        );
+        let said = tend(&g, &github, &workers, MergeMode::Ask, now + 120).await;
+        assert_eq!(
+            said,
+            [format!("Lessons pull request {URL} of acme/app: {blocker}")]
+        );
+        let waiting = open_pull(&g).following.waiting.unwrap();
+        assert_eq!(waiting, format!("left to you: {blocker}"));
+        assert!(
+            !waiting.contains("you can ask for another round"),
+            "{waiting}"
+        );
+        assert_eq!(workers.sent().len(), 1, "no round starts by itself");
+
+        let (_, answer) = address_now(&g, &github, &workers, RepairAsk::default(), now + 180).await;
+        assert_eq!(
+            answer,
+            Answer::Started {
+                worker: "laptop".into(),
+                round: 1
+            }
+        );
+        assert_eq!((repair(&g).round, repair(&g).idle), (1, false));
+
+        // Its worker says so at a head it pushed: that round counts.
+        let pushed = push_empty(&g, &github, &branch).await;
+        let said = format!(
+            "Lessons pull request #31 repaired for the boss: {URL}\n\n{}",
+            crate::pulls::lessons_waits(&pushed, &waits, true)
+        );
+        ended(&g.profile, &g.repo, 31, 1, Ok(said), now + 240).unwrap();
+        let counted = repair(&g);
+        assert_eq!(
+            (counted.state, counted.round, counted.idle),
+            (RepairState::Blocked, 1, false)
+        );
+        assert_eq!(
+            counted.blocker.as_deref(),
+            Some(format!("laptop's round waits for you: {waits}").as_str())
+        );
+    }
+
+    /// #3188: a round that ends ready, acting on nothing at the head it was sent from, uses up
+    /// none of the repair's rounds and still ends ready, its row saying what it ended on. One
+    /// that acted, or says it acted on nothing at another head, counts as any other.
+    #[tokio::test]
+    async fn a_ready_round_that_acted_on_nothing_uses_up_none_of_the_repairs_rounds() {
+        let other = "c".repeat(40);
+        for (idle, at, counted) in [(true, None, 0), (false, None, 1), (true, Some(&other), 1)] {
+            let g = gathering().await;
+            let github = FakeGithub::new(&g.merged);
+            let now = crate::runs::unix_now();
+            opened(&g, &github, now).await;
+            github.ready(31, "threads");
+            let workers = FakeWorkers::with(&["laptop"]);
+            tend(&g, &github, &workers, MergeMode::Ask, now).await;
+            let sent = repair(&g).head;
+            let ready = crate::pulls::lessons_ready(at.unwrap_or(&sent), idle);
+            let said = format!("Lessons pull request #31 repaired for the boss: {URL}\n\n{ready}");
+            ended(&g.profile, &g.repo, 31, 1, Ok(said), now + 60).unwrap();
+            let done = repair(&g);
+            let refunded = counted == 0;
+            assert_eq!(
+                (done.state, done.round, done.idle),
+                (RepairState::Ended, counted, refunded),
+                "idle {idle}, at {at:?}"
+            );
+            let progress = done.progress.unwrap();
+            assert!(progress.starts_with("Its head `"), "{progress}");
+            assert!(progress.contains("is ready to merge"), "{progress}");
+        }
     }
 
     /// Its worker's round ends waiting for a person, on a review thread it declined with its
@@ -1885,7 +2097,7 @@ mod tests {
         let waits = "1 unresolved review thread: the lesson's evidence supports it";
         let said = format!(
             "Lessons pull request #31 repaired for the boss: {URL}\n\n{}",
-            crate::pulls::lessons_waits(&fixed, waits)
+            crate::pulls::lessons_waits(&fixed, waits, false)
         );
         ended(&g.profile, &g.repo, 31, 1, Ok(said), now + 60).unwrap();
         let blocked = repair(&g);
@@ -2594,6 +2806,8 @@ mod tests {
             confirmed: false,
             rejoined_unix: 0,
             last_refusal: None,
+            asked: false,
+            idle: false,
             at_unix: 0,
         };
         let listed = candidates(peers.clone(), Some(&away));

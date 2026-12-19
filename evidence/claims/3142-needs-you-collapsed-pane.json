@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "NEEDS-YOU-COLLAPSED-PANE",
+      "area": "web ui",
+      "claim": "The Needs you strip's status line (#needs-you-status, role=status) is a live region outside the panes, so what enters or leaves the strip is announced while the tasks pane is collapsed or another pane's tab shows (#3142). While the tasks pane is collapsed, its head shows how many need you (\"5 need you\"): a button named by its words, with no aria-label, that the keyboard reaches and that expands the pane and focuses the strip's heading; it hides once nothing needs you.",
+      "tests": [
+        "ui::a_collapsed_tasks_pane_still_announces_what_needs_you_and_its_head_counts_it",
+        "ui::the_layout_controls_are_buttons_that_change_show_and_save_the_layout"
+      ]
+    }
+  ]
+}

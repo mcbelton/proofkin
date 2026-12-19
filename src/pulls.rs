@@ -292,6 +292,12 @@ pub struct LessonsRepair {
     /// from bosses before #3032.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refusal: Option<String>,
+    /// Its owner asked for this round now, with Address now on its row (#3188): as Address
+    /// review comments does for a pull request step (#1388), it addresses every open review
+    /// thread its rounds act on, those an earlier round tried included. Workers before #3188
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
 }
 
 /// The words of the button a pull request step's card shows to ask the step for another round
@@ -312,9 +318,32 @@ pub const LESSONS_BLOCKED: &str = "lessons repair blocked: ";
 /// pull request to its owner until someone pushes to it.
 const LESSONS_WAITS: &str = "lessons repair waits for a person at ";
 
-/// What a lessons repair's round that waits for a person at `head`, because of `why`, answers.
-pub fn lessons_waits(head: &str, why: &str) -> String {
-    format!("{LESSONS_WAITS}{head}: {why}")
+/// What a worker's lessons repair round that waits for a person says when another round would
+/// act on nothing (#3188), instead of offering one.
+pub const LESSONS_NOTHING: &str = "another round would act on nothing: it has no open review \
+     thread, failed check or conflict left that its rounds act on";
+
+/// How a worker's lessons repair round that waits for a person says it acted on nothing
+/// (#3188), before why it waits ([`lessons_waits`]): it ran no round, pushed nothing and posted
+/// nothing, so the boss counts it as none of the repair's rounds. Bosses before #3188 show it
+/// as part of why it waits.
+const LESSONS_IDLE: &str = "its round acted on nothing: ";
+
+/// What a lessons repair's round that waits for a person at `head`, because of `why`, answers;
+/// `idle`: it acted on nothing ([`LESSONS_IDLE`]).
+pub fn lessons_waits(head: &str, why: &str, idle: bool) -> String {
+    let idle = if idle { LESSONS_IDLE } else { "" };
+    format!("{LESSONS_WAITS}{head}: {idle}{why}")
+}
+
+/// Whether a lessons repair round's reason to wait for a person, `why`, as
+/// [`lessons_waited`] reads it, says the round acted on nothing (#3188), and the reason
+/// without that.
+pub fn lessons_idle(why: &str) -> (bool, &str) {
+    match why.strip_prefix(LESSONS_IDLE) {
+        Some(rest) => (true, rest),
+        None => (false, why),
+    }
 }
 
 /// The head and the reason of a lessons repair's round that waits for a person, as `said`
@@ -324,6 +353,37 @@ pub fn lessons_waited(said: &str) -> Option<(&str, &str)> {
     let (head, why) = said[at + LESSONS_WAITS.len()..].split_once(": ")?;
     let full = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
     full.then_some((head, why))
+}
+
+/// How a worker's lessons repair round that ends ready says it acted on nothing (#3188), after
+/// what it says of the ready head ([`lessons_ready`]), then the head it was sent from: it ran no
+/// round, pushed nothing and posted nothing, so the boss counts it as none of the repair's
+/// rounds. Bosses before #3188 show it as part of what the round ended on.
+const LESSONS_READY_IDLE: &str = " Its round acted on nothing at ";
+
+/// What a lessons repair's round that ends with its pull request ready to merge at `head`
+/// answers; `idle`: it acted on nothing ([`LESSONS_READY_IDLE`]).
+pub fn lessons_ready(head: &str, idle: bool) -> String {
+    let short: String = head.chars().take(12).collect();
+    let mut said = format!(
+        "Its head `{short}` is ready to merge; the boss checks its lessons again and merges it \
+         as the repository's merge setting says."
+    );
+    if idle {
+        said.push_str(&format!(
+            "{LESSONS_READY_IDLE}{head}, so it used up none of the repair's rounds."
+        ));
+    }
+    said
+}
+
+/// The head at which a lessons repair's round that ended ready acted on nothing, as `said`
+/// says it ([`lessons_ready`]); None when it doesn't.
+pub fn lessons_ready_idle(said: &str) -> Option<&str> {
+    let at = said.find(LESSONS_READY_IDLE)?;
+    let (head, _) = said[at + LESSONS_READY_IDLE.len()..].split_once(',')?;
+    let full = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+    full.then_some(head)
 }
 
 /// The first release whose pull request steps repair the boss's lessons pull requests

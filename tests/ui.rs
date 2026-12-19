@@ -18878,6 +18878,55 @@ fn the_needs_you_strip_says_what_where_why_and_since_when_and_stays_until_resolv
     needs_you_cases("strip");
 }
 
+/// After a reload, the Needs you strip's status line says nothing until tasks, approvals and the
+/// Inbox have been read: 116 Inbox requests read after the tasks aren't announced, and a sign-off
+/// that comes next is said alone. One announcement names at most three items and counts the
+/// rest, for what enters and what leaves (#3142).
+#[test]
+fn the_needs_you_status_says_nothing_until_all_is_read_and_names_at_most_three() {
+    needs_you_cases("announce");
+}
+
+/// When the Inbox can't be read as the page loads, the Needs you strip's first draw with the
+/// tasks and approvals sets what it had, and later changes are said; the Inbox's requests read
+/// later join it unsaid, and only a request new after them is announced (#3142).
+#[test]
+fn the_needs_you_status_adds_an_inbox_read_late_without_announcing_it() {
+    needs_you_cases("unread");
+}
+
+/// On an agent with no Inbox (a digital worker's), the Needs you strip's first draw once the
+/// tasks and approvals are read sets what it had unsaid, and only what enters after it is said
+/// (#3142).
+#[test]
+fn the_needs_you_status_takes_its_baseline_when_there_is_no_inbox() {
+    needs_you_cases("unavailable");
+}
+
+/// With live updates paused before GET /api/state answers, the Needs you strip takes what it
+/// had once Resume draws the tasks that waited, so they aren't announced as new; what enters
+/// after it is (#3142).
+#[test]
+fn the_needs_you_status_does_not_announce_tasks_held_by_pause_before_the_first_state() {
+    needs_you_cases("paused");
+}
+
+/// When GET /api/inbox answers but GET /api/inbox/runs fails, the sign-offs and drafts the runs
+/// bring join the Needs you strip unsaid once they are read; only one new after them is
+/// announced (#3142).
+#[test]
+fn the_needs_you_status_adds_inbox_runs_read_late_without_announcing_them() {
+    needs_you_cases("runs");
+}
+
+/// With the tasks pane collapsed, the Needs you strip's status line, a live region outside the
+/// panes, still says what entered the strip, and the pane's head shows how many need you: a
+/// button named by its words that expands the pane and focuses the strip (#3142).
+#[test]
+fn a_collapsed_tasks_pane_still_announces_what_needs_you_and_its_head_counts_it() {
+    needs_you_cases("collapsed");
+}
+
 /// Runs one section of the plan view's summary strip cases (tests/plan_summary.test.cjs,
 /// #1399) in node, which loads ui/plan-text.js, ui/plan-layout.js, ui/plan-summary.js and
 /// ui/plan-graph.js after app.js's functions (tests/app-loader.cjs), as the page does, on the
@@ -22733,7 +22782,8 @@ fn the_fix_main_first_setting_is_on_by_default_and_turns_off_and_on() {
 /// next round, a warning with its blocker once the boss stops, and, under ask, that the repaired
 /// head still needs its owner's approval. Issue #2848: after the boss restarts, a running round
 /// says its worker keeps it running, waiting for the boss to come back, then that the boss
-/// rejoined it (tests/settings.test.cjs lessons).
+/// rejoined it. Issue #3188: a repair whose last round acted on nothing names no round in its
+/// warning (tests/settings.test.cjs lessons).
 #[test]
 fn the_merging_card_lists_lessons_pull_requests_and_approves_the_merge_the_boss_asks_for() {
     settings_cases("lessons");
