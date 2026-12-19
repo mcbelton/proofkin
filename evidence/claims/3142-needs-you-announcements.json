@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "NEEDS-YOU-ANNOUNCEMENTS-3142",
+      "area": "web ui",
+      "claim": "The Needs you strip's status line (#3142) announces nothing until the page has read the tasks and approvals (GET /api/state) and the Inbox, or knows this profile has none: after a reload with 116 waiting Inbox requests read after the tasks, nothing is said, and one new sign-off then is said alone (\"Needs you now: Sign off plan 21.\"). An Inbox that couldn't be read when the baseline was set joins it unsaid once it is read, and only what is new after that is said. On an agent with no Inbox, the first draw once the tasks and approvals are read sets the baseline unsaid. One announcement names at most three items and counts the rest, for example \"Needs you now: A; B; C; and 7 more.\", and \"No longer needs you\" does the same.",
+      "tests": [
+        "ui::the_needs_you_status_says_nothing_until_all_is_read_and_names_at_most_three",
+        "ui::the_needs_you_status_adds_an_inbox_read_late_without_announcing_it",
+        "ui::the_needs_you_status_takes_its_baseline_when_there_is_no_inbox"
+      ]
+    }
+  ]
+}

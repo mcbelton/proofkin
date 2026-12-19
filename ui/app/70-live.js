@@ -631,6 +631,7 @@ async function startSession() {
 function init() {
   applyTheme();
   initLayout();
+  $("#tasks-pane-needs-you").addEventListener("click", needsYouShowPane);
   holdBusyActivation(document);
   markdownBoxes();
   // @ and # suggest as a message is typed, in the box with its switch (ui/plan-suggest.js).

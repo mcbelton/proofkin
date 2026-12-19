@@ -610,7 +610,14 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   and its link goes to the step, the approval or the request. Sign-offs and merges come
   first, then questions, then grading, oldest first; past five, the rest fold under *N more*.
   It can't be dismissed: a row goes once it is resolved, and the strip with the last one.
-  What failed, timed out or lost contact isn't in it.
+  What failed, timed out or lost contact isn't in it. The strip's status line
+  (`role="status"`) says what entered or left it, such as *Needs you now: …* and *No longer
+  needs you: …* (#3142). After a reload it stays silent until tasks, approvals and the Inbox
+  have all been read (or the Inbox is known to be unavailable), so the items already waiting
+  aren't read out; from then on it says only what enters or leaves. One announcement names
+  at most 3 items, then counts the rest (*Needs you now: A; B; C; and 7 more.*), and the same
+  goes for *No longer needs you*. The status line is announced while the tasks pane is
+  collapsed too, and the collapsed pane's head shows how many items need you.
   **Evidence runs** and the **Audit log** are searched on the server: their filter chips and
   the find bar ask `GET /api/runs` and `GET /api/audit`, each holds the newest page with a
   count of how many match (*20 of 57*), and **Load older** pages back to the first (see
@@ -1030,7 +1037,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Your layout**: the peers pane (left) and the tasks pane (right) each have a head with
   their counts ("3 online", "1 running"), a **Maximize** button and a collapse button.
   Collapsed, a pane is a slim rail with its title and counts, and the conversation takes the
-  room; the same button expands it. **Maximize** makes a pane fill the page (the conversation
+  room; the same button expands it. While anything needs you, the collapsed tasks pane's head
+  also shows how many (*2 need you*), a button that expands the pane at the Needs you strip
+  (#3142). **Maximize** makes a pane fill the page (the conversation
   has one too, above the feed); press it again to show every pane. Maximized, the peers pane
   uses the page's width: its machines stand side by side, each a column with its agents, and
   their last hour's charts are as wide as their column. Drag the border between

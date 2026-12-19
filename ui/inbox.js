@@ -154,6 +154,8 @@ const inboxState = {
   runs: [],
   follows: [],
   handledError: "",
+  /** Whether GET /api/inbox/runs has answered once: until then `runs` isn't what they did. */
+  runsRead: false,
   /** What a proposal's or a follow's button waits on, by its key (a proposal's `run-n`, a
    * follow's `f-id`, or `hf-id` on its handler's card): "grade", "edit", "sign-off",
    * "decline", "undo", "extend" or "stop". */
@@ -392,7 +394,10 @@ async function loadInbox({ live = false, retry = false } = {}) {
     const answer = inboxWithSnoozed(inbox.value);
     if (live && inboxState.info && inboxCalmHeld()) inboxState.pending = answer;
     else inboxApply(answer);
-    if (runs.status === "fulfilled") inboxState.runs = runs.value.runs ?? [];
+    if (runs.status === "fulfilled") {
+      inboxState.runs = runs.value.runs ?? [];
+      inboxState.runsRead = true;
+    }
     const followed = JSON.stringify(inboxState.follows);
     if (follows.status === "fulfilled") inboxState.follows = follows.value.follows ?? [];
     // The handlers' cards in Settings › Inbox list what each follows now.
@@ -2192,6 +2197,7 @@ async function inboxReloadRuns() {
   try {
     const answer = await api("/api/inbox/runs");
     inboxState.runs = answer.runs ?? [];
+    inboxState.runsRead = true;
     inboxState.handledError = "";
   } catch (err) {
     inboxState.handledError = `What your handlers did can't be read: ${err.message}`;

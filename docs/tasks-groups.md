@@ -53,6 +53,14 @@ or request that waits for you (a sign-off, a merge hold, a question) and says wh
 why and since when. An item stays in it until it is resolved, and can't be dismissed. The
 **Needs you** group below holds the same work with the rest of Tasks' cards.
 
+A screen reader hears what enters and leaves the strip, such as "Needs you now: Passkey
+review." Once the page has loaded, nothing is said until the tasks, approvals and Inbox have all
+been read, so what already waited isn't read out (#3142). One announcement names at most three
+items and counts the rest: "Needs you now: A; B; C; and 7 more." "No longer needs you" does the
+same. The status line sits outside the panes, so it is heard while the tasks pane is collapsed,
+and the collapsed pane's head shows the count, such as "2 need you"; that button expands the
+pane at the strip (#3142).
+
 ## Live updates
 
 **Pause live updates** (`aria-pressed`) pauses the feed, Tasks and the run stats: while paused it
