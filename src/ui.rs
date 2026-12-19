@@ -457,8 +457,9 @@ struct TaskView {
     cancelling: bool,
 }
 
-/// A task as the page gets it: its fields, and its `state` in the closed set of statuses
-/// (#2620, see [`TaskView::state`]).
+/// A task as the page gets it: its fields, its `state` in the closed set of statuses (#2620,
+/// see [`TaskView::state`]), and `clear_keeps` where Clear finished keeps it (#3118, see
+/// [`TaskView::clear_keeps`]).
 impl Serialize for TaskView {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         struct Fields<'a>(&'a TaskView);
@@ -472,10 +473,14 @@ impl Serialize for TaskView {
             #[serde(flatten)]
             fields: Fields<'a>,
             state: Status,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            clear_keeps: bool,
         }
+        let state = self.state();
         Shown {
             fields: Fields(self),
-            state: self.state(),
+            state,
+            clear_keeps: TaskView::keeps(self.finished(), state),
         }
         .serialize(serializer)
     }
@@ -661,6 +666,22 @@ impl TeamView {
 impl TaskView {
     fn finished(&self) -> bool {
         !matches!(self.status, "running" | "waiting")
+    }
+
+    /// Whether Clear finished keeps it (#3118): it ended Failed, Timed out or Lost contact in
+    /// the closed set, all alike. A plan family stays whole while a step of its newest run is
+    /// kept (see `failed_work` in src/ui/tasks.rs). The page gets it as `clear_keeps`.
+    fn clear_keeps(&self) -> bool {
+        Self::keeps(self.finished(), self.state())
+    }
+
+    /// [`TaskView::clear_keeps`] of a task `finished` or not, in `state`.
+    fn keeps(finished: bool, state: Status) -> bool {
+        finished
+            && matches!(
+                state,
+                Status::Failed | Status::TimedOut | Status::LostContact
+            )
     }
 
     /// Its status in the closed set (#2620): how it ended, else what it does now. A stop asked

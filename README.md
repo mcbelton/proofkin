@@ -11089,14 +11089,21 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   since its images aren't sent again from Tasks. Plan steps, running tasks and answered
   questions have no **Ask again**: a plan's steps go on with **Resume…**.
   **Clear finished** lets the done and cancelled ones go, with their skipped steps (running
-  ones stay). Failed ones stay until you clear them: a task that failed, and a plan whose
-  newest run failed (see below), so you can look at them first, or while the boss waits to
-  resume them. The button stays in the **Tasks** head; while nothing that didn't fail can
+  ones stay). Those that failed, timed out or lost contact stay alike until you clear them: a
+  task that ended so, and a plan whose newest run has such a step (see below), so you can
+  look at them first, or while the boss waits to resume them. Each task in the agent's answers carries its
+  status (`state`, such as `failed`, `timed_out` or `lost_contact`) and, where **Clear
+  finished** keeps it, `"clear_keeps": true`, so the page keeps the same ones the agent does.
+  The head's count and **Select failed** cover only the ones whose status is **Failed**, as
+  their cards say: those that timed out or lost contact are kept all the same, but not
+  counted or selected as failed.
+  The button stays in the **Tasks** head; while nothing that didn't fail can
   go it is aria-disabled (it keeps the focus, and pressing it does nothing) and says why
   ("Nothing finished to clear: plans that run, wait or are being resumed stay", as its
   tooltip and to screen readers). It clears at once, with no question: an **Undo** under the
-  **Tasks** head ("Cleared 3 finished tasks; failed ones stay: Undo brings it back for 10
-  minutes.") brings them back, where they were, for 10 minutes. While failed plans or tasks can be cleared, the head says how many ("2
+  **Tasks** head ("Cleared 3 finished tasks; failed, timed-out and lost-contact ones stay:
+  Undo brings it back for 10 minutes.") brings them back, where they were, for 10 minutes.
+  While plans or tasks whose status is **Failed** can be cleared, the head says how many ("2
   failed, kept until you clear them") and offers **Select failed**, which ticks them and
   shows the bar below. A plan that failed while a run resuming it goes on has no box: once
   you select something, the bar says "Plan N is resumed in plan M: clear it with that run".
@@ -11112,8 +11119,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Tasks** heading. The page clears them with `DELETE /api/tasks` and a body such as
   `{"plans": [7], "tasks": [3, 5]}`: only those go, failed or not, and it refuses the whole
   list, clearing nothing, if one of them hasn't finished (409), isn't in the list (404) or is
-  a plan's step (400: clear its plan). Without a body it clears every finished one but the
-  failed ones, as **Clear finished** does. Its answer's `undo` (`{"cleared": ID, "undo_ms":
+  a plan's step (400: clear its plan). Without a body it clears every finished one but those
+  that failed, timed out or lost contact, as **Clear finished** does. Its answer's `undo` (`{"cleared": ID, "undo_ms":
   600000}`, or null when nothing was cleared) names what `POST /api/tasks/restore` with
   `{"cleared": ID}` brings back; after 10 minutes that is refused (404). The plans and tasks
   go back once, and their images stay until that window ends. The window is kept in memory,
@@ -11122,7 +11129,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   [Resume…](#web-ui-resume)) with one box, on the outer card, offered once the newest run
   has finished, and both **Clear finished** and **Clear selected** clear the whole family
   (the agent keeps a plan while a run resuming it goes on). **Clear finished** keeps a family
-  whose newest run failed and clears one whose newest run is done or cancelled whole, its
+  whose newest run has a step that failed, timed out or lost contact, and clears one whose newest run is done or cancelled whole, its
   earlier failed runs with it. While a running plan builds on a family's run
   (`base=RUN:STEP`), **Clear finished** keeps that family. When the list grows past 500 tasks (200 kept across restarts),
   the oldest done and cancelled plans and tasks go first; failed ones go, oldest first, only

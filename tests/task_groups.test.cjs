@@ -95,8 +95,10 @@ function fakeWindow(hash = "") {
 
 // ---------- the work: each status, kinds, peers, repositories, priorities ----------
 const going = (status) => status === "running" || status === "waiting";
+// A task that failed is, as the agent sends it, one Clear finished keeps (its clear_keeps).
 const task = (id, status, more = {}) => ({
-  id, status, provider: "copilot", target: "local", prompt: `task ${id}`, started_ms: NOW - 2 * HOUR + id * MINUTE,
+  id, status, ...(status === "failed" ? { clear_keeps: true } : {}),
+  provider: "copilot", target: "local", prompt: `task ${id}`, started_ms: NOW - 2 * HOUR + id * MINUTE,
   finished_ms: going(status) ? undefined : NOW - HOUR + id * MINUTE, ...more,
 });
 const step = (id, plan, name, status, more = {}) => task(id, status, { plan, step: name, ...more });
