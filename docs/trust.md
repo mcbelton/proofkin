@@ -309,6 +309,16 @@ section is the source.
   ([evidence-driven development](../README.md#evidence-driven-development-with-agents)).
   Approvals in the factory are signed by the approver's agent
   ([threat model, TM-8](agent-factory/design/threat-model.md#threats)).
+- **Factory monitoring and improvement** ([#3050](https://github.com/mcbelton/proofkin/issues/3050)).
+  - Monitoring is opt-in: an agent is watched only after its owner sets a watch, and the
+    budget impact is shown first
+    ([watch status and opt-in monitoring](agent-factory.md#11-observability-budgets-and-drift)).
+  - A proposal from an observed failure or a drift incident is never promoted automatically.
+    It is a draft, and it keeps the release's approval, evaluation, canary and rollback
+    requirements; declining it leaves the running agent unchanged
+    ([improvement](agent-factory.md#12-improvement)).
+  - No sensitive task content is copied into a proposal: it gets outcomes, case ids and
+    redacted outputs, never a task's text.
 
 ## Privacy
 

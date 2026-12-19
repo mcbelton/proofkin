@@ -66,6 +66,7 @@ Rules that apply to every field:
 | Draft | problems | array of Problem | Yes | Internal | Say what must change before building | Not stored (computed) | Empty when it passes validation |
 | Draft | provenance | object {source, provider, model, effort, template, description_sha256, at} | Yes | Internal | Record what wrote the draft | As long as the agent; copied into releases | How it was first written (`model`, `template` or `file`): which model wrote it, from which template, and a hash of the description (not its text) |
 | Draft | tries | integer, 0 to 3 | Yes | Internal | Show how many tries the model needed | Kept with the provenance | Model tries until it passed or gave up; 0 when no model wrote it |
+| Draft | proposal | Proposal | No | Internal | Show the improvement proposal a draft is | Kept with the proposal | Only in the answer to an improvement |
 | CheckRequest | folders | array of shared folder names | No | Internal | Check against these deployment folders | Not stored | Defaults to the blueprint's deploy folders |
 | CheckResult | passed | boolean | Yes | Public | Say whether it can be built | Not stored | True when no problem is an error |
 | CheckResult | problems | array of Problem | Yes | Internal | List errors and warnings with fixes | Not stored | Least-privilege warnings included |
@@ -125,6 +126,8 @@ Rules that apply to every field:
 | AgentSummary | active_version | string or null | No | Internal | Say which release agent=name uses | As long as the agent | Null for drafts and imports not yet evaluated |
 | AgentSummary | versions | array of semantic versions | Yes | Internal | List releases | As long as the agent | Newest first |
 | AgentSummary | deployments | array of Deployment | Yes | Internal | Show where it runs | As long as the agent | Its digital workers |
+| AgentSummary | watch_status | WatchStatus | No | Internal | Show whether its failures are watched | Not stored (computed) | From its failure monitoring and drift watch; the agent's detail adds its monitoring and newest 50 observations |
+| AgentSummary | proposals | array of Proposal | No | Internal | Show its improvement proposals | Kept with the proposals | In the agent's detail only: its newest 10, each with its comparison |
 | DeployRequest | version | string, semantic version | No | Internal | Choose the release | Kept with the deployment | Defaults to the active release |
 | DeployRequest | folders | array of shared folder names | No | Internal | Choose where it works | Kept with the deployment | None or empty: the release's deploy folders; refused when that names none too |
 | DeployRequest | start | boolean | No | Internal | Start it now | Kept with the deployment | Also starts it with the owner's agent |
@@ -155,6 +158,45 @@ Rules that apply to every field:
 | Watch | enabled | boolean | Yes | Internal | Pause and resume the watch | As long as the agent | A paused watch runs nothing |
 | ImprovementRequest | cases | array of eval case ids | No | Internal | Say what to improve | Kept with the proposal | Defaults to every failing case of the last evaluation |
 | ImprovementRequest | note | string, at most 2,000 characters | No | Confidential | Guide the proposal | Kept with the proposal | The owner's guidance to the model |
+| ImprovementRequest | observations | array of observation ids (O1...) | No | Internal | Improve on real failures | Kept with the observations | The failing cases their regression drafts come from join cases; each is marked with the proposal |
+| Proposal | id | string, pr-YYYYMMDD-HHMMSS | Yes | Internal | Name the proposal | agents/<name>/proposals/<id>.json, as long as the agent | When it was proposed |
+| Proposal | at | date-time | Yes | Internal | Say when it was proposed | As the proposal | UTC |
+| Proposal | by | string, a profile name | Yes | Personal | Say who asked for it | As the proposal | The owner's profile, or the agent that asked |
+| Proposal | basis | string | Yes | Internal | Say what it improves | As the proposal | release 1.2.0, or the draft |
+| Proposal | cases | array of eval case ids | Yes | Internal | Say which cases it improves | As the proposal | Named, from observations, or every failing case |
+| Proposal | regression | array of eval case ids | Yes | Internal | Name the regression cases it adds | As the proposal | `<case>-regression`, and `O<n>-regression` for an observed failed task the model wrote |
+| Proposal | observations | array of observation ids | No | Internal | Link it to the real failures it improves on | As the proposal | Each observation is marked with the proposal too |
+| Proposal | unwritten | array of eval case ids | No | Internal | Say which observed regression cases the owner still has to write | As the proposal | A failed task's text isn't kept, so the model may not write its case |
+| Proposal | diff | array of strings, a line each | Yes | Confidential | Show what it changes | As the proposal | Over the blueprint of its basis: instructions, skills, requirements and cases, never capabilities |
+| Proposal | instructions | array of strings, a line each | Yes | Confidential | Show its instructions next to the basis's | As the proposal | Line by line, marked + and - |
+| Proposal | note | string, at most 2,000 characters | No | Confidential | Keep the owner's guidance | As the proposal | Redacted for secrets before it is kept |
+| Proposal | build | string, SHA-256 | No | Internal | Say which evaluations are its | As the proposal | Its draft's build; a release of it waits for the owner's sign-off, and a declined one's isn't released |
+| Proposal | evaluation | object or null | No | Internal | Show how its evaluation is going | Not stored (computed) | Its build's newest full evaluation |
+| Proposal | comparison | ProposalComparison | Yes | Internal | Compare it with what runs | Not stored (computed) | Its evaluation next to the active release's |
+| Proposal | declined | object {at, by, note, restored} | No | Personal | Record that the owner declined it | As the proposal | Who declined it, when and why (the note redacted), and whether its draft went back to the one it replaced |
+| ProposalComparison | active | object {evaluation, build, version, state, gate, model, own, adversarial} | No | Internal | Show the active release's evaluation | Not stored (computed) | The newest finished full evaluation of its build, else the one it was released from; runs on the model it runs on |
+| ProposalComparison | proposal | object {evaluation, build, state, gate, model, own, adversarial} | No | Internal | Show the proposal's evaluation | Not stored (computed) | Its build's newest full evaluation, its runs on the same model |
+| ProposalComparison | cases | array of {case, active, proposal, change} | Yes | Internal | Show each case's change | Not stored (computed) | change is improved, regressed, same, added, removed or pending; counts only, never inputs or outputs |
+| ProposalComparison | verdict | string: better, worse, mixed, same, pending or no-active | Yes | Internal | Say whether it is better | Not stored (computed) | Worse whenever the release passed the gate and it didn't |
+| ProposalComparison | text | string | Yes | Internal | Say it in words | Not stored (computed) | Built from the fields above |
+| DeclineRequest | note | string, at most 2,000 characters | No | Confidential | Say why it is declined | Kept with the proposal, redacted, and in the agent's history | Optional |
+| MonitoringRequest | enabled | boolean | Yes | Internal | Turn failure monitoring on or off | As long as the agent | Off by default; turning it off keeps the observations |
+| MonitoringRequest | confirm | boolean | No | Internal | Accept the budget impact | Not stored | Without it, turning monitoring on only answers its estimate and changes nothing |
+| MonitoringRequest | estimate | object {model_calls, days, failed_tasks, drift_incidents, observations_a_week, runs_per_regression_case, drift_tasks_a_day, drift_tasks_per_case_a_day, tasks_per_day, text} | No | Internal | Accept exactly the budget impact the owner saw | Kept as the accepted estimate when it is still the one | Counts only; if it changed since it was shown, nothing turns on and the new one is answered |
+| Monitoring | enabled | boolean | Yes | Internal | Say whether failures are watched | As long as the agent | Whether failure monitoring is on |
+| Monitoring | confirm_needed | boolean | Yes | Internal | Ask the owner to accept the estimate | Not stored | True when turning it on waits for confirm |
+| Monitoring | estimate | object {model_calls, days, failed_tasks, drift_incidents, observations_a_week, runs_per_regression_case, drift_tasks_a_day, drift_tasks_per_case_a_day, tasks_per_day, text} | No | Internal | Show the budget impact before opting in | The accepted one is kept with the monitoring | Counts only: what it would have observed over 30 days, and what each regression case adds to evaluations; monitoring makes no model calls |
+| Monitoring | watch_status | WatchStatus | Yes | Internal | Show whether the agent is watched | Not stored (computed) | The agent's watch status once the change is made |
+| WatchStatus | state | string: unwatched, watching or attention | Yes | Internal | Show whether the agent is watched | Not stored (computed) | attention while a drift incident is open or an observation has no proposal |
+| WatchStatus | monitoring | boolean | Yes | Internal | Say whether failure monitoring is on | Not stored (computed) | From the agent's monitoring |
+| WatchStatus | drift | string: off, paused, on or incident | Yes | Internal | Show its drift watch | Not stored (computed) | From the agent's drift watch |
+| WatchStatus | open | integer | Yes | Internal | Count observations to act on | Not stored (computed) | Observations without an improvement proposed from them |
+| WatchStatus | observations | integer | Yes | Internal | Count observations | Not stored (computed) | All the agent keeps |
+| WatchStatus | last_observed | date-time | No | Internal | Show when a failure was last observed | Not stored (computed) | Absent before the first |
+| WatchStatus | text | string | Yes | Internal | Say it in words | Not stored (computed) | Built from the fields above |
+| Observation | id, kind, happened, observed, version, summary | strings | Yes | Internal | Record a real failure of a watched agent | agents/<name>/monitoring.json, the newest 500, as long as the agent | kind is failed-task or drift-incident; the summary is built from counts and ids, never prompt, output, error or incident text |
+| Observation | evidence | object {worker, task_id, run, attempts, checks, secs, model, incident, monitor, evaluation, own, adversarial, failed_cases, link} | Yes | Internal | Point to the failure's evidence | As the observation | References only: the worker's audit entry, the plan run, the ops incident and the evaluation |
+| Observation | regression | array of {id, from_case, requirement, expect, todo} | Yes | Internal | Draft a regression case | As the observation | Names the failing case and its expectation kinds, never their input or values; an improvement writes the case |
 | Publication | peers | array of peer names | Yes | Personal | Choose who sees the agent | Until the owner unpublishes | Peers on the owner's allowlist |
 | Publication | versions | array of semantic versions | Yes | Internal | Choose which releases they see | Until the owner unpublishes | Released versions only |
 | Catalog | entries | array of CatalogEntry | Yes | Internal | List agents published to me | Not stored (from connected peers) | Only what each publisher granted this profile |

@@ -20,7 +20,7 @@ use crate::factory::report::{EvalState, Evaluation};
 use crate::factory::routing::Route;
 use crate::factory::runner::{self, Judges, Request, Runner};
 use crate::factory::store::{Draft, FactoryStore, Lifecycle, Provenance, now};
-use crate::factory::{capabilities, draft, improve, templates};
+use crate::factory::{capabilities, draft, improve, observe, templates};
 use crate::llm::{Executor, ExecutorConfig, Provider, SdkExecutor};
 
 fn status(code: StatusCode, message: impl ToString) -> ApiError {
@@ -395,6 +395,22 @@ fn evaluation_brief(e: &Evaluation, running: bool) -> Value {
     })
 }
 
+/// How many observations an agent's page shows, newest first.
+const SHOWN_OBSERVATIONS: usize = 50;
+
+/// An agent's failure monitoring for the page: whether it is on, the estimate its owner
+/// accepted, and its newest observations.
+pub(super) fn monitoring_view(m: &observe::Monitoring) -> Value {
+    json!({
+        "enabled": m.enabled,
+        "since": m.since,
+        "by": m.by,
+        "accepted": m.accepted,
+        "total": m.observations.len(),
+        "observations": m.observations.iter().take(SHOWN_OBSERVATIONS).collect::<Vec<_>>(),
+    })
+}
+
 /// An agent as the contract lists it, with its draft's problems and its latest
 /// evaluations.
 fn agent_json(
@@ -445,6 +461,8 @@ fn agent_json(
                 .count()
         })
         .unwrap_or(0);
+    let monitoring = observe::monitoring(store, name).map_err(internal)?;
+    let watch_status = observe::status(state.as_ref(), &monitoring);
     Ok(json!({
         "name": name,
         "title": title,
@@ -490,6 +508,10 @@ fn agent_json(
             Some(w) => json!({ "when": w.when, "fail_after": w.fail_after, "enabled": w.enabled, "incident_open": w.incident.is_some(), "last": w.last }),
             None => Value::Null,
         },
+        // Whether its real failures are watched (failure monitoring, its drift watch), and
+        // what was observed of them: references and drafted regression cases, never text.
+        "watch_status": watch_status,
+        "monitoring": if all { monitoring_view(&monitoring) } else { Value::Null },
         "history": if all {
             state.as_ref().map(|st| st.history.iter().rev().take(30).cloned().collect::<Vec<_>>()).unwrap_or_default()
         } else {
@@ -981,6 +1003,10 @@ pub(super) struct ImprovementBody {
     pub provider: Option<Provider>,
     #[serde(default = "yes")]
     pub evaluate: bool,
+    /// Observations of the agent's real failures to improve on (see
+    /// [`crate::factory::observe`]): the cases their regression drafts come from join `cases`.
+    #[serde(default)]
+    pub observations: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -997,7 +1023,8 @@ fn improvement_refused(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// A proposal for the page: without the draft it replaced, with its evaluation's state.
+/// A proposal for the page: without the draft it replaced, with its evaluation's state and
+/// its comparison with the active release's evaluation.
 pub(super) fn proposal_view(store: &FactoryStore, name: &str, p: &improve::Proposal) -> Value {
     let mut value = json!(p);
     if let Some(object) = value.as_object_mut() {
@@ -1008,8 +1035,49 @@ pub(super) fn proposal_view(store: &FactoryStore, name: &str, p: &improve::Propo
                 .map(|e| evaluation_brief(&e, store.evaluation_running()))
                 .unwrap_or(Value::Null),
         );
+        object.insert("comparison".into(), json!(improve::compare(store, name, p)));
     }
     value
+}
+
+/// What declining a proposal says, as the contract has it.
+#[derive(Debug, Deserialize)]
+pub(super) struct DeclineBody {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// The owner declines a proposal: its draft goes back to what it replaced, and what runs
+/// stays as it was.
+pub(super) async fn decline_proposal(
+    State(s): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+    Json(body): Json<DeclineBody>,
+) -> Result<Json<Value>, ApiError> {
+    let by = owner(&s);
+    let store = FactoryStore::of(&s.profile_now());
+    let declined =
+        improve::decline(&store, &name, &id, &by, body.note.as_deref()).map_err(|e| {
+            match crate::factory::refusal_kind(&e) {
+                Some(crate::factory::RefusalKind::NotFound) => not_found(format!("{e:#}")),
+                Some(crate::factory::RefusalKind::Invalid) => bad_request(format!("{e:#}")),
+                Some(_) => conflict(format!("{e:#}")),
+                None => internal(format!("{e:#}")),
+            }
+        })?;
+    s.system(
+        "info",
+        format!(
+            "Improvement {id} of {name} declined: {}; what runs stays as it was",
+            if declined.declined.as_ref().is_some_and(|d| d.restored) {
+                "its draft went back to the one it replaced"
+            } else {
+                "the draft, changed since, stays"
+            }
+        ),
+    );
+    s.send(json!({ "type": "factory", "agent": name }));
+    Ok(Json(proposal_view(&store, &name, &declined)))
 }
 
 pub(super) async fn propose_improvement(
@@ -1020,8 +1088,14 @@ pub(super) async fn propose_improvement(
     let by = owner(&s);
     let profile = s.profile_now();
     let store = FactoryStore::of(&profile);
-    let material = improve::material(&profile, &name, &body.cases, body.note.as_deref())
-        .map_err(improvement_refused)?;
+    let material = improve::material(
+        &profile,
+        &name,
+        &body.cases,
+        body.note.as_deref(),
+        &body.observations,
+    )
+    .map_err(improvement_refused)?;
     let catalog = Catalog::of(&profile).map_err(internal)?.without(&name);
     let provider = match body.provider {
         Some(p) if catalog.providers.contains(&p) => p,
@@ -1058,6 +1132,7 @@ pub(super) async fn propose_improvement(
     let proposed = proposed.map_err(|e| internal(format!("{e:#}")))?;
     let proposal =
         improve::keep(&store, &material, &proposed, &by, &profile.skills()).map_err(internal)?;
+    observe::mark_proposed(&store, &name, &body.observations, &proposal.id).map_err(internal)?;
     s.system(
         "info",
         format!(

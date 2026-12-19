@@ -21778,6 +21778,28 @@ fn agents_from_peers_lists_what_peers_publish_and_what_you_share() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The Agent factory shows each agent's watch status, and failure monitoring's budget impact
+/// before it turns on (Cancel sends nothing). Its observed failures show their evidence (a
+/// drift run opens under Evaluations) and drafted regression cases, and ticked ones go with
+/// an improvement. A proposal shows its evaluation next to the active release's, case by
+/// case. Declining it keeps what runs and leaves its evaluation out of the release form, and
+/// sending it on only picks its evaluation in the release form: nothing is released, deployed
+/// or rolled back by itself. The cases (tests/factory.test.cjs --improve) run in node on a
+/// fake page.
+#[test]
+fn the_factory_shows_watch_status_observed_failures_and_proposals_to_decline_or_release() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(cases)
+        .arg("--improve")
+        .output()
+        .expect("node must be installed to run the agent factory's page tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The pasted link must be for this agent. The browser then exchanges it and stores the
 /// session only; a rejected link leaves an existing sign-in alone (tests/link.test.cjs).
 #[test]
@@ -29583,6 +29605,67 @@ async fn the_factory_api_answers_as_its_contract_says() {
         "/api/factory/agents/nope".into(),
         "/api/factory/agents/{name}",
         None,
+        404,
+    )
+    .await;
+    assert_eq!(shown["watch_status"]["state"], "unwatched");
+    assert_eq!(shown["monitoring"]["enabled"], false);
+
+    // Failure monitoring: its budget impact first, and it stays off until confirmed.
+    let monitoring = "/api/factory/agents/{name}/monitoring";
+    let asked = call(
+        "PUT",
+        "/api/factory/agents/ask/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({ "enabled": true })),
+        200,
+    )
+    .await;
+    assert_eq!(
+        (
+            asked["enabled"].clone(),
+            asked["confirm_needed"].clone(),
+            asked["estimate"]["model_calls"].clone()
+        ),
+        (false.into(), true.into(), 0.into())
+    );
+    assert!(!dir.join("factory/agents/ask/monitoring.json").exists());
+    let on = call(
+        "PUT",
+        "/api/factory/agents/ask/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({ "enabled": true, "confirm": true })),
+        200,
+    )
+    .await;
+    assert_eq!(
+        (on["enabled"].clone(), on["watch_status"]["state"].clone()),
+        (true.into(), "watching".into())
+    );
+    let shown_on = call(
+        "GET",
+        "/api/factory/agents/ask".into(),
+        "/api/factory/agents/{name}",
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(shown_on["monitoring"]["enabled"], true);
+    assert_eq!(shown_on["monitoring"]["accepted"]["model_calls"], 0);
+    let off = call(
+        "PUT",
+        "/api/factory/agents/ask/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({ "enabled": false })),
+        200,
+    )
+    .await;
+    assert_eq!(off["watch_status"]["state"], "unwatched");
+    call(
+        "PUT",
+        "/api/factory/agents/nope/monitoring".into(),
+        monitoring,
+        Some(serde_json::json!({ "enabled": true })),
         404,
     )
     .await;

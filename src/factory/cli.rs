@@ -873,7 +873,7 @@ async fn improve(
     bridge: Option<PathBuf>,
 ) -> Result<()> {
     let store = FactoryStore::of(profile);
-    let material = improve::material(profile, name, cases, note)?;
+    let material = improve::material(profile, name, cases, note, &[])?;
     let catalog = Catalog::of(profile)?.without(name);
     let provider = match using {
         Some(provider) if catalog.providers.contains(&provider) => provider,

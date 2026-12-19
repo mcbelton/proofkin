@@ -19,7 +19,7 @@ use crate::factory::deploy::{self, DeployAsk, Host};
 use crate::factory::lifecycle::{self, LifecycleRequest};
 use crate::factory::release::{self, Asked, Release};
 use crate::factory::store::{DeploymentRecord, DriftWatch, FactoryStore};
-use crate::factory::{RefusalKind, drift, metrics, refusal_kind};
+use crate::factory::{RefusalKind, drift, metrics, observe, refusal_kind};
 use crate::workers::Process;
 
 /// A factory refusal with the status code its contract gives it.
@@ -442,6 +442,77 @@ pub(super) async fn set_watch(
 /// How many days of a drift watch's runs its page shows (its SLO's window).
 const TREND_DAYS: u64 = 28;
 
+/// Turning an agent's failure monitoring on or off. Turning it on answers its estimated
+/// budget impact and changes nothing until it is sent again with `confirm` (and the
+/// `estimate` the owner was shown: if it changed since, the new one is answered again).
+#[derive(Debug, Deserialize)]
+pub(super) struct MonitoringBody {
+    enabled: bool,
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    estimate: Option<observe::BudgetImpact>,
+}
+
+pub(super) async fn set_monitoring(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<MonitoringBody>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let store = FactoryStore::of(&profile);
+    known(&store, &name)?;
+    let (set, status) = {
+        let (profile, name) = (profile.clone(), name.clone());
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut set = observe::set(
+                &profile,
+                &name,
+                body.enabled,
+                body.confirm,
+                body.estimate.as_ref(),
+                &profile.name,
+            )?;
+            if set.monitoring.enabled && body.confirm && !set.confirm_needed {
+                // Its first look goes back as far as its estimate did.
+                observe::scan(&profile, &name)?;
+                set.monitoring = observe::monitoring(&FactoryStore::of(&profile), &name)?;
+            }
+            let state = FactoryStore::of(&profile).state(&name)?;
+            let status = observe::status(state.as_ref(), &set.monitoring);
+            Ok((set, status))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(refused)?
+    };
+    if !set.confirm_needed {
+        s.system(
+            "info",
+            if set.monitoring.enabled {
+                format!(
+                    "Failure monitoring of {name} on: {} observation{} so far",
+                    set.monitoring.observations.len(),
+                    if set.monitoring.observations.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                )
+            } else {
+                format!("Failure monitoring of {name} off")
+            },
+        );
+        s.send(json!({ "type": "factory", "agent": name }));
+    }
+    Ok(Json(json!({
+        "enabled": set.monitoring.enabled,
+        "confirm_needed": set.confirm_needed,
+        "estimate": set.estimate,
+        "watch_status": status,
+    })))
+}
+
 /// A drift watch for the page: the watch, when it runs next, its last run, its trend (each
 /// run's pass rate over [`TREND_DAYS`] days) and its incidents.
 pub(super) fn watch_view(profile: &crate::profile::Profile, name: &str, w: &DriftWatch) -> Value {
@@ -497,6 +568,8 @@ pub(super) fn start(s: &AppState) {
     let changed: Arc<dyn Fn(&str) + Send + Sync> =
         Arc::new(move |name: &str| shared.send(json!({ "type": "factory", "agent": name })));
     crate::factory::signoff::spawn(FactoryStore::of(profile), s.agent.clone(), changed.clone());
+    // Reads records only: it needs no worker supervisor.
+    tokio::spawn(observe::drive(profile.clone(), changed.clone()));
     if let (Some(supervisor), Ok(key)) = (s.info.workers.clone(), profile.identity()) {
         let host = Arc::new(Host {
             owner: profile.clone(),

@@ -114,7 +114,20 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
       last: { at, outcome: "failed", version: "1.0.0", failed: ["E1"] },
       trend: [{ ts: Date.parse(at) / 1000, pass_rate: 0.8, ok: false }],
       incidents: [{ kind: "opened", ts: Date.parse(at) / 1000, text: "The gate failed" }] },
-    proposals: [{ id: "imp-1", at, basis: "1.0.0", evaluation: passed, diff: ["+ added", "- removed"], failures: [{ case: "E1", why: "Missing source" }] }],
+    proposals: [{ id: "imp-1", at, basis: "1.0.0", evaluation: passed, build: passed.build, observations: ["O1"], unwritten: ["O1-R1"],
+      diff: ["+ added", "- removed"], failures: [{ case: "E1", why: "Missing source" }],
+      comparison: { verdict: "better", text: "It passed more of its cases than 1.0.0 did.",
+        active: { evaluation: "ev-2", build: "fedcba987654", version: "1.0.0", state: "failed", gate: false, model: "copilot:gpt-5", own: { passed: 0, total: 1 }, adversarial: { passed: 1, total: 1 } },
+        proposal: { evaluation: "ev-1", build: passed.build, state: "passed", gate: true, model: "copilot:gpt-5", own: { passed: 1, total: 1 }, adversarial: { passed: 1, total: 1 } },
+        cases: [{ case: "E1", active: { passed: 0, total: 1 }, proposal: { passed: 1, total: 1 }, change: "improved" }] } }],
+    watch_status: { state: "attention", monitoring: false, drift: "incident", open: 1, observations: 2, last_observed: at, text: "Its drift watch has an incident open; 1 observed failure has no proposal" },
+    monitoring: { enabled: false, total: 2, observations: [
+      { id: "O2", kind: "drift-incident", happened: at, observed: at, version: "1.0.0", summary: "The drift run failed E1",
+        evidence: { evaluation: "ev-2", own: { passed: 0, total: 1 }, failed_cases: ["E1"], link: "/api/factory/evaluations/ev-2" },
+        regression: [{ id: "O2-R1", from_case: "E1", requirement: "R1", expect: ["contains"], todo: "Ask it from another angle" }] },
+      { id: "O1", kind: "failed-task", happened: at, observed: at, version: "1.0.0", summary: "A task failed its checks", proposal: "imp-1",
+        evidence: { worker: NAME, task_id: 7, attempts: 2, checks: { passed: 1, total: 2 }, secs: 40 },
+        regression: [{ id: "O1-R1", todo: "Write the input it failed on" }] }] },
     publication: { peers: ["reviewer"], versions: ["1.0.0"] },
   });
   sandbox.state.approvals = [{ title: `Release agent ${NAME} 1.1.0?`, text: "The evaluation passed." }];
@@ -129,6 +142,8 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
     [`GET ${AGENT}/metrics?since=7d`]: { agent: NAME, versions: [{ version: "1.0.0", tasks: 1, done: 1, failed: 0, refused: 0, attempts: 1, p50_secs: 1, p95_secs: 1 }] },
     [`GET ${AGENT}/releases/1.0.0`]: { manifest_sha256: "abcd", signer: "boss", signer_id: "test-key", previous: "0.9.0", diff: ["Changed instructions"] },
     [`POST /api/factory/drafts/${NAME}/check`]: { passed: false, grants: [{ folder: "reports", access: "read-only" }], problems: [problem] },
+    [`PUT ${AGENT}/monitoring`]: { enabled: false, confirm_needed: true, estimate: { model_calls: 0, days: 30, failed_tasks: 1, drift_incidents: 1, observations_a_week: 1,
+      runs_per_regression_case: 3, drift_tasks_a_day: 2, drift_tasks_per_case_a_day: 1, text: "It makes no model calls; 2 failures in 30 days." } },
   };
   open(agent, draft, answers);
   await F.loadFactory();
@@ -214,8 +229,10 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
     releases: ["#factory-rel-eval", "#factory-rel-version", "#factory-rel-note", "#factory-release-btn", ".factory-release-details summary"],
     deployments: ["#factory-dep-version", "#factory-dep-canary", "#factory-dep-start", "#factory-deploy-btn", "#factory-rb-version", "#factory-rb-reason", "#factory-rollback-btn", "#factory-bud-tasks", "#factory-budgets-clear", "#factory-budgets-btn"],
     metrics: ["#factory-met-since", "#factory-metrics .factory-matrix-wrap"],
-    drift: ["#factory-watch-when", "#factory-watch-fail", "#factory-watch-pause", "#factory-watch-btn"],
-    improve: ['input[name="fcfg-improve-cases"]', "#factory-improve-note", "#factory-improve-using", "#factory-improve-evaluate", "#factory-improve-btn", "#factory-proposals summary", ".factory-change"],
+    drift: ["#factory-watch-review", "#factory-monitoring-show", "#factory-watch-when", "#factory-watch-fail", "#factory-watch-pause", "#factory-watch-btn"],
+    improve: ["#fobs-O2", '[data-observation="O2"] .factory-release-details button', "#fobs-O1", '[data-observation="O1"] .factory-actions button',
+      'input[name="fcfg-improve-cases"]', "#factory-improve-note", "#factory-improve-using", "#factory-improve-evaluate", "#factory-improve-btn",
+      "#factory-proposals summary", ".factory-change", "[data-comparison] .factory-matrix-wrap", "#fprop-imp-1-decline", "#fprop-imp-1-release"],
     share: ['input[name="fcfg-share-peers"]', 'input[name="fcfg-share-versions"]', "#factory-unpublish-btn", "#factory-publish-btn"],
   };
   const tabs = Object.keys(fields);
@@ -299,6 +316,26 @@ module.exports = async function accessibility({ $, document, fire, ui, F, NAME, 
       focusIs(cancel);
       F.factoryState.agent.evaluations.shift();
       F.renderFactoryEvaluate();
+    }
+    if (tab === "drift") {
+      // Its budget impact first; Cancel and Turn on, then back where it was.
+      const show = $("#factory-monitoring-show");
+      await fire(show, "click");
+      focusIs($("#factory-monitoring-on"));
+      inOrder(panel, "#factory-monitoring-cancel", "#factory-monitoring-on", "#factory-watch-when");
+      audit(dialog);
+      await fire($("#factory-monitoring-cancel"), "click");
+      focusIs($("#factory-monitoring-show"));
+    }
+    if (tab === "improve") {
+      const decline = $("#fprop-imp-1-decline");
+      await fire(decline, "click");
+      focusIs($("#fprop-imp-1-note"));
+      inOrder(panel, "#fprop-imp-1-note", "#fprop-imp-1-cancel", "#fprop-imp-1-confirm");
+      assert.equal($("#fprop-imp-1-error").getAttribute("role"), "alert");
+      audit(dialog);
+      await fire($("#fprop-imp-1-cancel"), "click");
+      focusIs($("#fprop-imp-1-decline"));
     }
     selected.focus();
   }

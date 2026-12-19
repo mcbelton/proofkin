@@ -626,7 +626,9 @@ pub const MAX_NOTE: usize = 1000;
 /// Releases agent `name` of `store`'s owner (`owner`, whose identity is `key`) as `asked`
 /// says: from an evaluation that passed the gate for exactly its build. It is signed and
 /// kept, and waits for its sign-offs; with no approver and no capability increase it is
-/// released, and active, at once. Refusals say why ([`crate::factory::Refusal`]).
+/// released, and active, at once (an improvement proposal's build always waits for the
+/// owner's sign-off, and a declined one's isn't released: see
+/// [`crate::factory::improve`]). Refusals say why ([`crate::factory::Refusal`]).
 pub fn request(
     store: &FactoryStore,
     owner: &str,
@@ -706,6 +708,22 @@ pub fn request(
             })
             .zip(o.versions.iter().find(|v| v.build == evaluation.build))
     });
+    // An improvement proposal's build waits for the owner's own signed sign-off, whoever
+    // else approves it: nothing promotes a proposal by itself. A declined one isn't
+    // released.
+    let proposals = if import.is_some() {
+        Vec::new()
+    } else {
+        crate::factory::improve::of_build(store, name, &evaluation.build)?
+    };
+    if !proposals.is_empty() && proposals.iter().all(|p| p.declined.is_some()) {
+        let ids: Vec<&str> = proposals.iter().map(|p| p.id.as_str()).collect();
+        return Err(conflict(format!(
+            "build {} of {name} is improvement {}, which the owner declined: propose again, or change the draft",
+            &evaluation.build[..12.min(evaluation.build.len())],
+            ids.join(", ")
+        )));
+    }
     let asked_version = match &import {
         Some((from, v)) => {
             if asked.version.as_deref().is_some_and(|a| a != v.version) {
@@ -825,7 +843,11 @@ pub fn request(
         approvers: if import.is_some() {
             Vec::new()
         } else {
-            blueprint.approvers.clone()
+            let mut approvers = blueprint.approvers.clone();
+            if !proposals.is_empty() && !approvers.iter().any(|a| a == OWNER) {
+                approvers.push(OWNER.into());
+            }
+            approvers
         },
         origin: Origin {
             draft: store.draft(name)?.map(|d| d.provenance),
