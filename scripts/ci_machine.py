@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Watches the machine a CI job runs on, and reports what it saw (#3190).
+
+The `test` job's runner froze or shut down in the evidence step about one run in ten from
+12-17: with no log at all, or "The runner has received a shutdown signal" while the test
+binaries built. A runner that runs out of disk or memory can't write its log, so this records
+the machine as the job goes:
+
+  watch --log FILE    appends a sample to FILE every 10 s, a JSON object a line: available
+                      memory, swap used, free disk, processes and threads, load, and the
+                      biggest processes. Every minute it also posts the latest sample as the
+                      commit status `ci / machine` (always success, so it holds nothing), so
+                      a run whose runner dies still leaves its last sample on the commit:
+                      `gh api repos/OWNER/REPO/commits/SHA/statuses`.
+  report --log FILE   prints the least memory and disk the job left, when, the biggest
+                      processes then, and the last samples.
+
+The status needs GITHUB_TOKEN with `statuses: write`, GITHUB_REPOSITORY and
+MACHINE_STATUS_SHA; without them it isn't posted. Linux only (/proc); the standard library only.
+"""
+
+import argparse
+import json
+import os
+import signal
+import time
+import urllib.request
+
+GIB = 1024**3
+CONTEXT = "ci / machine"
+
+
+def meminfo():
+    """/proc/meminfo's fields, in bytes."""
+    values = {}
+    with open("/proc/meminfo", encoding="ascii") as f:
+        for line in f:
+            key, _, rest = line.partition(":")
+            fields = rest.split()
+            if fields and fields[0].isdigit():
+                values[key] = int(fields[0]) * 1024
+    return values
+
+
+def free_bytes(path):
+    """Bytes free to an unprivileged user on `path`'s file system, or None."""
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    return st.f_bavail * st.f_frsize
+
+
+def processes(top=3):
+    """(processes, threads, the `top` biggest as [name, rss bytes, pid])."""
+    count = threads = 0
+    sizes = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/status", encoding="utf-8", errors="replace") as f:
+                status = f.read()
+        except OSError:
+            continue
+        count += 1
+        name, rss = "?", 0
+        for line in status.splitlines():
+            key, _, value = line.partition(":")
+            value = value.strip()
+            if key == "Name":
+                name = value or "?"
+            elif key == "VmRSS" and value:
+                rss = int(value.split()[0]) * 1024
+            elif key == "Threads" and value.isdigit():
+                threads += int(value)
+        sizes.append((rss, name, int(entry)))
+    sizes.sort(reverse=True)
+    return count, threads, [[name, rss, pid] for rss, name, pid in sizes[:top]]
+
+
+def sample(workspace):
+    mem = meminfo()
+    count, threads, top = processes()
+    return {
+        "t": time.strftime("%H:%M:%S", time.gmtime()),
+        "mem_total": mem.get("MemTotal", 0),
+        "mem_available": mem.get("MemAvailable", 0),
+        "swap_total": mem.get("SwapTotal", 0),
+        "swap_used": mem.get("SwapTotal", 0) - mem.get("SwapFree", 0),
+        "disk_free": free_bytes("/"),
+        "work_free": free_bytes(workspace),
+        "procs": count,
+        "threads": threads,
+        "load": round(os.getloadavg()[0], 1),
+        "top": top,
+    }
+
+
+def gib(n):
+    return "?" if n is None else f"{n / GIB:.1f}G"
+
+
+def line(s):
+    """A sample in one line of at most 140 characters, a commit status's limit."""
+    top = ", ".join(f"{name} {gib(rss)}" for name, rss, _ in s["top"][:2])
+    text = (
+        f"{s['t']} mem {gib(s['mem_available'])} free, swap {gib(s['swap_used'])}, "
+        f"disk {gib(s['disk_free'])} free, {s['procs']} procs; {top}"
+    )
+    return text[:140]
+
+
+def post_status(description):
+    """Posts `description` as the `ci / machine` status: None, or why it failed."""
+    token = os.environ.get("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    sha = os.environ.get("MACHINE_STATUS_SHA")
+    if not (token and repo and sha):
+        return None
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    run = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+    body = {
+        "state": "success",
+        "context": CONTEXT,
+        "description": description,
+        "target_url": f"{server}/{repo}/actions/runs/{run}/attempts/{attempt}",
+    }
+    request = urllib.request.Request(
+        f"{api}/repos/{repo}/statuses/{sha}",
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "proofkin-ci-machine",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10):
+            return None
+    except Exception as error:  # noqa: BLE001 - a status is only a breadcrumb
+        return str(error)
+
+
+def watch(args):
+    stopping = []
+    signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
+    workspace = os.environ.get("GITHUB_WORKSPACE", os.getcwd())
+    deadline = time.monotonic() + args.max_minutes * 60
+    posted = None
+    told = False
+    while not stopping and time.monotonic() < deadline:
+        s = sample(workspace)
+        with open(args.log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(s) + "\n")
+        if posted is None or time.monotonic() - posted >= args.status_every:
+            posted = time.monotonic()
+            error = post_status(line(s))
+            if error and not told:
+                told = True
+                with open(args.log, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"status_error": error[:300]}) + "\n")
+        time.sleep(args.interval)
+
+
+def report(args):
+    samples = []
+    try:
+        with open(args.log, encoding="utf-8") as f:
+            for raw in f:
+                try:
+                    item = json.loads(raw)
+                except ValueError:
+                    continue
+                if "mem_available" in item:
+                    samples.append(item)
+                elif "status_error" in item:
+                    print(f"Posting the `{CONTEXT}` status failed: {item['status_error']}")
+    except OSError:
+        print(f"No machine samples: {args.log} isn't there.")
+        return
+    if not samples:
+        print("No machine samples.")
+        return
+    first, last = samples[0], samples[-1]
+    memory = min(samples, key=lambda s: s["mem_available"])
+    swap = max(samples, key=lambda s: s["swap_used"])
+    known = [s for s in samples if s["disk_free"] is not None]
+    busiest = max(samples, key=lambda s: s["procs"])
+    biggest = ", ".join(f"{name} {gib(rss)}" for name, rss, _ in memory["top"])
+    print(f"Machine, {len(samples)} samples from {first['t']} to {last['t']} UTC:")
+    print(
+        f"- memory: least available {gib(memory['mem_available'])} of "
+        f"{gib(memory['mem_total'])} at {memory['t']}; biggest then: {biggest}"
+    )
+    print(f"- swap: most used {gib(swap['swap_used'])} of {gib(swap['swap_total'])} at {swap['t']}")
+    if known:
+        disk = min(known, key=lambda s: s["disk_free"])
+        work = [s for s in known if s.get("work_free") is not None]
+        least_work = min(work, key=lambda s: s["work_free"]) if work else None
+        text = f"- disk: least free {gib(disk['disk_free'])} on / at {disk['t']}"
+        text += f" (at the start {gib(first['disk_free'])})"
+        if least_work and least_work["work_free"] != disk["disk_free"]:
+            text += f"; on the workspace {gib(least_work['work_free'])} at {least_work['t']}"
+        print(text)
+    print(
+        f"- processes: at most {busiest['procs']} with {busiest['threads']} threads at "
+        f"{busiest['t']}; load at most {max(s['load'] for s in samples)}"
+    )
+    print("Last samples:")
+    for s in samples[-6:]:
+        print(f"  {line(s)}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    watching = commands.add_parser("watch", help="sample the machine until stopped")
+    watching.add_argument("--log", required=True)
+    watching.add_argument("--interval", type=float, default=10)
+    watching.add_argument("--status-every", type=float, default=60)
+    watching.add_argument("--max-minutes", type=float, default=90)
+    reporting = commands.add_parser("report", help="print what a watch recorded")
+    reporting.add_argument("--log", required=True)
+    args = parser.parse_args()
+    if args.command == "watch":
+        watch(args)
+    else:
+        report(args)
+
+
+if __name__ == "__main__":
+    main()

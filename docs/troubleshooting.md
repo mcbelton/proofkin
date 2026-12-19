@@ -876,6 +876,20 @@ each job does to stay short (issue #1120):
   wait 10 ms per second they report (`PROOFKIN_TEST_PUSH_RETRY_MS_PER_S`), not 5, 15 and
   45 s (40 s for a call), and the test of a worker run by
   hand gives it a 500 ms input-closed grace (`PROOFKIN_TEST_INPUT_CLOSED_GRACE_MS`), not 30 s.
+- **A machine with room, watched** (#3190). The `test` job's runner froze or shut down in
+  the evidence step about one run in ten from 12-17: no log at all, or "The runner has
+  received a shutdown signal" while the 42 test binaries built. A runner that runs out of
+  disk or memory can't write its log. So the job first removes the runner's toolchains it
+  doesn't use (Android, .NET, GHC, CodeQL: about 25 GB), in the background. When memory and
+  swap run low, [earlyoom](https://github.com/rfjakob/earlyoom) ends the biggest build or
+  test process, and the runner's own processes are the last any of them ends, so the run
+  fails with a log instead. `scripts/ci_machine.py` samples the machine every 10 s: available
+  memory, swap, free disk, processes and the biggest of them. The **Machine report** step
+  prints the least memory and disk the job left and any process ended for memory, and puts
+  `machine.md` and `machine.log` in the `evidence-report` artifact. Every minute the script
+  also posts its latest sample as the commit status `ci / machine` (always successful, so it
+  holds nothing), so a run that still loses its runner leaves its last sample on the commit:
+  `gh api repos/mcbelton/proofkin/commits/<sha>/statuses`.
 - **The image only when it can change.** The `image` job builds and smoke-tests the container
   on `main` and on pull requests that change the `Dockerfile`, `.dockerignore`, `deploy/`,
   `scripts/image-smoke.sh`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/`, `vendor/` or
