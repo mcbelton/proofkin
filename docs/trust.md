@@ -203,6 +203,16 @@ section is the source.
   ([how a handler runs](inbox.md#how-a-handler-runs), [policies](inbox.md#policies)), and
   approving asks the owner unless they opt a repository in
   ([approvals](inbox.md#approvals)).
+- **Lead's Factory suggestions need your confirmation**
+  ([#3047](https://github.com/mcbelton/proofkin/issues/3047),
+  [#3046](https://github.com/mcbelton/proofkin/issues/3046)). When you ask a lead session to
+  **Suggest an agent for this work**, it recommends a Factory agent by the factory's reuse
+  rules, lists the candidates to choose from, or offers a draft prefilled from your goal. It
+  creates no draft and assigns no work until you confirm, dismissing changes nothing else, and
+  it never grants access, releases or deploys by itself. Only releases this owner's agent
+  evaluated and the owner authorized can be used
+  ([the Lead page](develop-sessions.md#factory-agents-a-lead-recommends),
+  [from Lead](agent-factory.md#from-lead)).
 - **Suggest next** ([#2812](https://github.com/mcbelton/proofkin/issues/2812)). The button in
   Settings › GitHub › tracker › Board items, and `POST /api/tracker/suggest`, ask the profile's
   model which Ready items to plan next, and where.

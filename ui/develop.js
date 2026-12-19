@@ -823,6 +823,7 @@ function renderDevelop() {
   renderDevelopTurn();
   renderDevelopUsage();
   renderDevelopFeed();
+  if (typeof renderDevelopFactory === "function") renderDevelopFactory();
   if (typeof updateComposer === "function") updateComposer();
 }
 
@@ -1458,7 +1459,9 @@ function renderDevelopFeed() {
   }
   const nearEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
   const keys = developKeys(messages);
-  const wanted = new Set(keys);
+  // The Factory's suggestion for the session's work (ui/develop-factory.js, #3047), among them.
+  const factory = typeof developFactoryKey === "function" ? developFactoryKey(session) : null;
+  const wanted = new Set(factory ? [...keys, factory] : keys);
   for (const child of [...feed.children]) {
     const key = child.getAttribute("data-key");
     if (!key || !wanted.has(key)) {
@@ -1487,6 +1490,7 @@ function renderDevelopFeed() {
       added = true;
     }
   });
+  if (factory && developFactoryFeed(feed, session, keys)) added = true;
   if (added && nearEnd) feed.scrollTop = feed.scrollHeight;
 }
 
@@ -2701,4 +2705,5 @@ function initDevelop() {
     radio.addEventListener("change", () => (radio.checked ? developSetMode(radio.value) : null));
   }
   $("#plan-editor-page").addEventListener("close", developEditorClosed);
+  if (typeof initDevelopFactory === "function") initDevelopFactory();
 }

@@ -28,6 +28,8 @@
 //! workers' audits. [`manage`] is the command line for all of it. Its owner may have its
 //! real failures [`observe`]d, each with a drafted regression case to [`improve`] it from.
 //! Before a new draft, [`reuse`] finds the agents already here that fit the owner's goal.
+//! Lead sessions ask [`matching`] which agent fits work the owner describes, by
+//! [`reuse`]'s rules (#3046), or what a new one would be.
 
 use std::fmt;
 
@@ -46,6 +48,7 @@ pub mod improve;
 pub mod judge;
 pub mod lifecycle;
 pub mod manage;
+pub mod matching;
 pub mod memory;
 pub mod metrics;
 pub mod observe;
