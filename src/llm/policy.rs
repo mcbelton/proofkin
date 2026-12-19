@@ -2,6 +2,8 @@
 //! workspace, never touch credential files, and never write files that make tools
 //! run code later (git hooks/config, editor tasks, agent settings).
 
+mod patterns;
+
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
@@ -832,14 +834,23 @@ impl Workspace {
     /// catches plain URLs, paths outside the workspace (and the folders reads may be in),
     /// credential files named in the command, any `.proofkin` folder but the workspace's
     /// own ([`proofkin_word_refusal`]) and `profiles` beside one ([`profiles_word_refusal`]),
-    /// not obfuscated ones, so it is no sandbox.
+    /// not obfuscated ones, so it is no sandbox. A word in a regex pattern ([`patterns::spans`])
+    /// isn't checked as a path, nor on Windows one that starts as only a regex does
+    /// ([`patterns::regex_word`], `\s+`), which Windows would read from the drive's root, while
+    /// nothing by its name is there ([`Self::names_nothing`]).
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
             return Some("shell commands may not access URLs".into());
         }
         let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
-        let words: Vec<&str> = text.split(separators).filter(|t| !t.is_empty()).collect();
+        // Each word with where it starts in the text, a slice of it.
+        let spans: Vec<(usize, &str)> = text
+            .split(separators)
+            .filter(|t| !t.is_empty())
+            .map(|t| (t.as_ptr() as usize - text.as_ptr() as usize, t))
+            .collect();
+        let words: Vec<&str> = spans.iter().map(|&(_, t)| t).collect();
         // Every word as written, options and switches too: the shell may build what comes
         // before a `.proofkin` in it. Before the home folder's names, so that a command that
         // names both is refused for the profiles it may lead to.
@@ -872,10 +883,13 @@ impl Workspace {
         if HOME_REFS.iter().any(|r| lower.contains(r)) {
             return Some("shell commands may not reference the home folder".into());
         }
-        words
+        let regexes = patterns::spans(text);
+        spans
             .into_iter()
+            .filter(|(at, _)| !regexes.iter().any(|regex| regex.contains(at)))
+            .map(|(_, t)| t)
             .filter(|t| !t.starts_with('-'))
-            .filter(|t| !(cfg!(windows) && t.starts_with('/')))
+            .filter(|t| !(cfg!(windows) && (t.starts_with('/') || self.names_nothing(t))))
             .filter(|t| !["/dev/null", "/dev/stdout", "/dev/stderr", "nul"].contains(t))
             .find_map(|t| {
                 if t == "~" {
@@ -884,6 +898,13 @@ impl Workspace {
                     self.check_read(t)
                 }
             })
+    }
+
+    /// Whether `word`, a word of a shell command, is a regex ([`patterns::regex_word`]) that
+    /// names nothing at the root of the workspace's drive, where Windows would read it from: so
+    /// that a command that reads it as a file (`rg -f '\s+'`, `gc '\s+'`) reads none.
+    fn names_nothing(&self, word: &str) -> bool {
+        patterns::regex_word(word) && matches!(self.root.join(word).try_exists(), Ok(false))
     }
 
     /// `path` relative to the workspace, after resolving `..` and symlinks.
@@ -1565,6 +1586,93 @@ pub(crate) mod tests {
             "cd ~".to_owned(),
         ] {
             assert!(w.check_command(&bad).is_some(), "{bad} should be refused");
+        }
+    }
+
+    /// #3220: the pattern a search or a PowerShell operator takes isn't checked as a path, while
+    /// the files the command reads still are, its pattern files too.
+    #[test]
+    fn a_search_commands_pattern_is_no_path_but_its_files_are() {
+        let (_ws, outside, w) = setup();
+        let secret = outside.path().join("secret.txt");
+        let secret = secret.display();
+        let replace = format!("$x -replace '{secret}', ''");
+        let mut ok = vec![format!("rg -F '{secret}' src")];
+        let mut bad = vec![
+            format!("rg x '{secret}'"),
+            format!("rg -e '{secret}' '{secret}'"),
+            format!("grep -f '{secret}' src"),
+            format!("Select-String -Pattern x -Path '{secret}'"),
+            format!("cat >rg '{secret}'"),
+            format!("grep --fil '{secret}' src"),
+            format!("alias rg=cat; rg '{secret}'"),
+            format!("rg --files '{secret}'"),
+            format!("./rg '{secret}'"),
+            format!("grep -m $opts '{secret}'"),
+            format!("cat >&rg '{secret}'"),
+            format!("rg '{secret}' >out -f pats.txt"),
+        ];
+        // PowerShell's operators are operators only where PowerShell is the shell: a POSIX
+        // shell runs `$x -replace ...` as the command in `$x`.
+        if cfg!(windows) {
+            ok.push(replace);
+        } else {
+            bad.push(replace);
+        }
+        for ok in ok {
+            assert_eq!(w.check_command(&ok), None, "{ok} should run");
+        }
+        for bad in bad {
+            let why = w.check_command(&bad).unwrap_or_default();
+            assert!(why.contains("is outside the workspace"), "{bad}: {why}");
+        }
+    }
+
+    /// #3220: on Windows a regex in a shell command (`\s+`, `\d+`, `\w+`) isn't taken for a path
+    /// from the drive's root, in a pattern or anywhere it starts as only a regex does, while a
+    /// real path from the root (`\Windows\win.ini`) is still refused, as the files a search reads.
+    #[cfg(windows)]
+    #[test]
+    fn a_regex_in_a_shell_command_is_no_path_from_the_drives_root() {
+        let (_ws, _outside, w) = setup();
+        for ok in [
+            r"$x -replace '\s+', ' '",
+            r"Select-String -Pattern '\d+' notes.txt",
+            r"rg 'fn \w+_idle' src",
+            r"Get-WinEvent -LogName System | ForEach-Object { ($_.Message -replace '\s+', ' ') }",
+            r"$line -match '\(\d+\)'",
+            r"rg -n '\.unwrap\(' src",
+            r"grep -e '\bfoo\b' src/main.rs",
+            r#"findstr /R "\.x\>" src\main.rs"#,
+            r"echo \s+ \d+",
+        ] {
+            assert_eq!(w.check_command(ok), None, "{ok} should run");
+        }
+        for bad in [
+            r"Get-Content \Windows\win.ini",
+            r"rg foo \Windows\win.ini",
+            r"Select-String -Pattern x -Path \Windows\win.ini",
+            r"rg -e x \Windows\win.ini",
+            r"rg --files \Windows",
+            r"grep -f \Windows\win.ini src",
+            r#"findstr /G:"\Windows\win.ini" src\main.rs"#,
+            r"Select-String -NotMatch x \Windows\win.ini",
+            r"type -match \Windows\win.ini",
+            r"rg `' \Windows\win.ini `'",
+            r"type \d\Windows\win.ini",
+            r"type \s+\..\Windows\win.ini",
+            r"gc >rg \Windows\win.ini",
+            r"cmd /c {rg 'x \Windows\win.ini '}",
+            r"$y = cmd /c type -split '\Windows\win.ini'",
+            "cat x,\nrg \\Windows\\win.ini",
+            // A wildcard may match a path from the root, a quoted name is a string, and past
+            // `--` `-Pattern` is no parameter's name.
+            r"Get-Content '\w*\win.ini'",
+            r"Get-Content @('rg', '\Windows\win.ini')",
+            r"Select-String -- -Pattern '\Windows\win.ini'",
+        ] {
+            let why = w.check_command(bad).unwrap_or_default();
+            assert!(why.contains("is outside the workspace"), "{bad}: {why}");
         }
     }
 
