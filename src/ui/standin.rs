@@ -17,11 +17,13 @@ use std::path::PathBuf;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 
-use super::{ApiError, AppState, bad_request, internal};
+use super::standin_versions::{self, Asked};
+use super::{ApiError, AppState, bad_request, internal, versioned};
 use crate::plan::timeout_text;
 use crate::profile::Profile;
 use crate::settings_history::Origin;
@@ -1164,7 +1166,7 @@ fn with_writing(value: &mut Value) {
 /// asked the owner about it (see [`drafting`]), those still open (`questions`, each with
 /// `question` and `from`) and those answered (`kept_answers`, each with its `answer`), for the
 /// dialog to refill.
-fn entry_of(entry: &Entry, now: u64) -> Value {
+pub(super) fn entry_of(entry: &Entry, now: u64) -> Value {
     let mut value = json!(entry);
     let (kept, open): (Vec<_>, Vec<_>) = entry
         .asked_owner
@@ -1222,7 +1224,7 @@ fn entry_of(entry: &Entry, now: u64) -> Value {
 
 /// The questions in `profile`'s log whose suggested reaction waits for the owner at `now`
 /// (see [`log::suggested`]), oldest first.
-fn suggested_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
+pub(super) fn suggested_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let suggested = log::suggested(profile, now, standin.retention_secs())
         .map_err(|e| internal(format!("{e:#}")))?;
@@ -1232,7 +1234,7 @@ fn suggested_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
 /// The questions waiting in `profile`'s queue at `now`, oldest first (see [`log::queue`]),
 /// each with why the stand-in's model gives it no draft (`no_draft`, see [`drafting::never`]),
 /// or null.
-fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
+pub(super) fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
     let queue = log::queue(profile, now).map_err(|e| internal(format!("{e:#}")))?;
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     Ok(queue
@@ -1248,14 +1250,15 @@ fn queue_of(profile: &Profile, now: u64) -> Result<Vec<Value>, ApiError> {
 /// The questions waiting for the owner, as `proofkin standin queue` lists them: the taken
 /// messages not marked done, for at most [`log::QUEUE_DAYS`] days, oldest first; and the
 /// reactions the stand-in suggested for questions that mention the owner, which wait until
-/// the owner dismisses them (`reactions`).
-pub(super) async fn queue_list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// the owner dismisses them (`reactions`). A collection with its version (see
+/// [`standin_versions`]): with `?since=` a version, what changed since.
+pub(super) async fn queue_list(
+    State(s): State<AppState>,
+    Query(since): Query<versioned::Since>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let profile = s.profile_now();
-    let now = crate::runs::unix_now();
-    Ok(Json(json!({
-        "queue": queue_of(&profile, now)?,
-        "reactions": suggested_of(&profile, now)?,
-    })))
+    standin_versions::queue(&s, &profile, since.version()?, &headers)
 }
 
 /// Dismisses the reaction the stand-in suggested for the question `id`, as `proofkin standin
@@ -1747,23 +1750,25 @@ pub(super) async fn log_mark(
     Ok(Json(json!({ "marked": entry_of(&entry, now) })))
 }
 
-/// The stand-in's log, as `proofkin standin log` gives it but newest first: with `?since=`
-/// (a number and a unit, like `2d`), only the questions asked within that time. Answers the
-/// retention period and how long a taken message may wait too.
+/// The stand-in's log, as `proofkin standin log` gives it but newest first, a collection with
+/// its version (see [`standin_versions`]): with `?since=` a version, what changed since; with
+/// `?since=` a time (a number and a unit, like `2d`), only the questions asked within that
+/// time. Answers the retention period and how long a taken message may wait too.
 pub(super) async fn log_list(
     State(s): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    let since = match query.get("since").map(|text| text.trim()) {
-        Some(text) if !text.is_empty() => {
-            Some(log::parse_since(text).map_err(|e| refused("since", e))?)
-        }
-        _ => None,
-    };
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let profile = s.profile_now();
+    let since = match standin_versions::asked(query.get("since"))? {
+        Asked::Version(version) => {
+            return standin_versions::log(&s, &profile, version, &headers);
+        }
+        Asked::Within(secs) => secs,
+    };
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let now = crate::runs::unix_now();
-    let mut entries = log::entries(&profile, now, standin.retention_secs(), since)
+    let mut entries = log::entries(&profile, now, standin.retention_secs(), Some(since))
         .map_err(|e| internal(format!("{e:#}")))?;
     entries.reverse();
     let shown: Vec<Value> = entries.iter().map(|entry| entry_of(entry, now)).collect();
@@ -1775,34 +1780,40 @@ pub(super) async fn log_list(
             "shown": standin.describe_retention(),
         },
         "queue_days": log::QUEUE_DAYS,
-    })))
+    }))
+    .into_response())
 }
 
 /// The digest of the owner's time away, as `proofkin standin digest` gives it (see
-/// [`digest::View`]): with `?since=` (a number and a unit, like `7d`), of that time. Answers
-/// whether the daily digest is on and where digests go too: the profile's sign-off notices,
-/// or null for the web UI only.
+/// [`digest::View`]), a collection of one item with its version (see [`standin_versions`]):
+/// with `?since=` a version, whether it changed since; with `?since=` a time (a number and a
+/// unit, like `7d`), of that time. Answers whether the daily digest is on and where digests go
+/// too: the profile's sign-off notices, or null for the web UI only.
 pub(super) async fn digest_view(
     State(s): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    let since = match query.get("since").map(|text| text.trim()) {
-        Some(text) if !text.is_empty() => {
-            Some(log::parse_since(text).map_err(|e| refused("since", e))?)
-        }
-        _ => None,
-    };
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let profile = s.profile_now();
+    match standin_versions::asked(query.get("since"))? {
+        Asked::Version(version) => standin_versions::digest(&s, &profile, version, &headers),
+        Asked::Within(secs) => Ok(Json(digest_of(&profile, Some(secs))?).into_response()),
+    }
+}
+
+/// The digest of `profile`'s stand-in now, as [`digest_view`] answers it: of the last `since`
+/// seconds, if given; else of the owner's time away.
+pub(super) fn digest_of(profile: &Profile, since: Option<u64>) -> Result<Value, ApiError> {
     let standin = StandIn::load(&profile.standin_path()).map_err(|e| internal(format!("{e:#}")))?;
     let now = chrono::Local::now().timestamp();
-    let view = digest::View::of(&profile, now, since, &chrono::Local)
+    let view = digest::View::of(profile, now, since, &chrono::Local)
         .map_err(|e| internal(format!("{e:#}")))?;
     let mut answer = view.to_json();
     answer["daily"] = json!(standin.digest_daily);
-    answer["notices"] = crate::workiq::notice::Setting::of(&profile).to_json();
-    let owner = owner_name(&profile);
+    answer["notices"] = crate::workiq::notice::Setting::of(profile).to_json();
+    let owner = owner_name(profile);
     answer["shown"] = json!(view.describe(&owner, &profile.name, &chrono::Local));
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 #[cfg(test)]

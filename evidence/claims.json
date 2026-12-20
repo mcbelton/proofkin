@@ -2970,9 +2970,9 @@
     {
       "id": "UI-10",
       "area": "web ui",
-      "claim": "A page's live streams (/api/events, and the private chat's /api/private-chat/events) go on past what a page too slow to keep up missed, and end once their channel closes rather than waiting on it again (issue #855): /api/events leaves out what the page missed and sends the rest; the private chat's sends a refresh event, so the page reads the history again, then the rest.",
+      "claim": "A page's live streams (/api/events, and the private chat's /api/private-chat/events) tell a page too slow to keep up that it missed something, and end once their channel closes rather than waiting on it again (issue #855): /api/events ends at once with its reopen event, so the page opens it again and reloads what it shows (issue #3181); the private chat's sends a refresh event, so the page reads the history again, then the rest.",
       "tests": [
-        "lib::ui::live::the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes",
+        "lib::ui::live::the_live_stream_tells_a_slow_page_to_reopen_and_ends_when_its_channel_closes",
         "lib::ui::chat::the_chat_stream_tells_a_slow_page_to_catch_up_and_ends_when_its_channel_closes"
       ]
     },
@@ -3016,7 +3016,7 @@
         "ui::each_live_stream_sends_its_opening_within_a_second_with_no_event_sent",
         "ui::a_signed_out_sessions_stream_sends_nothing",
         "lib::ui::sessions::a_stream_whose_session_has_ended_sends_nothing_not_even_its_opening",
-        "lib::ui::live::the_live_stream_skips_what_a_slow_page_missed_and_ends_when_its_channel_closes",
+        "lib::ui::live::the_live_stream_tells_a_slow_page_to_reopen_and_ends_when_its_channel_closes",
         "connect::mcp_clients_follow_a_task_with_progress_notifications",
         "connect::other_agents_hand_work_to_peers_over_mcp_and_a2a"
       ]

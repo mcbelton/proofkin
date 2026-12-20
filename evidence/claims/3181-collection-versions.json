@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "COLLECTION-VERSIONS-3181",
+      "area": "web UI",
+      "claim": "A collection the page keeps in step by its changes has a version that moves by one on each recorded change, starting where its last start left off, or at the time if that is later, so it grows across restarts; each change makes one /api/events event of type collection naming the collection, its new version and each changed item's ID and kind (added, changed, removed), or truncated when it can't list them (issue #3181).",
+      "tests": [
+        "lib::ui::versioned::each_recorded_change_moves_the_version_and_sends_one_event_naming_its_items"
+      ]
+    },
+    {
+      "id": "COLLECTION-SINCE-3181",
+      "area": "web UI",
+      "claim": "A collection's ?since=<version> answer lists only the items added, changed and removed since that version, each item's changes netted (added then changed is added, removed then made again is changed, made and removed again is in no list); a since older than the bounded record, from before a restart or a replace, or ahead of the version gets the whole collection with full: true; a since that isn't a whole number is refused with 400 (issue #3181).",
+      "tests": [
+        "lib::ui::versioned::since_answers_only_the_items_added_changed_and_removed_since_then",
+        "lib::ui::versioned::a_since_the_record_cant_answer_gets_the_whole_collection_and_says_so",
+        "lib::ui::versioned::since_takes_a_whole_number_or_nothing"
+      ]
+    },
+    {
+      "id": "COLLECTION-ETAG-3181",
+      "area": "web UI",
+      "claim": "A collection's answer carries the weak ETag of its version, which the body-hash ETag of #3183 leaves alone, and If-None-Match naming it answers 304 Not Modified until the collection changes (issue #3181).",
+      "tests": [
+        "lib::ui::versioned::if_none_match_with_the_versions_etag_answers_304_until_the_collection_changes"
+      ]
+    }
+  ]
+}

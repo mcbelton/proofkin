@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "STANDIN-COLLECTIONS-DELTA-3181",
+      "area": "stand-in",
+      "claim": "The stand-in's log, queue and digest are each a collection with its own version (standin-log, standin-queue, standin-digest): one new stand-in message sends one /api/events collection event for each collection it changes (the log and the queue, not the digest when the owner isn't away) naming the entry as added, and /api/standin/log?since=<version> answers only that entry, not the whole log; marking it done answers it as changed in the log and removed from the queue. With no since the endpoints answer as before, whole, with their collection and version, and a since that is a time (like 2d) still asks for that time's questions (issue #3181).",
+      "tests": [
+        "lib::ui::standin_versions::one_new_standin_message_moves_one_entry_and_one_event_per_collection_it_changes"
+      ]
+    },
+    {
+      "id": "STANDIN-COLLECTIONS-ETAG-3181",
+      "area": "stand-in",
+      "claim": "/api/standin/log, /api/standin/queue and /api/standin/digest answer with their collection version's ETag, and If-None-Match naming it answers 304 with no body, with or without since, until that collection changes: a new message changes the log and the queue, a settings change the digest; a version past a whole number's range is refused naming since (issue #3181).",
+      "tests": [
+        "lib::ui::standin_versions::if_none_match_with_the_version_answers_304_until_the_log_queue_or_digest_changes"
+      ]
+    },
+    {
+      "id": "STANDIN-COLLECTIONS-WATCH-3181",
+      "area": "stand-in",
+      "claim": "While a page follows /api/events, a change another process makes to the stand-in's log (the agent's stand-in, proofkin standin commands) sends the collection event naming the entry, with no request from the page (issue #3181).",
+      "tests": [
+        "lib::ui::standin_versions::the_open_pages_hear_of_a_change_another_process_made_to_the_log"
+      ]
+    }
+  ]
+}

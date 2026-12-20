@@ -1932,6 +1932,26 @@ each source stands, so a source that can't be read never looks like an empty Inb
 as one account of two (`partial`), until a look reads all of it. When the sources' settings or
 checkpoints can't be read, `sources` is empty and `sources_error` says why.
 
+The requests have a version, so a page keeps them current by their changes, not by reading
+the whole Inbox again ([#3181](https://github.com/mcbelton/proofkin/issues/3181)):
+
+- Each answer has `collection` (`"inbox"`), `version`, `since` and `full`, and the `ETag`
+  `W/"inbox-<version>"`. A request whose `If-None-Match` names it gets `304 Not Modified`
+  while no request changed.
+- `GET /api/inbox?since=<version>` answers only the requests `added` and `changed` since that
+  version, whole, and the IDs `removed`, with `full: false` and the other fields (`counts`,
+  `sources` and the rest) as they are now. When the agent restarted since, or the version is
+  too old, it answers `full: true` with every request in `items`, snoozed ones included. A
+  `since` that isn't a whole number gets 400.
+- Without `since`, the answer is the whole Inbox, in `requests` and `snoozed`, as above.
+- Each change to the requests, wherever it was made (a source's look, triage, a route, a
+  `proofkin inbox` command, a snooze that ends), sends an event on `/api/events`:
+  `{"type": "collection", "collection": "inbox", "version", "changes": [{"id", "kind"}],
+  "truncated"}`, `kind` `added`, `changed` or `removed`. An event with no `changes` and
+  `truncated` false says only the other fields changed, such as a source's last look, or what
+  the handlers did: their runs and follows (`GET /api/inbox/runs` and `/api/inbox/follows`),
+  which the page reads again with the Inbox on that event.
+
 ## The Inbox panel
 
 The Inbox panel is in the web UI's **Tasks** pane, and the address `#inbox` brings it into

@@ -63,8 +63,9 @@ fn is_current_version(query: Option<&str>) -> bool {
 }
 
 /// Whether `res` gets an `ETag`: a full `200` answer of a known length, JSON or marked
-/// [`Revalidate`], that has none, sets no cookie and may be stored.
-fn taggable(res: &Response) -> bool {
+/// [`Revalidate`], that has none, sets no cookie and may be stored. One that has its own, such
+/// as a collection's version (see [`super::versioned`]), keeps it.
+pub(super) fn taggable(res: &Response) -> bool {
     let headers = res.headers();
     if res.status() != StatusCode::OK
         || headers.contains_key(header::ETAG)
@@ -143,7 +144,7 @@ fn hash_of(body: &Bytes) -> String {
 
 /// Whether an `If-None-Match` value names the opaque tag `ours`, by the weak comparison: `*`,
 /// or any tag in its list, weak (`W/"…"`) or strong.
-fn matches(list: &str, ours: &str) -> bool {
+pub(super) fn matches(list: &str, ours: &str) -> bool {
     let mut rest = list;
     loop {
         rest = rest.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace());
@@ -169,7 +170,7 @@ fn matches(list: &str, ours: &str) -> bool {
 
 /// `304 Not Modified` with no body, and the validator and caching headers of the `200` it
 /// stands for.
-fn not_modified(headers: &HeaderMap) -> Response {
+pub(super) fn not_modified(headers: &HeaderMap) -> Response {
     let mut res = Response::new(Body::empty());
     *res.status_mut() = StatusCode::NOT_MODIFIED;
     for name in [

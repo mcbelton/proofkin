@@ -1044,7 +1044,9 @@ decides, posts, keeps or who may see it. The command line is unchanged.
   Enter or Space opens one. In the reading pane, **Previous message** and **Next message** go
   to the neighbouring messages of the list as searched and filtered, showing more rows when
   they step past those shown. The focus is always visible, and the selected row is marked.
-- **Selection.** The page rereads the queue and log every 20 seconds. The pane follows the
+- **Selection.** The page reads the queue and log when an event says they changed, and only
+  what changed ([#3181](https://github.com/mcbelton/proofkin/issues/3181);
+  [how](web-ui.md#changes-drive-the-updates-not-a-timer)). The pane follows the
   message you selected by its entry ID, not by its place in the list, so a refresh that adds,
   moves or removes rows doesn't switch it to another one; if the message leaves the log, no
   message is picked. If a search hides it, the pane says "A message the list doesn't show"
@@ -5275,8 +5277,10 @@ questions wait (none shows when none do):
     (when, whether it was sent or why not, and the topic it was saved to). An answer also shows
     its confidence score, folded under "Confidence 92 of 100 (high)", which unfolds to how each
     signal counted and the thresholds that applied, and your mark ("You marked it right.");
-    a draft it held shows with what became of it. The page refreshes the queue, digest and log
-    every 20 seconds, without losing a reply you haven't sent.
+    a draft it held shows with what became of it. When the queue, digest or log changes, an
+    event tells the page, which reads only what changed (`?since=` the version it has, or
+    `304 Not Modified`; [more](web-ui.md#changes-drive-the-updates-not-a-timer)), without
+    losing a reply you haven't sent.
 - **Digest of your time away**: the digest, as `standin digest` prints it (see **Digest**
   below): the counts by decision; **By place**, a section for each chat, team and channel you
   list (and one for everywhere else, when questions came from there) with its status now
@@ -5389,7 +5393,15 @@ gap's `subject`, `topic`, `count`, `questions` and the IDs that still wait, `wai
 "topic"}` answers a gap's waiting questions with one answer saved once as an FAQ entry of the
 topic, marks each done and sends nothing, giving them (`answered`) and the `queue`;
 `PUT /api/standin` with `digest_daily` (`true` or `false`) changes
-the daily digest. `GET` and `PUT /api/standin/listening` read and save where the stand-in
+the daily digest. The log, the queue and the digest each have a version (`standin-log`,
+`standin-queue`, `standin-digest`), which their answers give as `collection`, `version` and
+their `ETag`: `If-None-Match` with it answers `304` until that one changes, and
+`?since=<version>` (a whole number; a time like `2d` asks as before) gives only what changed
+since, as `added`, `changed` and `removed` (the log's entries and the queue's by ID; the queue's
+suggested reactions under `reactions`; the digest as one item, `digest`, whose end moving on
+while you are away is no change), or the whole of it with `full: true` when that version is too
+old. Each change also sends the open pages a `collection` event on `/api/events` naming the
+items, whichever process made it (#3181). `GET` and `PUT /api/standin/listening` read and save where the stand-in
 listens (the watched channels among it, as `standin channel` changes them), with each listed
 place's `topics`, `off_subject`, `brief`, `post_at`, `draft_at` and `status`, refusing a topic the
 stand-in doesn't have, an unknown `off_subject`, a brief over 1,000 characters, a threshold

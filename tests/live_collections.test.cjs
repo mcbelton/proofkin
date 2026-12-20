@@ -1,0 +1,290 @@
+// Cases for the collections the page keeps live (#3181), run by tests/ui.rs: the stand-in's
+// queue, digest and log (ui/standin.js) through app.js's own api() and readKept (ui/app/10-core.js)
+// and its event handling (ui/app/70-live.js), on the small fake page of tests/fake-page.cjs, with
+// a fake agent that versions the queue and the log as src/ui/versioned.rs does: a full answer, or
+// with ?since= what changed since that version, its ETag W/"<name>-<version>", and a 304 for an
+// If-None-Match of the version it is at. The digest is not versioned: its ETag is its body's, as
+// every GET's (#3183). It prints "ok: ..." once every case passes.
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { loadApp } = require("./app-loader.cjs");
+const { Collection } = require("./collections-fake.cjs");
+const { Element, Node, document, body, mount } = require("./fake-page.cjs");
+
+const ui = path.join(__dirname, "..", "ui");
+const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
+mount(index, "section", 'class="card" aria-labelledby="standin-h"');
+for (const id of ["standin-dialog", "standin-setup-dialog", "standin-gap-dialog", "standin-grade-dialog", "confirm-dialog"]) {
+  mount(index, "dialog", `id="${id}"`);
+}
+for (const id of ["health", "machine-invites"]) {
+  const node = document.createElement("section");
+  node.setAttribute("id", id);
+  body.append(node);
+}
+
+// ---------- the agent ----------
+const entry = (id, atMs, question) => ({ id, at_ms: atMs, asker: { name: "Megan Bowen", id: "megan@contoso.com" }, where: "chat", question });
+const log = new Collection("standin-log", "log", [entry("b", 2000, "Second?"), entry("a", 1000, "First?")], {
+  retention: { days: 30, shown: "30 days" }, queue_days: 7,
+});
+const queue = new Collection("standin-queue", "queue", [entry("q1", 1500, "Waiting?")], { reactions: [] }, ["reactions"]);
+let digest = { gaps: [], summary: "Nothing new" };
+
+const requests = [];
+// While set, a read of the log waits for it before it answers; a read of the queue likewise.
+let logGate = null;
+let queueGate = null;
+// While set, a read of the log answers this status once.
+let logFails = null;
+// A collection read with readKept alone: each read waits for the next gate given, if any.
+const kept = new Collection("kept", "items", [{ id: "k1", name: "One" }]);
+const keptGates = [];
+async function fetch(url, options = {}) {
+  const asked = String(url);
+  const headers = options.headers ?? {};
+  requests.push({ path: asked, match: headers["If-None-Match"] ?? null });
+  const route = asked.split("?")[0];
+  let answer;
+  if (route === "/api/standin/log") {
+    if (logFails) {
+      answer = { status: logFails, etag: null, body: { error: "the log couldn't be read" } };
+      logFails = null;
+    } else {
+      answer = log.answer(asked, headers);
+    }
+    if (logGate) await logGate;
+  } else if (route === "/api/standin/queue") {
+    answer = queue.answer(asked, headers);
+    if (queueGate) await queueGate;
+  } else if (route === "/api/kept") {
+    answer = kept.answer(asked, headers);
+    const gate = keptGates.shift();
+    if (gate) await gate;
+  } else if (route === "/api/standin/digest") {
+    assert.ok(!asked.includes("since="), "the digest is read with no since: it is no list");
+    const etag = `W/"${Buffer.from(JSON.stringify(digest)).toString("base64").slice(0, 16)}"`;
+    answer = headers["If-None-Match"] === etag ? { status: 304, etag } : { status: 200, etag, body: digest };
+  } else {
+    assert.fail(`no route ${asked}`);
+  }
+  const text = answer.status === 304 ? "" : JSON.stringify(answer.body);
+  return {
+    ok: answer.status === 200, status: answer.status, statusText: answer.status === 200 ? "OK" : answer.status === 304 ? "Not Modified" : "Error",
+    headers: { get: (k) => (k.toLowerCase() === "etag" ? answer.etag : null) },
+    json: async () => JSON.parse(text),
+  };
+}
+
+// ---------- the page ----------
+const drawn = { queue: 0, messages: 0, digest: 0, ops: 0, invites: 0, github: 0, tracker: 0, tunnel: 0 };
+const shown = new Set();
+const sandbox = Object.assign(loadApp({}), {
+  document, Node, HTMLElement: Element, console,
+  CSS: { escape: (s) => String(s) },
+  signIn: Promise.resolve(), authLost: false, token: "token",
+  showAuthError: () => assert.fail("the agent refused the page's token"),
+  fetch,
+  toast: () => {},
+  stamp: (ms) => new Date(ms).toISOString(),
+  getComputedStyle: () => ({ display: "block" }),
+});
+vm.runInContext(fs.readFileSync(path.join(ui, "standin.js"), "utf8"), sandbox, { filename: "standin.js" });
+Object.assign(sandbox, {
+  renderStandinQueue: () => drawn.queue++,
+  renderStandinMessages: () => drawn.messages++,
+  renderStandinDigest: () => drawn.digest++,
+  renderStandinReactions: () => {},
+  renderStandinRead: () => {},
+  sectionShows: (node) => shown.has(node?.getAttribute("id")),
+  loadOps: async () => drawn.ops++,
+  loadInvites: () => drawn.invites++,
+  onGithubEvent: () => drawn.github++,
+  onTrackerEvent: () => drawn.tracker++,
+  loadTunnel: () => drawn.tunnel++,
+});
+const run = (code) => vm.runInContext(code, sandbox);
+const S = run("({ standinState, loadStandinLog, applyEvent, refreshSlowPanels })");
+const settle = async () => {
+  for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+};
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const ids = (list) => plain(list.map((item) => item.id));
+const sent = (from) => requests.slice(from).map((r) => `${r.path}${r.match ? ` If-None-Match: ${r.match}` : ""}`);
+
+(async () => {
+  // The first read is whole: no since, no If-None-Match. The page keeps the endpoint's own
+  // fields, not the versioned answer's. An event that comes while the log's first read runs,
+  // which answers from before it, before the page knows which collection that read is of, reads
+  // the log's changes since once the read ends.
+  let release;
+  logGate = new Promise((resolve) => { release = resolve; });
+  const first = S.loadStandinLog();
+  await settle();
+  const early = log.version;
+  S.applyEvent(log.set([entry("b0", 2500, "Between?"), ...log.items]));
+  logGate = null;
+  release();
+  await first;
+  await settle();
+  assert.deepEqual(sent(0), [
+    "/api/standin/queue", "/api/standin/digest", "/api/standin/log",
+    `/api/standin/log?since=${early} If-None-Match: W/"standin-log-${early}"`,
+  ]);
+  assert.deepEqual(ids(S.standinState.log.log), ["b0", "b", "a"], "the change the event told of shows");
+  assert.deepEqual(ids(S.standinState.queue), ["q1"]);
+  assert.deepEqual(plain(S.standinState.log.retention), { days: 30, shown: "30 days" });
+  for (const field of ["collection", "version", "full", "items"]) assert.ok(!(field in S.standinState.log), field);
+  const once = { ...drawn };
+
+  // A collection event: one read of that collection's changes since, merged into the log newest
+  // first: the added entry, the changed one in place, the removed one gone. The queue and the
+  // digest, which the event doesn't name, aren't read or drawn again.
+  let from = requests.length;
+  const had = { log: log.version, queue: queue.version };
+  S.applyEvent(log.set([entry("c", 3000, "Third?"), entry("b", 2000, "Second, changed?")]));
+  await settle();
+  assert.deepEqual(sent(from), [`/api/standin/log?since=${had.log} If-None-Match: W/"standin-log-${had.log}"`]);
+  assert.deepEqual(plain(S.standinState.log.log), [entry("c", 3000, "Third?"), entry("b", 2000, "Second, changed?")]);
+  assert.deepEqual(plain(S.standinState.log.retention), { days: 30, shown: "30 days" }, "the delta keeps the log's own fields");
+  assert.equal(drawn.messages, once.messages + 1, "the log is drawn again once");
+  assert.equal(drawn.queue, once.queue, "the queue isn't drawn again");
+  assert.equal(drawn.digest, once.digest, "the digest isn't drawn again");
+
+  // The queue lists the oldest first: a question added between two is merged in its place. Its
+  // event reads the queue alone, and the reactions that wait come with it as their own delta.
+  from = requests.length;
+  S.applyEvent(queue.set([...queue.items, entry("q0", 500, "Earlier?")], { reactions: [entry("r1", 700, "React?")] }));
+  await settle();
+  assert.deepEqual(sent(from), [`/api/standin/queue?since=${had.queue} If-None-Match: W/"standin-queue-${had.queue}"`]);
+  assert.deepEqual(ids(S.standinState.queue), ["q0", "q1"]);
+  assert.deepEqual(ids(S.standinState.reactions), ["r1"], "the reaction the delta added is merged in");
+  assert.equal(drawn.queue, once.queue + 1);
+
+  // An event for a version the page already has reads nothing.
+  from = requests.length;
+  S.applyEvent({ type: "collection", collection: "standin-log", version: log.version, changes: [] });
+  S.applyEvent({ type: "collection", collection: "elsewhere", version: log.version + 10, changes: [] });
+  await settle();
+  assert.deepEqual(sent(from), [], "an event the page is up to date with, or of a collection it doesn't keep, reads nothing");
+
+  // Events while a read runs: one more read once it ends, not one each.
+  logGate = new Promise((resolve) => { release = resolve; });
+  from = requests.length;
+  S.applyEvent(log.set([entry("d", 4000, "Fourth?"), ...log.items]));
+  await settle();
+  S.applyEvent(log.set([entry("e", 5000, "Fifth?"), ...log.items]));
+  S.applyEvent(log.set(log.items.filter((item) => item.id !== "c")));
+  await settle();
+  logGate = null;
+  release();
+  await settle();
+  const logReads = requests.slice(from).filter((r) => r.path.startsWith("/api/standin/log"));
+  assert.equal(logReads.length, 2, "the events during a read make one more read");
+  assert.deepEqual(ids(S.standinState.log.log), ["e", "d", "b"]);
+
+  // Every 5 minutes: the slow panels only while their card shows, GitHub, Tracker and Remote
+  // access, and what no collection event follows (the digest, with the parts read with it);
+  // nothing while the tab is hidden.
+  const before = { ...drawn };
+  from = requests.length;
+  S.refreshSlowPanels();
+  await settle();
+  assert.equal(drawn.ops, before.ops, "the health panel, not shown, isn't read");
+  assert.equal(drawn.invites, before.invites, "the invites, not shown, aren't read");
+  assert.deepEqual([drawn.github, drawn.tracker, drawn.tunnel], [before.github + 1, before.tracker + 1, before.tunnel + 1]);
+  assert.equal(requests.slice(from).filter((r) => r.path === "/api/standin/digest").length, 1, "the digest, which no event follows, is read");
+  assert.ok(requests.slice(from).every((r) => r.match), "each with If-None-Match");
+  shown.add("health");
+  shown.add("machine-invites");
+  S.refreshSlowPanels();
+  await settle();
+  assert.equal(drawn.ops, before.ops + 1, "the health panel, shown, is read");
+  assert.equal(drawn.invites, before.invites + 1, "the invites, shown, are read");
+  document.hidden = true;
+  from = requests.length;
+  const hidden = { ...drawn };
+  S.refreshSlowPanels();
+  await settle();
+  document.hidden = false;
+  assert.deepEqual(drawn, hidden, "a hidden tab reads nothing");
+  assert.deepEqual(sent(from), []);
+
+  // A read an event makes that fails, which the loader shows and doesn't throw, is tried again
+  // while the copy is older than the event said, after a while; once it reads, not again.
+  const waits = [];
+  const timeout = sandbox.setTimeout;
+  sandbox.setTimeout = (fn, ms) => {
+    waits.push(ms);
+    setImmediate(fn);
+    return 0;
+  };
+  from = requests.length;
+  logFails = 500;
+  S.applyEvent(log.set([entry("f", 6000, "Sixth?"), ...log.items]));
+  await settle();
+  await settle();
+  sandbox.setTimeout = timeout;
+  assert.deepEqual(waits, [1000], "one try again, after a second");
+  assert.equal(requests.slice(from).filter((r) => r.path.startsWith("/api/standin/log")).length, 2);
+  assert.deepEqual(ids(S.standinState.log.log), ["f", "e", "d", "b"], "the change shows once read");
+
+  // A read of every part that read the log, then waited for the queue while an event read the
+  // log alone, shows the newer log that read kept, not the one it read.
+  let releaseQueue;
+  queueGate = new Promise((resolve) => { releaseQueue = resolve; });
+  const every = S.loadStandinLog();
+  await settle();
+  S.applyEvent(log.set([entry("g", 7000, "Seventh?"), ...log.items]));
+  await settle();
+  assert.deepEqual(ids(S.standinState.log.log), ["g", "f", "e", "d", "b"], "the event's read shows the change");
+  queueGate = null;
+  releaseQueue();
+  await every;
+  assert.deepEqual(ids(S.standinState.log.log), ["g", "f", "e", "d", "b"], "the read that waited doesn't show the older log");
+
+  // Two first reads of a collection at once, answered the newest first: the older answer
+  // changes nothing, though neither had a copy when it began.
+  const readKept = run("readKept");
+  const keptNow = () => plain(run('keptReads().get("/api/kept")'));
+  const gate = () => {
+    let open;
+    keptGates.push(new Promise((resolve) => { open = resolve; }));
+    return () => open();
+  };
+  const [openA, openB] = [gate(), gate()];
+  const a = readKept("/api/kept", { list: "items" });
+  await settle();
+  kept.set([...kept.items, { id: "k2", name: "Two" }]);
+  const b = readKept("/api/kept", { list: "items" });
+  await settle();
+  openB();
+  assert.deepEqual(ids((await b).items), ["k1", "k2"]);
+  openA();
+  assert.deepEqual(ids((await a).items), ["k1", "k2"], "the older answer resolves the newer copy");
+  assert.deepEqual([keptNow().version, ids(keptNow().answer.items)], [kept.version, ["k1", "k2"]]);
+
+  // Two reads of what changed since the same version, at once: the first answered adds an item
+  // that the other's newer answer nets out of its delta. That delta isn't merged into the copy
+  // the first moved on: what changed since its version is read, and the item is gone.
+  const [openC, openD] = [gate(), gate()];
+  kept.set([...kept.items, { id: "k3", name: "Three" }]);
+  const c = readKept("/api/kept", { list: "items" });
+  await settle();
+  kept.set(kept.items.filter((item) => item.id !== "k3"));
+  const d = readKept("/api/kept", { list: "items" });
+  await settle();
+  openC();
+  assert.deepEqual(ids((await c).items), ["k1", "k2", "k3"]);
+  openD();
+  assert.deepEqual(ids((await d).items), ["k1", "k2"], "the item added and removed is gone");
+  assert.deepEqual([keptNow().version, ids(keptNow().answer.items)], [kept.version, ["k1", "k2"]]);
+
+  console.log("ok: the stand-in's collections update on their events, with since, If-None-Match and 304s");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
