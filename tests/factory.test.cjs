@@ -1,13 +1,14 @@
 // Cases for the agent factory's dialog (ui/factory.js): the Deployments form says why it
 // can't deploy before it sends, Evaluate shows the last evaluation's result, and approving a
 // release redraws Deployments; with --list, the card's list of agents; with --catalog, its
-// Agents from peers dialog; with --accessibility, its WCAG checks. tests/ui.rs runs this with
+// Agents from peers dialog; with --delete, deleting an agent never released, with its Undo, and
+// pages that follow a deletion; with --accessibility, its WCAG checks. tests/ui.rs runs this with
 // node, on a small fake page: the script runs with app.js's functions (tests/app-loader.cjs).
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { app, loadApp } = require("./app-loader.cjs");
+const { app, loadApp, statement } = require("./app-loader.cjs");
 
 // ---------- a fake page: what factory.js uses of the DOM ----------
 class Node {
@@ -391,7 +392,8 @@ const posts = () => calls.filter((c) => c.method === "POST");
 
 // ---------- the scripts, loaded as the page does ----------
 const ui = path.join(__dirname, "..", "ui");
-const sandbox = Object.assign(loadApp({}), {
+// The Undo a deleted agent offers keeps its offers in app.js's undoOffers.
+const sandbox = Object.assign(loadApp({}, statement("const undoOffers =")), {
   document,
   Node,
   HTMLElement: Element,
@@ -455,7 +457,7 @@ for (const file of ["factory.js", "factory-share.js", "factory-work.js"]) {
 const F = vm.runInContext(
   `({ factoryState, loadFactory, loadFactoryCatalog, renderFactoryDeployments, renderFactoryEvaluate,
     renderFactoryReleases, refreshFactoryAgent, selectFactoryTab, factoryLastText, loadFactoryWork,
-    renderFactoryDrift, renderFactoryImprove, factoryWatchBadge })`,
+    renderFactoryDrift, renderFactoryImprove, factoryWatchBadge, onFactoryEvent })`,
   sandbox,
 );
 
@@ -1530,6 +1532,165 @@ async function workCases() {
   console.log("ok: a release's work by window, with unknowns, its evidence, time saved by baseline, and baselines entered, measured and cleared");
 }
 
+async function deleteCases() {
+  const toasts = [];
+  sandbox.toast = (text, kind) => toasts.push(kind ? `${kind}: ${text}` : text);
+  let asked = null;
+  let answer = false;
+  sandbox.confirmDialog = async (question) => {
+    asked = question;
+    return answer;
+  };
+  const settle = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+  const gone = (text) => Object.assign(new Error(text), { status: 404 });
+  const rowOf = (name) => $(`#factory-list [data-agent="${name}"] button`);
+  const slotOf = (name) => $(`#factory-list [data-agent-removed="${name}"]`);
+  const listed = () => $("#factory-list").children.map((li) => li.dataset.agent
+    ?? (li.dataset.agentRemoved ? `(${li.dataset.agentRemoved})` : li.className));
+  const dialog = $("#factory-agent-dialog");
+  const draft = { problems: [], blueprint: { deploy: { folders: [] } } };
+  const never = { state: "draft", active_version: null, releases: [], versions: [], has_draft: true };
+  const live = agentWith({ name: "live", versions: ["1.0.0"], has_draft: true });
+  const drafty = agentWith({ name: "drafty", ...never });
+  const brought = agentWith({ name: "brought", ...never, state: "imported", has_draft: false,
+    imported: { publisher: "carol", publisher_id: "peer-c" } });
+  const spare = agentWith({ name: "spare", ...never });
+  const old = agentWith({ name: "old", state: "retired", versions: ["1.0.0"], has_draft: false });
+  const list = (...agents) => {
+    routes["GET /api/factory/agents"] = { agents };
+  };
+  routes = {};
+  for (const a of [live, drafty, brought, spare, old]) {
+    routes[`GET /api/factory/agents/${a.name}`] = a;
+    routes[`GET /api/factory/drafts/${a.name}`] = draft;
+  }
+  list(live, drafty, brought, spare, old);
+  await F.loadFactory();
+  assert.deepStrictEqual(listed(), ["live", "drafty", "brought", "spare", "factory-retired"]);
+  const openAgent = async (name) => {
+    await fire(factoryButton(name), "click");
+    assert.ok(dialog.open, `${name}'s dialog opens`);
+  };
+  const factoryButton = (name) => rowOf(name) ?? $(`#factory-list .factory-retired [data-agent="${name}"] button`);
+
+  // One with a release has no Delete; a draft and an import never released have it.
+  await openAgent("live");
+  assert.strictEqual($("#factory-delete-btn"), null);
+  dialog.close();
+  await openAgent("brought");
+  assert.strictEqual($("#factory-delete-btn").textContent, "Delete agent");
+  assert.match($("#factory-delete-hint").textContent, /^Deletes the imported agent, its builds, evaluations and history now\. .*Undo brings it back for 10 minutes\.$/);
+  dialog.close();
+  await openAgent("drafty");
+  const del = $("#factory-delete-btn");
+  assert.ok(del.matches(".btn.danger"));
+  assert.strictEqual(del.getAttribute("aria-describedby"), "factory-delete-hint");
+  assert.match($("#factory-delete-hint").textContent, /^Deletes its draft, builds, evaluations and history now\./);
+
+  // Refused: the agent's words by Delete, the dialog still open, Delete usable again.
+  const refused = "drafty has an evaluation running: cancel it, then delete it";
+  routes["DELETE /api/factory/drafts/drafty"] = Object.assign(new Error(refused), { status: 409 });
+  calls.length = 0;
+  await fire(del, "click");
+  assert.deepStrictEqual(calls.filter((c) => c.method === "DELETE").map((c) => c.path), ["/api/factory/drafts/drafty"]);
+  assert.strictEqual($("#factory-delete-error").textContent, refused);
+  assert.strictEqual($("#factory-delete-error").getAttribute("role"), "alert");
+  assert.ok(dialog.open);
+  assert.strictEqual(del.textContent, "Delete agent");
+  assert.ok(!del.hasAttribute("data-busy"));
+  assert.strictEqual(document.activeElement, del);
+  assert.deepStrictEqual(toasts, []);
+
+  // Deleted at once, asking nothing: its dialog closes, its row becomes its Undo, in its place,
+  // with focus on Undo, and the toast says who deleted it.
+  routes["DELETE /api/factory/drafts/drafty"] = { name: "drafty", by: "boss", at: "2025-05-02T10:00:00Z", undo_ms: 600_000 };
+  await fire(del, "click");
+  assert.strictEqual(asked, null, "Delete asks nothing first");
+  assert.ok(!dialog.open);
+  assert.deepStrictEqual(listed(), ["live", "(drafty)", "brought", "spare", "factory-retired"]);
+  assert.strictEqual(slotOf("drafty").querySelector("span").textContent, "Deleted drafty: Undo brings it back for 10 minutes.");
+  const undo = slotOf("drafty").querySelector("[data-undo]");
+  assert.strictEqual(document.activeElement, undo);
+  assert.deepStrictEqual(toasts, ["boss deleted drafty"]);
+
+  // Its factory event redraws the list: the Undo keeps its place and its focus.
+  list(live, brought, spare, old);
+  F.onFactoryEvent({ type: "factory", agent: "drafty", deleted: true, by: "boss" });
+  await settle(300);
+  assert.deepStrictEqual(listed(), ["live", "(drafty)", "brought", "spare", "factory-retired"]);
+  assert.strictEqual(document.activeElement, slotOf("drafty").querySelector("[data-undo]"));
+
+  // Undo restores it: its row is back where it was, with focus on it.
+  routes["POST /api/factory/drafts/drafty/restore"] = { name: "drafty", by: "boss", deleted_by: "boss", deleted_at: "2025-05-02T10:00:00Z" };
+  list(live, drafty, brought, spare, old);
+  calls.length = 0;
+  await fire(slotOf("drafty").querySelector("[data-undo]"), "click");
+  await settle();
+  assert.deepStrictEqual(posts().map((c) => c.path), ["/api/factory/drafts/drafty/restore"]);
+  assert.deepStrictEqual(listed(), ["live", "drafty", "brought", "spare", "factory-retired"]);
+  assert.strictEqual(document.activeElement, rowOf("drafty"));
+
+  // Its Undo goes when the agent's trash stops keeping it, focus going to New agent.
+  await openAgent("brought");
+  routes["DELETE /api/factory/drafts/brought"] = { name: "brought", by: "boss", undo_ms: 30 };
+  list(live, drafty, spare, old);
+  await fire($("#factory-delete-btn"), "click");
+  assert.deepStrictEqual(listed(), ["live", "drafty", "(brought)", "spare", "factory-retired"]);
+  await settle(60);
+  assert.deepStrictEqual(listed(), ["live", "drafty", "spare", "factory-retired"]);
+  assert.strictEqual(document.activeElement, $("#factory-new-btn"));
+
+  // Deleted on another page while its dialog is open here: it leaves the list, and the dialog
+  // closes, the card saying why and who, though the agent's watch sends its own event, naming
+  // nobody, close behind.
+  await openAgent("spare");
+  list(live, drafty, old);
+  routes["GET /api/factory/agents/spare"] = gone("the factory has no agent 'spare'");
+  F.onFactoryEvent({ type: "factory", agent: "spare", deleted: true, by: "alice" });
+  F.onFactoryEvent({ type: "factory", agent: "spare", deleted: true });
+  await settle(300);
+  assert.ok(!dialog.open);
+  assert.deepStrictEqual(listed(), ["live", "drafty", "factory-retired"]);
+  assert.strictEqual($("#factory-notice").textContent, "spare was deleted by alice, so its dialog closed.");
+  assert.strictEqual($("#factory-notice").getAttribute("role"), "status");
+  assert.strictEqual(document.activeElement, $("#factory-new-btn"));
+
+  // Deleted from the command line, its event naming nobody, then found by an action that
+  // answers it has no draft: the same, and no error toast.
+  await openAgent("drafty");
+  assert.strictEqual($("#factory-notice").textContent, "", "opening another agent clears the notice");
+  routes["GET /api/factory/agents/drafty"] = gone("the factory has no agent 'drafty'");
+  routes["POST /api/factory/drafts/drafty/check"] = new Error("the factory has no draft 'drafty'");
+  toasts.length = 0;
+  await fire($("#factory-check-btn"), "click");
+  assert.ok(!dialog.open);
+  assert.deepStrictEqual(listed(), ["live", "factory-retired"]);
+  assert.strictEqual($("#factory-notice").textContent, "drafty was deleted, so its dialog closed.");
+  assert.deepStrictEqual(toasts, []);
+
+  // A retired agent with no deletion date gets one, 90 days on, after a Cancel-first confirm.
+  await openAgent("old");
+  const purge = $("#factory-purge-btn");
+  assert.strictEqual(purge.textContent, "Delete its releases, reports and builds 90 days from now");
+  assert.strictEqual($("#factory-delete-btn"), null);
+  calls.length = 0;
+  await fire(purge, "click");
+  assert.strictEqual(asked.title, "Delete old's releases, reports and builds 90 days from now?");
+  assert.ok(asked.danger && asked.irreversible);
+  assert.deepStrictEqual(posts(), []);
+  answer = true;
+  routes["POST /api/factory/agents/old/lifecycle"] = {};
+  routes["GET /api/factory/agents/old"] = { ...old, purge_after: "2025-08-01T00:00:00Z" };
+  await fire($("#factory-purge-btn"), "click");
+  assert.deepStrictEqual(posts().map((c) => [c.path, c.body]), [["/api/factory/agents/old/lifecycle", { state: "retired", purge: true }]]);
+  assert.strictEqual(toasts.at(-1), "old's releases, reports and builds are deleted 90 days from now");
+  assert.strictEqual($("#factory-purge-btn"), null);
+  assert.match($("#fpanel-overview .factory-lifecycle").textContent, /are kept for audit until 2025-08-01T00:00:00\.000Z, then deleted\./);
+  assert.strictEqual(document.activeElement, $("#ftab-overview"));
+
+  console.log("ok: an agent never released is deleted at once with Undo in its place, a refusal shows by Delete, and open pages follow a deletion");
+}
+
 const modes = {
   "--accessibility": () => require("./factory-accessibility.cjs")({
     $, document, fire, ui, F, NAME, AGENT, route, agentWith, open, release, sandbox, workMetrics,
@@ -1539,6 +1700,7 @@ const modes = {
   "--improve": improveCases,
   "--reuse": reuseCases,
   "--work": workCases,
+  "--delete": deleteCases,
 };
 const run = (modes[process.argv[2]] ?? deploymentCases)();
 run.catch((err) => {

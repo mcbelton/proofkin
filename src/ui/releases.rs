@@ -18,7 +18,7 @@ use crate::factory::blueprint::Budgets;
 use crate::factory::deploy::{self, DeployAsk, Host};
 use crate::factory::lifecycle::{self, LifecycleRequest};
 use crate::factory::release::{self, Asked, Release};
-use crate::factory::store::{DeploymentRecord, DriftWatch, FactoryStore};
+use crate::factory::store::{DeploymentRecord, DriftWatch, FactoryStore, Lifecycle};
 use crate::factory::{RefusalKind, drift, metrics, observe, refusal_kind};
 use crate::workers::Process;
 
@@ -136,6 +136,7 @@ fn summary(s: &Shared, name: &str) -> Result<Value, ApiError> {
         "active_version": state.active_version,
         "versions": state.versions,
         "replacement": state.replacement,
+        "purge_after": state.purge_after,
         "deployments": state.deployments.iter().map(|d| deployment_view(s, d)).collect::<Vec<_>>(),
     }))
 }
@@ -352,7 +353,9 @@ pub(super) async fn set_lifecycle(
     Json(body): Json<LifecycleRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
-    known(&FactoryStore::of(&profile), &name)?;
+    let store = FactoryStore::of(&profile);
+    known(&store, &name)?;
+    let was = store.state(&name).ok().flatten().map(|st| st.state);
     let (state, stopped) =
         lifecycle::set(&profile, &name, &body, &profile.name).map_err(refused)?;
     if let Some(supervisor) = &s.info.workers {
@@ -360,7 +363,14 @@ pub(super) async fn set_lifecycle(
             supervisor.stop(worker).await;
         }
     }
-    s.system("info", format!("{name} is {} now", state.state));
+    // A retired agent given its deletion date later stays retired.
+    let line = match (was, &state.purge_after) {
+        (Some(Lifecycle::Retired), Some(after)) => {
+            format!("{name}'s releases, reports and builds go after {after}")
+        }
+        _ => format!("{name} is {} now", state.state),
+    };
+    s.system("info", line);
     s.send(json!({ "type": "factory", "agent": name }));
     Ok(Json(summary(&s, &name)?))
 }
@@ -557,8 +567,8 @@ pub(super) fn watch_view(profile: &crate::profile::Profile, name: &str, w: &Drif
 }
 
 /// Starts the factory's drivers for the owner's agent: sign-off requests for waiting
-/// releases, deployment canaries, drift watches and telemetry. A digital worker owns no
-/// factory of its own.
+/// releases, the trash of deleted agents, deployment canaries, drift watches and telemetry.
+/// A digital worker owns no factory of its own.
 pub(super) fn start(s: &AppState) {
     let profile = &s.info.profile;
     if profile.config.owner.is_some() {
@@ -568,6 +578,11 @@ pub(super) fn start(s: &AppState) {
     let changed: Arc<dyn Fn(&str) + Send + Sync> =
         Arc::new(move |name: &str| shared.send(json!({ "type": "factory", "agent": name })));
     crate::factory::signoff::spawn(FactoryStore::of(profile), s.agent.clone(), changed.clone());
+    // Agents deleted from the web UI go for good once their Undo time ends.
+    tokio::spawn(crate::factory::lifecycle::purge_trash(FactoryStore::of(
+        profile,
+    )));
+    tokio::spawn(watch_gone(FactoryStore::of(profile), s.clone()));
     // Reads records only: it needs no worker supervisor.
     tokio::spawn(observe::drive(profile.clone(), changed.clone()));
     if let (Some(supervisor), Ok(key)) = (s.info.workers.clone(), profile.identity()) {
@@ -599,5 +614,32 @@ pub(super) fn start(s: &AppState) {
             });
         tokio::spawn(crate::factory::drift::drive(host, changed, notify));
         tokio::spawn(crate::factory::telemetry::drive(profile.clone()));
+    }
+}
+
+/// How often [`watch_gone`] reads the names of the factory's agents.
+const GONE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tells the open pages of each agent that leaves the factory while Proofkin runs, deleted
+/// here or by another process (`proofkin factory delete`): a `factory` event that says
+/// `deleted`, so its list drops it and its open dialog closes. One deleted here is heard of
+/// from its route first.
+async fn watch_gone(store: FactoryStore, s: AppState) {
+    let names = |store: FactoryStore| async move {
+        tokio::task::spawn_blocking(move || store.names().ok())
+            .await
+            .ok()
+            .flatten()
+    };
+    let mut known = names(store.clone()).await;
+    loop {
+        tokio::time::sleep(GONE_LOOK).await;
+        let Some(now) = names(store.clone()).await else {
+            continue;
+        };
+        for name in known.iter().flatten().filter(|n| !now.contains(n)) {
+            s.send(json!({ "type": "factory", "agent": name, "deleted": true }));
+        }
+        known = Some(now);
     }
 }

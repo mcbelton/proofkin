@@ -35,7 +35,10 @@ const factoryState = {
   declining: null, // { id, note }: the proposal whose Decline form is open
   releaseFrom: null, // the evaluation Releases offers first: a proposal's, sent on from Improve
   offered: null, // the goal ([template, description]) whose matching agents New agent shows: creating it again makes a variant
+  removed: new Map(), // agents deleted here whose Undo still lasts: name → { at: its place in the list, offer }
 };
+// How long the server keeps a deleted agent to restore, when its answer doesn't say (#3357).
+const FACTORY_UNDO_MS = 10 * 60_000;
 const FACTORY_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 const FACTORY_STATES = { running: ["Running", "running"], passed: ["Passed", "done"], failed: ["Failed", "failed"], cancelled: ["Cancelled", "cancelled"] };
 
@@ -69,6 +72,12 @@ async function loadFactory() {
   const res = await api("/api/factory/agents");
   factoryState.agents = res.agents;
   factoryState.loaded = true;
+  // One deleted here that is back (restored, or made again) has nothing left to undo.
+  for (const [name, removed] of factoryState.removed) {
+    if (!res.agents.some((a) => a.name === name)) continue;
+    factoryState.removed.delete(name);
+    removed.offer?.end();
+  }
   renderFactory();
   // Shared by you, in Agents from peers, follows the list.
   if ($("#factory-catalog-dialog").open) renderFactoryCatalog();
@@ -77,19 +86,24 @@ async function loadFactory() {
 function renderFactory() {
   if (!factoryState.loaded) return;
   const list = $("#factory-list");
-  if (!factoryState.agents.length) {
+  // An agent deleted here keeps its place, with its Undo, while that lasts.
+  const removed = [...factoryState.removed].filter(([name]) => !factoryState.agents.some((a) => a.name === name))
+    .sort((a, b) => a[1].at - b[1].at);
+  if (!factoryState.agents.length && !removed.length) {
     list.replaceChildren(el("li", { class: "empty" }, "Agents you design, prove with evaluations and then run. ",
       el("strong", { text: "New agent" }), " starts one from a template or your words."));
     return;
   }
-  // Redrawn as evaluations move on: focus stays on the agent (or Retired) it was on.
+  // Redrawn as evaluations move on: focus stays on the agent (or Retired, or an Undo) it was on.
   const active = document.activeElement;
   const focused = active?.closest?.("#factory-list [data-agent]")?.dataset.agent;
   const onRetired = Boolean(active?.closest?.("#factory-list .factory-retired summary"));
+  const onUndo = active?.closest?.("#factory-list [data-agent-removed]")?.dataset.agentRemoved;
   let n = 0;
   const node = (a) => factoryNode(a, `fagent-${n++}`);
   const retired = factoryState.agents.filter((a) => a.state === "retired");
   const rows = factoryState.agents.filter((a) => a.state !== "retired").map(node);
+  for (const [name, r] of removed) rows.splice(Math.min(r.at, rows.length), 0, factoryRemovedItem(name));
   if (retired.length) {
     rows.push(el("li", { class: "factory-retired" },
       el("details", { open: factoryState.retiredOpen, ontoggle: (e) => { factoryState.retiredOpen = e.currentTarget.open; } },
@@ -99,6 +113,16 @@ function renderFactory() {
   list.replaceChildren(...rows);
   if (focused) factoryAgentButton(focused)?.focus();
   else if (onRetired) list.querySelector(".factory-retired summary")?.focus();
+  else if (onUndo) list.querySelector(`[data-agent-removed="${CSS.escape(onUndo)}"] [data-undo]`)?.focus();
+}
+
+/** Where agent `name`, just deleted here, was in the list: its Undo shows there while it lasts
+ * (see deleteFactoryAgent). */
+function factoryRemovedItem(name) {
+  const host = el("li", { class: "factory-removed", "data-agent-removed": name });
+  const offered = undoOffered(`factory:${name}`);
+  if (offered) host.append(offered);
+  return host;
 }
 
 /// The button that opens the agent in the list; under a collapsed Retired, it opens that.
@@ -463,10 +487,12 @@ async function openFactoryAgent(name, opener, tab = "overview") {
   factoryState.observationsPicked = new Set();
   factoryState.declining = null;
   factoryState.releaseFrom = null;
+  factoryNotice("");
   try {
     await refreshFactoryAgent();
   } catch (err) {
-    toast(err.message, "error");
+    // One deleted meanwhile says so in the card (factoryAgentDeleted).
+    if (!err.gone) toast(err.message, "error");
     return;
   }
   selectFactoryTab(tab);
@@ -502,7 +528,14 @@ async function refreshFactoryAgent(force = true) {
   const known = factoryState.agent?.name === name ? factoryState.agent : factoryState.agents?.find((a) => a.name === name);
   const skip = known?.has_draft === false;
   const [agent, fetched] = await Promise.all([
-    api(`/api/factory/agents/${enc}`),
+    api(`/api/factory/agents/${enc}`).catch((err) => {
+      // Gone: deleted on another page or by proofkin factory delete (#3357).
+      if (err?.status === 404 && factoryState.open === name) {
+        err.gone = true;
+        factoryAgentDeleted(name);
+      }
+      throw err;
+    }),
     skip ? null : api(`/api/factory/drafts/${enc}`).catch(() => null),
   ]);
   const draft = skip && agent.has_draft ? await api(`/api/factory/drafts/${enc}`).catch(() => null) : fetched;
@@ -620,8 +653,8 @@ function renderFactoryOverview() {
     factoryLifecycle(agent));
 }
 
-/// Where the agent is in its life, what can happen next (deprecate, reactivate, retire),
-/// and what happened so far.
+/// Where the agent is in its life, what can happen next (deprecate, reactivate, retire; delete
+/// one never released; a deletion date for one retired without it), and what happened so far.
 function factoryLifecycle(agent) {
   if (!agent) return null;
   const name = agent.name;
@@ -631,7 +664,7 @@ function factoryLifecycle(agent) {
     imported: "Imported from a peer: evaluate it here before you release it.",
     active: `Active: plans use release ${agent.active_version} as agent=${name}.`,
     deprecated: `Deprecated: plans that name it are warned and pointed to ${agent.replacement}. It keeps working until you retire it.`,
-    retired: `Retired: plans refuse it and its digital workers stopped. Its releases and reports are kept for audit${agent.purge_after ? `, until ${stamp(Date.parse(agent.purge_after))}` : ""}.`,
+    retired: `Retired: plans refuse it and its digital workers stopped. Its releases, reports and builds are kept for audit${agent.purge_after ? ` until ${stamp(Date.parse(agent.purge_after))}, then deleted` : ""}.`,
   }[agent.state] ?? agent.state;
   box.append(el("p", { class: "small", text: say }));
   const form = el("div", { class: "factory-inline", id: "factory-life-form", hidden: true });
@@ -660,6 +693,23 @@ function factoryLifecycle(agent) {
     retire.addEventListener("click", () => open(() => factoryRetireForm(agent, () => close(retire))));
     actions.append(retire);
     box.append(actions, form);
+  } else if ((agent.state === "draft" || agent.state === "imported") && !agent.versions?.length) {
+    // Never released: deleting it is recoverable for a while (#3357), so it asks nothing first.
+    const hint = el("p", { class: "muted small", id: "factory-delete-hint", text: `${agent.state === "imported"
+      ? "Deletes the imported agent, its builds, evaluations and history now."
+      : "Deletes its draft, builds, evaluations and history now."} Nothing runs it. Undo brings it back for 10 minutes.` });
+    const error = el("p", { class: "form-error", role: "alert", id: "factory-delete-error" });
+    const del = el("button", { type: "button", class: "btn small danger", id: "factory-delete-btn", "aria-describedby": "factory-delete-hint" }, "Delete agent");
+    del.addEventListener("click", () => deleteFactoryAgent(agent, del, error));
+    actions.append(del);
+    box.append(actions, hint, error);
+  } else if (agent.state === "retired" && !agent.purge_after && agent.versions?.length) {
+    const error = el("p", { class: "form-error", role: "alert", id: "factory-purge-error" });
+    const purge = el("button", { type: "button", class: "btn small danger", id: "factory-purge-btn" },
+      "Delete its releases, reports and builds 90 days from now");
+    purge.addEventListener("click", () => factoryPurgeLater(agent, purge, error));
+    actions.append(purge);
+    box.append(actions, error);
   }
   const history = agent.history ?? [];
   if (history.length) {
@@ -733,16 +783,133 @@ async function factoryLifecycleSet(button, body, done, error) {
   if (error) error.textContent = "";
   const restore = markBusy(button);
   try {
-    await api(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/lifecycle`, { method: "POST", body: JSON.stringify(body) });
+    await factoryApi(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/lifecycle`, { method: "POST", body: JSON.stringify(body) });
     toast(done);
     await refreshFactoryAgent(false);
     await loadFactory().catch(() => {});
     $("#ftab-overview").focus();
   } catch (err) {
+    restore();
+    // Deleted meanwhile: its dialog closed, and the card says so.
+    if (err.gone) return;
     if (error) error.textContent = err.message;
     else toast(err.message, "error");
-    restore();
     button.focus();
+  }
+}
+
+/** Deletes `agent`, never released (a draft, or an import that never became active), at once
+ * from its Lifecycle's Delete, `button` (#3357): the agent keeps it in its trash for a while,
+ * so nothing asks first. Its dialog closes, and where its row was the list offers Undo while
+ * the trash keeps it; Undo brings it back unchanged, with focus on its row. A refusal (a
+ * release, an evaluation running) shows in `error`, by Delete, in the agent's words. */
+async function deleteFactoryAgent(agent, button, error) {
+  if (buttonBusy(button)) return;
+  const name = agent.name;
+  error.textContent = "";
+  let answer;
+  try {
+    answer = await busyButton(button, "Deleting…", () => factoryApi(`/api/factory/drafts/${encodeURIComponent(name)}`, { method: "DELETE" }));
+  } catch (err) {
+    if (err.gone) return;
+    showRequestError(error, err);
+    button.focus();
+    return;
+  }
+  if (!answer) return;
+  const at = factoryState.agents.filter((a) => a.state !== "retired").findIndex((a) => a.name === name);
+  factoryState.removed.get(name)?.offer?.end();
+  factoryState.removed.set(name, { at: Math.max(0, at), offer: null });
+  factoryState.agents = factoryState.agents.filter((a) => a.name !== name);
+  factoryNotice("");
+  renderFactory();
+  if (factoryState.open === name) $("#factory-agent-dialog").close();
+  toast(`${answer.by ?? "You"} deleted ${name}`);
+  const forget = () => {
+    factoryState.removed.delete(name);
+    renderFactory();
+  };
+  const offer = offerUndo({
+    key: `factory:${name}`,
+    host: $(`#factory-list [data-agent-removed="${CSS.escape(name)}"]`),
+    what: `Deleted ${name}`,
+    ms: answer.undo_ms ?? FACTORY_UNDO_MS,
+    restore: () => api(`/api/factory/drafts/${encodeURIComponent(name)}/restore`, { method: "POST" }),
+    undone: async () => {
+      factoryState.removed.delete(name);
+      await loadFactory().catch(() => renderFactory());
+      (factoryAgentButton(name) ?? $("#factory-new-btn")).focus();
+    },
+    gone: forget,
+    focusAfter: () => $("#factory-new-btn"),
+  });
+  const removed = factoryState.removed.get(name);
+  if (removed) removed.offer = offer;
+  offer.node.querySelector("[data-undo]").focus();
+}
+
+/** Gives `agent`, retired without one, the date its releases, reports and builds are deleted
+ * after: 90 days from now, from its Lifecycle's `button` (#3357). Nothing is deleted now, but
+ * the date can't be taken back, so it asks first, on Cancel. A refusal shows in `error`. */
+async function factoryPurgeLater(agent, button, error) {
+  if (buttonBusy(button)) return;
+  const ok = await confirmDialog({
+    title: `Delete ${agent.name}'s releases, reports and builds 90 days from now?`,
+    body: "Nothing is deleted now: they are kept for audit until then, and deleted after. The date can't be taken back. It stays retired either way.",
+    confirm: "Delete them in 90 days",
+    danger: true,
+    irreversible: true,
+  });
+  if (!ok) return;
+  await factoryLifecycleSet(button, { state: "retired", purge: true },
+    `${agent.name}'s releases, reports and builds are deleted 90 days from now`, error);
+}
+
+/** Says `text` in the factory's card, where it stays until another agent is opened (a polite
+ * status). */
+function factoryNotice(text) {
+  const notice = $("#factory-notice");
+  if (notice) notice.textContent = text;
+}
+
+/** Agent `name` left the factory while its dialog was open, or about to open: deleted on
+ * another page (by `by`), by proofkin factory delete, or before its last read (#3357). It
+ * leaves the list, and its dialog closes; the card says so. */
+function factoryAgentDeleted(name, by = null) {
+  factoryState.agents = factoryState.agents.filter((a) => a.name !== name);
+  renderFactory();
+  const dialog = $("#factory-agent-dialog");
+  const shown = dialog.open && factoryState.open === name;
+  if (factoryState.open === name) factoryState.open = null;
+  factoryNotice(`${name} was deleted${by ? ` by ${by}` : ""}${shown ? ", so its dialog closed" : ""}.`);
+  if (shown) dialog.close();
+}
+
+/** api(...) for the agent shown in the dialog: when it answers as if the agent were gone (404,
+ * or "has no draft") and the agent's own read then answers 404, it was deleted meanwhile, and
+ * its dialog closes and says so (factoryAgentDeleted). The error is thrown still, marked
+ * `gone`. */
+async function factoryApi(path, options) {
+  const name = factoryState.open;
+  try {
+    return await api(path, options);
+  } catch (err) {
+    const maybe = err?.status === 404 || /has no (?:draft|agent) '/.test(err?.message ?? "");
+    if (name && maybe && await factoryIsGone(name) && factoryState.open === name) {
+      err.gone = true;
+      factoryAgentDeleted(name);
+    }
+    throw err;
+  }
+}
+
+/** Whether agent `name` is gone from the factory: its own read answers 404. */
+async function factoryIsGone(name) {
+  try {
+    await api(`/api/factory/agents/${encodeURIComponent(name)}`);
+    return false;
+  } catch (err) {
+    return err?.status === 404;
   }
 }
 
@@ -750,7 +917,7 @@ async function checkFactoryFolders(button, result) {
   if (buttonBusy(button)) return;
   const restore = markBusy(button, "Checking…");
   try {
-    const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}/check`, { method: "POST", body: "{}" });
+    const res = await factoryApi(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}/check`, { method: "POST", body: "{}" });
     const grants = res.grants?.length
       ? el("ul", { class: "factory-grants", role: "list" }, ...res.grants.map((g) => el("li", {},
         el("strong", { text: g.folder }), `: ${(ACCESS_SHORT[g.access] ?? g.access).toLowerCase()} access`,
@@ -805,7 +972,7 @@ async function saveFactoryBlueprint(area, button, error, status) {
   if (buttonBusy(button)) return;
   const restore = markBusy(button, "Saving…");
   try {
-    const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(blueprint) });
+    const res = await factoryApi(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(blueprint) });
     factoryState.jsonEdited = false;
     await refreshFactoryAgent();
     $("#factory-save-result").replaceChildren(
@@ -1150,7 +1317,7 @@ async function saveFactoryForm(form, button, error) {
   if (buttonBusy(button)) return;
   const restore = markBusy(button, "Saving…");
   try {
-    const res = await api(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(said.blueprint) });
+    const res = await factoryApi(`/api/factory/drafts/${encodeURIComponent(factoryState.open)}`, { method: "PUT", body: JSON.stringify(said.blueprint) });
     factoryState.formEdited = false;
     await refreshFactoryAgent();
     await loadFactory().catch(() => {});
@@ -1245,7 +1412,7 @@ function factoryReleaseForm(agent, passed) {
       const body = { evaluation: evaluation.value };
       if (v) body.version = v;
       if (note.value.trim()) body.note = note.value.trim();
-      const r = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/releases`, { method: "POST", body: JSON.stringify(body) });
+      const r = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/releases`, { method: "POST", body: JSON.stringify(body) });
       const waits = (r.pending ?? []).map((p) => (p.approver === "me" ? "you" : p.approver));
       toast(r.state === "released" ? `Released ${agent.name} ${r.version}` : `Release ${r.version} of ${agent.name} waits for ${waits.join(", ")}`);
       await refreshFactoryAgent(false);
@@ -1455,7 +1622,7 @@ function factoryDeployForm(agent, released) {
     try {
       const body = { version: version.value, canary: canary.checked, start: start.checked };
       if (picked.length) body.folders = picked;
-      const d = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/deployments`, { method: "POST", body: JSON.stringify(body) });
+      const d = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/deployments`, { method: "POST", body: JSON.stringify(body) });
       toast(`Deployed ${agent.name} ${d.version} on ${d.worker}${body.canary && body.start ? ": its canary runs first" : ""}`);
       await refreshFactoryAgent(false);
       await loadFactory().catch(() => {});
@@ -1561,7 +1728,7 @@ function factoryRollbackForm(agent, earlier) {
     if (buttonBusy(go)) return;
     const restore = markBusy(go, "Changing its release…");
     try {
-      await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/rollback`, { method: "POST", body: JSON.stringify({ to_version: to.value, reason: reason.value.trim() }) });
+      await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/rollback`, { method: "POST", body: JSON.stringify({ to_version: to.value, reason: reason.value.trim() }) });
       toast(`Rolled ${agent.name} ${way()} to ${to.value}`);
       await refreshFactoryAgent(false);
       await loadFactory().catch(() => {});
@@ -1598,7 +1765,7 @@ function factoryBudgetsForm(agent) {
     error.textContent = "";
     const restore = markBusy(button);
     try {
-      const now = await api(`/api/factory/agents/${encodeURIComponent(agent.name)}/budgets`, { method: "PUT", body: JSON.stringify(body) });
+      const now = await factoryApi(`/api/factory/agents/${encodeURIComponent(agent.name)}/budgets`, { method: "PUT", body: JSON.stringify(body) });
       toast(`${done}: ${factoryBudgetsText(now) || "no limits"}`);
       await refreshFactoryAgent(false);
       $("#factory-budgets-btn")?.focus();
@@ -1809,7 +1976,7 @@ async function estimateFactory(button, run, box, error) {
   if (buttonBusy(button)) return;
   const restore = markBusy(button, "Estimating…");
   try {
-    const est = await api(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
+    const est = await factoryApi(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
       method: "POST", body: JSON.stringify(factoryEvaluationBody(false)),
     });
     factoryState.estimate = est;
@@ -1834,7 +2001,7 @@ async function runFactoryEvaluation(button, error) {
   error.textContent = "";
   const restore = markBusy(button, "Starting…");
   try {
-    const e = await api(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
+    const e = await factoryApi(`/api/factory/agents/${encodeURIComponent(factoryState.open)}/evaluations`, {
       method: "POST", body: JSON.stringify(factoryEvaluationBody(true)),
     });
     toast(`Evaluating ${factoryState.open} (${e.id})`);
@@ -1972,6 +2139,9 @@ function factoryFailing(e) {
 
 // ---------- live updates ----------
 let factoryTimer = null;
+// Who deleted each agent, as the events since the last refresh say: the agent's watch sends
+// its own deleted event, naming nobody, close behind the route's (#3357).
+const factoryDeletedBy = new Map();
 function onFactoryEvent(msg) {
   // What the owner's model is doing while it writes a draft, or an improvement.
   if (msg.progress) {
@@ -1981,14 +2151,25 @@ function onFactoryEvent(msg) {
     }
     return;
   }
+  if (msg.deleted && msg.agent && msg.by) factoryDeletedBy.set(msg.agent, msg.by);
+  if (msg.restored && msg.agent) factoryDeletedBy.delete(msg.agent);
   // Many runs end close together: one refresh for them.
   clearTimeout(factoryTimer);
   factoryTimer = setTimeout(async () => {
-    await loadFactory().catch(() => {});
+    const listed = await loadFactory().then(() => true, () => false);
+    const deletedBy = new Map(factoryDeletedBy);
+    factoryDeletedBy.clear();
     // Deployments start, stop and change digital workers.
     if (typeof loadWorkers === "function") loadWorkers().catch(() => {});
     const dialog = $("#factory-agent-dialog");
-    if (!dialog.open || (msg.agent && msg.agent !== factoryState.open)) return;
+    if (!dialog.open) return;
+    // Its agent left the factory (#3357): deleted on another page or by proofkin factory delete.
+    const name = factoryState.open;
+    if (listed && !factoryState.agents.some((a) => a.name === name)) {
+      factoryAgentDeleted(name, deletedBy.get(name) ?? null);
+      return;
+    }
+    if (msg.agent && msg.agent !== name) return;
     const running = factoryRunning();
     if (running && msg.evaluation === running.id && msg.state === "running" && $("#factory-progress")) {
       // In place: focus and scroll stay where they are.

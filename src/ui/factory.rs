@@ -19,7 +19,7 @@ use crate::factory::blueprint::{Catalog, Problem, from_value, has_errors, name_p
 use crate::factory::report::{EvalState, Evaluation};
 use crate::factory::routing::Route;
 use crate::factory::runner::{self, Judges, Request, Runner};
-use crate::factory::store::{Draft, FactoryStore, Lifecycle, Provenance, now};
+use crate::factory::store::{Draft, FactoryStore, Lifecycle, Provenance, UNDO_MS, now};
 use crate::factory::{capabilities, draft, improve, observe, reuse, templates};
 use crate::llm::{Executor, ExecutorConfig, Provider, SdkExecutor};
 
@@ -397,6 +397,83 @@ pub(super) fn put_draft(
     s.send(json!({ "type": "factory" }));
     // No release yet to ask for more than (see crate::factory::capabilities::increases).
     Ok(check_result(&problems, Vec::new()))
+}
+
+/// `DELETE /api/factory/drafts/{name}`: deletes an agent with no release (a draft, or an
+/// import that never became active) to the factory's trash, from which
+/// `POST /api/factory/drafts/{name}/restore` ([`restore_draft`]) brings it back unchanged for
+/// [`UNDO_MS`]. An agent with releases is refused (it is retired instead), as is one whose
+/// evaluation runs.
+pub(super) async fn delete_draft(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let by = owner(&s);
+    if crate::profile::validate_name(&name).is_err() {
+        return Err(not_found(format!("the factory has no agent '{name}'")));
+    }
+    let store = FactoryStore::of(&s.info.profile);
+    if let Some(id) = evaluating(&s, &store, &name) {
+        return Err(conflict(format!(
+            "evaluation {id} of {name} runs: cancel it first, then delete {name}"
+        )));
+    }
+    let trashed = store
+        .trash(&name, &by, chrono::Utc::now())
+        .map_err(super::releases::refused)?;
+    s.system(
+        "info",
+        format!(
+            "{by} deleted {name}: Undo brings it back for {} minutes",
+            UNDO_MS / 60_000
+        ),
+    );
+    s.send(json!({ "type": "factory", "agent": name, "deleted": true, "by": by }));
+    Ok(Json(json!({
+        "name": name,
+        "by": trashed.by,
+        "at": trashed.at,
+        "undo_ms": UNDO_MS,
+        "undo_until": trashed
+            .until()
+            .map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+    })))
+}
+
+/// `POST /api/factory/drafts/{name}/restore`: brings back agent `name`, deleted with
+/// [`delete_draft`] less than [`UNDO_MS`] ago, as it was. Refused when the factory has an
+/// agent of that name again.
+pub(super) async fn restore_draft(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let by = owner(&s);
+    if crate::profile::validate_name(&name).is_err() {
+        return Err(not_found(format!("the factory has no agent '{name}'")));
+    }
+    let trashed = FactoryStore::of(&s.info.profile)
+        .restore(&name, &by, chrono::Utc::now())
+        .map_err(super::releases::refused)?;
+    s.system("info", format!("{by} restored {name}"));
+    s.send(json!({ "type": "factory", "agent": name, "restored": true, "by": by }));
+    Ok(Json(json!({
+        "name": name,
+        "by": by,
+        "deleted_by": trashed.by,
+        "deleted_at": trashed.at,
+    })))
+}
+
+/// The evaluation of agent `name` this agent runs, if any.
+fn evaluating(s: &Shared, store: &FactoryStore, name: &str) -> Option<String> {
+    let running: Vec<String> = s.evaluations.lock().unwrap().keys().cloned().collect();
+    running.into_iter().find(|id| {
+        store
+            .evaluation(id)
+            .ok()
+            .flatten()
+            .is_some_and(|e| e.agent == name)
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]

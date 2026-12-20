@@ -10,6 +10,8 @@
 //!   agents/<name>/evaluations/<id>.json  its evaluations: each one's journal while it runs, its signed report when it ends
 //!   agents/<name>/releases/<version>/    its releases: the build's files, its report and the signed manifest (see crate::factory::release)
 //!   evaluation/                 the evaluation that runs (one at a time): its folder, and the one next to it
+//!   trash/<id>/                 an unreleased agent deleted less than UNDO_MS ago: trashed.json (who, when),
+//!                               draft.json, agent/ (its folder above) and bundles/ (an import's)
 //!   audit.jsonl                 every lifecycle change of every agent, one line each
 //! ```
 //!
@@ -394,6 +396,86 @@ pub struct Listed {
 /// Now, as the store writes times: RFC 3339 in UTC, to the second.
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// How long a deleted unreleased agent can be restored (see [`FactoryStore::trash`]), as a
+/// deleted conversation can.
+pub const UNDO_MS: u64 = crate::develop::UNDO_MS;
+
+/// The file in a trash folder that says whose it is.
+const TRASHED_FILE: &str = "trashed.json";
+
+/// An unreleased agent deleted with [`FactoryStore::trash`], kept for [`UNDO_MS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trashed {
+    pub name: String,
+    /// When it was deleted (RFC 3339, UTC, to the millisecond).
+    pub at: String,
+    pub by: String,
+    /// An import's publisher, whose bundles of it went to the trash too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+}
+
+impl Trashed {
+    /// When it can no longer be restored, and is removed for good.
+    pub fn until(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let at = chrono::DateTime::parse_from_rfc3339(&self.at).ok()?;
+        Some(at.with_timezone(&chrono::Utc) + undo_window())
+    }
+}
+
+fn undo_window() -> chrono::Duration {
+    chrono::Duration::milliseconds(UNDO_MS as i64)
+}
+
+/// Paths renamed so far, to put back if a later rename fails.
+#[derive(Default)]
+struct Moves(Vec<(PathBuf, PathBuf)>);
+
+impl Moves {
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        rename_dir(from, to)
+            .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
+        self.0.push((from.to_owned(), to.to_owned()));
+        Ok(())
+    }
+
+    fn undo(self) {
+        for (from, to) in self.0.into_iter().rev() {
+            let _ = rename_dir(&to, &from);
+        }
+    }
+}
+
+/// The refusal to delete an agent with releases: it is retired instead.
+fn refuse_released(name: &str, state: &AgentState) -> Result<()> {
+    if state.versions.is_empty() {
+        return Ok(());
+    }
+    Err(crate::factory::conflict(format!(
+        "'{name}' has releases ({}): retire it instead, so its records are kept",
+        state.versions.join(", ")
+    )))
+}
+
+/// The publisher of the agent whose state is `state`, if it was imported and its name can
+/// name a folder.
+fn publisher_of(state: &AgentState) -> Option<String> {
+    let publisher = &state.imported.as_ref()?.publisher;
+    validate_name(publisher).ok()?;
+    Some(publisher.clone())
+}
+
+/// The lock file [`FileLock`] takes for `target`.
+fn lock_file(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    target.with_file_name(name)
 }
 
 /// A profile's factory store.
@@ -805,13 +887,8 @@ impl FactoryStore {
         validate_agent_name(name)?;
         let _lock = FileLock::acquire(&self.state_path(name))?;
         let state = read_json::<AgentState>(&self.state_path(name))?;
-        if let Some(state) = &state
-            && !state.versions.is_empty()
-        {
-            bail!(
-                "'{name}' has releases ({}): retire it instead, so its records are kept",
-                state.versions.join(", ")
-            );
+        if let Some(state) = &state {
+            refuse_released(name, state)?;
         }
         let draft = self.draft_path(name);
         let existed = draft.exists() || self.state_path(name).exists();
@@ -820,18 +897,11 @@ impl FactoryStore {
                 .with_context(|| format!("deleting {}", draft.display()))?;
         }
         // Nothing of an import ran: its bundles go with it.
-        if let Some(origin) = state.as_ref().and_then(|s| s.imported.as_ref())
-            && validate_name(&origin.publisher).is_ok()
+        if let Some(bundles) = state.as_ref().and_then(|s| self.bundles_dir(name, s))
+            && bundles.exists()
         {
-            let bundles = self
-                .root
-                .join(crate::factory::catalog::IMPORTED_DIR)
-                .join(&origin.publisher)
-                .join(name);
-            if bundles.exists() {
-                std::fs::remove_dir_all(&bundles)
-                    .with_context(|| format!("deleting {}", bundles.display()))?;
-            }
+            std::fs::remove_dir_all(&bundles)
+                .with_context(|| format!("deleting {}", bundles.display()))?;
         }
         // Its folder goes too, with the lock file taking the lock made in it.
         let dir = self.agent_dir(name);
@@ -839,6 +909,240 @@ impl FactoryStore {
             std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
         }
         Ok(existed)
+    }
+
+    /// Where the bundles of agent `name` (whose state is `state`) are kept, if it was
+    /// imported.
+    fn bundles_dir(&self, name: &str, state: &AgentState) -> Option<PathBuf> {
+        self.bundles_of(&publisher_of(state)?, name)
+    }
+
+    fn bundles_of(&self, publisher: &str, name: &str) -> Option<PathBuf> {
+        validate_name(publisher).ok()?;
+        Some(
+            self.root
+                .join(crate::factory::catalog::IMPORTED_DIR)
+                .join(publisher)
+                .join(name),
+        )
+    }
+
+    /// The trash, where deleted unreleased agents wait for [`UNDO_MS`].
+    pub fn trash_dir(&self) -> PathBuf {
+        self.root.join("trash")
+    }
+
+    /// Deletes unreleased agent `name` (a draft, or an import that never became active), as
+    /// `by` asks at `at`: its draft, its folder (records, builds, evaluations, history) and an
+    /// import's bundles move to the trash as they are, so [`FactoryStore::restore`] can bring
+    /// it back unchanged for [`UNDO_MS`]; [`FactoryStore::purge_trash`] removes it after. An
+    /// agent with releases is refused (it is retired instead), as is an unknown one.
+    pub fn trash(
+        &self,
+        name: &str,
+        by: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Trashed> {
+        validate_agent_name(name)?;
+        self.prepare()?;
+        let lock = FileLock::acquire(&self.state_path(name))?;
+        let state = read_json::<AgentState>(&self.state_path(name))?;
+        if let Some(state) = &state {
+            refuse_released(name, state)?;
+        }
+        let draft = self.draft_path(name);
+        if state.is_none() && !draft.exists() {
+            return Err(crate::factory::not_found(format!(
+                "the factory has no agent '{name}'"
+            )));
+        }
+        let publisher = state.as_ref().and_then(publisher_of);
+        let bundles = publisher.as_deref().and_then(|p| self.bundles_of(p, name));
+        let trashed = Trashed {
+            name: name.to_owned(),
+            at: at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            by: by.to_owned(),
+            publisher,
+        };
+        let _trash = FileLock::acquire(&self.trash_dir())?;
+        let entry = self.trash_dir().join(format!(
+            "{}-{}",
+            at.timestamp_millis(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&entry).with_context(|| format!("creating {}", entry.display()))?;
+        let mut moves = Moves::default();
+        let moved = (|| -> Result<()> {
+            write_json(&entry.join(TRASHED_FILE), &trashed)?;
+            if draft.exists() {
+                moves.rename(&draft, &entry.join("draft.json"))?;
+            }
+            if let Some(bundles) = bundles.as_ref().filter(|b| b.exists()) {
+                moves.rename(bundles, &entry.join("bundles"))?;
+            }
+            // There is one: the lock is in it.
+            moves.rename(&self.agent_dir(name), &entry.join("agent"))
+        })();
+        if let Err(e) = moved {
+            moves.undo();
+            let _ = std::fs::remove_dir_all(&entry);
+            return Err(e.context(format!("deleting {name}")));
+        }
+        // Its lock file went with its folder: it is not restored with it, and nobody else's
+        // lock, taken in a folder made again meanwhile, is removed for ours.
+        let _ = std::fs::remove_file(lock_file(&entry.join("agent").join("state.json")));
+        std::mem::forget(lock);
+        self.audit(&AuditLine {
+            at: now(),
+            agent: name.to_owned(),
+            by: by.to_owned(),
+            what: format!(
+                "deleted; it can be restored for {} minutes",
+                UNDO_MS / 60_000
+            ),
+            why: None,
+        });
+        Ok(trashed)
+    }
+
+    /// The trash's folders, each with what its `trashed.json` says (`None` if it has none
+    /// that can be read).
+    fn trashed(&self) -> Result<Vec<(PathBuf, Option<Trashed>)>> {
+        Ok(read_dir(&self.trash_dir())?
+            .into_iter()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .map(|p| {
+                let trashed = read_json::<Trashed>(&p.join(TRASHED_FILE)).ok().flatten();
+                (p, trashed)
+            })
+            .collect())
+    }
+
+    /// Brings agent `name`, deleted with [`FactoryStore::trash`] less than [`UNDO_MS`] before
+    /// `at`, back as it was, as `by` asks. Refused if the factory has an agent of that name
+    /// again.
+    pub fn restore(
+        &self,
+        name: &str,
+        by: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Trashed> {
+        validate_agent_name(name)?;
+        self.prepare()?;
+        let _lock = FileLock::acquire(&self.state_path(name))?;
+        let _trash = FileLock::acquire(&self.trash_dir())?;
+        let Some((entry, trashed)) = self
+            .trashed()?
+            .into_iter()
+            .filter_map(|(path, t)| t.map(|t| (path, t)))
+            .filter(|(_, t)| t.name == name && t.until().is_some_and(|until| at < until))
+            .max_by(|(_, a), (_, b)| a.until().cmp(&b.until()))
+        else {
+            return Err(crate::factory::not_found(format!(
+                "'{name}' wasn't deleted in the last {} minutes: there is nothing to restore",
+                UNDO_MS / 60_000
+            )));
+        };
+        let agent_dir = self.agent_dir(name);
+        let lock_name = lock_file(&self.state_path(name));
+        let bundles = trashed
+            .publisher
+            .as_deref()
+            .and_then(|p| self.bundles_of(p, name));
+        let again = self.draft_path(name).exists()
+            || read_dir(&agent_dir)?.iter().any(|e| e.path() != lock_name)
+            || bundles.as_ref().is_some_and(|b| b.exists());
+        if again {
+            return Err(crate::factory::conflict(format!(
+                "the factory has an agent '{name}' again: delete or rename it to restore the \
+                 one deleted"
+            )));
+        }
+        let mut moves = Moves::default();
+        let moved = (|| -> Result<()> {
+            let draft = entry.join("draft.json");
+            if draft.exists() {
+                moves.rename(&draft, &self.draft_path(name))?;
+            }
+            for part in read_dir(&entry.join("agent"))? {
+                moves.rename(&part.path(), &agent_dir.join(part.file_name()))?;
+            }
+            if let Some(bundles) = &bundles
+                && entry.join("bundles").exists()
+            {
+                moves.rename(&entry.join("bundles"), bundles)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = moved {
+            moves.undo();
+            return Err(e.context(format!("restoring {name}")));
+        }
+        // Only its trashed.json is left; if it can't go now, the trash's purge takes it.
+        let _ = std::fs::remove_dir_all(&entry);
+        self.audit(&AuditLine {
+            at: now(),
+            agent: name.to_owned(),
+            by: by.to_owned(),
+            what: "restored after it was deleted".into(),
+            why: None,
+        });
+        Ok(trashed)
+    }
+
+    /// Removes for good what was deleted with [`FactoryStore::trash`] at least [`UNDO_MS`]
+    /// before `at`, including what waited while Proofkin was stopped. Returns when the first
+    /// of those left can go.
+    pub fn purge_trash(
+        &self,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let dir = self.trash_dir();
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        let _trash = FileLock::acquire(&dir)?;
+        let mut next: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut failed = None;
+        for (path, trashed) in self.trashed()? {
+            // One without a readable trashed.json goes by when its folder last changed.
+            let until = trashed
+                .as_ref()
+                .and_then(Trashed::until)
+                .unwrap_or_else(|| {
+                    std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .map(|t| chrono::DateTime::<chrono::Utc>::from(t) + undo_window())
+                        .unwrap_or(at)
+                });
+            if until > at {
+                next = Some(next.map_or(until, |n| n.min(until)));
+                continue;
+            }
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => {
+                    if let Some(trashed) = trashed {
+                        self.audit(&AuditLine {
+                            at: now(),
+                            agent: trashed.name,
+                            by: "proofkin".into(),
+                            what: "removed for good: its time to be restored ended".into(),
+                            why: None,
+                        });
+                    }
+                }
+                Err(e) => {
+                    failed.get_or_insert_with(|| {
+                        anyhow::Error::new(e).context(format!("deleting {}", path.display()))
+                    });
+                }
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(next),
+        }
     }
 
     /// The names of the factory's agents and drafts, sorted.
@@ -1155,6 +1459,207 @@ mod tests {
         assert!(store.delete("fin").unwrap());
         assert!(!store.delete("fin").unwrap());
         assert_eq!(store.names().unwrap(), ["old"]);
+    }
+
+    fn at(ms: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp_millis(ms).unwrap()
+    }
+
+    /// Every file of agent `name` in `store`: its draft, its folder and an import's bundles
+    /// from `bob`, by path.
+    fn files_of(store: &FactoryStore, name: &str) -> std::collections::BTreeMap<String, String> {
+        let mut files = std::collections::BTreeMap::new();
+        if let Ok(text) = std::fs::read_to_string(store.draft_path(name)) {
+            files.insert("draft".into(), text);
+        }
+        read_tree(&store.agent_dir(name), "agent/", &mut files).unwrap();
+        let bundles = store.bundles_of("bob", name).unwrap();
+        read_tree(&bundles, "bundles/", &mut files).unwrap();
+        files
+    }
+
+    /// An imported draft with a build, an evaluation and a bundle from `bob`.
+    fn imported_draft(store: &FactoryStore, name: &str) {
+        store
+            .create_draft(name, &draft("v0"), "alice", "drafted")
+            .unwrap();
+        store
+            .save_draft(name, &draft("v1"), "alice", "edited")
+            .unwrap();
+        let build = Build::of(
+            name,
+            [("agent.md".to_owned(), "Do it.\n".to_owned())].into(),
+        );
+        store.save_build(&build).unwrap();
+        std::fs::create_dir_all(store.evaluations_dir(name)).unwrap();
+        std::fs::write(store.evaluation_path(name, "ev-1"), "{}\n").unwrap();
+        store
+            .update_state(name, |s| {
+                s.state = Lifecycle::Imported;
+                s.imported = Some(ImportOrigin {
+                    publisher: "bob".into(),
+                    publisher_id: "key".into(),
+                    versions: Vec::new(),
+                });
+                s.changed("alice", "imported from bob", None);
+                Ok(())
+            })
+            .unwrap();
+        let bundle = store.bundles_of("bob", name).unwrap().join("1.0.0");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("manifest.json"), "{}\n").unwrap();
+    }
+
+    #[test]
+    fn a_deleted_unreleased_agent_is_restored_unchanged_within_the_undo_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(dir.path().join("factory"));
+        imported_draft(&store, "fin");
+        let before = files_of(&store, "fin");
+        assert!(before.keys().any(|k| k.starts_with("agent/builds/")));
+        assert!(before.contains_key("agent/evaluations/ev-1.json"));
+        assert!(before.contains_key("bundles/1.0.0/manifest.json"));
+
+        let deleted = at(1_000_000);
+        let trashed = store.trash("fin", "alice", deleted).unwrap();
+        assert_eq!(
+            (trashed.by.as_str(), trashed.publisher),
+            ("alice", Some("bob".into()))
+        );
+        assert!(store.names().unwrap().is_empty(), "gone from the list");
+        assert!(
+            files_of(&store, "fin").is_empty(),
+            "nothing of it is left in place"
+        );
+        assert!(!store.agent_dir("fin").exists());
+
+        let undo = at(1_000_000 + UNDO_MS as i64 - 1);
+        store.restore("fin", "alice", undo).unwrap();
+        assert_eq!(
+            files_of(&store, "fin"),
+            before,
+            "back as it was, history and all"
+        );
+        assert_eq!(store.names().unwrap(), ["fin"]);
+        assert!(store.trashed().unwrap().is_empty(), "the trash is empty");
+        let audit: Vec<_> = store
+            .audit_lines(Some("fin"))
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.by, l.what))
+            .collect();
+        assert!(audit.contains(&(
+            "alice".into(),
+            "deleted; it can be restored for 10 minutes".into()
+        )));
+        assert!(audit.contains(&("alice".into(), "restored after it was deleted".into())));
+        // Its lock didn't come back with it: it changes at once.
+        store
+            .save_draft("fin", &draft("v2"), "alice", "edited again")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_deleted_agent_goes_for_good_when_its_undo_time_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(dir.path().join("factory"));
+        assert_eq!(store.purge_trash(at(0)).unwrap(), None, "no trash yet");
+        imported_draft(&store, "fin");
+        store
+            .create_draft("later", &draft("v0"), "alice", "drafted")
+            .unwrap();
+        store.trash("fin", "alice", at(1_000)).unwrap();
+        store.trash("later", "alice", at(5_000)).unwrap();
+
+        let ends = at(1_000 + UNDO_MS as i64);
+        assert_eq!(
+            store.purge_trash(at(2_000)).unwrap(),
+            Some(ends),
+            "kept until its undo time ends"
+        );
+        assert_eq!(store.trashed().unwrap().len(), 2);
+        let late = store.restore("fin", "alice", ends).unwrap_err();
+        assert_eq!(
+            crate::factory::refusal_kind(&late),
+            Some(crate::factory::RefusalKind::NotFound)
+        );
+        assert_eq!(
+            late.to_string(),
+            "'fin' wasn't deleted in the last 10 minutes: there is nothing to restore"
+        );
+
+        assert_eq!(
+            store.purge_trash(ends).unwrap(),
+            Some(at(5_000 + UNDO_MS as i64)),
+            "the later one waits for its own time"
+        );
+        let left = store.trashed().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].1.as_ref().unwrap().name, "later");
+        assert!(
+            files_of(&store, "fin").is_empty(),
+            "nothing of it came back"
+        );
+        assert!(
+            store
+                .audit_lines(Some("fin"))
+                .unwrap()
+                .iter()
+                .any(|l| l.what.starts_with("removed for good"))
+        );
+    }
+
+    #[test]
+    fn deleting_refuses_a_released_or_unknown_agent_and_restoring_a_name_taken_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(dir.path().join("factory"));
+        let kind = |e: &anyhow::Error| crate::factory::refusal_kind(e);
+        let unknown = store.trash("nobody", "alice", at(0)).unwrap_err();
+        assert_eq!(kind(&unknown), Some(crate::factory::RefusalKind::NotFound));
+        assert_eq!(unknown.to_string(), "the factory has no agent 'nobody'");
+
+        store
+            .create_draft("old", &draft("v0"), "alice", "drafted")
+            .unwrap();
+        store
+            .update_state("old", |s| {
+                s.state = Lifecycle::Active;
+                s.versions.push("1.0.0".into());
+                Ok(())
+            })
+            .unwrap();
+        let released = store.trash("old", "alice", at(0)).unwrap_err();
+        assert_eq!(kind(&released), Some(crate::factory::RefusalKind::Conflict));
+        assert_eq!(
+            released.to_string(),
+            "'old' has releases (1.0.0): retire it instead, so its records are kept"
+        );
+        assert!(store.draft("old").unwrap().is_some(), "kept");
+        assert!(store.trashed().unwrap().is_empty());
+
+        store
+            .create_draft("fin", &draft("v0"), "alice", "drafted")
+            .unwrap();
+        store.trash("fin", "alice", at(0)).unwrap();
+        store
+            .create_draft("fin", &draft("new"), "bob", "drafted again")
+            .unwrap();
+        let taken = store.restore("fin", "alice", at(1)).unwrap_err();
+        assert_eq!(kind(&taken), Some(crate::factory::RefusalKind::Conflict));
+        assert!(
+            taken.to_string().contains("has an agent 'fin' again"),
+            "{taken}"
+        );
+        assert_eq!(
+            store.draft("fin").unwrap().unwrap().blueprint["title"],
+            json!("new"),
+            "the new one is left as it is"
+        );
+        assert_eq!(
+            store.trashed().unwrap().len(),
+            1,
+            "the deleted one still waits"
+        );
     }
 
     #[test]

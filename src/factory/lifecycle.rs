@@ -108,7 +108,9 @@ pub fn reactivate(
 /// Retires agent `name`: plan checks refuse it, each of its deployments stops (its worker's
 /// pin says so, and it no longer starts with its owner; whoever runs the worker stops it),
 /// and its releases and reports are kept for audit; with `purge`, they are deleted once
-/// [`PURGE_AFTER_DAYS`] have passed. Returns its state and the workers to stop.
+/// [`PURGE_AFTER_DAYS`] have passed. Returns its state and the workers to stop. An agent
+/// retired already without `purge` is given that date with it (nothing is deleted now, and
+/// there is nothing to stop).
 pub fn retire(
     owner: &Profile,
     name: &str,
@@ -118,10 +120,12 @@ pub fn retire(
 ) -> Result<(AgentState, Vec<String>)> {
     let store = FactoryStore::of(owner);
     let state = state_of(&store, name)?;
-    let reason = reason_of(Some(reason))?.ok_or_else(|| invalid("say why it is retired"))?;
+    let reason = reason_of(Some(reason))?;
     if state.state == Lifecycle::Retired {
-        return Err(invalid(format!("{name} is retired already")));
+        let state = schedule_purge(&store, name, purge, reason.as_deref(), by)?;
+        return Ok((state, Vec::new()));
     }
+    let reason = reason.ok_or_else(|| invalid("say why it is retired"))?;
     if state.versions.is_empty() {
         return Err(invalid(format!(
             "{name} has no release: delete its draft instead (proofkin factory delete {name} --profile {})",
@@ -148,10 +152,7 @@ pub fn retire(
         }
         stopped.push(deployment.worker.clone());
     }
-    let purge_after = purge.then(|| {
-        (Utc::now() + chrono::Duration::days(PURGE_AFTER_DAYS))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    });
+    let purge_after = purge.then(purge_date);
     let mut incident = None;
     let state = store.update_state(name, |s| {
         s.state = Lifecycle::Retired;
@@ -199,6 +200,46 @@ pub fn retire(
             })?;
     }
     Ok((state, stopped))
+}
+
+/// When a purged agent's releases and reports go: [`PURGE_AFTER_DAYS`] from now.
+fn purge_date() -> String {
+    (Utc::now() + chrono::Duration::days(PURGE_AFTER_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// With `purge`, gives retired agent `name` the date its releases, reports and builds are
+/// deleted after ([`PURGE_AFTER_DAYS`] from now), if it has none yet. Nothing goes now.
+fn schedule_purge(
+    store: &FactoryStore,
+    name: &str,
+    purge: bool,
+    reason: Option<&str>,
+    by: &str,
+) -> Result<AgentState> {
+    if !purge {
+        return Err(invalid(format!("{name} is retired already")));
+    }
+    let when = purge_date();
+    store.update_state(name, |s| {
+        if let Some(after) = &s.purge_after {
+            return Err(invalid(format!(
+                "{name} is retired already; its releases and reports go after {after}"
+            )));
+        }
+        if s.versions.is_empty() {
+            return Err(invalid(format!(
+                "{name} is retired already, and its releases and reports were deleted"
+            )));
+        }
+        s.purge_after = Some(when.clone());
+        s.changed(
+            by,
+            format!("its releases and reports go after {when}"),
+            reason,
+        );
+        Ok(())
+    })
 }
 
 /// What the lifecycle request asks for, as the web UI's API takes it.
@@ -286,6 +327,35 @@ pub fn purge_due(store: &FactoryStore, at: DateTime<Utc>) -> Result<Vec<String>>
     Ok(purged)
 }
 
+/// How long the trash purge waits when nothing in the trash is due sooner: a deletion by
+/// another process is seen within it.
+const TRASH_LOOK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Removes the agents deleted to the trash once their time to be restored ends
+/// ([`FactoryStore::purge_trash`]), from when Proofkin starts (those whose time ended while it
+/// was stopped) for as long as it runs.
+pub async fn purge_trash(store: FactoryStore) {
+    let mut failing = false;
+    loop {
+        let looked = store.clone();
+        let result = tokio::task::spawn_blocking(move || looked.purge_trash(Utc::now()))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+        let wait = match &result {
+            Ok(Some(next)) => (*next - Utc::now()).to_std().unwrap_or_default(),
+            _ => TRASH_LOOK,
+        };
+        if let Err(error) = &result
+            && !failing
+        {
+            eprintln!("deleted factory agents couldn't be removed from the trash: {error:#}");
+        }
+        failing = result.is_err();
+        tokio::time::sleep(wait.min(TRASH_LOOK)).await;
+    }
+}
+
 /// Why a plan may not use agent `name` (retired), or what it should use instead
 /// (deprecated): `(error, message)`.
 pub fn plan_note(state: &AgentState) -> Option<(bool, String)> {
@@ -349,6 +419,95 @@ mod tests {
         let state = f.store.state("fin-analyst").unwrap().unwrap();
         assert!(state.history.iter().any(|c| c.what.contains("purged")));
         assert_eq!(state.state, Lifecycle::Retired);
+    }
+
+    #[test]
+    fn a_retired_agent_kept_for_good_can_be_given_a_purge_date_later() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(home.path(), "alice").unwrap();
+        owner.save().unwrap();
+        let f = Fixture::in_store(FactoryStore::of(&owner));
+        let e = f.evaluated(
+            |v| {
+                v["approvers"] = json!([]);
+                v["capabilities"]["mcp"] = json!([]);
+            },
+            false,
+        );
+        f.release(&e.id, None).unwrap();
+        let (retired, _) = retire(&owner, "fin-analyst", "replaced", false, "alice").unwrap();
+        assert_eq!(retired.purge_after, None);
+        let again = retire(&owner, "fin-analyst", "", false, "alice").unwrap_err();
+        assert_eq!(again.to_string(), "fin-analyst is retired already");
+
+        let (state, stop) = retire(&owner, "fin-analyst", "", true, "alice").unwrap();
+        assert!(stop.is_empty());
+        assert_eq!(state.state, Lifecycle::Retired);
+        let when = DateTime::parse_from_rfc3339(state.purge_after.as_deref().unwrap()).unwrap();
+        let days = (when.with_timezone(&Utc) - Utc::now()).num_hours() as f64 / 24.0;
+        assert!((89.9..=90.0).contains(&days), "{days} days");
+        let last = state.history.last().unwrap();
+        assert_eq!(
+            (last.by.as_str(), last.what.as_str()),
+            (
+                "alice",
+                format!(
+                    "its releases and reports go after {}",
+                    state.purge_after.as_deref().unwrap()
+                )
+                .as_str()
+            )
+        );
+        assert!(
+            f.store.release_dir("fin-analyst", "1.0.0").exists(),
+            "nothing is deleted now"
+        );
+        assert!(purge_due(&f.store, Utc::now()).unwrap().is_empty());
+
+        let twice = retire(&owner, "fin-analyst", "", true, "alice").unwrap_err();
+        assert!(
+            twice
+                .to_string()
+                .contains("its releases and reports go after"),
+            "{twice}"
+        );
+        assert_eq!(
+            f.store.state("fin-analyst").unwrap().unwrap().purge_after,
+            state.purge_after,
+            "the date it has is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_trash_is_purged_at_start_when_its_undo_time_ended_while_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FactoryStore::new(dir.path().join("factory"));
+        let draft = crate::factory::store::Draft {
+            blueprint: json!({ "name": "fin" }),
+            provenance: Default::default(),
+            tries: 0,
+        };
+        for name in ["old", "new"] {
+            store
+                .create_draft(name, &draft, "alice", "drafted")
+                .unwrap();
+        }
+        let hour_ago = Utc::now() - chrono::Duration::hours(1);
+        store.trash("old", "alice", hour_ago).unwrap();
+        store.trash("new", "alice", Utc::now()).unwrap();
+
+        let purging = tokio::spawn(purge_trash(store.clone()));
+        let entries = || std::fs::read_dir(store.trash_dir()).unwrap().count();
+        for _ in 0..200 {
+            if entries() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(entries(), 1, "the one whose time ended went at once");
+        store.restore("new", "alice", Utc::now()).unwrap();
+        assert!(store.restore("old", "alice", Utc::now()).is_err());
+        purging.abort();
     }
 
     #[test]
