@@ -186,7 +186,7 @@ pub use running_ui::{
     running_link,
 };
 use runs::{
-    answer_approval, approval_changes, approvals_json, audit, get_run, list_runs,
+    answer_approval, approval_changes, approvals_json, audit, get_run, going_resumes, list_runs,
     open_run_pull_request, run_details, run_file, run_links, runs_stats,
 };
 use schedules::{
@@ -998,21 +998,28 @@ impl CheckTimes {
 
 /// Each run that resumes another or is resumed (see [`run_links`]) and the automatic resumes
 /// the boss still means to make (see [`crate::resume::automatic::waiting`]), as
-/// `GET /api/state` and `GET /api/runs` answer them. Read from the runs once and kept, they
-/// are read again only after [`Shared::runs_changed`] or a ticket made or cleared says they
-/// changed: a request reads no run record when nothing changed.
-#[derive(Default)]
+/// `GET /api/state` and `GET /api/runs` answer them. Worked out once and kept, they are worked
+/// out again only after [`Shared::runs_changed`] or a ticket made or cleared says they
+/// changed, or the runs index changed (a run folder another process made or removed, or a
+/// record it saved again), from what the runs index keeps of each run (#3364, see
+/// [`crate::runs::index::IndexedRun`]): no run record is read but those of run folders another
+/// process made, or saved again.
 struct RunLists {
+    index: Arc<crate::runs::index::RunIndex>,
     kept: Mutex<KeptRunLists>,
-    /// How many times the lists were read from the runs.
+    /// How many times the lists were worked out.
     reads: AtomicU64,
+    /// Run once between the read of the checkpoints and that of the runs index.
+    #[cfg(test)]
+    between_reads: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
 struct KeptRunLists {
     /// Counts the changes, so lists read while one happened aren't kept.
     changes: u64,
-    lists: Option<Arc<ReadRunLists>>,
+    /// The lists, with the version of the runs index they were worked out from.
+    lists: Option<(u64, Arc<ReadRunLists>)>,
 }
 
 struct ReadRunLists {
@@ -1023,20 +1030,20 @@ struct ReadRunLists {
     superseded: Vec<Value>,
 }
 
-/// Each saved run in `profile`'s runs that a later plan superseded, whole or in part (#2785,
-/// #2975), as the tracker finds them (see [`crate::tracker::superseded_by`]): `{ id, by: { run,
-/// plan, pulls }, issues, others, left }`, `pulls` the pull requests that plan merged, `issues`
+/// Each saved run that a later plan superseded, whole or in part, as `found` says (#2785,
+/// #2975, see [`crate::tracker::superseded_by`]): `{ id, by: { run, plan, pulls }, issues,
+/// others, left }`, `pulls` the pull requests that plan merged, `issues`
 /// the issues of the run's work that plan finished, `others` those other plans finished and
 /// `left` those still to do, each `{ number, url }`. A stopped plan's card leads with the plan
 /// its work went on in, and a failed one says it is no longer needed once nothing is left, else
 /// which of its issues later plans finished.
-fn superseded_list(profile: &Profile) -> Vec<Value> {
+fn superseded_list(found: BTreeMap<String, crate::tracker::SupersededBy>) -> Vec<Value> {
     fn refs<'a>(items: impl Iterator<Item = (u64, &'a str)>) -> Vec<Value> {
         items
             .map(|(number, url)| json!({ "number": number, "url": url }))
             .collect()
     }
-    crate::tracker::superseded_by(&profile.runs_dir())
+    found
         .into_iter()
         .map(|(id, found)| {
             let by = &found.by;
@@ -1056,26 +1063,58 @@ fn superseded_list(profile: &Profile) -> Vec<Value> {
 }
 
 impl RunLists {
-    /// The lists kept, or read from `profile`'s runs if a change came since.
+    fn new(index: Arc<crate::runs::index::RunIndex>) -> Self {
+        Self {
+            index,
+            kept: Mutex::default(),
+            reads: AtomicU64::new(0),
+            #[cfg(test)]
+            between_reads: Mutex::default(),
+        }
+    }
+
+    /// The lists kept, or worked out from the runs index if a change came since. It blocks:
+    /// it follows the runs folder (see [`crate::runs::index::RunIndex::version`]).
     fn now(&self, profile: &Profile) -> Arc<ReadRunLists> {
+        let version = self.index.version();
         let changes = {
             let kept = self.kept.lock().unwrap();
-            if let Some(lists) = &kept.lists {
+            if let Some((of, lists)) = &kept.lists
+                && *of == version
+            {
                 return lists.clone();
             }
             kept.changes
         };
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let links = run_links(profile);
-        let auto_resumes = crate::resume::automatic::waiting_if_on(profile, &links);
+        // The checkpoints first: a run that ends after is in the runs index read next.
+        let going = going_resumes(profile);
+        #[cfg(test)]
+        if let Some(between) = self.between_reads.lock().unwrap().take() {
+            between();
+        }
+        let (version, runs) = self.index.kept();
+        // As the scans read them: a record whose ID is its folder's name.
+        let named = || {
+            runs.iter()
+                .filter(|(name, run)| *name == run.summary.id)
+                .map(|(_, run)| run)
+        };
+        let links = run_links(going, named().map(|run| run.resume()).collect());
+        let auto_resumes = crate::resume::automatic::waiting_among(
+            profile,
+            named().filter_map(|run| run.auto_resume.as_ref()),
+            &links,
+        );
+        let superseded = crate::tracker::superseded_in(runs.iter().map(|(_, r)| &r.superseding));
         let lists = Arc::new(ReadRunLists {
             links,
             auto_resumes,
-            superseded: superseded_list(profile),
+            superseded: superseded_list(superseded),
         });
         let mut kept = self.kept.lock().unwrap();
         if kept.changes == changes {
-            kept.lists = Some(lists.clone());
+            kept.lists = Some((version, lists.clone()));
         }
         lists
     }
@@ -2027,7 +2066,7 @@ async fn start_inner(
         auto_resumes: std::sync::OnceLock::new(),
         evaluations: Mutex::new(HashMap::new()),
         check_times: Mutex::new(CheckTimes::default()),
-        run_lists: RunLists::default(),
+        run_lists: RunLists::new(runs_index.clone()),
         runs_index,
         ui_hosts: Mutex::new(ui_hosts),
         auth,
@@ -4092,29 +4131,17 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 mod tests {
     use super::*;
 
-    /// Issue #2785: the run lists `GET /api/state` and `GET /api/runs` answer name the plan
-    /// that superseded a stopped run, as the tracker finds it when it closes that run's step
-    /// issues (see [`crate::tracker::superseded_by`]): plan 4's run, cancelled on issue #10,
-    /// with plan 7, which did #10's work and merged pull request #9. Plan 7's own run isn't
-    /// named, and neither is plan 5's, stopped on an issue no plan did.
-    #[test]
-    fn the_run_lists_name_the_plan_that_superseded_a_stopped_run() {
-        use crate::tracker::{IssueRef, TrackedRun};
-        let root = tempfile::tempdir().unwrap();
-        let profile = Profile::open_in(root.path(), "boss").unwrap();
-        let runs = profile.runs_dir();
-        let pull = "https://github.com/acme/app/pull/9";
-        let issue = |number: u64| IssueRef {
+    const PULL: &str = "https://github.com/acme/app/pull/9";
+
+    fn issue(number: u64) -> crate::tracker::IssueRef {
+        crate::tracker::IssueRef {
             number,
             url: format!("https://github.com/acme/app/issues/{number}"),
-        };
-        let text = "fix @worker:app issue=#10 Fix it\nship after fix pr @worker:app";
-        let cancelled = || StepState::Cancelled {
-            peer: None,
-            by: "boss".into(),
-            why: None,
-        };
-        let done = |output: String| StepState::Done {
+        }
+    }
+
+    fn done(output: String) -> StepState {
+        StepState::Done {
             peer: "worker".into(),
             output,
             evidence: None,
@@ -4124,39 +4151,248 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
-        };
-        let save = |id: &str, plan: u64, work: u64, own: u64, states: Vec<(&str, StepState)>| {
-            let parsed = Plan::parse(text).unwrap();
-            let states: BTreeMap<String, StepState> = states
-                .into_iter()
-                .map(|(step, state)| (step.to_owned(), state))
-                .collect();
-            let mut record = RunRecord::new("boss", "id", text, &parsed, &states, 0);
-            record.id = id.into();
-            record.plan = Some(plan);
-            record.finished_unix = plan;
-            record.tracked = Some(TrackedRun {
-                repo: Some("acme/app".into()),
-                issue: Some(issue(own)),
-                steps: BTreeMap::from([("fix".to_owned(), issue(work))]),
-                // Plan 7, which passed, finished its issue.
-                completed: (id == "r2").then(|| vec![issue(work)]),
-                ..TrackedRun::default()
-            });
-            record.save(&runs).unwrap();
-        };
-        save("r1", 4, 10, 11, vec![("fix", cancelled())]);
-        save("r3", 5, 20, 13, vec![("fix", cancelled())]);
-        let merged = format!("Pull request #9 was merged: {pull}");
-        let fixed = vec![("fix", done("Fixed.".into())), ("ship", done(merged))];
-        save("r2", 7, 10, 12, fixed);
+        }
+    }
 
-        let by = json!({ "run": "r2", "plan": 7, "pulls": [{ "number": 9, "url": pull }] });
+    fn record(id: &str, text: &str, states: Vec<(&str, StepState)>, plan: u64) -> RunRecord {
+        let parsed = Plan::parse(text).unwrap();
+        let states: BTreeMap<String, StepState> = states
+            .into_iter()
+            .map(|(step, state)| (step.to_owned(), state))
+            .collect();
+        let mut record = RunRecord::new("boss", "id", text, &parsed, &states, 0);
+        record.id = id.into();
+        record.plan = Some(plan);
+        record.finished_unix = plan;
+        record
+    }
+
+    /// Run `id` of plan `plan`, tracked on acme/app's issue #`own` with its `fix` step on
+    /// #`work`: cancelled, or, `fixed`, done with pull request #9 merged and #`work` finished.
+    fn tracked_run(id: &str, plan: u64, work: u64, own: u64, fixed: bool) -> RunRecord {
+        let text = "fix @worker:app issue=#10 Fix it\nship after fix pr @worker:app";
+        let states = if fixed {
+            let merged = format!("Pull request #9 was merged: {PULL}");
+            vec![("fix", done("Fixed.".into())), ("ship", done(merged))]
+        } else {
+            let cancelled = StepState::Cancelled {
+                peer: None,
+                by: "boss".into(),
+                why: None,
+            };
+            vec![("fix", cancelled)]
+        };
+        let mut record = record(id, text, states, plan);
+        record.tracked = Some(crate::tracker::TrackedRun {
+            repo: Some("acme/app".into()),
+            issue: Some(issue(own)),
+            steps: BTreeMap::from([("fix".to_owned(), issue(work))]),
+            completed: fixed.then(|| vec![issue(work)]),
+            ..crate::tracker::TrackedRun::default()
+        });
+        record
+    }
+
+    /// Issue #2785: the run lists `GET /api/state` and `GET /api/runs` answer name the plan
+    /// that superseded a stopped run, as the tracker finds it when it closes that run's step
+    /// issues (see [`crate::tracker::superseded_by`]): plan 4's run, cancelled on issue #10,
+    /// with plan 7, which did #10's work and merged pull request #9. Plan 7's own run isn't
+    /// named, and neither is plan 5's, stopped on an issue no plan did.
+    #[test]
+    fn the_run_lists_name_the_plan_that_superseded_a_stopped_run() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        tracked_run("r1", 4, 10, 11, false).save(&runs).unwrap();
+        tracked_run("r3", 5, 20, 13, false).save(&runs).unwrap();
+        tracked_run("r2", 7, 10, 12, true).save(&runs).unwrap();
+
+        let by = json!({ "run": "r2", "plan": 7, "pulls": [{ "number": 9, "url": PULL }] });
         let issues = json!([{ "number": 10, "url": issue(10).url }]);
+        let lists = RunLists::new(crate::runs::index::RunIndex::open(&runs));
         assert_eq!(
-            superseded_list(&profile),
+            lists.now(&profile).superseded,
             [json!({ "id": "r1", "by": by, "issues": issues, "others": [], "left": [] })]
         );
+    }
+
+    /// The run lists as a full read of every run record finds them: links, pending automatic
+    /// resumes and superseded runs.
+    fn full_read(
+        profile: &Profile,
+    ) -> (
+        Vec<crate::runs::RunLinks>,
+        Vec<crate::resume::automatic::PendingResume>,
+        Vec<Value>,
+    ) {
+        let dir = profile.runs_dir();
+        let going = going_resumes(profile);
+        let links = run_links(going, RunRecord::saved_resumes(&dir));
+        let auto_resumes = crate::resume::automatic::waiting_if_on(profile, &links);
+        let superseded = superseded_list(crate::tracker::superseded_by(&dir));
+        (links, auto_resumes, superseded)
+    }
+
+    fn derived(
+        lists: &RunLists,
+        profile: &Profile,
+    ) -> (
+        Vec<crate::runs::RunLinks>,
+        Vec<crate::resume::automatic::PendingResume>,
+        Vec<Value>,
+    ) {
+        let now = lists.now(profile);
+        let now = &*now;
+        (
+            now.links.clone(),
+            now.auto_resumes.clone(),
+            now.superseded.clone(),
+        )
+    }
+
+    /// Saves in `runs` a run superseded (r1, by r2), one still to supersede (r3), a run a
+    /// machine stopped with a pending automatic resume (r4), and one resuming r3 (r5).
+    fn save_run_lists_fixture(runs: &std::path::Path) {
+        tracked_run("r1", 4, 10, 11, false).save(runs).unwrap();
+        tracked_run("r2", 7, 10, 12, true).save(runs).unwrap();
+        tracked_run("r3", 5, 20, 13, false).save(runs).unwrap();
+        let stopped = StepState::Failed {
+            peer: Some("worker".into()),
+            error: "The worker went away.".into(),
+            evidence: None,
+            verified: false,
+            model: None,
+            note: None,
+            machine_stop: Some("the worker went away".into()),
+        };
+        record("r4", "work @worker Do it", vec![("work", stopped)], 8)
+            .save(runs)
+            .unwrap();
+        std::fs::write(runs.join("r4").join("auto-resume.pending"), "").unwrap();
+        let mut resuming = record("r5", "work @worker Do it", vec![], 9);
+        resuming.resumes = Some("r3".into());
+        resuming.save(runs).unwrap();
+    }
+
+    /// #3364: the run lists worked out from the runs index match a full read of every record:
+    /// at first, after a run is saved (r6, which resumes r4, so its automatic resume goes),
+    /// after another process writes a run folder itself (r7, which supersedes r3), and after
+    /// another process removes run folders (r2, which superseded r1, and r5, which resumed
+    /// r3). What another process does shows with no change said (see [`RunLists::changed`]).
+    #[test]
+    fn the_run_lists_from_the_runs_index_match_a_full_read_of_the_records() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        save_run_lists_fixture(&runs);
+        let lists = RunLists::new(crate::runs::index::RunIndex::open(&runs));
+        let first = derived(&lists, &profile);
+        assert_eq!(first, full_read(&profile));
+        let (links, auto_resumes, superseded) = &first;
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert_eq!(auto_resumes.len(), 1, "{auto_resumes:?}");
+        assert_eq!(superseded.len(), 1, "{superseded:?}");
+
+        let mut saved = record("r6", "work @worker Do it", vec![], 10);
+        saved.resumes = Some("r4".into());
+        saved.save(&runs).unwrap();
+        lists.changed();
+        let (links, auto_resumes, superseded) = derived(&lists, &profile);
+        assert_eq!(
+            (&links, &auto_resumes, &superseded),
+            (&full_read(&profile).0, &Vec::new(), &first.2)
+        );
+        assert_eq!(links.len(), 4, "{links:?}");
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        tracked_run("r7", 11, 20, 14, true)
+            .save(elsewhere.path())
+            .unwrap();
+        std::fs::create_dir_all(runs.join("r7")).unwrap();
+        std::fs::copy(
+            elsewhere.path().join("r7").join("run.json"),
+            runs.join("r7").join("run.json"),
+        )
+        .unwrap();
+        let now = derived(&lists, &profile);
+        assert_eq!(now, full_read(&profile));
+        let ids = |superseded: &[Value]| -> Vec<Value> {
+            superseded.iter().map(|s| s["id"].clone()).collect()
+        };
+        assert_eq!(ids(&now.2), [json!("r1"), json!("r3")]);
+
+        for id in ["r2", "r5"] {
+            std::fs::remove_dir_all(runs.join(id)).unwrap();
+        }
+        let now = derived(&lists, &profile);
+        assert_eq!(now, full_read(&profile));
+        assert_eq!(ids(&now.2), [json!("r3")], "r1's superseder went");
+        let mut linked: Vec<&str> = now.0.iter().map(|l| l.id.as_str()).collect();
+        linked.sort();
+        assert_eq!(linked, ["r4", "r6"], "r5's link to r3 went: {:?}", now.0);
+    }
+
+    /// #3364: after a run is saved, the run lists are worked out again without reading any
+    /// record: the index read none, and the older records, spoiled on disk, still count as
+    /// they were.
+    #[test]
+    fn after_a_run_is_saved_the_run_lists_read_no_other_record() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        save_run_lists_fixture(&runs);
+        let index = crate::runs::index::RunIndex::open(&runs);
+        let lists = RunLists::new(index.clone());
+        derived(&lists, &profile);
+        let reads = index.records_read();
+
+        let mut saved = record("r6", "work @worker Do it", vec![], 10);
+        saved.resumes = Some("r1".into());
+        saved.save(&runs).unwrap();
+        let expected = full_read(&profile);
+        for id in ["r1", "r2", "r3", "r4", "r5"] {
+            std::fs::write(runs.join(id).join("run.json"), "{}").unwrap();
+        }
+        lists.changed();
+        assert_eq!(derived(&lists, &profile), expected);
+        assert_eq!(index.records_read(), reads, "no record was read");
+    }
+
+    /// #3364: a resuming run that ends while the run lists are worked out keeps its links: its
+    /// checkpoint, read first, goes and its record comes before the runs index is read.
+    #[test]
+    fn a_resuming_run_that_ends_while_the_run_lists_are_read_keeps_its_links() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        let runs = profile.runs_dir();
+        save_run_lists_fixture(&runs);
+        let going = profile.runs_in_progress_dir();
+        PlanProgress {
+            run_id: "r6".into(),
+            plan: 10,
+            resumes: Some(crate::resume::Resuming {
+                run: "r4".into(),
+                ..Default::default()
+            }),
+            ..PlanProgress::default()
+        }
+        .save(&going);
+        let lists = RunLists::new(crate::runs::index::RunIndex::open(&runs));
+        let handoff_runs = runs.clone();
+        *lists.between_reads.lock().unwrap() = Some(Box::new(move || {
+            let mut saved = record("r6", "work @worker Do it", vec![], 10);
+            saved.resumes = Some("r4".into());
+            saved.save(&handoff_runs).unwrap();
+            std::fs::remove_file(PlanProgress::path(&going, 10)).unwrap();
+        }));
+        let (links, _, _) = derived(&lists, &profile);
+        let r6 = links.iter().find(|l| l.id == "r6");
+        assert_eq!(
+            r6.and_then(|l| l.resumes.as_deref()),
+            Some("r4"),
+            "{links:?}"
+        );
+        assert_eq!(links, full_read(&profile).0);
     }
 
     /// A running run's checkpoint keeps each running step's peer and what it last said it

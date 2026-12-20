@@ -217,7 +217,7 @@ mod tests {
         .await
         .expect("the notices do not hold up the feed");
 
-        let Json(state) = state(State(server.shared.clone())).await;
+        let Json(state) = state(State(server.shared.clone())).await.unwrap();
         let warnings: Vec<_> = state["feed"]
             .as_array()
             .unwrap()

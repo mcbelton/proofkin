@@ -1,6 +1,8 @@
 //! An index of a profile's saved runs (#3180): each run's summary as `GET /api/runs` answers
 //! it (see [`RunSummary`]), read from its record once, then kept as runs change, so a request
-//! reads no run record.
+//! reads no run record. Beside it the index keeps what the run lists `GET /api/state` answers
+//! need of the run (#3364, see [`IndexedRun`]): the run it resumes, its automatic try, the
+//! automatic resume the boss would make of it, and what superseding needs.
 //!
 //! [`RunRecord::save`] updates every index open on its runs folder when a run is saved, first
 //! or again (when its state changes). A run folder made or removed some other way, such as by
@@ -15,7 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{RunRecord, RunSummary, newest_first};
+use super::{RunRecord, RunResume, RunSummary, newest_first};
+use crate::resume::automatic::PendingResume;
+use crate::tracker::RunFacts;
 
 /// The indexes open now, for [`saved`] to update.
 static OPEN: Mutex<Vec<Weak<RunIndex>>> = Mutex::new(Vec::new());
@@ -48,11 +52,14 @@ struct State {
     /// Each run by its folder's name.
     runs: BTreeMap<String, Entry>,
     /// Runs saved before the index was built: they replace what the build read.
-    early: BTreeMap<String, RunSummary>,
+    early: BTreeMap<String, Arc<IndexedRun>>,
     /// Folders whose record couldn't be read (being written, or not a run): tried again.
     unreadable: BTreeSet<String>,
     /// How many runs were saved since the index was opened.
     changes: u64,
+    /// Counts each change of the runs it keeps, however it learned of it (see
+    /// [`RunIndex::version`]).
+    version: u64,
     listed: Option<Listed>,
     /// The runs newest first, until one changes.
     sorted: Option<Arc<Vec<RunSummary>>>,
@@ -64,18 +71,53 @@ struct State {
 
 /// A run as the index keeps it.
 struct Entry {
-    run: RunSummary,
+    run: Arc<IndexedRun>,
     /// The change that last saved it (0: read from the folder).
     saved: u64,
     /// Its record as the index last knew it.
     stamp: Option<Stamp>,
 }
 
+/// What the index keeps of a saved run: its summary, and what the run lists `GET /api/state`
+/// answers need of it (#3364), so they are worked out again from memory as runs change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedRun {
+    pub summary: RunSummary,
+    /// Which automatic try it is, when the boss resumed it by itself (see [`RunResume`]).
+    pub automatic_try: Option<usize>,
+    /// The automatic resume the boss makes of it while it has a pending ticket (see
+    /// [`crate::resume::automatic::pending_of`]).
+    pub auto_resume: Option<PendingResume>,
+    /// What the tracker needs of it to find the runs later plans superseded (see
+    /// [`crate::tracker::superseded_in`]).
+    pub superseding: RunFacts,
+}
+
+impl IndexedRun {
+    pub fn of(run: &RunRecord) -> Self {
+        Self {
+            summary: run.summary(),
+            automatic_try: run.automatic_resume.as_ref().map(|a| a.try_number),
+            auto_resume: crate::resume::automatic::pending_of(run),
+            superseding: RunFacts::of(run),
+        }
+    }
+
+    /// The run it resumes, as the run links read it (see [`RunRecord::saved_resumes`]).
+    pub fn resume(&self) -> RunResume {
+        RunResume {
+            id: self.summary.id.clone(),
+            resumes: self.summary.resumes.clone(),
+            automatic_try: self.automatic_try,
+        }
+    }
+}
+
 /// A run record's modified time and size: when either changes, it was saved again.
 type Stamp = (Option<SystemTime>, u64);
 
-/// A run's summary as read from its record, and the record's stamp before the read.
-type Read = (RunSummary, Option<Stamp>);
+/// A run as read from its record, and the record's stamp before the read.
+type Read = (Arc<IndexedRun>, Option<Stamp>);
 
 /// When the runs folder was last listed, and its modified time then.
 #[derive(Clone, Copy)]
@@ -132,20 +174,56 @@ impl RunIndex {
     /// appeared since. It starts the background look for records saved again some other way
     /// when one is due (see [`SWEEP_EVERY`]).
     pub fn runs(self: &Arc<Self>) -> Arc<Vec<RunSummary>> {
-        self.build();
-        self.follow_folder();
-        self.sweep_when_due();
+        self.follow();
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
         state
             .sorted
             .get_or_insert_with(|| {
-                let mut runs: Vec<RunSummary> =
-                    state.runs.values().map(|entry| entry.run.clone()).collect();
+                let mut runs: Vec<RunSummary> = state
+                    .runs
+                    .values()
+                    .map(|entry| entry.run.summary.clone())
+                    .collect();
                 newest_first(&mut runs);
                 Arc::new(runs)
             })
             .clone()
+    }
+
+    /// Each saved run as the index keeps it, by its folder's name, followed as [`Self::runs`]
+    /// follows them: it reads no record but those of folders that appeared since. With the
+    /// index's version then (see [`Self::version`]).
+    pub fn kept(self: &Arc<Self>) -> (u64, Vec<(String, Arc<IndexedRun>)>) {
+        self.follow();
+        let state = self.state.lock().unwrap();
+        let runs = state
+            .runs
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.run.clone()))
+            .collect();
+        (state.version, runs)
+    }
+
+    /// Which version of the runs it keeps, followed as [`Self::runs`] follows them: it changes
+    /// each time a run is saved, a folder comes or goes, or a record saved again some other way
+    /// is read again.
+    pub fn version(self: &Arc<Self>) -> u64 {
+        self.follow();
+        self.state.lock().unwrap().version
+    }
+
+    /// How many run records it read.
+    pub fn records_read(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// Builds the index if it isn't, follows the folder and starts the background look for
+    /// records saved again when one is due (see [`Self::runs`]).
+    fn follow(self: &Arc<Self>) {
+        self.build();
+        self.follow_folder();
+        self.sweep_when_due();
     }
 
     /// Reads every run's record, once. It blocks, so callers run it off the async workers.
@@ -176,7 +254,7 @@ impl RunIndex {
         state.runs = runs;
         state.unreadable = unreadable;
         state.listed = Some(listed);
-        state.sorted = None;
+        state.changed();
         state.swept = Some(Instant::now());
         state.built = true;
     }
@@ -244,7 +322,7 @@ impl RunIndex {
         }
         // A folder whose record still can't be read changes no run.
         if changed {
-            state.sorted = None;
+            state.changed();
         }
     }
 
@@ -305,12 +383,12 @@ impl RunIndex {
             }
         }
         if changed {
-            state.sorted = None;
+            state.changed();
         }
     }
 
     /// Run `name` was saved as `run`.
-    fn put(&self, name: &str, run: RunSummary) {
+    fn put(&self, name: &str, run: Arc<IndexedRun>) {
         let stamp = self.stamp(name);
         let mut state = self.state.lock().unwrap();
         if !state.built {
@@ -323,17 +401,17 @@ impl RunIndex {
         state
             .runs
             .insert(name.to_owned(), Entry { run, saved, stamp });
-        state.sorted = None;
+        state.changed();
     }
 
-    /// Run `name`'s summary, and its record's stamp from before it was read: a save while it
-    /// is read changes the stamp, so it is read again.
+    /// Run `name` as the index keeps it, and its record's stamp from before it was read: a
+    /// save while it is read changes the stamp, so it is read again.
     fn read(&self, name: &str) -> Option<Read> {
         let stamp = self.stamp(name);
         self.reads.fetch_add(1, Ordering::Relaxed);
         RunRecord::load(&self.dir, name)
             .ok()
-            .map(|run| (run.summary(), stamp))
+            .map(|run| (Arc::new(IndexedRun::of(&run)), stamp))
     }
 
     fn stamp(&self, name: &str) -> Option<Stamp> {
@@ -360,9 +438,17 @@ impl RunIndex {
     }
 }
 
+impl State {
+    /// The runs it keeps changed: they are sorted again when asked, and its version moves on.
+    fn changed(&mut self) {
+        self.sorted = None;
+        self.version += 1;
+    }
+}
+
 impl Entry {
     /// A run read from the folder.
-    fn read(run: RunSummary, stamp: Option<Stamp>) -> Self {
+    fn read(run: Arc<IndexedRun>, stamp: Option<Stamp>) -> Self {
         Self {
             run,
             saved: 0,
@@ -371,7 +457,7 @@ impl Entry {
     }
 }
 
-/// Run `run` was saved in `runs_dir`: the indexes open on that folder keep its summary.
+/// Run `run` was saved in `runs_dir`: the indexes open on that folder keep it.
 pub(super) fn saved(runs_dir: &Path, run: &RunRecord) {
     let open: Vec<Arc<RunIndex>> = OPEN
         .lock()
@@ -388,9 +474,9 @@ pub(super) fn saved(runs_dir: &Path, run: &RunRecord) {
     if open.is_empty() || crate::profile::validate_name(&run.id).is_err() {
         return;
     }
-    let summary = run.summary();
+    let kept = Arc::new(IndexedRun::of(run));
     for index in open {
-        index.put(&run.id, summary.clone());
+        index.put(&run.id, kept.clone());
     }
 }
 

@@ -503,7 +503,8 @@ async fn clean_up_with(
     // superseded in part may be superseded whole by a later one.
     doers.sort_by(|(a, _), (b, _)| (a.finished_unix, &a.id).cmp(&(b.finished_unix, &b.id)));
     let mut handled = BTreeSet::new();
-    let facts = Saved::new(&saved);
+    let facts: Vec<RunFacts> = saved.iter().map(RunFacts::of).collect();
+    let facts = Saved::new(&facts);
     for (run, by) in &doers {
         if !by
             .done

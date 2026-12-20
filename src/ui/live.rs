@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
+pub(super) async fn state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     // Serialize the task and peer snapshots with their publishers. Read the watermark
     // before the other fields so it cannot cover an update the snapshot missed.
     let listed = s.listed_peers.lock().unwrap();
@@ -21,13 +21,19 @@ pub(super) async fn state(State(s): State<AppState>) -> Json<Value> {
     };
     v["tasks"] = json!(tasks);
     v["approvals"] = approvals_json(&s);
-    let profile = s.profile_now();
-    let (links, auto_resumes, superseded) = s.run_lists(&profile);
+    // The run lists can read every saved run (#3364): off the async workers.
+    let shared = s.clone();
+    let (links, auto_resumes, superseded) = tokio::task::spawn_blocking(move || {
+        let profile = shared.profile_now();
+        shared.run_lists(&profile)
+    })
+    .await
+    .map_err(internal)?;
     v["auto_resumes"] = auto_resumes;
     v["run_links"] = links;
     v["run_superseded"] = superseded;
     v["builtin_checks"] = folder_defaults::builtin_checks_json();
-    Json(v)
+    Ok(Json(v))
 }
 
 /// The page's stream. The private chat's messages come on it too (see
@@ -190,7 +196,7 @@ mod tests {
         let lists = || {
             let s = s.clone();
             async move {
-                let Json(state) = state(State(s)).await;
+                let Json(state) = state(State(s)).await.unwrap();
                 (state["run_links"].clone(), state["auto_resumes"].clone())
             }
         };
