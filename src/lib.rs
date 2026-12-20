@@ -27,6 +27,7 @@ mod check_cost;
 pub mod check_detect;
 pub mod check_history;
 pub mod check_run;
+pub mod check_scope;
 mod check_slots;
 pub mod check_tools;
 pub mod checks_mcp;

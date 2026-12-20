@@ -19590,6 +19590,15 @@ fn a_plan_graph_card_says_where_its_step_runs_its_attempt_how_long_and_why_it_fa
     plan_graph_cases("status");
 }
 
+/// Issue #2884: a step's card on the plan graph shows a check its worker signed as not
+/// affected by its change as "clippy: not affected (Markdown only)", on a line of its own in
+/// its own style and in its accessible name, never as passed; a forced check, one `force=` adds
+/// that `verify=` doesn't list too, shows as passed or failed like any other.
+#[test]
+fn a_plan_graph_card_shows_checks_not_affected_apart_and_forced_checks_as_passed_or_failed() {
+    plan_graph_cases("unaffected");
+}
+
 /// A waiting step's card on the plan graph says what it waits for (#1399), for each kind of
 /// wait: the plan's wait: issues and whether each is open, and the plans it waits for (or that
 /// it waits for you); the steps before it that haven't ended; its owner's pause of the step or

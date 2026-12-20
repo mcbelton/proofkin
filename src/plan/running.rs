@@ -2640,6 +2640,21 @@ pub(crate) async fn run_plan_reporting(
                             task.left_to_ci = left;
                         }
                     }
+                    // A check whose files the step's change doesn't touch is signed as not
+                    // affected, unrun, unless the step or the plan conventions of its folder's
+                    // repository force it (#2884).
+                    if !task.checks.is_empty() {
+                        task.skips_unaffected = true;
+                        task.forced = match &ctx.owner_profile {
+                            Some(profile) => Linked::of(profile).forced(
+                                step,
+                                std::slice::from_ref(&*peer),
+                                squads,
+                            ),
+                            None => step.force.clone(),
+                        };
+                        task.forced.retain(|name| task.checks.contains(name));
+                    }
                     task.context = context.into_iter().collect();
                     // What it holds, so its worker marks what it learns from it.
                     task.m365 =
