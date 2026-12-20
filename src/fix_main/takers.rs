@@ -122,6 +122,7 @@ fn word(verdict: Verdict) -> &'static str {
         Verdict::Flaky => "flaky",
         Verdict::Urgent => "urgent",
         Verdict::Recovered => "recovered",
+        Verdict::GithubFailure => "github_failure",
     }
 }
 
@@ -139,6 +140,7 @@ fn marked(body: &str) -> Option<(EndpointId, Option<Verdict>)> {
             Verdict::Flaky,
             Verdict::Urgent,
             Verdict::Recovered,
+            Verdict::GithubFailure,
         ]
         .into_iter()
         .find(|verdict| word(*verdict) == said)

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-GITHUBS-FAILURE-ONLY-3120",
+      "area": "fix main first",
+      "claim": "Issue #3120: an issue that names a job GitHub cancelled past its time limit but lacks the line 'No other job failed.', as when the image build failed too and no failing test is listed, is not GitHub's failure: when its re-run passes it is flaky, labeled so, with a plan at priority high, as any other failure.",
+      "tests": [
+        "fix_main::an_issue_whose_other_job_failed_besides_a_job_cancelled_past_its_time_limit_is_flaky"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-GITHUBS-FAILURE-ATTEMPT-3120",
+      "area": "fix main first",
+      "claim": "Issue #3120: only the attempt the issue's time-limit line names counts as one GitHub cancelled: an earlier attempt a person cancelled does not end failing, so the boss re-runs the named attempt once and, when that passes, closes the issue as GitHub's failure with no plan.",
+      "tests": [
+        "fix_main::only_the_attempt_the_issue_names_counts_as_cancelled_past_its_time_limit"
+      ]
+    }
+  ]
+}

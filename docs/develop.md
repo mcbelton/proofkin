@@ -221,7 +221,8 @@ closes it with a comment linking that run and its commit. Only a pass on `main`'
 closes it: a pass on an older commit, whose run started earlier and ended later, only comments
 that main has moved on (#2779). In the same way, a failure of
 `ci`'s tests or image on `main` opens or updates **CI is failing on main**, with the failing
-tests, and the next pass closes it. Each of these issues, and the UX check's ([The UX
+tests, and the next pass closes it. A job GitHub cancelled at its time limit on `main` opens or
+updates these issues too, and a person's cancellation doesn't (#3120). Each of these issues, and the UX check's ([The UX
 check](web-ui.md#the-ux-check)), opens labeled `P0`, the first of the repository's priority labels
 (`P0` to `P4`; severity is `Sev1` to `Sev4`): take it before other work. CI caches the
 compiled dependencies and runs the tests with cargo-nextest; see

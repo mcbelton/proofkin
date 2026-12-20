@@ -338,43 +338,82 @@ jobs:
       && contains(github.event.pull_request.labels.*.name, 'windows')
     uses: ./.github/workflows/windows.yml
     # What windows.yml's jobs ask for: issues: write for its failure report on main, and
-    # actions: read for wait-for-test-windows, which lists the run's jobs.
+    # actions: read for wait-for-test-windows, which lists the run's jobs; checks: read and
+    # contents: read for the report's scripts/ci_cancelled.py, which reads their annotations.
     permissions:
       actions: read
+      checks: read
       contents: read
       issues: write
 
   # A failure of the tests or the image on main, never on a pull request (refs/pull/<n>/merge):
   # opens the issue, labeled P0, with the failing tests, or comments on it if it is open, as
-  # windows.yml and ux.yml do (#1877).
+  # windows.yml and ux.yml do (#1877). A job GitHub cancelled at its time limit, as when it
+  # loses the runner, is reported too (#3120): always() and the needs' results, as the run
+  # itself may not count as cancelled then. scripts/ci_cancelled.py tells it from a person's
+  # cancellation, which is not reported. Main's runs never cancel each other.
   report-failure:
     needs: [test, image]
-    if: failure() && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
+    if: >-
+      always() && (failure() || contains(needs.*.result, 'cancelled'))
+      && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
     runs-on: ubuntu-latest
+    # The run's jobs, their annotations and logs, for scripts/ci_cancelled.py.
     permissions:
+      actions: read
+      checks: read
+      contents: read
       issues: write
     concurrency: ci-failure-issue
     steps:
+      - uses: actions/checkout@v7
+        if: always()
+        with:
+          sparse-checkout: scripts/ci_cancelled.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Download the evidence report if available
+        if: always()
         uses: actions/download-artifact@v8
         with:
           pattern: evidence-report
           merge-multiple: true
           path: ci-evidence
       - name: Open or update the CI issue
-        if: ${{ !cancelled() }}
+        if: always()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TEST_RESULT: ${{ needs.test.result }}
           IMAGE_RESULT: ${{ needs.image.result }}
+          CANCELLED_ONLY: >-
+            ${{ !contains(needs.*.result, 'failure') && contains(needs.*.result, 'cancelled') }}
         run: |
+          if ! cancelled=$(python3 scripts/ci_cancelled.py); then
+            if [[ "$CANCELLED_ONLY" == true ]]; then
+              echo "::error::Could not tell whether GitHub or a person cancelled a job of this run."
+              exit 1
+            fi
+            echo "::warning::Could not read this run's cancelled jobs: the issue names none."
+            cancelled=''
+          fi
+          if [[ "$CANCELLED_ONLY" == true && -z "$cancelled" ]]; then
+            echo "No job failed or ran past its time limit: a person cancelled it. Nothing to report."
+            exit 0
+          fi
           title='CI is failing on main'
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
-          body="CI failed: [ci run]($run_url)"
+          if [[ "$CANCELLED_ONLY" == true ]]; then
+            body="CI did not finish: [ci run]($run_url)"
+          else
+            body="CI failed: [ci run]($run_url)"
+          fi
           body+=" on commit [${GITHUB_SHA:0:7}]($commit_url)."
           body+=" Its jobs: \`test\` $TEST_RESULT, \`image\` $IMAGE_RESULT."
+          if [[ -n "$cancelled" ]]; then
+            body+=$'\n\n'"$cancelled"
+          fi
           failing=$(jq -r '.failed_tests[]? | "- `\(.id)`"' ci-evidence/report.json 2>/dev/null || true)
           if [[ -n "$failing" ]]; then
             body+=$'\n\nFailing tests:\n\n'"$failing"
