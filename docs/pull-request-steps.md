@@ -664,8 +664,12 @@ ship after ok pr @alice:shop
   enough, and nobody has to reopen it by hand.
   - **A new comment on a thread a round resolved**, from the owner or a reviewer and
     later than the round's reply, makes the boss reopen the thread and hold the merge. The
-    next round handles the comment like any open thread. If the pull request has used all
-    its rounds, its card says it needs a person and names the thread.
+    next round handles the comment like any open thread. If the boss checks again before
+    that round starts, it keeps the merge on hold. Once the thread is resolved, automatic
+    merging can continue without a new commit (#3436). If GitHub refuses to reopen one
+    thread, an open Copilot thread doesn't stop the boss from trying again on its next
+    merge check. If the pull request has used all its rounds, its card says it needs a
+    person and names the thread.
   - **Before it merges**, the boss checks every thread a round resolved for a comment newer
     than the round's reply. A merge never goes ahead past one.
   - **A round's own replies never hold a merge.** Each is marked
