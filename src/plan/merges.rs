@@ -640,6 +640,10 @@ enum AttemptKind {
     /// none is in `.proofkin/` and it may merge; the note says why its merge is left to the
     /// owner, with the `.proofkin/` change its owner may approve (#3040).
     Paths(Revision, Option<Box<OwnerMerge>>),
+    /// Its owner merged the pull request while the boss read the files it changes (#2805): it
+    /// is cleared, unlike one that changes nothing in `.proofkin/` keeping its owner's
+    /// approval, and its merge in its turn finds it merged.
+    MergedMeanwhile(Revision),
     /// The host saw another target before the worker reported it.
     BaseChanged(Revision, PullBase),
     /// Just before its merge, the ready head (this one) was found held while its repository's
@@ -1277,7 +1281,7 @@ impl Merges {
                                 (AttemptKind::Paths(at, None), CLOSED_UNMERGED.into())
                             }
                             Err(ReadStopped::Ended(PullEnd::Merged)) => {
-                                (AttemptKind::Merge(at.head), String::new())
+                                (AttemptKind::MergedMeanwhile(at), String::new())
                             }
                             Err(ReadStopped::BaseChanged(base)) => {
                                 (AttemptKind::BaseChanged(at, base), String::new())
@@ -1934,6 +1938,13 @@ impl Merges {
                 if !ready_in(&states[&step]).is_some_and(|r| at.matches(r)) =>
             {
                 // A later report superseded this read. Don't drop or clear its approval.
+                false
+            }
+            AttemptKind::MergedMeanwhile(at) => {
+                if ready_in(&states[&step]).is_some_and(|r| at.matches(r)) {
+                    pull.cleared = Some(at);
+                    pull.owner_merge = None;
+                }
                 false
             }
             AttemptKind::Paths(at, _) if note.is_empty() => {
@@ -4116,7 +4127,7 @@ impl BatchLead {
                     eprintln!(
                         "the boss didn't merge #{} of {slug} with its batch: its review threads \
                          need a look first",
-                        member.number
+                        ready.number
                     );
                     return Ok(MemberMerge::Refused);
                 }
