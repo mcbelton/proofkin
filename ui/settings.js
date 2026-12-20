@@ -252,8 +252,8 @@ const SETTINGS = [
   },
   {
     id: "inbox-actions", section: "inbox", name: "Inbox actions",
-    what: "The handlers that act on what people ask you for, each on the requests triage gives its kind: what it may do with each action, by its policy in each repository (off, practice, ask or auto), and what it follows until it is done.",
-    words: "inbox handler handlers kind triage action actions policy practice ask auto away approve approval reply comment review plan file follow follows skills mcp tools 2188",
+    what: "The handlers that act on what people ask you for, each on the requests triage gives its kind: what it may do with each action, by its policy in each repository (off, practice, ask or auto), what it follows until it is done, and the standing approvals you granted, each with its Revoke.",
+    words: "inbox handler handlers kind triage action actions policy practice ask auto away approve approval reply comment review plan file follow follows skills mcp tools 2188 standing always allow revoke 2623",
     value: ({ inboxActions }) => inboxActionsValue(inboxActions),
     modified: ({ inboxActions }) => inboxActions?.handlers?.handlers && originsModified(inboxActions.handlers.handlers
       .flatMap((h) => (h.policy_origins ?? []).flatMap((o) => [o.policy, ...(o.repos ?? []).map((r) => r.origin)]))),
@@ -603,6 +603,8 @@ function settingsApply(hash, focus = true) {
   // settings shown follow what they say.
   if (!before.open && typeof loadInboxHandlers === "function") loadInboxHandlers().then(settingsLoaded, () => {});
   if (!before.open && typeof loadInboxAssigned === "function") loadInboxAssigned().catch(() => {});
+  // So are the standing approvals (#2623): one may have been granted, used or revoked since.
+  if (!before.open && typeof loadInboxStanding === "function") loadInboxStanding().catch(() => {});
   // So is the settings history (#2622): each card's last change.
   if (!before.open && typeof loadSettingsHistory === "function") loadSettingsHistory();
   // So are the signed-in devices (#2622): one may have signed in or out since.

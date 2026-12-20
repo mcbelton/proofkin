@@ -133,6 +133,7 @@ function chatActionCard(action) {
       el("span", { class: `tag ${state.tone}`, text: state.label }),
       action.edited && action.state === "draft" ? el("span", { class: "badge neutral", text: "Edited" }) : null),
     el("p", { class: "chat-action-target" }, ...wholeWords(chatActionCapital(action.target))),
+    chatActionDraftLabel(action),
     el("p", { class: "chat-action-summary", id: chatActionId(id, "summary") }, ...wholeWords(action.summary)),
     change,
     tool && !editing ? chatToolNote(action) : null,
@@ -143,9 +144,20 @@ function chatActionCard(action) {
     editing ? null : chatActionExact(action),
     chatActionSaid(action, state),
     tool ? chatToolResult(action) : null,
+    !form && action.state === "draft" && action.missing_kind !== "gone"
+      ? approvalBound(action.bound, { id: chatActionId(id, "bound") }) : null,
     form ? null : el("p", { class: "form-error", id: chatActionId(id, "error"), role: "alert" },
       ...chatActionWords(chatActionCapital(chatActions.errors.get(id) ?? ""))),
     form ? null : chatActionButtons(action, state));
+}
+
+/** A draft card's trust label (#2623): an AI draft, nothing sent yet, and who gets it once it
+ * is (its recipients or attendees, else what it acts on). None once it is made or ended. */
+function chatActionDraftLabel(action) {
+  if (action.state !== "draft" || action.missing_kind === "gone") return null;
+  const audience = action.bound?.audience ?? [];
+  const who = audience.length ? `for ${audience.join(", ")}` : `to ${action.target ?? ""}`;
+  return trustLabel("draft", wholeWords(`AI draft – nothing sent · ${who}`));
 }
 
 /** What a card's state is now, and how its badge says it: as the agent keeps it; being made while
@@ -585,6 +597,7 @@ function chatActionButtons(action, state) {
       type: "button", class: "btn small primary chat-action-make", "data-icon": how.icon, id: chatActionId(id, "make"),
       disabled: stopped || !action.available,
       "aria-describedby": [chatActionId(id, "summary"), action.kind === "mcp_read" ? chatActionId(id, "note") : null,
+        action.bound ? chatActionId(id, "bound") : null,
         action.available ? null : chatActionId(id, "said")].filter(Boolean).join(" "),
       onclick: () => chatActionMake(id),
     }, busy === "make" ? how.doing : verb) : null,
@@ -844,7 +857,7 @@ async function chatActionMake(id) {
     if (chat.thread.id === conversation) chatActionRedraw(id, chatActionId(id, "said"));
   } catch (err) {
     chatActions.busy.delete(id);
-    chatActions.errors.set(id, err.message);
+    chatActions.errors.set(id, approvalRefusal(err));
     if (chat.thread.id !== conversation) return;
     await chatReloadThread();
     const now = chatActionFind(id);

@@ -60,6 +60,7 @@ const ACTIONS = [
     },
     fields: { subject: "Final launch plan", text: PLAN, to: ["launch@contoso.example", "eve@fabrikam.example"], cc: ["ana@contoso.example"], bcc: [] },
     editable: ["subject", "text", "to", "cc", "bcc"], flagged: ["eve@fabrikam.example"], left_out: ["mallory@fabrikam.example"],
+    bound: { kind: "send", text: PLAN, destination: "the launch team", audience: ["launch@contoso.example", "eve@fabrikam.example", "ana@contoso.example"], digest: "a2-digest-1" },
     copy: `To: launch@contoso.example, eve@fabrikam.example\nCc: ana@contoso.example\nSubject: Final launch plan\n\n${PLAN}`,
   }),
   action("a3", 11, "meeting_accept", "Accept a meeting", "Accept", {
@@ -328,6 +329,20 @@ function cardCases() {
   assert.equal(exact.querySelector("summary").textContent, "Exact change");
   assert.match(exact.querySelector("pre").textContent, /^create_entity \/chats\/19:launch@thread\.v2\/messages\n\{\n {2}"body": \{[\s\S]*SHA-256 of the change: a1-digest-1$/);
 
+  // A draft's trust labels (#2623), each in an element of its own: an AI draft that sent nothing
+  // yet, and who gets it (its recipients, else what it acts on); and what its button approves,
+  // exactly, when the agent says so. None once it is being made.
+  const label = (id, kind) => card(id).querySelector(`[data-trust="${kind}"]`)?.textContent ?? null;
+  assert.equal(label("a1", "draft"), "AI draft – nothing sent · to the launch chat");
+  assert.equal(label("a1", "bound"), null);
+  assert.equal(label("a2", "draft"), "AI draft – nothing sent · for launch@contoso.example, eve@fabrikam.example, ana@contoso.example");
+  assert.equal(label("a2", "bound"),
+    "Approves exactly this text, to the launch team, for launch@contoso.example, eve@fabrikam.example, ana@contoso.example: any change needs a new look");
+  assert.equal(card("a2").querySelector("[data-trust=bound]").id, "chat-action-a2-bound");
+  assert.equal(button("a2", "make").getAttribute("aria-describedby"), "chat-action-a2-summary chat-action-a2-bound");
+  assert.equal(label("a3", "draft"), null);
+  assert.equal(label("a3", "bound"), null);
+
   // A mail: its recipients (one the question and answer don't name flagged), subject and first
   // lines; the recipients the agent left out, which only what the answer quotes named.
   assert.deepEqual(rows("a2"), [
@@ -581,7 +596,7 @@ async function resignCases() {
   routes[`POST ${route("a2", "/make")}`] = (request) => {
     if (request.body.digest === "a2-digest-3") {
       server.put("a2", { digest: "a2-digest-4", fields: { ...server.conversation.actions[1].fields, text: "Hi all,\nThe final plan, with the budget." } });
-      return { status: 409, body: { error: "this draft changed since its card showed it: check it, then sign it off again" } };
+      return { status: 409, body: { error: "this draft changed since its card showed it: check it, then sign it off again", reason: "changed" } };
     }
     return { body: server.put("a2", ended("done", { text: "Done", link: "https://outlook.office.com/mail/sentitems/id/AAMkPlan" }, { signed_off: { digest: request.body.digest, at_ms: 990 } })) };
   };
@@ -589,7 +604,7 @@ async function resignCases() {
   await tick();
   assert.equal(badge("a2"), "Changed since your sign-off");
   assert.equal(card("a2").getAttribute("data-state"), "changed");
-  assert.equal(alert("a2"), "This draft changed since its card showed it: check it, then sign it off again");
+  assert.equal(alert("a2"), "Changed since you looked — review again: this draft changed since its card showed it: check it, then sign it off again");
   assert.equal(rows("a2")[3][1], "Hi all,\nThe final plan, with the budget.");
   assert.ok(!button("a2", "make").disabled);
   assert.equal(document.activeElement, button("a2", "make"));

@@ -136,6 +136,10 @@ pub(super) enum PrCommand {
     Merge {
         /// A pull request number or its GitHub URL (use the URL if the number is ambiguous).
         pr: String,
+        /// The head commit you reviewed and want merged. Without it, or once the pull request
+        /// has another head, the boss refuses and says its head now.
+        #[arg(long)]
+        head: Option<String>,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -295,7 +299,9 @@ pub(super) async fn run_pr(command: PrCommand) -> Result<()> {
         } => (pr, wait, network, profile),
         PrCommand::Hold { pr, profile } => return hold_pull(&pr, &profile.name, false).await,
         PrCommand::Release { pr, profile } => return hold_pull(&pr, &profile.name, true).await,
-        PrCommand::Merge { pr, profile } => return merge_pull(&pr, &profile.name).await,
+        PrCommand::Merge { pr, head, profile } => {
+            return merge_pull(&pr, head.as_deref(), &profile.name).await;
+        }
         PrCommand::Approvals { pr, profile } => return pull_approvals(&pr, &profile.name).await,
     };
     let profile = Profile::open(&profile.name)?;
@@ -339,11 +345,11 @@ async fn hold_pull(pr: &str, profile: &str, release: bool) -> Result<()> {
     Ok(())
 }
 
-/// `proofkin pr merge`: asks the boss to try again a merge it left to its owner, through
-/// the profile's running web UI, where its plan runs (#1132).
-async fn merge_pull(pr: &str, profile: &str) -> Result<()> {
+/// `proofkin pr merge`: asks the boss to try again a merge it left to its owner, of head `head`
+/// (#2623), through the profile's running web UI, where its plan runs (#1132).
+async fn merge_pull(pr: &str, head: Option<&str>, profile: &str) -> Result<()> {
     let profile = Profile::open(profile)?;
-    match proofkin::ui::merge_pull_in_running_ui(&profile, pr).await? {
+    match proofkin::ui::merge_pull_in_running_ui(&profile, pr, head).await? {
         Some(message) => println!("{message}"),
         None => bail!(
             "no web UI of '{}' is running: start its agent with --ui, where its plans run, to \

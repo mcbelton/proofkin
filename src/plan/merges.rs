@@ -959,9 +959,14 @@ impl Merges {
                 continue;
             };
             // Its owner asked the boss to try a merge it left to them again (#1132): the note
-            // goes, and the boss checks and merges the pull request below as it would have.
-            if ctx.pauses.take_merge_retry(&step.id)
+            // goes, and the boss checks and merges the pull request below as it would have. An
+            // ask for a head its card showed is for that head alone (#2623): once the ready head
+            // moved on, the ask goes, and the owner reviews the new head.
+            if let Some(asked) = ctx.pauses.take_merge_retry(&step.id)
                 && let Some(ready) = ready(progress)
+                && asked
+                    .as_deref()
+                    .is_none_or(|head| head.eq_ignore_ascii_case(&ready.head))
                 && pull
                     .sent
                     .merge_attempts
@@ -4036,8 +4041,9 @@ pub(super) async fn watch_without_peer(
             }
         }
     });
-    // What it last said, how CI stood on the head then, and its place in the merge queue.
-    let mut last = (String::new(), None, None);
+    // What it last said, how CI stood on the head then, its place in the merge queue, and the
+    // head whose merge it left to its owner.
+    let mut last = (String::new(), None, None, None);
     let mut pause_changes = ctx.pauses.subscribe();
     // Only a sign-off approved from now on wakes it: it reads which are once it is ready.
     approved.mark_unchanged();
@@ -4053,14 +4059,21 @@ pub(super) async fn watch_without_peer(
     // run has taken the step's result in (#1800).
     let (merged, by_boss, creds, _merging) = loop {
         let started = SystemTime::now();
-        // Its owner asked the boss to try a merge it left to them again (#1132).
-        if ctx.pauses.take_merge_retry(&step.id) {
+        // Its owner asked the boss to try a merge it left to them again (#1132), of the head
+        // its card showed if it named one (#2623).
+        if let Some(asked) = ctx.pauses.take_merge_retry(&step.id) {
+            let asked_for = |head: &str| {
+                asked
+                    .as_deref()
+                    .is_none_or(|asked| asked.eq_ignore_ascii_case(head))
+            };
             let left = sent
                 .merge_attempts
                 .iter()
-                .filter(|(_, note)| !note.is_empty());
+                .filter(|(head, note)| !note.is_empty() && asked_for(head));
             released.extend(left.map(|(head, _)| head.clone()));
-            sent.merge_attempts.retain(|_, note| note.is_empty());
+            sent.merge_attempts
+                .retain(|head, note| note.is_empty() || !asked_for(head));
             keep(ctx, &step.id, &sent);
         }
         let line = repo_line(host, slug);
@@ -4101,24 +4114,28 @@ pub(super) async fn watch_without_peer(
         // It waits for its turn: the queue is looked at often, to take it once it comes.
         let mut turn_wait = false;
         // Each progress says how CI stands on the head, as its step's card shows it, and the
-        // issue of a failing main that holds it, or its place in the merge queue.
+        // issue of a failing main that holds it, or its place in the merge queue. A merge left
+        // to its owner (`left`) names the head they may ask the boss to merge (#2623).
         let ci = head_seen.ci;
         let mut waiting = |text: String,
                            kind: Waiting,
-                           left: bool,
+                           left: Option<&ReadyPullRequest>,
                            owner: bool,
                            held: Option<u64>,
                            place: Option<String>| {
             let queue_words = place.or_else(|| held.map(crate::fix_main::hold::held_words));
-            if last.0 != text || last.1 != ci || last.2 != queue_words {
+            let left = left.cloned();
+            let left_head = left.as_ref().map(|ready| ready.head.clone());
+            if last.0 != text || last.1 != ci || last.2 != queue_words || last.3 != left_head {
                 let mut progress = watch_progress(pull, &text, kind);
-                progress.merge_left = left;
+                progress.merge_left = left.is_some();
+                progress.ready_pull_request = left;
                 progress.merge_owner = owner;
                 progress.ci = ci;
                 progress.main_failing = held.map(Box::new);
                 progress.merge_queue = queue_words.clone();
                 report(progress);
-                last = (text, ci, queue_words);
+                last = (text, ci, queue_words, left_head);
             }
         };
         // A wait of its host's: one in a row keeps its place only for a while.
@@ -4151,7 +4168,7 @@ pub(super) async fn watch_without_peer(
                     // the fix, go on (#1879).
                     queue.join(failing.is_some());
                 }
-                waiting(why, Waiting::Github, false, false, None, place)
+                waiting(why, Waiting::Github, None, false, None, place)
             }
             Ok((creds, UnattendedPull::Ready { id, ready }, mode, freeze, failing, _)) => {
                 // The sign-offs that hold its merge as the run knows them now, not as they
@@ -4161,7 +4178,7 @@ pub(super) async fn watch_without_peer(
                     waiting(
                         "ready to merge; paused by the plan's owner until it is resumed".into(),
                         Waiting::Person,
-                        false,
+                        None,
                         false,
                         None,
                         None,
@@ -4171,7 +4188,7 @@ pub(super) async fn watch_without_peer(
                     waiting(
                         merge_held_words(&hold.by, boss),
                         Waiting::Merge,
-                        false,
+                        None,
                         !boss,
                         None,
                         None,
@@ -4180,7 +4197,7 @@ pub(super) async fn watch_without_peer(
                     waiting(
                         "ready for you to merge".into(),
                         Waiting::Merge,
-                        false,
+                        None,
                         true,
                         None,
                         None,
@@ -4189,7 +4206,7 @@ pub(super) async fn watch_without_peer(
                     waiting(
                         signoffs_words(&holding),
                         Waiting::Signoff,
-                        false,
+                        None,
                         false,
                         None,
                         None,
@@ -4206,21 +4223,28 @@ pub(super) async fn watch_without_peer(
                             crate::fix_main::hold::held_words(issue)
                         ),
                         Waiting::Merge,
-                        false,
+                        None,
                         false,
                         Some(issue),
                         None,
                     );
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
-                    waiting(note.clone(), Waiting::Person, true, false, None, None);
+                    waiting(
+                        note.clone(),
+                        Waiting::Person,
+                        Some(&ready),
+                        false,
+                        None,
+                        None,
+                    );
                 } else if let Some(left) =
                     unattended_left(creds.as_ref(), (host, slug), &ready, &released).await
                 {
                     match left {
                         Ok(note) => {
-                            sent.merge_attempts.insert(ready.head, note.clone());
+                            sent.merge_attempts.insert(ready.head.clone(), note.clone());
                             keep(ctx, &step.id, &sent);
-                            waiting(note, Waiting::Person, true, false, None, None);
+                            waiting(note, Waiting::Person, Some(&ready), false, None, None);
                         }
                         // Its owner merged or closed it meanwhile (#2805).
                         Err(PullEnd::Merged) => break (true, false, creds, None),
@@ -4241,9 +4265,9 @@ pub(super) async fn watch_without_peer(
                             updating.base,
                             crate::pulls::duration_words(UPDATE_CI_WAIT)
                         );
-                        sent.merge_attempts.insert(ready.head, note.clone());
+                        sent.merge_attempts.insert(ready.head.clone(), note.clone());
                         keep(ctx, &step.id, &sent);
-                        waiting(note, Waiting::Person, true, false, None, None);
+                        waiting(note, Waiting::Person, Some(&ready), false, None, None);
                     } else {
                         keep_place = true;
                         let place = queue
@@ -4256,7 +4280,7 @@ pub(super) async fn watch_without_peer(
                                 updating.base
                             ),
                             Waiting::Github,
-                            false,
+                            None,
                             false,
                             None,
                             place,
@@ -4271,7 +4295,7 @@ pub(super) async fn watch_without_peer(
                         Some(place) => format!("ready to merge; waiting for its turn: {place}"),
                         None => "ready to merge; waiting for its turn in the merge queue".into(),
                     };
-                    waiting(text, Waiting::Merge, false, false, None, place);
+                    waiting(text, Waiting::Merge, None, false, None, place);
                 } else {
                     let merging = agent.run_section().await;
                     sent.merge_attempts.insert(
@@ -4404,7 +4428,7 @@ pub(super) async fn watch_without_peer(
                                              through {host_name}; waiting for CI on the merge"
                                         ),
                                         Waiting::Github,
-                                        false,
+                                        None,
                                         false,
                                         None,
                                         place,
@@ -4415,12 +4439,12 @@ pub(super) async fn watch_without_peer(
                                 // A conflict needs a person, as its peer is gone: it leaves the
                                 // queue so the next one goes on.
                                 Err((text, false)) => {
-                                    waiting(text, Waiting::Person, false, false, None, None);
+                                    waiting(text, Waiting::Person, None, false, None, None);
                                 }
                                 Err((note, true)) => {
-                                    sent.merge_attempts.insert(ready.head, note.clone());
+                                    sent.merge_attempts.insert(ready.head.clone(), note.clone());
                                     keep(ctx, &step.id, &sent);
-                                    waiting(note, Waiting::Person, true, false, None, None);
+                                    waiting(note, Waiting::Person, Some(&ready), false, None, None);
                                 }
                             }
                         }
@@ -4438,9 +4462,9 @@ pub(super) async fn watch_without_peer(
                                 "the boss left the merge to you: {}",
                                 waiting_reason(&error)
                             );
-                            sent.merge_attempts.insert(ready.head, note.clone());
+                            sent.merge_attempts.insert(ready.head.clone(), note.clone());
                             keep(ctx, &step.id, &sent);
-                            waiting(note, Waiting::Person, true, false, None, None);
+                            waiting(note, Waiting::Person, Some(&ready), false, None, None);
                         }
                     }
                 }
@@ -4451,7 +4475,7 @@ pub(super) async fn watch_without_peer(
                     waiting_reason(&error)
                 ),
                 Waiting::Person,
-                false,
+                None,
                 false,
                 None,
                 None,

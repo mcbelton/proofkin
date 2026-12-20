@@ -539,6 +539,23 @@ section is the source.
   logged with the message like other decisions
   ([the kind of response, and the model's questions](stand-in.md#the-kind-of-response-and-the-models-questions),
   [reactions](stand-in.md#reactions)).
+- **The server enforces each rule for approvals and posting, not only the page**
+  ([#2623](https://github.com/mcbelton/proofkin/issues/2623);
+  [guidelines 8.4, 8.5 and 8.9](ux-guidelines.md#security-sensitive-ux)). The page shows each
+  rule, and the server checks it again on every request, so a request that skips the page is
+  refused the same way.
+  - *An approval is bound to what the owner saw.* The sign-off, merge and send cards show the
+    digest the approval is bound to: the head SHA, or the exact text, its destination and its
+    audience. The server refuses an approval whose digest no longer matches what it would
+    act on, and acts on nothing. The page says "Changed since you looked — review again".
+  - *Practice drafts are never sent.* A practice draft carries "PRACTICE – nothing is sent"
+    and a live one "LIVE – posts as *name*". The server never sends a practice draft, even
+    when asked to, and a confirmation names where real posts go before a handler goes live.
+  - *Standing approvals are narrow.* A sign-off card may offer "Approve and always allow
+    *action* in *repo* for 30 days". Each time one is used, the server checks its action, its
+    repository and its expiry. None is ever offered, or accepted, for merging to the default
+    branch, a new audience or wider access. Settings lists each one with **Revoke**, which
+    takes effect at once: the next use is refused.
 
 ## Settings history and remote access
 

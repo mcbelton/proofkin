@@ -28,7 +28,11 @@
 //!   By the away rule, `auto` acts only while the owner is away, unless they chose always for
 //!   the handler. By the Rule of Two (see [`rule_of_two`]), `auto` asks instead for every
 //!   change of a handler that reads untrusted text, reaches private data and acts outside
-//!   Proofkin. Each change made goes in the agent's audit log.
+//!   Proofkin. At `ask`, a narrow standing approval the owner granted signs a change off for
+//!   them: one action in one repository, for 30 days, never for a merge to the default branch,
+//!   a new audience or wider access (see [`standing`]). Each change made goes in the agent's
+//!   audit log. A practice draft is never sent, and a handler goes live only once the owner
+//!   confirmed where its real posts go (see [`live`]).
 //! - The actions (see [`act`]): replying in the Teams thread and to the mail, commenting on a
 //!   work item or an issue, commenting on or reviewing a pull request in its threads,
 //!   approving it, drafting and starting a plan on the owner's peers, and filing a work item
@@ -71,12 +75,14 @@ pub mod engine;
 pub mod follows;
 pub mod handlers;
 pub mod limits;
+pub mod live;
 pub mod policies;
 pub mod pr_review;
 pub mod repo_question;
 pub mod rule_of_two;
 pub mod rules;
 pub mod runs;
+pub mod standing;
 pub mod status_question;
 #[cfg(test)]
 mod tests;

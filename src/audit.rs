@@ -918,6 +918,11 @@ pub struct InboxActRecord {
     /// A link to what it made, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// The standing approval that signed it off for the owner, by its ID (#2623, see
+    /// [`crate::inbox::actions::standing`]): none when they signed it off themselves, or it
+    /// was made on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<String>,
 }
 
 impl InboxActRecord {
@@ -926,9 +931,10 @@ impl InboxActRecord {
     /// 3): done".
     pub fn describe(&self) -> String {
         use crate::inbox::actions::{Policy, Status};
-        let how = match self.policy {
-            Policy::Auto => "on its own",
-            _ => "signed off by you",
+        let how = match (self.policy, &self.standing) {
+            (Policy::Auto, _) => "on its own".to_owned(),
+            (_, Some(standing)) => format!("signed off by your standing approval {standing}"),
+            _ => "signed off by you".to_owned(),
         };
         let ended = match self.status {
             Status::Done => "done",

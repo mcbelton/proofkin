@@ -191,7 +191,12 @@ pub(super) async fn get_request(
             let follows = Follows::load(&profile).map_err(failed)?;
             let domain = inbox::sources::mail::domain(&profile);
             let mut value = view::request_json(request, true, domain.as_deref());
-            value["runs"] = runs.of_request(&id).into_iter().map(run_json).collect();
+            let drafts = Drafts::of(&profile)?;
+            value["runs"] = runs
+                .of_request(&id)
+                .into_iter()
+                .map(|run| run_json(run, &drafts))
+                .collect();
             value["follows"] = follows
                 .of_request(&id)
                 .into_iter()
@@ -583,14 +588,33 @@ const HANDLER_FIELDS: [&str; 12] = [
     "settings",
 ];
 
+/// What [`run_json`] tells of a draft: its handler now, and as whom a live one posts.
+struct Drafts {
+    handlers: Handlers,
+    live: Option<actions::live::Live>,
+}
+
+impl Drafts {
+    fn of(profile: &Profile) -> Result<Self, ApiError> {
+        Ok(Self {
+            handlers: Handlers::load(profile).map_err(failed)?,
+            live: actions::live::Live::of(profile).ok(),
+        })
+    }
+}
+
 /// A handler's run as the API answers it: its outcome, its proposals with their policies and
 /// what Proofkin did with each (with the SHA-256 of the change it drafted, which a sign-off
-/// names, and for a change made, whether it can be undone, or why not), what was dropped and
-/// left out and why, when it ran, and the model and the calls it used.
-fn run_json(run: &Run) -> Value {
+/// names, what its sign-off is bound to, whether it is practice, which sends nothing, and when
+/// it is live, the account it posts as, from `drafts`; for one that waits for its sign-off,
+/// whether a standing approval may be granted with it now, see [`actions::standing::offer`];
+/// and for a change made, whether it can be undone, or why not), what was dropped and left out
+/// and why, when it ran, and the model and the calls it used.
+fn run_json(run: &Run, drafts: &Drafts) -> Value {
     let mut value = serde_json::to_value(run).unwrap_or(Value::Null);
     value["at_ms"] = json!(run.at.saturating_mul(1000));
     let actions = act::all();
+    let handler = drafts.handlers.get(&run.handler);
     if let Some(shown) = value["proposals"].as_array_mut() {
         for (shown, proposal) in shown.iter_mut().zip(&run.proposals) {
             let Some(acted) = &proposal.acted else {
@@ -600,6 +624,17 @@ fn run_json(run: &Run) -> Value {
                 continue;
             };
             shown["acted"]["digest"] = json!(change.digest());
+            shown["acted"]["bound"] = change.bound();
+            let practice = actions::live::practices(acted, handler);
+            shown["acted"]["practice"] = json!(practice);
+            if !practice
+                && let Some(posts_as) = drafts.live.as_ref().and_then(|l| l.posts_as(change))
+            {
+                shown["acted"]["posts_as"] = json!(posts_as);
+            }
+            if acted.status == actions::Status::Asking {
+                shown["acted"]["standing"] = actions::standing::offer(handler, proposal);
+            }
             if acted.status == actions::Status::Done {
                 let made = acted
                     .ended
@@ -640,7 +675,10 @@ pub(super) async fn list_handlers(State(s): State<AppState>) -> Result<Json<Valu
 pub(super) async fn list_runs(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let runs = Runs::load(&profile).map_err(failed)?;
-    let listed: Vec<Value> = listed_runs(&runs.runs).map(run_json).collect();
+    let drafts = Drafts::of(&profile)?;
+    let listed: Vec<Value> = listed_runs(&runs.runs)
+        .map(|run| run_json(run, &drafts))
+        .collect();
     Ok(Json(json!({ "runs": listed })))
 }
 
@@ -709,9 +747,10 @@ impl Kit {
 /// is now, `proposal`, and its run as [`list_runs`] lists it.
 fn answered(profile: &Profile, run: &str, proposal: &Proposal) -> Result<Json<Value>, ApiError> {
     let runs = Runs::load(profile).map_err(failed)?;
+    let drafts = Drafts::of(profile)?;
     Ok(Json(json!({
         "proposal": proposal,
-        "run": runs.get(run.trim()).map(run_json),
+        "run": runs.get(run.trim()).map(|run| run_json(run, &drafts)),
     })))
 }
 
@@ -825,7 +864,16 @@ pub(super) async fn decline_proposal(
 /// why) and its run. Refused, changing nothing: a run or a proposal that isn't there (404); one
 /// that doesn't wait for her sign-off, whose change isn't the one she was shown any more, or
 /// whose handler has no Work IQ calls left today (409); and a sign-off that names no SHA-256
-/// (400).
+/// (400). A change that isn't the one she was shown, and a sign-off naming none, say so with
+/// `"reason": "changed"` (#2623, see [`crate::approval_bound`]). So does one whose pull request
+/// moved since its card showed its head (409): nothing of it is made, and it ends not made, as
+/// making it would have.
+///
+/// With `"always": true`, her sign-off also grants the standing approval its card offered (see
+/// [`actions::standing`]): its handler's action in its repository, for 30 days. A digest that
+/// isn't the change's is refused as changed first, as without it; then one the server doesn't
+/// let it have (a merge to the default branch, a new audience or wider access) is refused
+/// (409), changing nothing. The answer's `standing` is the standing approval granted.
 pub(super) async fn sign_off(
     State(s): State<AppState>,
     Path((run, n)): Path<(String, String)>,
@@ -834,13 +882,22 @@ pub(super) async fn sign_off(
     let profile = owners(&s)?;
     let n = proposal_number(&n)?;
     let body = object("sign-off", &body)?;
-    only("sign-off", body, &["digest"])?;
+    only("sign-off", body, &["digest", "always"])?;
+    let always = match body.get("always") {
+        None | Some(Value::Null) => false,
+        Some(always) => switch("always", always)?,
+    };
     let Some(digest) = optional_text(body, "digest")?.filter(|d| !d.trim().is_empty()) else {
-        return Err(refused(
+        let (status, Json(mut error)) = refused(
             "digest",
             "name the change you sign off by its SHA-256 (digest), as you were shown it",
-        ));
+        );
+        error["reason"] = json!(crate::approval_bound::REASON);
+        return Err((status, Json(error)));
     };
+    if always {
+        actions::standing::grantable(&profile, &run, n, &digest).map_err(refusal)?;
+    }
     let connect = crate::standin::away::connect(&profile);
     let client = connect().ok();
     let kit = Kit::new(&profile);
@@ -848,7 +905,46 @@ pub(super) async fn sign_off(
         actions::policies::sign_off(&profile, client.as_ref(), &kit.tools(), &run, n, &digest)
             .await
             .map_err(refusal)?;
-    answered(&profile, &run, &signed)
+    let Json(mut answer) = answered(&profile, &run, &signed)?;
+    if always {
+        let now = crate::runs::unix_now();
+        answer["standing"] = match actions::standing::grant(&profile, &run, n, now) {
+            Ok(granted) => granted.to_json(),
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        };
+    }
+    Ok(Json(answer))
+}
+
+/// The owner's standing approvals that still stand (see [`actions::standing`]), those that end
+/// first first, for Settings: each with its handler, action, repository, when it was granted
+/// and when it ends.
+pub(super) async fn list_standing(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    Ok(Json(standing_of(&profile)?))
+}
+
+/// `{"standing": [...], "days"}`: `profile`'s standing approvals that still stand.
+fn standing_of(profile: &Profile) -> Result<Value, ApiError> {
+    let now = crate::runs::unix_now();
+    let listed = actions::standing::list(profile, now).map_err(failed)?;
+    let listed: Vec<Value> = listed.iter().map(|approval| approval.to_json()).collect();
+    Ok(json!({ "standing": listed, "days": actions::standing::DAYS }))
+}
+
+/// Revokes the owner's standing approval `id` at once: from its very next use on, it makes
+/// nothing (see [`actions::standing::revoke`]). Answers it as `revoked`, and those that still
+/// stand. Refused: one that isn't there, or ended (404).
+pub(super) async fn revoke_standing(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owners(&s)?;
+    let now = crate::runs::unix_now();
+    let revoked = actions::standing::revoke(&profile, &id, now).map_err(refusal)?;
+    let mut answer = standing_of(&profile)?;
+    answer["revoked"] = revoked.to_json();
+    Ok(Json(answer))
 }
 
 /// An answer to a proposal refused, as the API says it: 404 for a run or a proposal that isn't
@@ -857,6 +953,7 @@ pub(super) async fn sign_off(
 fn refusal(e: anyhow::Error) -> ApiError {
     match e.downcast_ref::<Refusal>() {
         Some(Refusal::Unknown(why)) => (StatusCode::NOT_FOUND, Json(json!({ "error": why }))),
+        Some(Refusal::Changed(why)) => super::changed_since(why),
         Some(Refusal::Conflict(why)) => (StatusCode::CONFLICT, Json(json!({ "error": why }))),
         Some(Refusal::Bad(field, why)) => refused(field, why),
         None => failed(e),
@@ -1073,8 +1170,25 @@ fn no_handler(kind: &str) -> ApiError {
     )
 }
 
-/// A refusal of a handler's change, naming its field.
+/// A refusal of a handler's change, naming its field. One that takes a handler live unconfirmed
+/// (see [`actions::live::Unconfirmed`]) also answers where its real posts go now, as
+/// `destination`: 400 when no destination was confirmed, 409 when another one was.
 fn refused_handler((field, e): actions::Refused) -> ApiError {
+    if let Some(unconfirmed) = e.downcast_ref::<actions::live::Unconfirmed>() {
+        let status = if unconfirmed.stale() {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return (
+            status,
+            Json(json!({
+                "error": unconfirmed.to_string(),
+                "field": field,
+                "destination": unconfirmed.destination,
+            })),
+        );
+    }
     refused(field, format!("{e:#}"))
 }
 
@@ -1406,7 +1520,10 @@ pub(super) async fn rule_of_two(
 /// [`HANDLER_FIELDS`] given is set, the others stay, and of a built-in's own settings only
 /// those given change. Checked as [`add_handler`] checks it. A change that turns on approving
 /// on its own in a repository answers the notice to show (see
-/// [`Handler::auto_approve_notice`]).
+/// [`Handler::auto_approve_notice`]). A change that takes a practicing handler live is refused
+/// unless `destination` names where its real posts go then, as the owner was shown it (see
+/// [`actions::live`]): 400 when it is missing, 409 when it no longer matches, each with the
+/// current `destination`.
 pub(super) async fn set_handler(
     State(s): State<AppState>,
     Path(kind): Path<String>,
@@ -1414,15 +1531,25 @@ pub(super) async fn set_handler(
 ) -> Result<Json<Value>, ApiError> {
     let profile = owners(&s)?;
     let body = object("handler", &body)?;
-    only("handler", body, &HANDLER_FIELDS)?;
+    let mut fields = HANDLER_FIELDS.to_vec();
+    fields.push("destination");
+    only("handler", body, &fields)?;
     let handlers = Handlers::load(&profile).map_err(failed)?;
     let Some(current) = handlers.get(&kind) else {
         return Err(no_handler(&kind));
     };
     let change = handler_change(body, current)?;
+    let confirmed = optional_text(body, "destination")?;
     let builtins = builtin::all();
-    let set = actions::handlers::set_by(&profile, &kind, change, &builtins, &Origin::web_ui())
-        .map_err(refused_handler)?;
+    let set = actions::handlers::set_confirmed_by(
+        &profile,
+        &kind,
+        change,
+        confirmed.as_deref(),
+        &builtins,
+        &Origin::web_ui(),
+    )
+    .map_err(refused_handler)?;
     Ok(Json(json!({
         "handler": set.handler.to_json(&builtins),
         "notice": set.notice,

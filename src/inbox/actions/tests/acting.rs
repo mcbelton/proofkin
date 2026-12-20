@@ -837,7 +837,8 @@ async fn a_mail_reply_whose_conversation_cant_be_read_drafts_from_the_mail_alone
 /// COMMENT review, an APPROVE review of the drafted head that says the owner signed it off, a
 /// comment, the plan started on the owner's peers, an issue. auto makes each at once, its
 /// approval only in the repository the owner opted in, saying it is automated (#1209). A pull
-/// request whose head moved since its approval was drafted isn't approved.
+/// request whose head moved since its approval was drafted isn't approved: its sign-off is
+/// refused as changed (#2623).
 #[tokio::test]
 async fn each_action_on_github_drafts_by_practice_waits_by_ask_and_is_made_by_auto() {
     let acts = Acts::new();
@@ -1016,7 +1017,8 @@ async fn each_action_on_github_drafts_by_practice_waits_by_ask_and_is_made_by_au
     );
     assert_eq!(acts.plans.started.lock().unwrap().len(), 2);
 
-    // A pull request whose head moved since its approval was drafted isn't approved.
+    // A pull request whose head moved since its approval was drafted isn't approved: its
+    // sign-off is refused as changed since its card showed that head (#2623).
     let actions = on_repos(Policy::Ask, WIDGETS);
     let asking = HandlerChange {
         actions: Some(actions),
@@ -1034,15 +1036,17 @@ async fn each_action_on_github_drafts_by_practice_waits_by_ask_and_is_made_by_au
         .await;
     assert_eq!(did(&run, 1).change.unwrap().at["head"], head(15, false));
     acts.github(widgets, pulls(true));
-    let failed = acts.sign_off(&run, 1).await.unwrap().acted.unwrap();
-    assert_eq!(failed.status, Status::Failed);
     let moved = format!(
-        "Not made: the pull request changed since this approval was drafted: its head is {}, \
-         not {}, so nothing was approved",
+        "the pull request changed since this approval was drafted: its head is {}, not {}, so \
+         nothing was approved",
         &head(15, true)[..12],
         &head(15, false)[..12]
     );
-    assert_eq!(failed.ended.unwrap().text, moved);
+    let stale = refused(acts.sign_off(&run, 1).await);
+    assert_eq!(stale, Refusal::Changed(moved.clone()));
+    let failed = acts.did(&run, 1);
+    assert_eq!(failed.status, Status::Failed);
+    assert_eq!(failed.ended.unwrap().text, format!("Not made: {moved}"));
     assert_eq!(acts.gh_writes().len(), 8);
 }
 
@@ -1904,6 +1908,70 @@ async fn a_handler_in_practice_drafts_every_change_whatever_its_policy_until_it_
         .await;
     let made = did(&run, 1);
     assert_eq!((made.status, made.policy), (Status::Done, Policy::Auto));
+    assert_eq!(acts.posts().len(), 1);
+}
+
+/// #2623: a practice draft is never sent, whatever the client asks. A reply that waits for
+/// Alice's sign-off while its handler is live turns into a practice draft once she takes the
+/// handler back to practice: signing it off then is refused, saying why, and nothing is posted
+/// or recorded as done. A practice draft of the handler's next run can't be signed off either,
+/// nor can the reply once the handler is removed. Taken live again, the reply that waited is
+/// posted once she signs it off.
+#[tokio::test]
+async fn a_practice_draft_sends_nothing_even_when_it_is_signed_off() {
+    let acts = Acts::new();
+    let alice = &acts.alice;
+    alice.chat(CHAT, &[(OWNER, TENANT), (ADA, TENANT)]);
+    let asking = handler("question", &[ActionKind::Reply], Policy::Ask);
+    handlers::add(&alice.profile, asking, &[]).unwrap();
+    let reply = |text: &str| proposing(json!([propose("reply", "T1", None, text)]));
+    let model = Model::new(vec![reply("I'll look today."), reply("I'll look now.")]);
+    let asked = |id: &str, text: &str| teams(id, ADA, CHAT, text, alice.now());
+    let run = acts
+        .ask(&model, asked("t1", "Can you look?"), "question", None)
+        .await;
+    let waiting = did(&run, 1);
+    assert_eq!(waiting.status, Status::Asking);
+    let mode = |mode| HandlerChange {
+        mode: Some(mode),
+        ..HandlerChange::default()
+    };
+    handlers::set(&alice.profile, "question", mode(Mode::Practice), &[]).unwrap();
+    let kept = Handlers::load(&alice.profile).unwrap();
+    assert!(live::practices(&waiting, kept.get("question")));
+
+    let error = acts.sign_off(&run, 1).await.unwrap_err();
+    let refused = error.downcast_ref::<Refusal>().cloned();
+    assert_eq!(refused, Some(Refusal::Conflict(live::PRACTICING.into())));
+    assert!(acts.posts().is_empty());
+    assert_eq!(
+        did(&alice.runs().get(&run.id).cloned().unwrap(), 1).status,
+        Status::Asking
+    );
+    let practiced = acts
+        .ask(&model, asked("t2", "And now?"), "question", None)
+        .await;
+    assert_eq!(did(&practiced, 1).status, Status::Practice);
+    let error = acts.sign_off(&practiced, 1).await.unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Conflict(_))),
+        "{error:#}"
+    );
+    assert!(acts.posts().is_empty());
+
+    // Removed while it practices, its waiting reply is still a practice draft: never sent.
+    let at = 1_000_000;
+    handlers::remove_at(&alice.profile, "question", at).unwrap();
+    assert!(live::practices(&waiting, None));
+    let error = acts.sign_off(&run, 1).await.unwrap_err();
+    let refused = error.downcast_ref::<Refusal>().cloned();
+    assert_eq!(refused, Some(Refusal::Conflict(live::REMOVED.into())));
+    assert!(acts.posts().is_empty());
+    handlers::restore(&alice.profile, "question", &[], at + 1).unwrap();
+
+    handlers::set(&alice.profile, "question", mode(Mode::Live), &[]).unwrap();
+    let signed = acts.sign_off(&run, 1).await.unwrap().acted.unwrap();
+    assert_eq!(signed.status, Status::Done);
     assert_eq!(acts.posts().len(), 1);
 }
 

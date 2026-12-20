@@ -241,6 +241,10 @@ pub struct SignedOff {
     pub digest: String,
     /// When, in seconds since the Unix epoch.
     pub at: u64,
+    /// The standing approval that signed it off for them, by its ID (see
+    /// [`super::standing`]): none when they signed it off themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<String>,
 }
 
 /// How a proposal ended.

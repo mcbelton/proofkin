@@ -515,8 +515,8 @@ deserves. The policies are in [docs/inbox.md](inbox.md#policies) and the Stand-i
   `practice`, `ask`, `auto`), per repository and per action: "review: ask · approve: auto in
   contoso-labs/widgets". Why: a policy the owner can't see on the thing it governs is a policy
   they forget. A new repository or handler starts at `practice` or `ask`, and raising a level
-  is a deliberate step (see [Settings](#settings)). `practice` is a dry run: its draft says
-  "Practice: nothing is posted".
+  is a deliberate step (see [Settings](#settings)). `practice` is a dry run: its draft carries
+  the ribbon "PRACTICE – nothing is sent" (see [8.9](#security-sensitive-ux)).
 - **Every `auto` path has a stop and a log, and the stop reaches sub-work.** *To follow:* a
   **Stop all auto handlers** control in the Inbox's head and in Settings; Cancel and Hold
   that reach every peer and squad step; **What your handlers did**, a list of every
@@ -539,17 +539,20 @@ deserves. The policies are in [docs/inbox.md](inbox.md#policies) and the Stand-i
   likely first, or queue it for the owner. Never guess a consequential action: a wrong guess
   acts in the owner's name.
 - **Label AI authorship where it is read and where it is sent, and make a draft look unlike
-  a sent item.** A draft says "Draft – nothing sent" and shows its audience. A posted item
+  a sent item.** A draft says "Draft – nothing sent" and shows its audience; a practice draft
+  says "PRACTICE – nothing is sent" and a live place "LIVE – posts as *name*". A posted item
   says "Posted by Stand-in for you, 09:41" with its AI label (the label
-  [docs/inbox.md](inbox.md) promises on everything a handler posts). Words and an icon, never
-  only color or position: the failure to prevent is a draft read as sent, or a sent message
-  read as a draft.
+  [docs/inbox.md](inbox.md) promises on everything a handler posts). Words and an icon in an
+  element of their own (`trustLabel` in `ui/app/10-core.js`), never only color or position
+  and never part of the drafted text: the failure to prevent is a draft read as sent, or a
+  sent message read as a draft.
 - **Make correction cheap.** **Edit**, **Undo** and **Retry** sit next to generated content.
   Acknowledge feedback and say what it changes: a grade says "Counts toward triage accuracy;
   doesn't change triage". An error is repaired in plain words, not apologised for. Why: once
   correcting costs more than doing it by hand, the owner stops correcting.
 - **Design review as a task, and expect over-trust.** A sign-off card inlines the diff
-  summary, the check results and the source links, and marks what it couldn't verify. Why: a
+  summary, the check results and the source links, and marks what it couldn't verify. It
+  shows what the approval is bound to (see [8.5](#security-sensitive-ux)). Why: a
   card that only asks "Approve?" gets approved unread. *To
   follow:* count how often an approval is given unchanged and untouched, and treat a rate
   near 100% as a warning, not a success.
@@ -1122,8 +1125,11 @@ WCAG 2.2 AA criteria this guide must name, and what each asks of Proofkin:
   `autocomplete="off"` (see [Forms](#forms)): they aren't the owner's own sign-in.
 - The e2e UX check (`e2e/ux/`) checks what it can by machine. These rules gate: rule 5 (the
   pause for live updates) and rule 11 (stale and disconnected states, see
-  [Live data](#live-data); `e2e/ux/live-data.mjs`), rule 7 (status vocabulary, see [Components](#components)) and
-  rule 12 (untrusted rendering, see [Security-sensitive UX](#security-sensitive-ux)). The rest
+  [Live data](#live-data); `e2e/ux/live-data.mjs`), rule 7 (status vocabulary, see [Components](#components)),
+  rule 12 (untrusted rendering, see [Security-sensitive UX](#security-sensitive-ux)), rule 13
+  (AI, draft, practice and live labels; `e2e/ux/trust-labels.mjs`) and rule 14 (a stale
+  approval refused; `e2e/ux/stale-approvals.mjs`), both under
+  [Security-sensitive UX](#security-sensitive-ux). The rest
   is checked by hand against the definition of done below.
 
 ## Security and trust in the UI
@@ -1172,14 +1178,30 @@ the owner. These rules assume the text is hostile and the owner is hurried.
   Settings › Stand-in shows the legs with the same chips and says how to drop one (see
   [docs/stand-in.md](stand-in.md#the-where-it-listens-tab)). Why: with all three, one message
   from a stranger can make Proofkin leak data or act in the owner's name.
-- **An approval is bound to what the owner saw.** The Inbox's sign-off names the change's
-  SHA-256 and is refused for another (see [docs/inbox.md](inbox.md#policies)); *to follow:*
-  the page says so where the owner signs off ("Approves exactly this text, from 09:41"), and
-  a change since then shows as changed, not as the same. Why: what is approved can change
-  between reading it and clicking.
-- **Standing approvals are scoped, shown and revocable.** *To follow:* an approval that
-  lasts ("Always allow X in repo Y") names its scope and its end, never comes pre-ticked,
-  and lists in one place where it can be taken back. Why: an approval nobody remembers giving
+- **8.5 An approval is bound to what the owner saw.** The sign-off, merge and send cards show
+  what the approval is bound to: the head SHA, or the exact text, its destination and its
+  audience. The card's data says so (`bound`), the page sends back the digest it showed, and
+  the server refuses one that is missing or changed with `"reason": "changed"`. The page then
+  says "Changed since you looked — review again", shows the card as changed, and offers no
+  **Retry**: nothing is approved until the owner has looked again (see
+  [docs/inbox.md](inbox.md#policies), [docs/trust.md](trust.md#showing-and-posting),
+  [docs/work-iq.md](work-iq.md) and [docs/plans.md](plans.md)). The card says what its
+  approval is bound to, in a label of its own next to the button, which the button's
+  description names: "Approves exactly head `1a2b3c4`: a newer push needs a new look" on a
+  sign-off or **Try the merge again**, "Approves exactly this text, to *where*, for *who*: any
+  change needs a new look" on a send. The e2e UX check's rule 14 gates the refusal: on any
+  screen where the agent refuses an approval as changed, an alert must say so, and the card
+  must not offer to **Retry** it. Why: what is approved can change between reading it
+  and clicking.
+- **8.4 Standing approvals are narrow, shown and revocable.** A sign-off card may offer
+  "Approve and always allow *action* in *repo* for 30 days". It is shown only where the server
+  offers it, never pre-ticked, and it names its action, its repository and its end. Each time
+  a standing approval is used, the server checks its action, its repository and its expiry;
+  one that has expired, or that names another action or repository, is not used. None is ever
+  offered, or accepted by the server, for merging to the default branch, for a new audience or
+  for wider access. Settings › Inbox › Standing approvals lists each with its action,
+  repository and end, and **Revoke**, which takes effect at once: its next use is refused
+  (see [docs/inbox.md](inbox.md#standing-approvals)). Why: an approval nobody remembers giving
   can't be taken back.
 - **8.7 Render untrusted request and peer text as inert.** Text from a request or a peer is
   third-party text that can carry prompt injection or exfiltration markup, such as a
@@ -1209,10 +1231,16 @@ the owner. These rules assume the text is hostile and the owner is hurried.
   shows, and the CSP header is present. Follow-up of
   [#2565](https://github.com/mcbelton/proofkin/issues/2565), tracked in
   [#2624](https://github.com/mcbelton/proofkin/issues/2624).
-- **Practice and live look different.** *To follow:* a ribbon that stays on the screen while
-  the owner is in a place that acts live ("Live – acts in your name") or one that only
-  drafts ("Practice – nothing is posted"). Why: the same screen can do either, and the
-  owner must know which before they press.
+- **8.9 Practice and live look different.** A ribbon of words and an icon says which a card or
+  handler is: "PRACTICE – nothing is sent" on a practice draft and a practice handler, "LIVE –
+  posts as *account*" on a draft that posts once signed off, and "LIVE – posts to *where*" on a
+  live handler. A practice draft has no sign-off, and the server never sends a practice draft,
+  whatever the page shows. Taking a handler live asks first, naming where its real posts go and
+  opening on **Cancel**; the page sends that destination back, and if the agent's has changed
+  since, asks again with the new one. The e2e UX check's rule 13 gates the labels: words and an
+  icon, outside the drafted text, on every card that waits on the owner, and no practice card's
+  sign-off that can be pressed. Why: the same screen can do either, and the owner must know
+  which before they press.
 - **Raising a level is deliberate** (see [Settings](#settings)): no default, nested toggle
   or "apply to all" raises autonomy, and `approve=auto` for every repository stays refused.
   Why: autonomy raised by accident acts before anyone notices.
@@ -1277,6 +1305,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Remove handler | Recoverable | New 10-minute window: `POST /api/inbox/actions/{kind}/restore` puts it back where it was, after the same checks as adding one (a follow that stopped meanwhile stays stopped) |
 | Ignore all N (a group's, or the selected requests) | Recoverable | Asks first, naming the count and opening on **Cancel**, as it settles requests the owner hasn't opened; inline **Undo** on the group or bar sends `unignore` for the same IDs through `POST /api/inbox/bulk` |
 | Stop following; stop follow-through | Unrecoverable | No resume path |
+| Take a handler live | Unrecoverable | Opens on **Cancel** and names where its real posts go; a post can't be taken back |
 | Undo a handler's change | Unrecoverable | Undone once, never made again |
 | Remove a never-answer subject; remove a topic; remove a source | Unrecoverable | No restore path |
 | Replace a topic | Unrecoverable | The knowledge is lost |
@@ -1334,7 +1363,8 @@ inline **Restore** and **Undo**.
 - [ ] A failed submit keeps what was typed and shows its error where the field is, and in a
       summary for a form of several fields.
 - [ ] What acts in the owner's name shows its policy as a chip; a draft says "Draft – nothing
-      sent", and what was posted says by whom and when, with its AI label.
+      sent" (a practice draft "PRACTICE – nothing is sent", a live place "LIVE – posts as
+      *name*"), and what was posted says by whom and when, with its AI label.
 - [ ] Live data doesn't move under the pointer, focus or an open decision, and announces
       transitions, not ticks. Anything that updates itself for more than 5 seconds can be
       paused with **Pause live updates**, and keeps a still signal under reduced motion.

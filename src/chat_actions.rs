@@ -1704,6 +1704,32 @@ impl Action {
             .collect()
     }
 
+    /// What its button's sign-off is bound to, as its card shows it (#2623, see
+    /// [`crate::approval_bound`]): its exact words, where it goes (its Microsoft Graph path, the
+    /// chat, mail or event it acts on) and who gets it (its recipients or attendees; for a mail
+    /// reply without recipients of its own, those of the mail it answers, see
+    /// [`reply_recipients`]). The digest sent back is [`Action::digest`], over its whole change,
+    /// so a change to any of them refuses the sign-off.
+    pub fn bound(&self) -> Value {
+        let text = self
+            .kind
+            .text_at()
+            .map(|at| self.text_of(at))
+            .unwrap_or_default();
+        let audience = if matches!(self.kind, Kind::MailReply | Kind::MailReplyAll) {
+            reply_recipients(self)
+        } else {
+            self.recipients()
+        };
+        crate::approval_bound::send(&text, &self.change.path, &audience, &self.digest())
+    }
+
+    /// Whether `shown`, the digest its card showed, signs it off as it is now: refused when it
+    /// is missing, or when its words, where it goes or who gets it changed since.
+    pub fn sign_off_of(&self, shown: Option<&str>) -> Result<(), crate::approval_bound::Stale> {
+        crate::approval_bound::check(&self.digest(), shown)
+    }
+
     /// Its recipients that neither the question nor the answer names, once each.
     pub fn flagged(&self, grounds: &Grounds) -> Vec<String> {
         let mut seen = HashSet::new();
@@ -1909,6 +1935,7 @@ impl Action {
         view["kind_text"] = json!(self.kind.describe());
         view["verb"] = json!(self.kind.verb());
         view["digest"] = json!(self.digest());
+        view["bound"] = self.bound();
         view["shown"] = json!(self.shown());
         view["fields"] = self.fields();
         view["editable"] = json!(if open {
@@ -2723,6 +2750,69 @@ mod tests {
         }
     }
 
+    /// A send's sign-off is bound to the exact text, destination and audience its card showed
+    /// (#2623): its card's `bound` names them, with the digest the page sends back. The digest
+    /// shown signs it off while none of them changed, and a change to its text, where it goes
+    /// or who gets it refuses that digest as changed, as does no digest at all.
+    #[test]
+    fn a_changed_text_destination_or_audience_refuses_the_send() {
+        use crate::approval_bound::Stale;
+        let grounds = launch();
+        let because = "Bob (bob@contoso.example) wants the numbers";
+        let proposed = proposal("mail_send", because, mail(&["bob@contoso.example"], &[]));
+        let shown = check(vec![proposed], &grounds, 7, 1).remove(0);
+        let digest = shown.digest();
+        let bound = shown.bound();
+        assert_eq!(
+            bound,
+            json!({
+                "kind": "send",
+                "text": "Here they are.",
+                "destination": "/me/sendMail",
+                "audience": ["bob@contoso.example"],
+                "digest": digest,
+            })
+        );
+        assert_eq!(shown.sign_off_of(Some(&digest)), Ok(()));
+        assert_eq!(shown.clone().sign_off_of(Some(&digest)), Ok(()));
+        assert_eq!(shown.sign_off_of(None), Err(Stale::Missing));
+
+        let edited = |edit: Edit| {
+            let mut action = shown.clone();
+            action.edit(&edit).unwrap();
+            action
+        };
+        let text = edited(Edit {
+            text: Some("Here they are, final.".into()),
+            ..Edit::default()
+        });
+        assert_eq!(text.bound()["text"], "Here they are, final.");
+        let audience = edited(Edit {
+            to: Some(vec!["eve@contoso.example".into()]),
+            ..Edit::default()
+        });
+        assert_eq!(audience.bound()["audience"], json!(["eve@contoso.example"]));
+        let mut destination = shown.clone();
+        destination.change.path = "/me/messages/AAMk2/replyAll".into();
+        assert_eq!(
+            destination.bound()["destination"],
+            "/me/messages/AAMk2/replyAll"
+        );
+        for (what, now) in [
+            ("text", text),
+            ("audience", audience),
+            ("destination", destination),
+        ] {
+            assert_ne!(now.digest(), digest, "{what}");
+            assert_eq!(
+                now.sign_off_of(Some(&digest)),
+                Err(Stale::Changed),
+                "{what}"
+            );
+            assert_eq!(now.sign_off_of(Some(&now.digest())), Ok(()), "{what}");
+        }
+    }
+
     fn answered(structured: Value) -> anyhow::Result<ToolResult> {
         Ok(ToolResult {
             content: Vec::new(),
@@ -2936,6 +3026,8 @@ mod tests {
         // Ben, whom the reply goes to, wasn't on Dana's mail: the reply would quote it to him.
         let mut reply = actions[2].clone();
         assert_eq!(reply_recipients(&reply), ["ben@contoso.example"]);
+        // Its sign-off is bound to them too, though it names none of its own (#2623).
+        assert_eq!(reply.bound()["audience"], json!(["ben@contoso.example"]));
         assert!(!answer_latest(&mut reply, &latest, "ADA@contoso.example"));
         assert_eq!(reply, actions[2]);
         // Copied, he was; but a reply without recipients of its own would go to Dana instead.

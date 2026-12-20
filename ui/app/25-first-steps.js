@@ -321,8 +321,12 @@ function stepRetryChoice(task, progress, runs) {
   if (task.status === "running") {
     const pr = progress?.pull?.url ?? task.pull?.url;
     if (!task.pull_request || !pr) return null;
-    // The boss left the merge to its owner, who may ask it to try again (#1132).
-    if (progress?.merge_left === true) return { kind: "merge", url: "/api/pr/merge", body: { pr } };
+    // The boss left the merge to its owner, who may ask it to try again (#1132), of the head
+    // the card shows (#2623): a head that moved on since is refused as changed.
+    if (progress?.merge_left === true) {
+      const head = progress?.ready_pull_request?.head;
+      return { kind: "merge", url: "/api/pr/merge", body: head ? { pr, head } : { pr } };
+    }
     // Its CI didn't start on the head: its owner may start it again now (#1367).
     if (progress?.run_ci === true) return { kind: "ci", url: "/api/pr/run-ci", body: { pr } };
     return progress?.retry === true ? { kind: "round", url: "/api/pr/retry", body: { pr } } : null;
@@ -601,11 +605,14 @@ function stepRetryNode(t, choice) {
     : round ? "Ask this pull request step to try another round"
     : choice.findings ? "Resume the run and run the same review again: it changes nothing, so its checks fail again while the work is as it is"
     : "Resume the run this step is in";
+  // What Try the merge again approves (#2623): the head the card shows, nothing pushed after,
+  // in a label of its own that the button's description names.
+  const boundId = merge && choice.body.head ? `step-merge-bound-${t.id}` : null;
   return el("div", { class: "task-actions" },
     el("button", {
       type: "button", class: "btn small", title, ...drawnBusy(busy), "data-step-retry": stepRetryKey(t, choice),
       // Each asks for its work again (#1874), but addressing review comments, which isn't a retry.
-      "data-icon": reviews ? null : "refresh",
+      "data-icon": reviews ? null : "refresh", "aria-describedby": boundId,
       onclick: () => retryStep(t, choice),
     }, label),
     ...(choice.findings ? [el("button", {
@@ -614,7 +621,8 @@ function stepRetryNode(t, choice) {
       title: "Resume the run sending what the review found, with its failing checks' output, back to the steps whose work it reviewed; then it reviews their new work",
       onclick: () => retryStep(t, choice.findings),
     }, fixing ? "Resuming…" : "Fix with these findings")] : []),
-    el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(stepRetryErrorKey(t, choice)) }));
+    el("p", { class: "form-error", role: "alert", text: stepRetryErrors.get(stepRetryErrorKey(t, choice)) }),
+    boundId ? approvalBound({ kind: "head", head: choice.body.head }, { id: boundId }) : null);
 }
 
 function reviewText(t) {

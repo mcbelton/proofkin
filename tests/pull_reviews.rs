@@ -5931,7 +5931,10 @@ fn a_plans_pull_request_that_changes_proofkin_is_left_to_its_owner_with_automati
             let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
             let pauses = RunPauses::default();
             let (profile, run) = f.proofkin_plan(true, pauses.clone());
-            left_for(&run, PROOFKIN_LEFT).await;
+            let left = left_for(&run, PROOFKIN_LEFT).await;
+            // Its card names the head its owner may have the boss merge (#2623).
+            let head = left.ready_pull_request.map(|ready| ready.head);
+            assert_eq!(head.as_deref(), Some(f.signed.as_str()));
             f.wait_polls(3).await;
             assert!(
                 f.calls("MergeAttempt").is_empty(),

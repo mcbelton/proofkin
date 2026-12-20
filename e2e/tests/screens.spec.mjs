@@ -5,14 +5,17 @@
 // rows, text under 12 px, words broken across lines, serious accessibility issues under WCAG 2.2
 // AA and best practice, targets under 24 × 24 px, a focused control hidden whole, and the
 // screen's own assertions, and on the request from outside, rule 12: a request sent to another
-// host, its hidden characters unmarked or the page's CSP without img-src 'self' data:), naming
-// the screen, width, theme, rule, check, element and
+// host, its hidden characters unmarked or the page's CSP without img-src 'self' data:; on every
+// screen, rule 13's trust labels and rule 14: an approval the agent refused as changed that the
+// page doesn't say is "Changed since you looked — review again", or still offers to Retry),
+// naming the screen, width, theme, rule, check, element and
 // measurement. A known finding (KNOWN in ux/rules.mjs) and a report-only rule's finding are
 // printed on every run, by rule and screen, and don't fail it.
 import { test, expect } from "../ux/fixtures.mjs";
 import { SCREENS } from "../ux/screens.mjs";
 import { uxFailures, focusFailures, describeFailures } from "../ux/run.mjs";
 import { PHONE_WIDTH, classify, describeNotFailing, ruleOf } from "../ux/rules.mjs";
+import { watchStale } from "../ux/stale-approvals.mjs";
 
 /** The window sizes: each width with a usual height for it. */
 const SIZES = [
@@ -31,10 +34,13 @@ for (const screen of SCREENS) {
         const check = async (page, agent, testInfo) => {
           const theme = testInfo.project.name;
           const watched = screen.watch ? await screen.watch(page, agent) : null;
+          // Rule 14 (ux/stale-approvals.mjs): an approval refused as changed, on any screen.
+          const stale = watchStale(page, { expected: Boolean(screen.stale) });
           await screen.open(page, { plans: agent.plans, conversations: agent.conversations, runs: agent.runs });
           const where = `${screen.name} at ${size.width} px, ${theme}`;
           const { failures, violations } = await uxFailures(page, screen);
           if (watched) failures.push(...(await watched.failures()));
+          failures.push(...(await stale.failures()));
           const shot = testInfo.outputPath(`${screen.name.replace(/[^\w]+/g, "-")}-${size.width}-${theme}.png`.toLowerCase());
           await page.screenshot({ path: shot, fullPage: true });
           await testInfo.attach(where, { path: shot, contentType: "image/png" });
