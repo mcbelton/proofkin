@@ -107,7 +107,10 @@ const found = {
     stage: "checks", repo, ask: "Save the checks you keep on folder app of builder?",
     lines: ["The build-run-discovery task read 3 of its files, starting from the checks its build files propose",
       "test: make test (from Makefile target \"test\")", "lint: make lint (from Makefile target \"lint\")",
-      "build: make build (from build-run-discovery: README says to build first)"],
+      "build: make build (from build-run-discovery: README says to build first)",
+      "Git hooks: pre-commit (.pre-commit-config.yaml); it needs pre-commit, which this machine has",
+      "Git hooks: lefthook (lefthook.yml); it needs lefthook, which this machine lacks: install lefthook",
+      "Git hooks: or leave hooks out of verify: in the folder's plan conventions, so its steps don't run them"],
     detail: {
       kind: "checks", workers: [], existing: {}, read: ["README.md", "Makefile"], findings: "It builds with make.",
       proposals: [
@@ -115,6 +118,10 @@ const found = {
         { name: "lint", command: "make lint", source: "Makefile target \"lint\"" },
         { name: "build", command: "make build", source: "build-run-discovery: README says to build first" },
       ],
+      hooks: { setups: [
+        { kind: "pre-commit", config: ".pre-commit-config.yaml", text: "pre-commit (.pre-commit-config.yaml)", tool: "pre-commit", has_tool: true },
+        { kind: "lefthook", config: "lefthook.yml", text: "lefthook (lefthook.yml)", tool: "lefthook", has_tool: false },
+      ] },
     },
   },
   skill: {
@@ -228,8 +235,12 @@ function agent(r) {
   assert.deepEqual(steps().slice(0, 2), ["clone: Done", "checks: Waits for your OK (shown)"]);
   assert.equal($("#repo-connect-steps").querySelector("li[data-stage=clone] ul").textContent, "clone: changed");
 
-  // The checks proposed are rows to keep, edit or drop, not lines again.
-  assert.deepEqual(lines(), [found.checks.lines[0]]);
+  // The checks proposed are rows to keep, edit or drop, not lines again. Its hook setups are one
+  // line of their own (#2523); only what this machine lacks of them stays a line, with its fix.
+  assert.deepEqual(lines(), [found.checks.lines[0], found.checks.lines[5], found.checks.lines[6]]);
+  assert.equal($("#repo-connect-hooks").textContent,
+    "Git hooks: pre-commit (.pre-commit-config.yaml); lefthook (lefthook.yml).");
+  assert.equal($("#repo-connect-hooks").getAttribute("class"), "muted small");
   assert.equal($("#repo-connect-detail").querySelector("pre").textContent, "It builds with make.");
   const rows = R.repoConnect.rows;
   assert.deepEqual(rows.map((r) => [r.name.value, r.command.value, r.keep.checked]), [
@@ -473,6 +484,25 @@ function agent(r) {
   assert.deepEqual(confirmed(), [], "nothing was added");
   await fire($("#repo-connect-close"), "click");
   requests.splice(0);
+
+  // The hooks line (#2523) when the repository has none, when its setups couldn't be read (which
+  // isn't none), and from an older agent that doesn't give them.
+  const showChecks = (hooks, hookLines) => vm.runInContext("renderRepoConnectFound", sandbox)({
+    ...found.checks, lines: [found.checks.lines[0], ...hookLines],
+    detail: { ...found.checks.detail, proposals: [], hooks },
+  });
+  showChecks({ setups: [] }, ["Git hooks: none (no pre-commit, husky or lefthook config, and no core.hooksPath folder in its tree)"]);
+  assert.equal($("#repo-connect-hooks").textContent,
+    "Git hooks: none. It has no pre-commit, husky or lefthook config, and no core.hooksPath folder.");
+  assert.deepEqual(lines(), [found.checks.lines[0]]);
+  showChecks({ setups: [], error: "HEAD isn't a commit" }, ["Git hooks: not read: HEAD isn't a commit"]);
+  assert.equal($("#repo-connect-hooks").textContent, "Git hooks: couldn't be read: HEAD isn't a commit");
+  assert.equal($("#repo-connect-hooks").getAttribute("class"), "small", "a failed read isn't shown as none");
+  assert.deepEqual(lines(), [found.checks.lines[0]]);
+  showChecks(undefined, ["Git hooks: pre-commit (.pre-commit-config.yaml); it needs pre-commit, which this machine has"]);
+  assert.equal($("#repo-connect-hooks"), null);
+  assert.deepEqual(lines(), [found.checks.lines[0], found.checks.lines[4]], "an older agent's hook lines stay");
+
   // No markup from strings, and no style attributes (the page's CSP blocks them).
   assert.doesNotMatch(read("repo-connect.js"), /innerHTML|outerHTML|insertAdjacentHTML|document\.write|window\.confirm|style:/);
   console.log("ok: Connect a repository offers the accounts its host takes, then takes each stage through what it found to its owner's OK, saving only the checks kept and changing nothing a stage isn't confirmed for");
