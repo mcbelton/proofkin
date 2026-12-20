@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-ROUND-PRE-PUSH-MERGE-CHANGED-TIMEOUT-LEFT-TO-CI-3365",
+      "area": "pull-requests",
+      "claim": "A review round's merge of its base right before its push leaves a built-in changed check that times out on its worker to the pull request's CI, where that CI runs the folder's tests, as the round's own checks do: the merge is pushed, and its note says \"`changed` timed out on this worker; CI decides.\", as the round's replies to the threads it fixed do. The same merge in a CI fix or an update round stops its try on such a timeout, as before (issue #3365).",
+      "tests": [
+        "lib::agent::pull_rounds::a_review_rounds_merge_before_its_push_leaves_a_changed_timeout_to_ci"
+      ]
+    },
+    {
+      "id": "ROUND-DEPS-TIMEOUT-ON-LOADED-WORKER-WAITS-3365",
+      "area": "pull-requests",
+      "claim": "A pull request's review round or CI fix whose built-in deps check times out while its worker is loaded waits for the machine without spending a try and keeps what its model changed, as a round whose other checks time out on a loaded worker does (issue #3365).",
+      "tests": [
+        "lib::agent::pull_rounds::a_deps_check_that_times_out_on_a_loaded_worker_waits_for_the_machine"
+      ]
+    },
+    {
+      "id": "CHANGED-FAILED-TEST-BEFORE-HANG-FAILS-CHECK-3365",
+      "area": "checks",
+      "claim": "When a test fails and another then hangs in the same Cargo run of check changed, the check fails on the failed test once the run times out, naming it, rather than leave a timeout to the pull request's CI (issue #3365).",
+      "tests": [
+        "lib::changed_tests::a_test_that_fails_before_another_hangs_in_the_same_run_fails_check_changed"
+      ]
+    }
+  ]
+}

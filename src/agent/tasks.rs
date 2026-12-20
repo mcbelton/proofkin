@@ -1419,7 +1419,7 @@ impl Inner {
                         crate::changed_tests::run(workspace, start, ci, timeout, &[], report).await;
                     // There, one that times out doesn't fail the step either: that CI decides.
                     if let Some(b) = baseline.as_ref() {
-                        changed_timeout(&mut result, b.pull_request_ci, b.timeouts_to_ci);
+                        changed_timeout(&mut result, b.tests_in_ci, b.timeouts_to_ci);
                     }
                     result
                 }
@@ -2474,6 +2474,7 @@ Your task:
                 start,
                 defer_to_ci,
                 pull_request_ci,
+                tests_in_ci: pull_request_ci,
                 timeouts_to_ci: task.timeouts_to_ci,
                 comparisons: &mut check_comparisons,
                 caused: None,
@@ -2515,6 +2516,7 @@ Your task:
                         start,
                         defer_to_ci,
                         pull_request_ci,
+                        tests_in_ci: pull_request_ci,
                         timeouts_to_ci: task.timeouts_to_ci,
                         comparisons: &mut check_comparisons,
                         caused: None,

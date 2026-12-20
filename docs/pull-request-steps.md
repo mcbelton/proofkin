@@ -965,6 +965,30 @@ ship after ok pr @alice:shop
   machine stops it again. After three machine stops on the same fetched base, head or
   review round, it leaves that work to a person. Checks that found a problem and conflict
   markers left in the files still count as failed attempts.
+- <a id="a-review-round-whose-changed-timed-out"></a>**A review round whose `changed` times
+  out** (#3365), on a pull request whose CI runs the folder's tests (as for `changed` in a
+  step, see
+  [When `changed` would take too long](check-time.md#when-changed-would-take-too-long)),
+  leaves it to that CI as a warning, not a machine stop: the round pushes its work, and its
+  comment, its card and its replies to the threads it fixed say "`changed` timed out on this
+  worker; CI decides." The push starts that CI, which decides. A test that fails, or a build
+  error, still fails the round, and where the pull request's CI doesn't run the tests a
+  timeout stops the round's try as above. A CI fix's `changed` that times out still stops its
+  try: the fix is judged by the tests CI named, and pushing it with them unrun would only
+  hand CI back what it failed. The tests have their own time, which starts after the test
+  binaries are built ([check time](check-time.md#the-tests-own-time)).
+- **A review round or CI fix whose check times out on a loaded worker** (#3365) waits for the
+  machine without spending one of its three tries. The worker is loaded when its memory or
+  disk space is under its floor, when all its task slots are in use (with other tasks
+  besides the round), or when its machine runs as many tasks as its budget allows, as the
+  check starts or as it times out. The round keeps what its model changed and its answer,
+  and the step's card says `waiting for the machine: trying again at … UTC, without using a
+  try: check test timed out after 1800s while the machine was loaded (all 2 of its task
+  slots were in use); …`. Its next try, which still waits for a free slot and for memory and
+  disk space as any task does, runs the checks on the same work again without the model. It
+  waits so three times at most, after 10, 30 and 30 minutes; after that such a timeout counts
+  as a machine stop again. The round waits on the same worker: a round that has begun doesn't
+  move. A timeout on a worker that isn't loaded, and a check that fails, count as above.
 - A round whose model run hits its 60-minute limit keeps its work (#1677). With attempts
   left, its next attempt goes on in the same worktree, told what the last run changed, the
   checks it ran and its last notes, and the step's card says how far it got (`… going on
