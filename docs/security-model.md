@@ -1051,6 +1051,29 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   credential files (`credentials.toml` and `credentials`, which hold registry tokens), and
   they are also denied wherever the sandbox reports `denied_paths`. Either way, no grant
   is or holds Cargo's home, or is, holds or lies in a credential folder or file above.
+- **Toolchain homes that are links** (Copilot, issue #3343): where `CARGO_HOME` or
+  `RUSTUP_HOME` (or `~/.cargo`, `~/.rustup`) is a link, or lies behind one (a folder on its
+  way, such as `C:\toolchains`, is a link), such as a Windows worker's junction
+  into a Dev Drive, Proofkin grants the same files and folders both by the path as named and
+  in the folder the link leads to, since Windows' sandbox checks access on a junction's
+  target; nothing more in that folder, and each by both paths or by neither. Cargo's home
+  stays ungranted by either path, and its credential files are denied by both. Neither path
+  is granted where either is, holds or lies in a credential folder or file above, with the
+  links on the way to that folder or file followed too, so a `~\.ssh` that is a junction into
+  the Dev Drive folder of Rustup's home keeps that folder ungranted. A shell command may also
+  run a program right in Cargo's `bin`, or in a toolchain's `bin` in a Rustup home the sandbox
+  grants, by its full path (`…\.rustup\toolchains\…\bin\rustfmt.exe`, or `…\bin\rustfmt` as a
+  shell finds it), quoted where the path has spaces (`& 'C:\Rust Tools\…\rustfmt.exe'`). Only
+  programs: on Windows files ending in `.com`, `.exe`, `.bat` or `.cmd`,
+  elsewhere files with an execute permission, and the program the shell runs for the path as
+  written, so on Unix a `..` after a link in it leads where the link does. The homes
+  themselves, the toolchain's other
+  files (its DLLs, say) and a link in a `bin` to a program elsewhere stay refused. Where such a
+  link's target is missing, or resolves to no folder the sandbox grants (one with no drive
+  letter, a Rustup home that is or holds Cargo's home or meets a credential store, or a Cargo
+  home that is or lies in a credential store by either path, which leaves the sandbox
+  granting none of it), `proofkin doctor` shows a `toolchain home` line, and an agent that
+  runs models warns when it starts, naming the home, its target and what to do.
 - **The sources of the project's dependencies, read-only** (Copilot): Proofkin also grants
   read-only the two folders of Cargo's home that hold the sources of the crates Cargo
   downloaded, `registry/src` and `git/checkouts` (in `CARGO_HOME`, else `~/.cargo`), each

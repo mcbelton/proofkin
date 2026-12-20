@@ -496,6 +496,18 @@ Visual Studio developer prompt and the model's sandbox reads the folders they na
 Studio and Windows Kits; otherwise it says what is missing. The agent finds them when it
 starts: after installing or updating Visual Studio, restart the agent.
 
+**Cargo doesn't start in a model's shell.** When a model reports that Cargo can't create
+`~\.rustup` or `~\.cargo`, the toolchain home may be a junction or symbolic link (into a Dev
+Drive, say) whose target the sandbox can't reach. `proofkin doctor` then shows a
+`MISS toolchain home` line, and the agent warns when it starts. Each names the home, where it
+leads and what to do. Where the target is missing, Cargo can't use it outside the sandbox
+either: mount the drive it is on, link the home to the folder the toolchain is in, or set
+`CARGO_HOME` or `RUSTUP_HOME` to that folder by a path with a drive letter. Where Rustup's
+home holds Cargo's home or a credential folder, move it to a folder of its own and set
+`RUSTUP_HOME` to it. Where Cargo's home is or lies in a credential folder, by its name or
+where it leads, move it out and set `CARGO_HOME` to its new folder. An agent sees these
+variables as they were when it started: restart it after setting them.
+
 ## A test the sandbox blocked
 
 **Symptoms.** A step's or pull request round's model reports that a test failed in its shell

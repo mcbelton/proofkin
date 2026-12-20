@@ -411,6 +411,11 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         for (provider, account) in executor.accounts() {
             println!("  {provider}: {account} [profile '{}']", profile.name);
         }
+        // Cargo can't start in its models' sandboxed shells where a toolchain home is a link
+        // the sandbox can't follow (#3343).
+        for home in proofkin::llm::policy::RustToolchain::unreachable_from_env() {
+            eprintln!("warning: {}", home.warning());
+        }
         if args.serve {
             println!("folders shared with peers (each peer sees only those you granted it):");
             for share in &shares.shares {
