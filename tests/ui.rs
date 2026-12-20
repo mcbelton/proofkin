@@ -34535,6 +34535,33 @@ async fn the_skills_list_shows_a_long_description_whole_and_notes_front_matter_y
     agent.shutdown().await;
 }
 
+/// Plugins & tools draws only the newest load of its lists (#3442; tests/skill_edit.test.cjs
+/// order, on the page's own scripts against the owner's web UI): the load opening the dialog
+/// starts is held until a newer load has drawn the lists and Cancel has focused a skill's Edit;
+/// answering last, it draws nothing, so that Edit stays in the list with the focus, and the list
+/// keeps the skill added in between.
+#[tokio::test]
+async fn an_older_load_of_plugins_and_tools_answering_last_draws_nothing_over_a_newer_one() {
+    let home = tempfile::tempdir().unwrap();
+    let (profile, agent, port, token) = ui_with_work_results(home.path(), Vec::new()).await;
+    profile.skills().add("house-style", "Use tabs.").unwrap();
+
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/skill_edit.test.cjs");
+    let out = tokio::process::Command::new("node")
+        .arg(cases)
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg(&token)
+        .arg("order")
+        .output()
+        .await
+        .expect("node must be installed to run the skill list tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    agent.shutdown().await;
+}
+
 /// Runs one part of the knowledge sharing cases (tests/knowledge_shares.test.cjs) in node, on
 /// ui/index.html and ui/app.js's own functions.
 fn knowledge_share_ui_cases(part: &str) {
