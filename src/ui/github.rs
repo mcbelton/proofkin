@@ -1,9 +1,125 @@
+use super::cached::{self, Cached};
 use super::*;
 
-/// GitHub: the profile's account, the GitHub CLI accounts it could use, and the
-/// linked repositories with the branches agents' tasks made.
-pub(super) async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// How long what `GET /api/github` found with the GitHub CLI and git is answered before a
+/// request refreshes it.
+const GITHUB_MAX_AGE: Duration = Duration::from_secs(30);
+/// How long what `GET /api/tracker` found on the trackers is answered before a request
+/// refreshes it.
+const TRACKER_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// What `GET /api/github` needs slow work for (#3180): the GitHub CLI's accounts
+/// (`gh auth status`), and each linked repository's task branches (git), by its clone's path.
+#[derive(Clone, PartialEq)]
+pub(super) struct GithubFound {
+    accounts: Value,
+    branches: BTreeMap<PathBuf, Value>,
+}
+
+/// Works [`GithubFound`] out for `profile`, on a refresh's blocking thread.
+fn github_found(profile: &Profile) -> GithubFound {
     use crate::github::{RepoStore, gh_accounts, task_branches};
+    let repos = RepoStore::load(&profile.repos_path())
+        .map(|store| store.repos)
+        .unwrap_or_default();
+    let branches = cached::block_on(async {
+        let mut found = BTreeMap::new();
+        for repo in repos {
+            let branches = task_branches(&repo).await.unwrap_or_default();
+            found.insert(repo.path, json!(branches));
+        }
+        found
+    });
+    GithubFound {
+        accounts: json!(gh_accounts()),
+        branches,
+    }
+}
+
+/// `GET /api/github`'s kept state for `profile`.
+pub(super) fn github_cache(profile: &Profile) -> Cached<GithubFound> {
+    let profile = profile.clone();
+    Cached::new(GITHUB_MAX_AGE, move || github_found(&profile))
+}
+
+/// What `GET /api/tracker` needs slow work for (#3180): the trackers' details and the runs
+/// they wait for, the runs left open in other repositories, and whether the profile's GitHub
+/// account has a token (`gh auth token`). An error is the server's, as the request answers it.
+pub(super) type TrackerFound = Result<Value, String>;
+
+/// Works [`TrackerFound`] out for `profile`, on a refresh's blocking thread.
+fn tracker_found(profile: &Profile) -> TrackerFound {
+    cached::block_on(async {
+        let profile = profile.reload()?;
+        let signed_in = profile.github().is_ok();
+        let (main, tasks, other) = tokio::try_join!(
+            tracker_details(&profile, Slot::Main),
+            tracker_details(&profile, Slot::Tasks),
+            tracker::waiting_other(&profile),
+        )?;
+        let mut state = json!({
+            "linked": main.is_some(), "signed_in": signed_in, "tasks": tasks, "other": other,
+        });
+        if let Some(main) = main {
+            state["tracker"] = main.info;
+            state["waiting"] = json!(main.waiting);
+            state["waiting_error"] = json!(main.waiting_error);
+            state["error"] = json!(main.error);
+        }
+        anyhow::Ok(state)
+    })
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// `GET /api/tracker`'s kept state for `profile`.
+pub(super) fn tracker_cache(profile: &Profile) -> Cached<TrackerFound> {
+    let profile = profile.clone();
+    Cached::fallible("Tracker state", TRACKER_MAX_AGE, move || {
+        tracker_found(&profile)
+    })
+}
+
+/// Tells the open pages to load the GitHub or the Tracker card again when what its slow work
+/// found changes: a `github` or a `tracker` event.
+pub(super) fn wire(s: &AppState) {
+    let event = |kind: &'static str| {
+        let weak = Arc::downgrade(s);
+        move || {
+            if let Some(s) = weak.upgrade() {
+                s.send(json!({ "type": kind }));
+            }
+        }
+    };
+    s.github_state.on_change(event("github"));
+    s.tracker_state.on_change(event("tracker"));
+}
+
+/// Works `GET /api/github`'s state out again after an action changed it, such as deleting a
+/// task branch, and waits for that refresh: the page's next look shows the change.
+pub(super) async fn github_changed(s: &Shared) {
+    s.github_state.refreshed().await;
+}
+
+/// Works `GET /api/tracker`'s state out again after an action changed it, such as linking a
+/// tracker, and waits for that refresh: the page's next look shows the change.
+async fn tracker_changed(s: &Shared) {
+    s.tracker_state.refreshed().await;
+}
+
+/// GitHub: the profile's account, the GitHub CLI accounts it could use, and the
+/// linked repositories with the branches agents' tasks made. It answers at once: the accounts
+/// and branches are what the last refresh found (none before the first), which runs in the
+/// background once they are stale, or when a repository was linked since (#3180). It reads the
+/// profile's files, so it runs on a blocking thread.
+pub(super) async fn github_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || github_answer(&s))
+        .await
+        .map_err(internal)?
+        .map(Json)
+}
+
+fn github_answer(s: &Shared) -> Result<Value, ApiError> {
+    use crate::github::RepoStore;
     let profile = s.info.profile.reload().map_err(internal)?;
     let account = match &profile.config.github {
         Some(crate::profile::GithubAuth::Gh { user, host }) => {
@@ -12,16 +128,37 @@ pub(super) async fn github_state(State(s): State<AppState>) -> Result<Json<Value
         None if profile.config.owner.is_some() => json!({ "owner": profile.config.owner }),
         None => Value::Null,
     };
-    let accounts = tokio::task::spawn_blocking(gh_accounts)
-        .await
-        .unwrap_or_default();
+    let linked = RepoStore::load(&profile.repos_path())
+        .map_err(internal)?
+        .repos;
+    let (mut found, started) = s.github_state.fetch();
+    if let Some(value) = &found.value {
+        let mut asked = s.github_asked.lock().unwrap();
+        let unseen: Vec<&PathBuf> = linked
+            .iter()
+            .map(|repo| &repo.path)
+            .filter(|path| !value.branches.contains_key(*path))
+            .collect();
+        asked.retain(|path| unseen.contains(&path));
+        let new = unseen.iter().any(|path| !asked.contains(*path));
+        asked.extend(unseen.into_iter().cloned());
+        drop(asked);
+        // A repository linked since the state was worked out: a refresh this request started
+        // began after it, but one that runs already may not have, so one follows it. Asked
+        // once per repository, until a refresh sees it.
+        if new && !started {
+            found = s.github_state.changed();
+        }
+    }
     let mut repos = Vec::new();
     let shares = profile.shares().ok();
-    for repo in RepoStore::load(&profile.repos_path())
-        .map_err(internal)?
-        .repos
-    {
-        let branches = task_branches(&repo).await.unwrap_or_default();
+    for repo in linked {
+        let branches = found
+            .value
+            .as_ref()
+            .and_then(|found| found.branches.get(&repo.path))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
         // Learn this repository: whether its owner saved a skill for it, or has a draft to
         // review.
         let skill = shares
@@ -36,7 +173,11 @@ pub(super) async fn github_state(State(s): State<AppState>) -> Result<Json<Value
             "no_ci": !crate::add_ci::has_workflows(&repo.path),
         }));
     }
-    Ok(Json(json!({
+    let accounts = found
+        .value
+        .as_ref()
+        .map_or_else(|| json!([]), |found| found.accounts.clone());
+    let mut answer = json!({
         "account": account,
         "accounts": accounts,
         "repos": repos,
@@ -44,7 +185,9 @@ pub(super) async fn github_state(State(s): State<AppState>) -> Result<Json<Value
         "copilot_review": profile.config.copilot_review,
         // A sign-in that waits for its code to be entered on GitHub, or the last one.
         "flow": s.gh.current(),
-    })))
+    });
+    found.stamp(&mut answer);
+    Ok(answer)
 }
 
 pub(super) async fn github_copilot_review(
@@ -200,9 +343,19 @@ fn report_flow(s: &Shared, flow: &crate::gh_auth::Flow) {
         State::Cancelled => ("info", format!("GitHub sign-in cancelled{back}")),
         State::Waiting => return,
     };
+    // A sign-in or a grant changes the accounts and their scopes, which the GitHub and Tracker
+    // cards show.
+    if matches!(flow.state, State::Done { .. }) {
+        s.github_state.changed();
+        s.tracker_state.changed();
+    }
     s.system(level, text);
     if let Some(note) = &flow.note {
         s.system("warn", note.clone());
+    }
+    // A new account or scope: Get started's GitHub step may be done now.
+    if matches!(flow.state, State::Done { .. }) {
+        s.start_changed();
     }
 }
 
@@ -229,14 +382,8 @@ struct TrackerDetails {
     error: Option<String>,
 }
 
-async fn tracker_details(
-    profile: &Profile,
-    slot: Slot,
-) -> Result<Option<TrackerDetails>, ApiError> {
-    if let Some((info, error)) = tracker::boards_status(profile, slot)
-        .await
-        .map_err(internal)?
-    {
+async fn tracker_details(profile: &Profile, slot: Slot) -> Result<Option<TrackerDetails>> {
+    if let Some((info, error)) = tracker::boards_status(profile, slot).await? {
         return Ok(Some(TrackerDetails {
             info: json!(info),
             waiting: Vec::new(),
@@ -244,7 +391,7 @@ async fn tracker_details(
             error,
         }));
     }
-    let Some(config) = TrackerConfig::load(&slot.path(profile)).map_err(internal)? else {
+    let Some(config) = TrackerConfig::load(&slot.path(profile))? else {
         return Ok(None);
     };
     Ok(Some(match config.clone().connect(profile).await {
@@ -269,23 +416,19 @@ async fn tracker_details(
     }))
 }
 
+/// The trackers: their details and the runs they wait for, the runs left open in other
+/// repositories, and adding issues to the board. It answers at once from what the last refresh
+/// found, which runs in the background once that is stale; before the first, nothing is linked
+/// and `state_at_ms` is null (#3180).
 pub(super) async fn tracker_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let profile = s.info.profile.reload().map_err(internal)?;
-    let signed_in = profile.github().is_ok();
-    let (main, tasks, other) = tokio::try_join!(
-        tracker_details(&profile, Slot::Main),
-        tracker_details(&profile, Slot::Tasks),
-        async { tracker::waiting_other(&profile).await.map_err(internal) },
-    )?;
-    let mut state =
-        json!({ "linked": main.is_some(), "signed_in": signed_in, "tasks": tasks, "other": other });
-    if let Some(main) = main {
-        state["tracker"] = main.info;
-        state["waiting"] = json!(main.waiting);
-        state["waiting_error"] = json!(main.waiting_error);
-        state["error"] = json!(main.error);
-    }
+    let found = s.tracker_state.get();
+    let mut state = match &found.value {
+        Some(Ok(state)) => state.clone(),
+        Some(Err(e)) => return Err(internal(e)),
+        None => json!({ "linked": false, "signed_in": false, "tasks": null, "other": [] }),
+    };
     state["board_add"] = json!(s.board_adds.get());
+    found.stamp(&mut state);
     Ok(Json(state))
 }
 
@@ -472,6 +615,7 @@ pub(super) async fn link_tracker(
             s.system("info", format!("{work} are tracked {}", prepared.place()));
         }
     }
+    tracker_changed(&s).await;
     Ok(Json(json!({
         "linked": Slot::Main.path(&profile).is_file() || Slot::Main.boards_path(&profile).is_file(),
         "signed_in": profile.github().is_ok(),
@@ -499,6 +643,7 @@ pub(super) async fn unlink_tracker(
             "its issues stay on GitHub"
         };
         s.system("info", format!("The {which} tracker was unlinked ({left})"));
+        tracker_changed(&s).await;
     }
     Ok(Json(json!({ "linked": false })))
 }
@@ -779,6 +924,7 @@ pub(super) async fn sync_tracker(State(s): State<AppState>) -> Result<Json<Value
     for repo in &synced.other {
         report_repository_runs(&s, repo);
     }
+    tracker_changed(&s).await;
     Ok(Json(json!(synced)))
 }
 
@@ -1051,9 +1197,13 @@ pub(super) fn settle_tracked_runs(shared: &AppState) {
                 tracker::settle_other(&profile),
                 tracker::add_new_issues(&profile),
             );
+            let mut closed_any = false;
             for (slot, closed) in linked {
                 match closed {
-                    Ok(closed) => report_closed(&s, slot, &closed),
+                    Ok(closed) => {
+                        closed_any |= !closed.is_empty();
+                        report_closed(&s, slot, &closed);
+                    }
                     Err(err) => eprintln!("settling the {}: {err:#}", slot.label()),
                 }
             }
@@ -1069,10 +1219,15 @@ pub(super) fn settle_tracked_runs(shared: &AppState) {
             match other {
                 Ok(repos) => {
                     for repo in &repos {
+                        closed_any |= !repo.runs.closed.is_empty();
                         report_repository_runs(&s, repo);
                     }
                 }
                 Err(err) => eprintln!("settling run issues in other repositories: {err:#}"),
+            }
+            // The Tracker card lists the runs left open.
+            if closed_any {
+                s.tracker_state.changed();
             }
         }
     });

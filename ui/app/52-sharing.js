@@ -262,7 +262,7 @@ function sharingForm(kind, name, sharing) {
     // Saved, there is nothing left to save: the choice it saved keeps the focus.
     if (form.isConnected && (focusLost() || (done && document.activeElement === save))) (done ? checkedChoice() : save).focus();
     // Its list shows the new scope.
-    if (done) await (kind === "skill" ? loadSkills() : loadOps()).catch((err) => toast(err.message, "error"));
+    if (done) await (kind === "skill" ? loadSkills() : loadOps({ settle: true })).catch((err) => toast(err.message, "error"));
   });
   fill(saved);
   return el("div", { class: "sharing" }, now, form);
@@ -455,7 +455,7 @@ function receivedKnowledgeRow(r) {
     const had = row.contains(document.activeElement);
     row.remove();
     if (had) $("#kb-import-btn").focus();
-    await loadOps().catch((err) => toast(err.message, "error"));
+    await loadOps({ settle: true }).catch((err) => toast(err.message, "error"));
   };
   form.addEventListener("submit", async (e) => {
     e.preventDefault();

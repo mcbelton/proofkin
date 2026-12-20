@@ -134,7 +134,7 @@ async function open(list, name) {
 }
 
 async function run() {
-  await page.loadOps();
+  await page.loadOps({ refresh: true });
 
   // The page says once that topics and skills from before scopes keep any, and that Microsoft
   // 365 labels still apply on top.

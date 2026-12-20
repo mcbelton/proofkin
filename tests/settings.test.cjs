@@ -2443,7 +2443,7 @@ async function depsCases() {
   // draws them again when the linked repositories change.
   assert.ok(app.includes("loadLessonsPulls(), loadDepsPulls(),"), "app.js loads them");
   assert.ok(app.includes('msg.type === "deps") loadDepsPulls();'), "and again when they change");
-  assert.match(functions.get("loadGithub"), /github = await api\("\/api\/github"\);\s*\/\/[^\n]*\n\s*renderDepsRepos\(\);/);
+  assert.match(functions.get("loadGithub"), /github = answer;\s*\/\/[^\n]*\n\s*renderDepsRepos\(\);/);
   // Settings' search finds the card by the bots' names.
   assert.deepEqual(plain(S.settingsFind("dependabot")), ["merge"]);
   assert.deepEqual(plain(S.settingsFind("renovate")), ["merge"]);

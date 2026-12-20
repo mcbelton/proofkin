@@ -771,6 +771,28 @@ fn log_entry(
     Ok(entry)
 }
 
+/// Test only: logs `entry`, a question as the stand-in would have decided it, under a new ID,
+/// and notes its decision in the audit log, as [`record`] does, without a question to judge.
+/// The web UI's performance fixture (`e2e/perf/`, issue #3185) streams new queue items with it.
+/// Returns the entry as logged.
+#[cfg(any(test, feature = "test-peers"))]
+pub fn record_entry(profile: &Profile, entry: Entry) -> Result<Entry> {
+    let path = profile.standin_log_path();
+    let entry = {
+        let _lock = lock(&path)?;
+        let mut entries = read(&path)?;
+        let entry = Entry {
+            id: new_id(&entries),
+            ..entry
+        };
+        entries.push(entry.clone());
+        write(&path, &entries)?;
+        entry
+    };
+    AuditLog::new(profile.audit_path()).record_standin(entry.decision);
+    Ok(entry)
+}
+
 /// Adds `posting`, whether the reply to the question `id` was posted, to its entry in
 /// `profile`'s stand-in log, with secrets redacted. Returns the entry as changed.
 pub fn record_posting(profile: &Profile, id: &str, posting: Posting) -> Result<Entry> {
