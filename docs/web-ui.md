@@ -2566,9 +2566,11 @@ Now the live stream says what changed, and the page reads only that.
 - **No 20-second re-read.** The page doesn't read these collections on a timer. An idle
   shown page, with nothing changing, makes no request for the Inbox or the stand-in log,
   queue or digest, and reads under 50 KB a minute of API data in all.
-- **Rarely changing panels** (health, invites and ops) are read again on their own event, or
-  when nothing says they changed, at most every 5 minutes, and only while their card is shown.
-  A hidden tab, or a card that isn't shown, reads none of them.
+- **Rarely changing panels** (health, invites and ops) are read again on their own event,
+  whether or not their card is shown, since the ops answer also draws the Knowledge card and
+  the Health header's incident count. With no event, the page reads them at most every 5
+  minutes, and only while their card is shown. A hidden tab reads none of them: its stream is
+  closed.
 - **A reconnect asks only for what changed.** When the stream opens again, such as after a
   tab was hidden, an error or 5 minutes away, the page sends each collection's version it has
   with `?since=` (or its `ETag`) and reads one answer per collection: the changes since, or
