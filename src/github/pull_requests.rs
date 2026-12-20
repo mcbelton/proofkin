@@ -302,7 +302,9 @@ impl GithubCredentials {
         if !self.host.eq_ignore_ascii_case(host) {
             bail!("the boss isn't signed in to GitHub on {host}");
         }
-        let data = reviews::confirmed(self.pull_request_state(slug, pull.number).await?)?;
+        let state =
+            retry_transient(Repeat::Safe, || self.pull_request_state(slug, pull.number)).await?;
+        let data = reviews::confirmed(state)?;
         let pr = &data["repository"]["pullRequest"];
         check_plan_pull_branch(pr, branch)?;
         match pr["state"].as_str() {
@@ -374,7 +376,10 @@ impl GithubCredentials {
             )));
         }
         ci::require_passed_checks(&GhApi::new(self.clone()), slug, pull.number, head).await?;
-        self.require_pull_ancestry(slug, signed, head).await?;
+        retry_transient(Repeat::Safe, || {
+            self.require_pull_ancestry(slug, signed, head)
+        })
+        .await?;
         let base = pull_base(pr)?;
         let ready = ReadyPullRequest {
             number: pull.number,
@@ -405,14 +410,12 @@ impl GithubCredentials {
             .await
             .context("GitHub didn't answer the commit comparison")?
             .context("running the GitHub CLI (gh)")?;
-        if !out.status.success() {
-            bail!(
-                "GitHub couldn't compare the signed work to the pull request's head: {}",
-                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
-            );
-        }
-        let compared: serde_json::Value =
-            serde_json::from_slice(&out.stdout).context("reading GitHub's commit comparison")?;
+        let compared = gh_answer(
+            out.status.success(),
+            &out.stdout,
+            &out.stderr,
+            "GitHub couldn't compare the signed work to the pull request's head",
+        )?;
         if compared["merge_base_commit"]["sha"].as_str() != Some(signed) {
             bail!("the branch no longer contains the signed work");
         }
@@ -435,14 +438,12 @@ impl GithubCredentials {
             .await
             .context("GitHub didn't answer the commit comparison")?
             .context("running the GitHub CLI (gh)")?;
-        if !out.status.success() {
-            bail!(
-                "GitHub couldn't compare the pull request's head to its base branch: {}",
-                crate::github_policy::in_words(String::from_utf8_lossy(&out.stderr).trim())
-            );
-        }
-        let compared: serde_json::Value =
-            serde_json::from_slice(&out.stdout).context("reading GitHub's commit comparison")?;
+        let compared = gh_answer(
+            out.status.success(),
+            &out.stdout,
+            &out.stderr,
+            "GitHub couldn't compare the pull request's head to its base branch",
+        )?;
         let behind = compared["behind_by"]
             .as_u64()
             .context("GitHub's commit comparison didn't say how far behind the head is")?;
@@ -601,7 +602,12 @@ impl GithubCredentials {
         let mut reread = false;
         loop {
             let mut unmet = Vec::new();
-            let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+            // A read that fails for a moment, or whose answer couldn't be read, is made again
+            // (#3351).
+            let state =
+                retry_transient(Repeat::Safe, || self.pull_request_state(slug, ready.number))
+                    .await?;
+            let data = reviews::confirmed(state)?;
             let pr = &data["repository"]["pullRequest"];
             if pr["state"].as_str() != Some("OPEN") {
                 bail!("GitHub didn't report the pull request as open");
@@ -727,10 +733,16 @@ impl GithubCredentials {
                 let queue = rules.as_ref().is_some_and(|read| read.rules.merge_queue);
                 check_plan_pull_clean(pr, replaced, queue)?;
                 let id = self.check_plan_review_threads(slug, pr, true).await?;
-                if strict && self.base_missing(slug, &target.branch, &ready.head).await? {
-                    return Ok(PlanMergeCheck::Behind {
-                        base: target.branch,
-                    });
+                if strict {
+                    let missing = retry_transient(Repeat::Safe, || {
+                        self.base_missing(slug, &target.branch, &ready.head)
+                    })
+                    .await?;
+                    if missing {
+                        return Ok(PlanMergeCheck::Behind {
+                            base: target.branch,
+                        });
+                    }
                 }
                 if without_ci {
                     return Ok(PlanMergeCheck::WithoutCi(id, target));
@@ -1601,6 +1613,25 @@ pub(crate) async fn pull_head_author(
     }
 }
 
+/// The JSON answer of a `gh api` call that succeeded (`success`) or not, printing `stdout`
+/// and `stderr`. A failure is `failed`, then GitHub's words; an answer that isn't JSON, or the
+/// CLI failing to read JSON itself, is [`super::UNREADABLE`] instead (#3351), which passes.
+fn gh_answer(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+    failed: &str,
+) -> Result<serde_json::Value> {
+    let said = String::from_utf8_lossy(stderr);
+    if !success {
+        if super::unparsable_json(&said) {
+            return Err(super::unreadable(&said));
+        }
+        bail!("{failed}: {}", crate::github_policy::in_words(said.trim()));
+    }
+    serde_json::from_slice(stdout).map_err(|_| super::unreadable(&String::from_utf8_lossy(stdout)))
+}
+
 /// Whether `login` can be a GitHub account's login: letters, digits and hyphens (not first
 /// or last), then for a managed user (Enterprise Managed Users) an underscore and its
 /// enterprise's short code; at most 39 characters.
@@ -1810,5 +1841,63 @@ mod tests {
             reviewer_refusal("gh: Not Found (HTTP 404)", "acme/app"),
             "Not Found (HTTP 404)"
         );
+    }
+
+    /// The merge checks' head-to-base comparison when gh's answer isn't JSON (#3351): a
+    /// half-written answer, or a gh that failed reading JSON itself, is "gh's answer couldn't
+    /// be read", which passes, and the check asks again and goes on with the next answer,
+    /// saying why it waits. A real refusal to compare still names the comparison, and isn't
+    /// asked again.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_gh_answer_to_a_merge_check_is_its_own_error_and_is_asked_again() {
+        const FAILED: &str = "GitHub couldn't compare the pull request's head to its base branch";
+        let crashed = b"<anonymous_script>:1\n{\"args\":[\"api\"],\"cwd\":\"C:\\\\\n\n\
+            SyntaxError: Expected ',' or '}' after property value in JSON at position 42\n";
+        let answers: [(bool, &[u8], &[u8]); 2] = [
+            (true, b"{\"status\":\"ahead\",\"behind_by\":", b""),
+            (false, b"", crashed),
+        ];
+        for (success, stdout, stderr) in answers {
+            let error = gh_answer(success, stdout, stderr, FAILED).unwrap_err();
+            let words = format!("{error:#}");
+            assert!(words.starts_with(crate::github::UNREADABLE), "{words}");
+            assert!(!words.contains(FAILED), "{words}");
+            assert!(!words.contains('\n'), "{words}");
+            assert_eq!(
+                Transient::of(&words),
+                Some(Transient::Unreadable),
+                "{words}"
+            );
+        }
+        let refused = gh_answer(false, b"", b"gh: Not Found (HTTP 404)\n", FAILED).unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.starts_with(FAILED), "{refused}");
+        assert_eq!(Transient::of(&refused), None);
+
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = std::sync::Arc::clone(&notes);
+        let report = Box::new(move |note| noted.lock().unwrap().push(note));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let compare = || async {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = if call == 0 {
+                gh_answer(false, b"", crashed, FAILED)
+            } else {
+                gh_answer(true, b"{\"behind_by\":0}", b"", FAILED)
+            };
+            answer.map(|answer| answer["behind_by"].as_u64() != Some(0))
+        };
+        let behind = crate::github::PUSH_PROGRESS
+            .scope(report, retry_transient(Repeat::Safe, compare))
+            .await;
+        assert!(!behind.unwrap());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            *notes.lock().unwrap(),
+            ["a call to GitHub failed (gh's answer couldn't be read); trying again in 5 s"]
+        );
+        let refuse = || async { gh_answer(false, b"", b"gh: Not Found (HTTP 404)", FAILED) };
+        let refused = retry_transient(Repeat::Safe, refuse).await.unwrap_err();
+        assert!(format!("{refused:#}").starts_with(FAILED));
     }
 }

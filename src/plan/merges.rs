@@ -134,6 +134,9 @@ struct Pull {
     /// The ready head on which the boss stopped waiting for a check run from the workflows its
     /// step's labels start, and what its card says of it (#1646).
     labeled_note: Option<(String, String)>,
+    /// The ready head whose merge checks got an answer gh couldn't read, and what its card
+    /// says of it (#3351).
+    unread_note: Option<(String, String)>,
     /// Both tips whose files the boss checked and found safe to merge (#2300, #3366).
     cleared: Option<Revision>,
     /// The `.proofkin/` change of its ready head whose merge the boss left to its owner, which
@@ -658,6 +661,42 @@ enum AttemptKind {
     /// Just before its merge, the ready head (this one) no longer had its turn in its merge
     /// queue (#3042): not a merge attempt, it waits for its turn again.
     NotTurn(String),
+    /// gh's answer to one of the merge's checks of the ready head couldn't be read, even after
+    /// the checks asked again (#3351): the head and what its card says. Not a merge attempt:
+    /// the boss checks the head again, and it keeps its place in its merge queue.
+    Unread {
+        head: String,
+        note: String,
+    },
+}
+
+/// What the merge of the ready `head` that ended in `result` makes of it, and its note.
+fn merge_attempt(result: Result<MergeOutcome>, head: String) -> (AttemptKind, String) {
+    match result {
+        Ok(MergeOutcome::Merged) => (AttemptKind::Merge(head), String::new()),
+        Ok(MergeOutcome::Closed) => (AttemptKind::Merge(head), CLOSED_UNMERGED.to_owned()),
+        Ok(MergeOutcome::Held) => (AttemptKind::Held(head), String::new()),
+        Ok(MergeOutcome::Threads(hold)) => (AttemptKind::Threads { head, hold }, String::new()),
+        Ok(MergeOutcome::NotTurn) => (AttemptKind::NotTurn(head), String::new()),
+        Ok(MergeOutcome::Behind { base }) => (AttemptKind::Behind { head, base }, String::new()),
+        Ok(MergeOutcome::Reran { check }) => (AttemptKind::Reran { head, check }, String::new()),
+        Ok(MergeOutcome::LabeledMissing { note }) => {
+            (AttemptKind::LabeledMissing { head, note }, String::new())
+        }
+        Err(error) => {
+            let why = waiting_reason(&error);
+            // An answer gh couldn't read says nothing of the pull request: the boss checks it
+            // again, and doesn't leave its merge to a person for it (#3351).
+            if why.contains(crate::github::UNREADABLE) {
+                let note = format!("{why}; the boss checks it again");
+                return (AttemptKind::Unread { head, note }, String::new());
+            }
+            (
+                AttemptKind::Merge(head),
+                format!("the boss left the merge to you: {why}"),
+            )
+        }
+    }
 }
 
 /// What [`try_merge`] did: it merged, found the head behind its base, re-ran the job of
@@ -739,6 +778,7 @@ impl Merges {
                     ready_shown: None,
                     rerun_note: None,
                     labeled_note: None,
+                    unread_note: None,
                     cleared: None,
                     owner_merge: None,
                     main_failing: None,
@@ -1497,40 +1537,6 @@ impl Merges {
                 )
                 .await;
                 let (kind, note) = match result {
-                    Ok(MergeOutcome::Merged) => (AttemptKind::Merge(ready.head), String::new()),
-                    Ok(MergeOutcome::Closed) => {
-                        (AttemptKind::Merge(ready.head), CLOSED_UNMERGED.to_owned())
-                    }
-                    Ok(MergeOutcome::Held) => (AttemptKind::Held(ready.head), String::new()),
-                    Ok(MergeOutcome::Threads(hold)) => (
-                        AttemptKind::Threads {
-                            head: ready.head,
-                            hold,
-                        },
-                        String::new(),
-                    ),
-                    Ok(MergeOutcome::NotTurn) => (AttemptKind::NotTurn(ready.head), String::new()),
-                    Ok(MergeOutcome::Behind { base }) => (
-                        AttemptKind::Behind {
-                            head: ready.head,
-                            base,
-                        },
-                        String::new(),
-                    ),
-                    Ok(MergeOutcome::Reran { check }) => (
-                        AttemptKind::Reran {
-                            head: ready.head,
-                            check,
-                        },
-                        String::new(),
-                    ),
-                    Ok(MergeOutcome::LabeledMissing { note }) => (
-                        AttemptKind::LabeledMissing {
-                            head: ready.head,
-                            note,
-                        },
-                        String::new(),
-                    ),
                     Err(error) if error.is::<BaseChanged>() => {
                         let base = error.downcast::<BaseChanged>().unwrap().0;
                         (
@@ -1538,16 +1544,7 @@ impl Merges {
                             String::new(),
                         )
                     }
-                    Err(error) => {
-                        let why = crate::redact::redact(&format!("{error:#}")).0;
-                        (
-                            AttemptKind::Merge(ready.head),
-                            format!(
-                                "the boss left the merge to you: {}",
-                                super::cut_text(&crate::runs::one_line(&why), 500)
-                            ),
-                        )
-                    }
+                    result => merge_attempt(result, ready.head),
                 };
                 Attempt {
                     step,
@@ -1681,6 +1678,12 @@ impl Merges {
             .as_ref()
             .filter(|(head, _)| ready(progress).is_some_and(|ready| ready.head == *head))
             .map(|(_, note)| note);
+        // Its merge checks got an answer gh couldn't read, and check it again (#3351).
+        let unread_note = pull
+            .unread_note
+            .as_ref()
+            .filter(|(head, _)| ready(progress).is_some_and(|ready| ready.head == *head))
+            .map(|(_, note)| note);
         // It didn't merge for the ready head's review threads (#3363).
         let threads_note = pull
             .threads
@@ -1691,6 +1694,7 @@ impl Merges {
             review_note,
             rerun_note,
             labeled_note,
+            unread_note,
             threads_note,
             merge_note.as_ref(),
         ]
@@ -1727,6 +1731,22 @@ impl Merges {
             .get_mut(&step)
             .filter(|p| p.sent.task_id == task)?;
         pull.checking = false;
+        // Merge checks that read gh's answers end what an unreadable one said, and a later
+        // unreadable one says it anew (#3351).
+        let unread_before = if matches!(
+            kind,
+            AttemptKind::Merge(_)
+                | AttemptKind::Held(_)
+                | AttemptKind::NotTurn(_)
+                | AttemptKind::Behind { .. }
+                | AttemptKind::Reran { .. }
+                | AttemptKind::LabeledMissing { .. }
+                | AttemptKind::Unread { .. }
+        ) {
+            pull.unread_note.take()
+        } else {
+            None
+        };
         let applies = match kind {
             AttemptKind::Merge(head) => {
                 let applies = !note.is_empty()
@@ -1885,6 +1905,15 @@ impl Merges {
                 pull.labeled_note = Some((head, note));
                 applies
             }
+            AttemptKind::Unread { head, note } => {
+                // Not a merge attempt: the boss checks the head again, and it keeps its place
+                // in its merge queue (#3351).
+                pull.sent.merge_attempts.remove(&head);
+                keep(ctx, &step, &pull.sent);
+                let applies = ready_in(&states[&step]).is_some_and(|ready| ready.head == head);
+                pull.unread_note = Some((head, note));
+                applies
+            }
             AttemptKind::Held(head) => {
                 // Not a merge attempt: the plan holds it while main is failing (#1879).
                 pull.sent.merge_attempts.remove(&head);
@@ -1996,14 +2025,24 @@ impl Merges {
             }
             AttemptKind::Told | AttemptKind::Queue => false,
         };
-        if !applies {
-            return None;
-        }
-        if let Some(StepState::Running {
+        let Some(StepState::Running {
             progress: Some(progress),
             ..
         }) = states.get_mut(&step)
-        {
+        else {
+            return applies.then_some(step);
+        };
+        // The card no longer says what an unreadable answer said once it ended (#3351).
+        let unread_gone = unread_before.is_some_and(|(_, note)| {
+            let shown = format!("; {note}");
+            let was = progress.text.contains(&shown);
+            progress.text = progress.text.replacen(&shown, "", 1);
+            was
+        });
+        if !applies && !unread_gone {
+            return None;
+        }
+        if applies {
             self.show_note(&step, progress);
         }
         Some(step)
@@ -5014,28 +5053,40 @@ pub(super) async fn watch_without_peer(
                                 Some(PullEnd::Closed) => break (false, false, creds, None),
                                 None => {}
                             }
-                            let note = format!(
-                                "the boss left the merge to you: {}",
-                                waiting_reason(&error)
-                            );
-                            sent.merge_attempts.insert(ready.head.clone(), note.clone());
-                            keep(ctx, &step.id, &sent);
-                            waiting(note, Waiting::Person, Some(&ready), false, None, None);
+                            let why = waiting_reason(&error);
+                            // An answer gh couldn't read: not a merge attempt, the next look
+                            // checks it again (#3351).
+                            if why.contains(crate::github::UNREADABLE) {
+                                sent.merge_attempts.remove(&ready.head);
+                                keep(ctx, &step.id, &sent);
+                                keep_place = strict;
+                                let text = format!("{why}; the boss checks it again");
+                                waiting(text, Waiting::Github, None, false, None, None);
+                            } else {
+                                let note = format!("the boss left the merge to you: {why}");
+                                sent.merge_attempts.insert(ready.head.clone(), note.clone());
+                                keep(ctx, &step.id, &sent);
+                                waiting(note, Waiting::Person, Some(&ready), false, None, None);
+                            }
                         }
                     }
                 }
             }
-            Err(error) => waiting(
-                format!(
-                    "{}; waiting for {from}, another peer with the repository, or a person",
-                    waiting_reason(&error)
-                ),
-                Waiting::Person,
-                None,
-                false,
-                None,
-                None,
-            ),
+            Err(error) => {
+                // gh's answer couldn't be read, even after asking again: under the strict merge
+                // queue it keeps its place, unless paused or its merge is held (#3351).
+                let queued = !step.merge_owner
+                    && !ctx.pauses.holds(&step.id)
+                    && ctx.pauses.merge_hold(&step.id).is_none()
+                    && profile.reload().is_ok_and(|current| {
+                        current.config.plan_merge == PlanMerge::Auto
+                            && current.config.plan_merge_queue == PlanMergeQueue::Strict
+                            && current.config.plan_merge_freeze.is_none()
+                    });
+                let (text, kind, keep) = unchecked(&error, from, queued);
+                keep_place = keep;
+                waiting(text, kind, None, false, None, None);
+            }
         }
         // It keeps its place while it waits there, marked seen; else the next one goes on, and
         // it joins again at the end once it is ready.
@@ -5124,6 +5175,26 @@ pub(super) async fn watch_without_peer(
 fn waiting_reason(error: &anyhow::Error) -> String {
     let why = crate::redact::redact(&format!("{error:#}")).0;
     super::cut_text(&crate::runs::one_line(&why), 500)
+}
+
+/// What a pull request watched without its peer `from` says, how it waits, and whether it keeps
+/// its place in its merge queue, when the boss couldn't check it (`error`). gh's answer that
+/// couldn't be read is a wait of GitHub's: the boss checks it again, and it keeps its place
+/// while `queued` (#3351). Anything else waits for a person, out of the queue.
+fn unchecked(error: &anyhow::Error, from: &str, queued: bool) -> (String, Waiting, bool) {
+    let why = waiting_reason(error);
+    if why.contains(crate::github::UNREADABLE) {
+        return (
+            format!("{why}; the boss checks it again"),
+            Waiting::Github,
+            queued,
+        );
+    }
+    (
+        format!("{why}; waiting for {from}, another peer with the repository, or a person"),
+        Waiting::Person,
+        false,
+    )
 }
 
 /// What the pull request step the boss watched for work `signed` adds once its pull request
@@ -5483,6 +5554,7 @@ mod tests {
                 ready_shown: None,
                 rerun_note: None,
                 labeled_note: None,
+                unread_note: None,
                 cleared: None,
                 main_failing: None,
                 github_queue: GithubQueue::default(),
@@ -6015,6 +6087,98 @@ mod tests {
 
         async fn delete_batch_branch(&self, _slug: &str, _branch: &str) -> Result<()> {
             Ok(())
+        }
+    }
+
+    /// Issue #3351: a merge whose checks got an answer gh couldn't read, even after asking
+    /// again, isn't left to a person: its card says gh's answer couldn't be read and that the
+    /// boss checks it again, it keeps its place in its merge queue, and no merge attempt is
+    /// kept for its head; the note goes once a later check reads its answers. A real refusal
+    /// to compare its head to its base is still left to its owner, out of the queue.
+    #[tokio::test]
+    async fn a_merge_check_whose_gh_answer_couldnt_be_read_is_checked_again_not_left_to_a_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, _profile) = merging_boss(dir.path()).await;
+        let ctx = RunContext::default();
+        let slug = "acme/unreadable";
+        let said = "<anonymous_script>:1\nSyntaxError: Expected ',' or '}' after property value \
+            in JSON at position 42";
+        let refused = anyhow::anyhow!(
+            "GitHub couldn't compare the pull request's head to its base branch: Not Found \
+             (HTTP 404)"
+        );
+        for (error, left) in [(crate::github::unreadable(said), false), (refused, true)] {
+            let path = dir.path().join(format!("merge-queue-{left}.json"));
+            let mut merges = queued_merges(&path, &["a"]);
+            merges.queue.join(queue_entry_of(slug, 5, "a", "a0"));
+            let mut states = BTreeMap::from([("a".to_owned(), running(ready_at(slug, 5, "a0")))]);
+            // A pull request watched without its peer, whose first check failed so, waits as
+            // well: for GitHub in its place, or for a person out of the queue.
+            let (text, kind, keeps) = unchecked(&error, "worker", true);
+            assert_eq!(kind == Waiting::Person, left, "{text}");
+            assert_eq!(keeps, !left, "{text}");
+            assert_eq!(text.contains("the boss checks it again"), !left, "{text}");
+            assert_eq!(text.contains("or a person"), left, "{text}");
+            let (kind, note) = merge_attempt(Err(error), "a0".into());
+            let attempt = Attempt {
+                step: "a".into(),
+                task: 1,
+                kind,
+                note,
+                section: None,
+            };
+            let shown = merges.complete(&agent, &ctx, &mut states, attempt);
+            assert_eq!(shown.as_deref(), Some("a"));
+            let StepState::Running {
+                progress: Some(progress),
+                ..
+            } = &states["a"]
+            else {
+                panic!("not running");
+            };
+            let text = &progress.text;
+            let pull = &merges.pulls["a"];
+            assert_eq!(
+                text.contains("the boss left the merge to you"),
+                left,
+                "{text}"
+            );
+            assert_eq!(progress.merge_left, left, "{text}");
+            assert_eq!(progress.waiting == Some(Waiting::Person), left, "{text}");
+            assert_eq!(pull.sent.merge_attempts.contains_key("a0"), left, "{text}");
+            assert_eq!(merges.queue.contains("a"), !left, "{text}");
+            assert_eq!(pull.queued.is_some(), !left, "{text}");
+            if left {
+                assert!(text.contains("GitHub couldn't compare"), "{text}");
+                assert!(!text.contains(crate::github::UNREADABLE), "{text}");
+            } else {
+                assert!(
+                    text.contains("gh's answer couldn't be read: <anonymous_script>:1"),
+                    "{text}"
+                );
+                assert!(text.contains("the boss checks it again"), "{text}");
+                assert!(!text.contains("GitHub couldn't compare"), "{text}");
+                // The next check reads its answers: the note goes from the card, which is shown
+                // again.
+                let attempt = Attempt {
+                    step: "a".into(),
+                    task: 1,
+                    kind: AttemptKind::NotTurn("a0".into()),
+                    note: String::new(),
+                    section: None,
+                };
+                let shown = merges.complete(&agent, &ctx, &mut states, attempt);
+                assert_eq!(shown.as_deref(), Some("a"));
+                let StepState::Running {
+                    progress: Some(progress),
+                    ..
+                } = &states["a"]
+                else {
+                    panic!("not running");
+                };
+                assert_eq!(progress.text, ready_at(slug, 5, "a0").text);
+                assert_ne!(progress.waiting, Some(Waiting::Person), "{}", progress.text);
+            }
         }
     }
 

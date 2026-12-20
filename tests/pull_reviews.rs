@@ -1160,7 +1160,7 @@ impl Fixture {
             !boss.peers().is_empty() && !worker.peers().is_empty()
         })
         .await;
-        fs::write(gh.join("calls.jsonl"), "").unwrap();
+        replace_shared(&gh.join("calls.jsonl"), "");
         // GitHub reports a passing `ci` check run on every head, unless a test says otherwise.
         let state = json!({"state": "OPEN", "origin": origin, "branch": BRANCH, "threads": threads,
             "permissions": { "writer": "write", "maintainer": "maintain", "triager": "triage", "worker": "admin" },
@@ -1196,9 +1196,7 @@ impl Fixture {
     }
 
     fn save(&self) {
-        let next = self.gh.join("state.next");
-        fs::write(&next, self.state.to_string()).unwrap();
-        fs::rename(next, self.gh.join("state.json")).unwrap();
+        replace_shared(&self.gh.join("state.json"), &self.state.to_string());
     }
 
     fn start(&mut self) -> Run {
@@ -1272,8 +1270,7 @@ impl Fixture {
     }
 
     fn calls(&self, op: &str) -> Vec<Value> {
-        fs::read_to_string(self.gh.join("calls.jsonl"))
-            .unwrap()
+        read_shared(&self.gh.join("calls.jsonl"))
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter(|call| call["op"] == op)
@@ -1544,6 +1541,156 @@ exec node '{}' "$@"
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+}
+
+// The files the fake gh shares with its test (state.json, calls.jsonl, pushes, an answer file)
+// are only ever replaced whole: written to a temporary file beside them, then renamed over them,
+// so a reader never sees one half-written (#3351). A line is added to one under shared.lock, as
+// the fake gh adds its own.
+
+/// A name no other temporary file of this process has.
+fn unique() -> String {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let n = MADE.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{n}", std::process::id())
+}
+
+/// Whether `error` is one Windows gives for a moment on a file another process has open or is
+/// replacing.
+fn busy(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
+    ) || cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
+/// Runs `act` again, for a few seconds, while it fails with an error [`busy`] takes, or one
+/// `also` takes.
+fn retry_shared<T>(
+    mut act: impl FnMut() -> std::io::Result<T>,
+    also: impl Fn(&std::io::Error) -> bool,
+) -> std::io::Result<T> {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match act() {
+            Err(error) if (busy(&error) || also(&error)) && std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
+
+fn not_found(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
+/// A file the fake gh shares, looking again for a few seconds while it's missing or refused.
+fn read_shared(path: &Path) -> String {
+    retry_shared(|| fs::read_to_string(path), not_found)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Replaces `path` with `text`, through a temporary file beside it.
+fn replace_shared(path: &Path, text: &str) {
+    let name = path.file_name().unwrap().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", unique()));
+    fs::write(&temp, text).unwrap();
+    if let Err(e) = retry_shared(|| fs::rename(&temp, path), |_| false) {
+        let _ = fs::remove_file(&temp);
+        panic!("{}: {e}", path.display());
+    }
+}
+
+/// Removes the file or folder at `path`, if it is there.
+fn remove_shared(path: &Path) {
+    let removed = retry_shared(
+        || {
+            if path.is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            }
+        },
+        |_| false,
+    );
+    if let Err(e) = removed {
+        assert!(not_found(&e), "{}: {e}", path.display());
+    }
+}
+
+/// Adds `line` to the fake gh's `file` in `gh`, under shared.lock as the fake gh does: a folder
+/// whose `owner` file names its holder. It appears whole: a folder with its owner already
+/// written is renamed into place, and a rename onto a folder that isn't empty fails. It goes
+/// only by a rename to the folder named for its holder in shared.lock.gone, which stays, so
+/// whoever takes it away takes only the lock whose holder it read. A gh call holds it for
+/// moments, so one that held it unchanged for 10 s ended without letting go: it is taken away.
+fn append_shared(gh: &Path, file: &str, line: &str) {
+    use std::io::ErrorKind;
+    use std::time::Instant;
+    let lock = gh.join("shared.lock");
+    let owner_of = |dir: &Path| fs::read_to_string(dir.join("owner")).unwrap_or_default();
+    // Where the lock of `holder` goes once taken away: a rename there of a later holder's lock
+    // fails, as that folder stays.
+    let gone = |holder: &str| {
+        let name: String = holder
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        gh.join("shared.lock.gone").join(name)
+    };
+    fs::create_dir_all(gh.join("shared.lock.gone")).unwrap();
+    let mine = format!("{} {}", std::process::id(), unique());
+    let draft = gh.join(format!(".shared.lock.{}.tmp", unique()));
+    fs::create_dir(&draft).unwrap();
+    fs::write(draft.join("owner"), &mine).unwrap();
+    let started = Instant::now();
+    let mut seen: Option<(String, Instant)> = None;
+    while let Err(e) = fs::rename(&draft, &lock) {
+        let held = matches!(
+            e.kind(),
+            ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+        ) || busy(&e);
+        let holder = owner_of(&lock);
+        if !held || started.elapsed() > Duration::from_secs(60) {
+            remove_shared(&draft);
+            panic!("{}: {e}; held by {holder}", lock.display());
+        }
+        match &seen {
+            Some((was, since)) if *was == holder && !holder.is_empty() => {
+                if since.elapsed() > Duration::from_secs(10) {
+                    let _ = fs::rename(&lock, gone(&holder));
+                    seen = None;
+                }
+            }
+            _ => seen = Some((holder, Instant::now())),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let path = gh.join(file);
+    let text = read_shared(&path);
+    replace_shared(&path, &format!("{text}{line}\n"));
+    let done = gone(&mine);
+    retry_shared(
+        || match fs::rename(&lock, &done) {
+            // Taken away already.
+            Err(_) if done.exists() => Ok(()),
+            released => released,
+        },
+        |_| false,
+    )
+    .unwrap();
 }
 
 /// A global git configuration, in `dir`, that stands in for the machine's: it only points
@@ -5271,7 +5418,7 @@ fn a_batch_merge_is_recorded_once_when_its_step_ends_before_github_answers_the_b
                     json!({"head": f.signed})
                 ]
             );
-            fs::write(gh.join("merge-answer"), "").unwrap();
+            replace_shared(&gh.join("merge-answer"), "");
             assert!(
                 matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
             );
@@ -7246,8 +7393,7 @@ fn with_cancel_ci_on_conflict_off_a_conflicting_pull_requests_ci_is_not_cancelle
 }
 
 fn push_attempts(gh: &Path) -> Vec<u64> {
-    fs::read_to_string(gh.join("pushes"))
-        .unwrap()
+    read_shared(&gh.join("pushes"))
         .lines()
         .map(|line| line.parse().unwrap())
         .collect()
@@ -10898,8 +11044,7 @@ const RUNNER_SHUTDOWN_LOG: &str = concat!(
 
 /// The fake GitHub's calls, in the order they were made, by op.
 fn ops_in_order(f: &Fixture) -> Vec<String> {
-    fs::read_to_string(f.gh.join("calls.jsonl"))
-        .unwrap()
+    read_shared(&f.gh.join("calls.jsonl"))
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|call| call["op"].as_str().map(str::to_owned))
@@ -11753,8 +11898,7 @@ const DECLINED_STATUS: &str =
 
 /// The calls the fake GitHub recorded, in order.
 fn all_calls(f: &Fixture) -> Vec<Value> {
-    fs::read_to_string(f.gh.join("calls.jsonl"))
-        .unwrap()
+    read_shared(&f.gh.join("calls.jsonl"))
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .collect()
@@ -11777,12 +11921,7 @@ fn the_steps_own_failing_status_alone_never_makes_it_wait_for_failed_checks() {
             let left = json!({"commit": f.signed, "state": "failure", "context": "proofkin",
                 "description": DECLINED_STATUS});
             let line = json!({"op": "CommitStatus", "variables": left});
-            fs::OpenOptions::new()
-                .append(true)
-                .open(gh.join("calls.jsonl"))
-                .unwrap()
-                .write_all(format!("{line}\n").as_bytes())
-                .unwrap();
+            append_shared(gh, "calls.jsonl", &line.to_string());
             let run = f.start();
             f.wait_polls(4).await;
             assert!(f.calls("PullRequestFailedChecks").is_empty());
